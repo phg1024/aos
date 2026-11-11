@@ -1,18 +1,22 @@
 """The fixed tetrahedral mesh of a scene: a Delaunay tetrahedralization of
 seeded random points in the scene's bounding box.
 
-    python3 -I tetmesh.py OUT.npz --points N --seed S [--extent 1.5]
+    python3 -I tetmesh.py OUT.npz --scene NAME --points N [--extent 1.5]
 
 The synthetic scenes have no SfM points, so the points are uniform in the
-cube [-extent, extent]^3, plus the cube's 8 corners so that the mesh's hull
-is the cube itself and every ray through the cube is covered.
+cube [-extent, extent]^3 (one cube, +-1.5, for every scene: a per-scene
+shape would be a choice the reference makes per scene). The seed comes from
+the scene's name (scene_seed), so each scene has its own mesh and nothing
+mesh-specific carries over from the development scene to the gate scene.
+The cube's 8 corners are added to the points, so that the mesh's hull is
+the cube itself and every ray through the cube is covered.
 scipy.spatial.Delaunay (Qhull) builds the tets. Every tet is stored with
 positive orientation (det[v1 - v0, v2 - v0, v3 - v0] > 0); neighbors[t, i]
 is the tet across the face opposite vertex i, or -1 on the hull. Vertices
 and topology never change during a fit.
 
 The .npz holds vertices (float32 [V, 3]), tets (int32 [T, 4]), neighbors
-(int32 [T, 4]) and meta (a JSON string: seed, point count, extent, scipy and
+(int32 [T, 4]) and meta (a JSON string: scene, seed, point count, extent, scipy and
 numpy versions, counts, the smallest tet volume, and the sha256 of the
 arrays), so a rebuild elsewhere can be checked against it. numpy and scipy only.
 """
@@ -29,6 +33,7 @@ from pathlib import Path
 import numpy as np
 
 EXTENT = 1.5
+SEED_DOMAIN = "aos-ch13-tetmesh"
 
 
 @dataclass
@@ -51,6 +56,17 @@ def arrays_sha256(vertices: np.ndarray, tets: np.ndarray, neighbors: np.ndarray)
         h.update(f"{a.dtype.str}{a.shape}".encode())
         h.update(a.tobytes())
     return h.hexdigest()
+
+
+def scene_seed(scene: str) -> int:
+    """The mesh seed of a scene: the first 8 bytes of sha256("aos-ch13-tetmesh:<scene>")."""
+    return int.from_bytes(hashlib.sha256(f"{SEED_DOMAIN}:{scene}".encode()).digest()[:8], "big")
+
+
+def build_for_scene(scene: str, points: int, extent: float = EXTENT) -> TetMesh:
+    mesh = build(points, scene_seed(scene), extent)
+    mesh.meta["scene"] = scene
+    return mesh
 
 
 def build(points: int, seed: int, extent: float = EXTENT) -> TetMesh:
@@ -100,15 +116,15 @@ def load(path: Path, verify: bool = True) -> TetMesh:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("out")
+    ap.add_argument("--scene", required=True)
     ap.add_argument("--points", type=int, required=True)
-    ap.add_argument("--seed", type=int, required=True)
     ap.add_argument("--extent", type=float, default=EXTENT)
     args = ap.parse_args(argv)
     out = Path(args.out)
     if out.exists():
         print(f"tetmesh: {out} exists", file=sys.stderr)
         return 2
-    mesh = build(args.points, args.seed, args.extent)
+    mesh = build_for_scene(args.scene, args.points, args.extent)
     save(mesh, out)
     print(json.dumps(mesh.meta, indent=2))
     return 0

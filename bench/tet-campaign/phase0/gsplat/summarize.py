@@ -65,12 +65,23 @@ def summarize(fits: list[dict], expect: list[str] | None = None) -> dict:
             row["nvml_peak_mib"].append(f.get("nvml_peak_mib", 0))
             for m in MEASURES:
                 row[m].append(e[m])
+    # Where the Gaussians sit: the widest any fit of the scene reached at that step.
+    extents = {}
+    for f in fits:
+        for e in f.get("evals", []):
+            x = e.get("means_extent", {})
+            if "max_abs" in x:
+                cur = extents.setdefault((f["scene"], e["step"]), {"max_abs_p": 0.0, "max_abs": 0.0})
+                cur["max_abs_p"] = max(cur["max_abs_p"], x["max_abs_p"])
+                cur["max_abs"] = max(cur["max_abs"], x["max_abs"])
     table = []
     for (scene, step), row in sorted(rows.items()):
         entry = {"scene": scene, "step": step, "seeds": sorted(row["seeds"])}
         for m in MEASURES:
             entry[m] = aggregate(row[m])
         entry["nvml_peak_mib"] = max(row["nvml_peak_mib"])
+        if (scene, step) in extents:
+            entry["means_extent"] = extents[(scene, step)]
         table.append(entry)
     return {"fits": len(fits), "failed": failed, "versions": {k: sorted(v)[0] for k, v in versions.items()},
             "versions_disagree": disagree, "table": table}
@@ -87,6 +98,15 @@ def markdown(summary: dict) -> str:
         lines.append(f"| {r['scene']} | {r['step']} | {','.join(map(str, r['seeds']))} | {cell(r['psnr'], '.2f')} | "
                      f"{cell(r['ssim'], '.4f')} | {cell(r['lpips_vgg'], '.4f')} | {cell(r['lpips_vgg_3dgs'], '.4f')} | {cell(r['train_seconds'], '.0f')} | "
                      f"{cell(r['render_ms_median'], '.2f')} | {cell(r['gaussians'], '.0f')} | {r['nvml_peak_mib']} |")
+    lines.append("")
+    lines.append("Where the Gaussians sit (opacity > 0.05), the widest fit per scene and step:")
+    lines.append("")
+    lines.append("| scene | step | max \\|p0.1, p99.9\\| over axes | max \\|coordinate\\| |")
+    lines.append("| --- | ---: | ---: | ---: |")
+    for r in summary["table"]:
+        if "means_extent" in r:
+            x = r["means_extent"]
+            lines.append(f"| {r['scene']} | {r['step']} | {x['max_abs_p']:.3f} | {x['max_abs']:.3f} |")
     lines.append("")
     lines.append("Versions: " + ", ".join(f"{k} {v}" for k, v in summary["versions"].items()))
     for f in summary["failed"]:

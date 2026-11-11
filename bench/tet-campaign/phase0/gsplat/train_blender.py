@@ -22,8 +22,10 @@ for comparison with published 3DGS tables only, with images passed as [0, 1]
 as 3DGS reports it (gsplat's example reports LPIPS-alex by default, and this
 convention only with --lpips_net vgg); the training time so far (the loop
 only, not setup or evaluation), the render time per frame over the test
-views, the Gaussian count, and peak VRAM for training and for evaluation
-apart. The report is written after each evaluation, so a fit killed after
+views, the Gaussian count, peak VRAM for training and for evaluation
+apart, and where the fitted Gaussians sit (means_extent: per axis, the 0.1
+and 99.9 percentiles and the min and max of the means of Gaussians with
+opacity above 0.05), the evidence for the tet mesh's +-1.5 cube. The report is written after each evaluation, so a fit killed after
 7,000 steps keeps its 7,000-step numbers; "complete" says whether it finished.
 The LPIPS backbone must already be in TORCH_HOME: nothing is downloaded here.
 Exit status: 0 fitted and scored, 1 failed, 2 usage.
@@ -84,6 +86,7 @@ RECIPE = {
 SH_C0 = 0.28209479177387814
 VGG16_FILE = "vgg16-397923af.pth"
 RENDER_WARMUP = 10
+EXTENT_MIN_OPACITY = 0.05
 
 
 def sh_degree_at(step: int, recipe: dict = RECIPE) -> int:
@@ -107,6 +110,22 @@ def initial_points(seed: int, recipe: dict = RECIPE) -> tuple[np.ndarray, np.nda
     dist_avg = np.sqrt((dists[:, 1:] ** 2).mean(axis=1))
     log_scales = np.log(np.maximum(dist_avg, 1e-7) * recipe["init_scale"])
     return points, rgb, np.repeat(log_scales[:, None], 3, axis=1)
+
+
+def means_extent(means: np.ndarray, opacities: np.ndarray, min_opacity: float = EXTENT_MIN_OPACITY) -> dict:
+    """Where Gaussians with opacity above min_opacity sit: per axis, the 0.1 and 99.9
+    percentiles, the min and the max of their means, and the largest |coordinate| of each."""
+    kept = np.asarray(means, np.float64)[np.asarray(opacities) > min_opacity]
+    out = {"min_opacity": min_opacity, "count": int(len(kept))}
+    if not len(kept):
+        return out
+    for axis, name in enumerate("xyz"):
+        v = kept[:, axis]
+        out[name] = {"p0.1": float(np.percentile(v, 0.1)), "p99.9": float(np.percentile(v, 99.9)),
+                     "min": float(v.min()), "max": float(v.max())}
+    out["max_abs_p"] = max(max(abs(out[a]["p0.1"]), abs(out[a]["p99.9"])) for a in "xyz")
+    out["max_abs"] = max(max(abs(out[a]["min"]), abs(out[a]["max"])) for a in "xyz")
+    return out
 
 
 def ssim_torch(img, gt, padding: str):
@@ -292,7 +311,9 @@ def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save)
                 "lpips_vgg": float(np.mean(lpipss)), "lpips_vgg_3dgs": float(np.mean(lpipss_3dgs)),
                 "psnr_per_view": psnrs,
                 "render_ms_median": 1e3 * float(np.median(times)), "render_ms_mean": 1e3 * float(np.mean(times)),
-                "gaussians": int(params["means"].shape[0])}
+                "gaussians": int(params["means"].shape[0]),
+                "means_extent": means_extent(params["means"].detach().cpu().numpy(),
+                                             torch.sigmoid(params["opacities"]).detach().cpu().numpy())}
 
     def peaks(prefix: str) -> dict:
         """Peak memory since the last call, which resets the counters."""

@@ -63,6 +63,15 @@ class TetMeshTest(unittest.TestCase):
         other = tetmesh.build(2000, seed=8, extent=1.5)
         self.assertNotEqual(other.meta["sha256"], self.mesh.meta["sha256"])
 
+    def test_each_scene_has_its_own_seed(self):
+        seeds = {s: tetmesh.scene_seed(s) for s in ("lego", "ficus", "ship", "drums")}
+        self.assertEqual(len(set(seeds.values())), 4)
+        self.assertEqual(tetmesh.scene_seed("lego"), seeds["lego"])
+        lego, ficus = tetmesh.build_for_scene("lego", 300), tetmesh.build_for_scene("ficus", 300)
+        self.assertEqual((lego.meta["scene"], lego.meta["seed"]), ("lego", seeds["lego"]))
+        self.assertNotEqual(lego.meta["sha256"], ficus.meta["sha256"])
+        self.assertEqual(tetmesh.build_for_scene("lego", 300).meta["sha256"], lego.meta["sha256"])
+
     def test_save_load_and_tamper(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "mesh.npz"
@@ -84,10 +93,11 @@ class TetMeshTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "m.npz"
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(tetmesh.main([str(out), "--points", "50", "--seed", "1"]), 0)
-            self.assertEqual(tetmesh.load(out).meta["points"], 50)
+                self.assertEqual(tetmesh.main([str(out), "--scene", "ficus", "--points", "50"]), 0)
+            meta = tetmesh.load(out).meta
+            self.assertEqual((meta["points"], meta["scene"], meta["seed"]), (50, "ficus", tetmesh.scene_seed("ficus")))
             with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(tetmesh.main([str(out), "--points", "50", "--seed", "1"]), 2)
+                self.assertEqual(tetmesh.main([str(out), "--scene", "ficus", "--points", "50"]), 2)
 
 
 if __name__ == "__main__":

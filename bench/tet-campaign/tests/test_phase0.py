@@ -393,6 +393,20 @@ class TrainRecipeTest(unittest.TestCase):
         self.assertTrue(-3.0 < float(np.median(scales)) < -0.8)
         self.assertFalse(np.array_equal(p1, train_blender.initial_points(6, recipe)[0]))
 
+    def test_means_extent_counts_only_visible_gaussians(self):
+        rng = np.random.default_rng(0)
+        means = rng.uniform(-1.0, 1.0, size=(10_000, 3))
+        means[:5] = [[4.0, 0, 0], [0, -5.0, 0], [0, 0, 6.0], [3.0, 3.0, 3.0], [-2.5, 0, 0]]
+        opac = np.full(10_000, 0.5)
+        opac[:3] = 0.01  # the three farthest are nearly transparent
+        x = train_blender.means_extent(means, opac)
+        self.assertEqual(x["count"], 9_997)
+        self.assertEqual(x["max_abs"], 3.0)
+        self.assertEqual((x["x"]["min"], x["x"]["max"]), (-2.5, 3.0))
+        self.assertLess(x["max_abs_p"], 1.0)  # the percentiles ignore the two outliers left
+        self.assertGreater(x["max_abs_p"], 0.99)
+        self.assertEqual(train_blender.means_extent(means, np.zeros(10_000)), {"min_opacity": 0.05, "count": 0})
+
     def test_refuses_an_existing_output_and_bad_eval_steps(self):
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "x.json"
@@ -434,6 +448,19 @@ class SummarizeTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(summarize.main([str(d)]), 0)
             self.assertIn("| lego | 7000 | 0,1 | 31.00 ± 1.41 |", (d / "summary.md").read_text())
+
+    def test_extent_is_the_widest_fit_per_scene_and_step(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            a, b = self.fit("lego", 0, 30.0), self.fit("lego", 1, 30.0)
+            a["evals"][1]["means_extent"] = {"max_abs_p": 1.1, "max_abs": 1.4}
+            b["evals"][1]["means_extent"] = {"max_abs_p": 1.2, "max_abs": 1.3}
+            self.write(d, [a, b])
+            s = summarize.summarize(summarize.load_fits(d))
+            rows = {(r["scene"], r["step"]): r for r in s["table"]}
+            self.assertEqual(rows[("lego", 30000)]["means_extent"], {"max_abs_p": 1.2, "max_abs": 1.4})
+            self.assertNotIn("means_extent", rows[("lego", 7000)])
+            self.assertIn("| lego | 30000 | 1.200 | 1.400 |", summarize.markdown(s))
 
     def test_missing_and_unfinished_fits_fail_but_keep_their_numbers(self):
         with tempfile.TemporaryDirectory() as d:
