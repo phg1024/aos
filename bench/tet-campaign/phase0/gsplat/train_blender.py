@@ -1,0 +1,355 @@
+"""Phase 0: fits one NeRF synthetic scene with gsplat and scores it on the test views.
+
+    <gsplat env>/bin/python -I train_blender.py --scene-dir DIR --seed N --out OUT.json
+        [--max-steps 30000] [--eval-steps 7000 30000] [--size 400]
+
+gsplat's example trainer reads COLMAP scenes only, so this is a small trainer
+against gsplat's rasterization API that follows the example's default recipe
+(gsplat 1.5, examples/simple_trainer.py): Adam with its learning rates, the
+means' rate times the scene scale and decayed to 1 percent, SH degree 3
+raised one degree per 1,000 steps, loss 0.8 L1 + 0.2 (1 - SSIM), and
+gsplat's DefaultStrategy for densification. Two choices the example cannot
+make for Blender scenes: 100,000 random initial points in the cube
+[-1.3, 1.3]^3, as 3DGS does for these scenes, and a white background.
+As in the example, one 30,000-step run is scored at 7,000 and 30,000 steps.
+
+At each evaluation step it records test PSNR and SSIM (reference/quality.py,
+as 3DGS computes them); LPIPS-VGG twice, with images mapped to [-1, 1] as the
+LPIPS authors intend (lpips_vgg) and passed as [0, 1], as 3DGS and gsplat's
+example report it (lpips_vgg_3dgs); the training time so far (the loop only,
+not setup or evaluation), the render time per frame over the test views,
+the Gaussian count and peak VRAM. The LPIPS backbone must already be in
+TORCH_HOME: nothing is downloaded here.
+Exit status: 0 fitted and scored, 1 failed, 2 usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import platform
+import resource
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+PROCESS_START = time.perf_counter()
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "reference"))
+
+import numpy as np  # noqa: E402
+
+import blender  # noqa: E402
+import quality  # noqa: E402
+
+# gsplat 1.5's simple_trainer defaults, for one image per step.
+RECIPE = {
+    "max_steps": 30_000,
+    "eval_steps": [7_000, 30_000],
+    "init_num_pts": 100_000,
+    "init_extent": 1.3,
+    "init_opa": 0.1,
+    "init_scale": 1.0,
+    "scene_scale_factor": 1.1,
+    "sh_degree": 3,
+    "sh_degree_interval": 1_000,
+    "ssim_lambda": 0.2,
+    "near_plane": 0.01,
+    "far_plane": 1e10,
+    "means_lr": 1.6e-4,
+    "means_lr_final_ratio": 0.01,
+    "scales_lr": 5e-3,
+    "quats_lr": 1e-3,
+    "opacities_lr": 5e-2,
+    "sh0_lr": 2.5e-3,
+    "shN_lr": 2.5e-3 / 20,
+    "adam_eps": 1e-15,
+    "packed": False,
+    "rasterize_mode": "classic",
+    "loss_ssim_padding": "valid",
+    "background": [1.0, 1.0, 1.0],
+    "strategy": "DefaultStrategy (gsplat defaults)",
+}
+SH_C0 = 0.28209479177387814
+VGG16_FILE = "vgg16-397923af.pth"
+RENDER_WARMUP = 10
+
+
+def sh_degree_at(step: int, recipe: dict = RECIPE) -> int:
+    return min(step // recipe["sh_degree_interval"], recipe["sh_degree"])
+
+
+def means_lr_gamma(max_steps: int, recipe: dict = RECIPE) -> float:
+    """Per-step decay that takes the means' learning rate to its final ratio at max_steps."""
+    return recipe["means_lr_final_ratio"] ** (1.0 / max_steps)
+
+
+def initial_points(seed: int, recipe: dict = RECIPE) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Points uniform in the cube, random colors, and log scales from the 3 nearest neighbors."""
+    from scipy.spatial import cKDTree
+
+    rng = np.random.default_rng(seed)
+    n, extent = recipe["init_num_pts"], recipe["init_extent"]
+    points = rng.uniform(-extent, extent, size=(n, 3))
+    rgb = rng.uniform(0.0, 1.0, size=(n, 3))
+    dists, _ = cKDTree(points).query(points, k=4)
+    dist_avg = np.sqrt((dists[:, 1:] ** 2).mean(axis=1))
+    log_scales = np.log(np.maximum(dist_avg, 1e-7) * recipe["init_scale"])
+    return points, rgb, np.repeat(log_scales[:, None], 3, axis=1)
+
+
+def ssim_torch(img, gt, padding: str):
+    """3DGS's SSIM on [B, H, W, 3] tensors; padding "same" (zero) or "valid"."""
+    import torch
+    import torch.nn.functional as F
+
+    g = torch.as_tensor(quality.gaussian_window(), dtype=img.dtype, device=img.device)
+    window = (g[:, None] * g[None, :]).expand(3, 1, -1, -1).contiguous()
+    pad = quality.WINDOW // 2 if padding == "same" else 0
+    x, y = img.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2)
+
+    def blur(t):
+        return F.conv2d(t, window, padding=pad, groups=3)
+
+    mu_x, mu_y = blur(x), blur(y)
+    sxx = blur(x * x) - mu_x ** 2
+    syy = blur(y * y) - mu_y ** 2
+    sxy = blur(x * y) - mu_x * mu_y
+    c1, c2 = quality.C1, quality.C2
+    m = ((2 * mu_x * mu_y + c1) * (2 * sxy + c2)) / ((mu_x ** 2 + mu_y ** 2 + c1) * (sxx + syy + c2))
+    return m.mean()
+
+
+def check_ssim_matches() -> float:
+    """The loss's SSIM, with same padding, against the scored one; returns the difference."""
+    import torch
+
+    rng = np.random.default_rng(0)
+    a, b = rng.uniform(size=(48, 40, 3)), rng.uniform(size=(48, 40, 3))
+    ours = ssim_torch(torch.as_tensor(a)[None], torch.as_tensor(b)[None], "same").item()
+    diff = abs(ours - quality.ssim(a, b))
+    if diff > 1e-9:
+        raise RuntimeError(f"the torch SSIM differs from quality.ssim by {diff}")
+    return diff
+
+
+class VramPoller:
+    """Peak GPU memory of this process as nvidia-smi reports it, polled once a second."""
+
+    def __init__(self):
+        self.peak_mib = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        pid = str(os.getpid())
+        while not self._stop.wait(1.0):
+            try:
+                out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory",
+                                      "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout
+            except (OSError, subprocess.SubprocessError):
+                continue
+            for line in out.splitlines():
+                fields = [f.strip() for f in line.split(",")]
+                if len(fields) == 2 and fields[0] == pid and fields[1].isdigit():
+                    self.peak_mib = max(self.peak_mib, int(fields[1]))
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=15)
+
+
+def driver_version() -> str:
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=30).stdout.split()
+        return out[0] if out else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def lpips_weights_present() -> Path:
+    torch_home = os.environ.get("TORCH_HOME")
+    if not torch_home:
+        raise RuntimeError("TORCH_HOME is not set")
+    path = Path(torch_home) / "hub" / "checkpoints" / VGG16_FILE
+    if not path.is_file():
+        raise RuntimeError(f"no LPIPS backbone at {path}; it is fetched ahead, never here")
+    return path
+
+
+def fit(scene_dir: Path, seed: int, recipe: dict, size: int) -> dict:
+    import random
+
+    import gsplat
+    import lpips
+    import torch
+    from gsplat import csrc  # noqa: F401 - the extension built at install; never the JIT fallback
+    from gsplat import rasterization
+    from gsplat.strategy import DefaultStrategy
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    dev = torch.device("cuda")
+    report = {
+        "scene": scene_dir.name, "seed": seed, "size": size, "recipe": recipe,
+        "versions": {"gsplat": gsplat.__version__, "torch": torch.__version__, "torch_cuda": torch.version.cuda,
+                     "lpips": getattr(lpips, "__version__", ""), "python": platform.python_version(),
+                     "driver": driver_version(), "gpu": torch.cuda.get_device_name(0),
+                     "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", "")},
+        "ssim_check_difference": check_ssim_matches(),
+        "evals": [],
+    }
+    lpips_weights_present()
+    lpips_net = lpips.LPIPS(net="vgg", verbose=False).to(dev).eval()
+
+    train = blender.load_split(scene_dir, "train", size)
+    test = blender.load_split(scene_dir, "test", size)
+    scale = blender.scene_scale(train.c2w) * recipe["scene_scale_factor"]
+    report["data"] = {"train_views": len(train.names), "test_views": len(test.names), "scene_scale": scale}
+    f32 = dict(dtype=torch.float32, device=dev)
+    train_images = torch.as_tensor(train.images, device=dev).float() / 255.0  # loaded once
+    train_w2c = torch.as_tensor(train.w2c, **f32)
+    test_w2c = torch.as_tensor(test.w2c, **f32)
+    K = torch.as_tensor(train.K, **f32)[None]
+    bg = torch.tensor([recipe["background"]], **f32)
+
+    points, rgb, log_scales = initial_points(seed, recipe)
+    n = points.shape[0]
+    sh0 = torch.as_tensor((rgb - 0.5) / SH_C0, **f32)[:, None, :]
+    shn = torch.zeros((n, (recipe["sh_degree"] + 1) ** 2 - 1, 3), **f32)
+    params = torch.nn.ParameterDict({
+        "means": torch.nn.Parameter(torch.as_tensor(points, **f32)),
+        "scales": torch.nn.Parameter(torch.as_tensor(log_scales, **f32)),
+        "quats": torch.nn.Parameter(torch.rand((n, 4), **f32)),
+        "opacities": torch.nn.Parameter(torch.logit(torch.full((n,), recipe["init_opa"], **f32))),
+        "sh0": torch.nn.Parameter(sh0),
+        "shN": torch.nn.Parameter(shn),
+    })
+    lrs = {"means": recipe["means_lr"] * scale, "scales": recipe["scales_lr"], "quats": recipe["quats_lr"],
+           "opacities": recipe["opacities_lr"], "sh0": recipe["sh0_lr"], "shN": recipe["shN_lr"]}
+    optimizers = {k: torch.optim.Adam([{"params": params[k], "lr": lr, "name": k}], eps=recipe["adam_eps"])
+                  for k, lr in lrs.items()}
+    scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizers["means"], gamma=means_lr_gamma(recipe["max_steps"], recipe))
+    strategy = DefaultStrategy(verbose=False)
+    strategy.check_sanity(params, optimizers)
+    state = strategy.initialize_state(scene_scale=scale)
+
+    def render(w2c, sh_degree):
+        colors = torch.cat([params["sh0"], params["shN"]], 1)
+        return rasterization(
+            means=params["means"], quats=params["quats"], scales=torch.exp(params["scales"]),
+            opacities=torch.sigmoid(params["opacities"]), colors=colors, viewmats=w2c, Ks=K,
+            width=size, height=size, near_plane=recipe["near_plane"], far_plane=recipe["far_plane"],
+            sh_degree=sh_degree, packed=recipe["packed"], rasterize_mode=recipe["rasterize_mode"], backgrounds=bg)
+
+    @torch.no_grad()
+    def evaluate(step: int, sh_degree: int) -> dict:
+        psnrs, ssims, lpipss, lpipss_3dgs = [], [], [], []
+        for i in range(len(test.names)):
+            img = render(test_w2c[i:i + 1], sh_degree)[0].clamp(0.0, 1.0)
+            gt = torch.as_tensor(test.images[i], device=dev).float()[None] / 255.0
+            pair = img.permute(0, 3, 1, 2), gt.permute(0, 3, 1, 2)
+            lpipss.append(lpips_net(*pair, normalize=True).item())
+            lpipss_3dgs.append(lpips_net(*pair, normalize=False).item())
+            a, b = img[0].double().cpu().numpy(), gt[0].double().cpu().numpy()
+            psnrs.append(quality.psnr(a, b))
+            ssims.append(quality.ssim(a, b))
+        for i in range(RENDER_WARMUP):
+            render(test_w2c[i:i + 1], sh_degree)
+        torch.cuda.synchronize()
+        times = []
+        for i in range(len(test.names)):
+            t0 = time.perf_counter()
+            render(test_w2c[i:i + 1], sh_degree)
+            torch.cuda.synchronize()
+            times.append(time.perf_counter() - t0)
+        return {"step": step, "psnr": float(np.mean(psnrs)), "ssim": float(np.mean(ssims)),
+                "lpips_vgg": float(np.mean(lpipss)), "lpips_vgg_3dgs": float(np.mean(lpipss_3dgs)),
+                "psnr_per_view": psnrs,
+                "render_ms_median": 1e3 * float(np.median(times)), "render_ms_mean": 1e3 * float(np.mean(times)),
+                "gaussians": int(params["means"].shape[0]),
+                "peak_allocated_mib": torch.cuda.max_memory_allocated() / 2 ** 20,
+                "peak_reserved_mib": torch.cuda.max_memory_reserved() / 2 ** 20}
+
+    torch.cuda.synchronize()
+    report["setup_seconds"] = time.perf_counter() - PROCESS_START
+    gen = torch.Generator().manual_seed(seed)
+    views = len(train.names)
+    train_seconds = 0.0
+    t0 = time.perf_counter()
+    for step in range(recipe["max_steps"]):
+        if step % views == 0:
+            order = torch.randperm(views, generator=gen).tolist()
+        i = order[step % views]
+        sh_degree = sh_degree_at(step, recipe)
+        renders, _, info = render(train_w2c[i:i + 1], sh_degree)
+        strategy.step_pre_backward(params, optimizers, state, step, info)
+        gt = train_images[i:i + 1]
+        l1 = (renders - gt).abs().mean()
+        ssim_loss = 1.0 - ssim_torch(renders, gt, recipe["loss_ssim_padding"])
+        loss = (1.0 - recipe["ssim_lambda"]) * l1 + recipe["ssim_lambda"] * ssim_loss
+        loss.backward()
+        for opt in optimizers.values():
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+        scheduler.step()
+        strategy.step_post_backward(params, optimizers, state, step, info, packed=recipe["packed"])
+        if step + 1 in recipe["eval_steps"]:
+            torch.cuda.synchronize()
+            train_seconds += time.perf_counter() - t0
+            result = evaluate(step + 1, sh_degree)
+            result["train_seconds"] = train_seconds
+            result["loss"] = loss.item()
+            result["wall_seconds"] = time.perf_counter() - PROCESS_START
+            report["evals"].append(result)
+            print(f"step {step + 1}: psnr {result['psnr']:.3f} ssim {result['ssim']:.4f} lpips {result['lpips_vgg']:.4f} "
+                  f"train {train_seconds:.1f}s gaussians {result['gaussians']}", file=sys.stderr, flush=True)
+            t0 = time.perf_counter()
+        if step % 1000 == 0 and not math.isfinite(loss.item()):
+            raise RuntimeError(f"loss is {loss.item()} at step {step}")
+    return report
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--scene-dir", required=True)
+    ap.add_argument("--seed", type=int, required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--max-steps", type=int, default=RECIPE["max_steps"])
+    ap.add_argument("--eval-steps", type=int, nargs="+", default=RECIPE["eval_steps"])
+    ap.add_argument("--size", type=int, default=blender.SIZE)
+    args = ap.parse_args(argv)
+    if any(s < 1 or s > args.max_steps for s in args.eval_steps):
+        print("train_blender: eval steps must lie in 1..max-steps", file=sys.stderr)
+        return 2
+    out = Path(args.out)
+    if out.exists():
+        print(f"train_blender: {out} exists", file=sys.stderr)
+        return 2
+    recipe = dict(RECIPE, max_steps=args.max_steps, eval_steps=sorted(set(args.eval_steps)))
+    with VramPoller() as poller:
+        try:
+            report = fit(Path(args.scene_dir), args.seed, recipe, args.size)
+        except Exception as e:  # noqa: BLE001 - recorded, then the run fails
+            report = {"scene": Path(args.scene_dir).name, "seed": args.seed, "error": f"{type(e).__name__}: {e}",
+                      "trace": traceback.format_exc()[-2000:]}
+    report["nvml_peak_mib"] = poller.peak_mib
+    report["max_rss_mib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    report["total_wall_seconds"] = time.perf_counter() - PROCESS_START
+    out.write_text(json.dumps(report, indent=2) + "\n")
+    return 1 if "error" in report else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

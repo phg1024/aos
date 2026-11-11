@@ -1,0 +1,396 @@
+"""Tests for the Phase 0 scripts and the shared scene and quality modules.
+
+    python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_*.py'
+
+Nothing here needs a GPU, PyTorch or gsplat; train_blender.py is tested for
+its recipe and its numpy parts only.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import stat
+import sys
+import tempfile
+import unittest
+import zipfile
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+from scipy.signal import convolve2d
+
+CAMPAIGN = Path(__file__).resolve().parents[1]
+for p in (CAMPAIGN / "reference", CAMPAIGN / "node", CAMPAIGN / "phase0" / "data", CAMPAIGN / "phase0" / "gsplat"):
+    sys.path.insert(0, str(p))
+
+import blender  # noqa: E402
+import quality  # noqa: E402
+import summarize  # noqa: E402
+import train_blender  # noqa: E402
+import unpack  # noqa: E402
+import windows  # noqa: E402
+
+
+def png_bytes(rgba: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(rgba, "RGBA").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def orbit_c2w_gl(angle: float, radius: float = 4.0) -> list[list[float]]:
+    """A Blender camera on a circle around the origin, looking at it (OpenGL axes)."""
+    pos = np.array([radius * math.cos(angle), radius * math.sin(angle), 0.5])
+    back = pos / np.linalg.norm(pos)  # the camera looks down -z, so +z points away from the target
+    right = np.cross([0.0, 0.0, 1.0], back)
+    right /= np.linalg.norm(right)
+    up = np.cross(back, right)
+    m = np.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2], m[:3, 3] = right, up, back, pos
+    return m.tolist()
+
+
+def write_scene_files(add, scene: str, size: int = 8, counts=None) -> None:
+    """A tiny scene in the zip's layout, through add(relative path, bytes)."""
+    counts = counts or unpack.FRAMES
+    rgba = np.zeros((size, size, 4), np.uint8)
+    rgba[: size // 2, :, :] = (255, 0, 0, 255)
+    image = png_bytes(rgba)
+    for split in ("train", "test", "val"):
+        n = counts.get(split, 2)
+        frames = [{"file_path": f"./{split}/r_{i}", "transform_matrix": orbit_c2w_gl(i)} for i in range(n)]
+        add(f"{scene}/transforms_{split}.json", json.dumps({"camera_angle_x": 0.69, "frames": frames}).encode())
+        for i in range(n):
+            add(f"{scene}/{split}/r_{i}.png", image)
+
+
+class BlenderTest(unittest.TestCase):
+    def test_intrinsics_center_and_focal(self):
+        K = blender.intrinsics(0.6911112070083618, 400, 400)
+        self.assertAlmostEqual(K[0, 2], 200.0)
+        self.assertAlmostEqual(K[1, 2], 200.0)
+        self.assertAlmostEqual(K[0, 0], 0.5 * 400 / math.tan(0.5 * 0.6911112070083618))
+        self.assertAlmostEqual(K[0, 0], K[1, 1])
+
+    def test_opencv_camera_sees_the_target_in_front(self):
+        c2w = blender.opengl_to_opencv(np.array(orbit_c2w_gl(0.3)))
+        w2c = np.linalg.inv(c2w)
+        origin_cam = w2c @ np.array([0.0, 0.0, 0.0, 1.0])
+        self.assertGreater(origin_cam[2], 3.5)  # in front, along +z
+        self.assertAlmostEqual(origin_cam[0], 0.0, places=6)
+        # World up projects upward in the image, which is -y in OpenCV.
+        up_cam = w2c @ np.array([0.0, 0.0, 1.0, 1.0])
+        self.assertLess(up_cam[1] - origin_cam[1], 0.0)
+
+    def test_composite_on_white_then_box_average(self):
+        rgba = np.zeros((4, 4, 4), np.uint8)
+        rgba[0, 0] = (255, 0, 0, 255)  # opaque red, the rest transparent: white
+        rgba[0, 1] = (0, 0, 255, 0)  # transparent: its color must not leak
+        out = blender.composite_and_downsample(rgba, 2)
+        self.assertEqual(out.shape, (2, 2, 3))
+        self.assertEqual(out.dtype, np.uint8)
+        np.testing.assert_array_equal(out[0, 0], [255, 191, 191])  # (1 + 3 * 1) / 4 and (0 + 3) / 4 of 255
+        np.testing.assert_array_equal(out[1, 1], [255, 255, 255])
+
+    def test_half_alpha_is_premultiplied(self):
+        rgba = np.full((2, 2, 4), (0, 0, 0, 128), np.uint8)
+        out = blender.composite_and_downsample(rgba, 1)
+        np.testing.assert_array_equal(out[0, 0], [127, 127, 127])
+
+    def test_refuses_sizes_that_do_not_divide(self):
+        with self.assertRaises(ValueError):
+            blender.composite_and_downsample(np.zeros((6, 6, 4), np.uint8), 4)
+        with self.assertRaises(ValueError):
+            blender.composite_and_downsample(np.zeros((4, 4, 3), np.uint8), 2)
+
+    def test_load_split(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+
+            def add(rel, data):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_bytes(data)
+
+            write_scene_files(add, "lego", size=8, counts={"train": 3, "test": 2})
+            split = blender.load_split(root / "lego", "train", size=4)
+            self.assertEqual(split.images.shape, (3, 4, 4, 3))
+            self.assertEqual(split.names[0], "train/r_0.png")
+            np.testing.assert_array_equal(split.images[0, 0, 0], [255, 0, 0])
+            np.testing.assert_array_equal(split.images[0, 3, 0], [255, 255, 255])
+            np.testing.assert_allclose(split.w2c @ split.c2w, np.broadcast_to(np.eye(4), (3, 4, 4)), atol=1e-12)
+            self.assertAlmostEqual(split.K[0, 2], 2.0)
+            cams = blender.load_split(root / "lego", "test", size=4, with_images=False)
+            self.assertEqual(cams.images.shape[0], 0)
+            self.assertEqual(cams.c2w.shape, (2, 4, 4))
+
+    def test_scene_scale(self):
+        c2w = np.stack([np.eye(4)] * 3)
+        c2w[0, :3, 3], c2w[1, :3, 3], c2w[2, :3, 3] = (1, 0, 0), (-1, 0, 0), (0, 3, 0)
+        self.assertAlmostEqual(blender.scene_scale(c2w), 2.0)  # the mean is (0, 1, 0)
+
+
+class QualityTest(unittest.TestCase):
+    def test_psnr(self):
+        a = np.zeros((4, 4, 3))
+        self.assertEqual(quality.psnr(a, a), math.inf)
+        self.assertAlmostEqual(quality.psnr(a, a + 0.1), 20.0)
+
+    def test_ssim_of_an_image_with_itself_is_one(self):
+        a = np.random.default_rng(1).uniform(size=(20, 24, 3))
+        self.assertAlmostEqual(quality.ssim(a, a), 1.0, places=12)
+
+    def test_ssim_matches_a_direct_2d_zero_padded_convolution(self):
+        rng = np.random.default_rng(2)
+        a, b = rng.uniform(size=(30, 25, 3)), rng.uniform(size=(30, 25, 3))
+        g = quality.gaussian_window()
+        w = np.outer(g, g)
+
+        def blur(x):
+            return convolve2d(x, w, mode="same", boundary="fill", fillvalue=0.0)
+
+        total = 0.0
+        for c in range(3):
+            x, y = a[..., c], b[..., c]
+            mx, my = blur(x), blur(y)
+            sxx, syy, sxy = blur(x * x) - mx ** 2, blur(y * y) - my ** 2, blur(x * y) - mx * my
+            total += (((2 * mx * my + quality.C1) * (2 * sxy + quality.C2))
+                      / ((mx ** 2 + my ** 2 + quality.C1) * (sxx + syy + quality.C2))).mean()
+        self.assertAlmostEqual(quality.ssim(a, b), total / 3, places=12)
+        self.assertAlmostEqual(quality.ssim(a, b), quality.ssim(b, a), places=12)
+
+    def test_window(self):
+        g = quality.gaussian_window()
+        self.assertEqual(len(g), 11)
+        self.assertAlmostEqual(g.sum(), 1.0)
+        self.assertEqual(int(np.argmax(g)), 5)
+
+    def test_ssim_refuses_mismatched_shapes(self):
+        with self.assertRaises(ValueError):
+            quality.ssim(np.zeros((4, 4, 3)), np.zeros((4, 5, 3)))
+
+
+class UnpackTest(unittest.TestCase):
+    def make_zip(self, d: Path, extra=None, scenes=unpack.SCENES, record=True) -> Path:
+        path = d / "nerf_synthetic.zip"
+        with zipfile.ZipFile(path, "w") as zf:
+            def add(rel, data):
+                zf.writestr(f"nerf_synthetic/{rel}", data)
+
+            for scene in scenes:
+                write_scene_files(add, scene, size=2)
+            write_scene_files(add, "chair", size=2, counts={"train": 1, "test": 1})
+            zf.writestr("__MACOSX/nerf_synthetic/._lego", b"x")
+            for info, data in extra or []:
+                zf.writestr(info, data)
+        if record:
+            path.with_suffix(".json").write_text(json.dumps({"sha256": unpack.file_sha256(path)}))
+        return path
+
+    def test_unpacks_only_the_chosen_scenes_with_a_manifest(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            z = self.make_zip(d)
+            manifest = unpack.unpack(z, d / "out", ("lego", "ficus"))
+            root = d / "out" / "nerf_synthetic"
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["ficus", "lego", "manifest.json"])
+            self.assertEqual(manifest["scenes"]["lego"]["frames"], {"train": 100, "test": 200})
+            self.assertEqual(manifest["scenes"]["lego"]["tree_sha256"], unpack.tree_hash(root / "lego")[0])
+            self.assertEqual(manifest["zip_sha256"], unpack.file_sha256(z))
+            # A second call adds scenes to the manifest and refuses the ones already there.
+            unpack.unpack(z, d / "out", ("ship",))
+            self.assertEqual(sorted(json.loads((root / "manifest.json").read_text())["scenes"]), ["ficus", "lego", "ship"])
+            with self.assertRaisesRegex(ValueError, "already unpacked"):
+                unpack.unpack(z, d / "out", ("lego",))
+            self.assertFalse(any(p.name.startswith(".unpack-") for p in root.iterdir()))
+
+    def test_refuses_a_zip_that_does_not_match_its_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            z = self.make_zip(d)
+            z.with_suffix(".json").write_text(json.dumps({"sha256": "0" * 64}))
+            with self.assertRaisesRegex(ValueError, "record says"):
+                unpack.unpack(z, d / "out", ("lego",))
+            self.assertFalse((d / "out").exists())
+
+    def test_refuses_unsafe_members(self):
+        cases = {
+            "dotdot": (zipfile.ZipInfo("nerf_synthetic/lego/../../evil"), b"x"),
+            "backslash": (zipfile.ZipInfo("nerf_synthetic/lego/a\\b"), b"x"),
+        }
+        link = zipfile.ZipInfo("nerf_synthetic/lego/link")
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        cases["symlink"] = (link, b"/etc/passwd")
+        for title, member in cases.items():
+            with self.subTest(title), tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                z = self.make_zip(d, extra=[member])
+                with self.assertRaises(ValueError):
+                    unpack.unpack(z, d / "out", ("lego",))
+                self.assertFalse((d / "out" / "nerf_synthetic" / "lego").exists())
+                self.assertFalse((d / "evil").exists())
+
+    def test_refuses_a_missing_scene_or_a_short_split(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            z = self.make_zip(d, scenes=("lego",))
+            with self.assertRaisesRegex(ValueError, "not in the zip"):
+                unpack.unpack(z, d / "out", ("lego", "ficus"))
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            path = d / "nerf_synthetic.zip"
+            with zipfile.ZipFile(path, "w") as zf:
+                write_scene_files(lambda rel, data: zf.writestr(f"nerf_synthetic/{rel}", data), "lego", size=2,
+                                  counts={"train": 99, "test": 200})
+            path.with_suffix(".json").write_text(json.dumps({"sha256": unpack.file_sha256(path)}))
+            with self.assertRaisesRegex(ValueError, "99 frames"):
+                unpack.unpack(path, d / "out", ("lego",))
+            self.assertFalse((d / "out" / "nerf_synthetic" / "lego").exists())
+
+    def test_main_reports_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            z = self.make_zip(d, record=False)
+            import contextlib
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(unpack.main([str(z), str(d / "out"), "--scenes", "lego"]), 1)
+
+
+class WindowsTest(unittest.TestCase):
+    def at(self, text: str) -> datetime:
+        return datetime.fromisoformat(text)
+
+    def test_clear_span_starts_now(self):
+        now = self.at("2026-11-11T10:00:00-08:00")
+        self.assertEqual(windows.planned_start(now, 3600), now)
+
+    def test_waits_for_the_apt_window_to_end(self):
+        now = self.at("2026-11-11T05:30:00-08:00")
+        self.assertEqual(windows.planned_start(now, 3600), self.at("2026-11-11T07:00:00-08:00"))
+
+    def test_a_long_span_skips_both_morning_windows(self):
+        # 07:00 plus 2 h would cross 08:55, so it waits until 09:10.
+        now = self.at("2026-11-11T06:30:00-08:00")
+        self.assertEqual(windows.planned_start(now, 7200), self.at("2026-11-11T09:10:00-08:00"))
+
+    def test_fits_exactly_up_to_a_window(self):
+        now = self.at("2026-11-11T07:00:00-08:00")
+        self.assertEqual(windows.planned_start(now, 115 * 60), now)  # ends at 08:55
+        self.assertEqual(windows.planned_start(now, 115 * 60 + 1), self.at("2026-11-11T09:10:00-08:00"))
+
+    def test_crosses_midnight_into_the_next_windows(self):
+        now = self.at("2026-11-11T23:00:00-08:00")
+        self.assertEqual(windows.planned_start(now, 6 * 3600), now)
+        # Would end at 06:30; from 07:00 it would cross 08:55; so 09:10.
+        self.assertEqual(windows.planned_start(now, 7.5 * 3600), self.at("2026-11-12T09:10:00-08:00"))
+
+    def test_daylight_saving(self):
+        # Pacific wall-clock windows in summer time; now given in UTC.
+        now = self.at("2026-07-01T13:30:00+00:00")  # 06:30 PDT
+        start = windows.planned_start(now, 600)
+        self.assertEqual(start, self.at("2026-07-01T07:00:00-07:00"))
+
+    def test_too_long_to_fit_and_naive_times(self):
+        with self.assertRaises(ValueError):
+            windows.planned_start(self.at("2026-11-11T10:00:00-08:00"), 21 * 3600)
+        with self.assertRaises(ValueError):
+            windows.planned_start(datetime(2026, 11, 11, 10), 60)
+
+    def test_main_prints_whole_seconds(self):
+        import contextlib
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(windows.main(["--seconds", "60", "--now", "2026-11-11T08:54:30.500000-08:00"]), 0)
+        self.assertEqual(out.getvalue().strip(), str(math.ceil(timedelta(minutes=15, seconds=29.5).total_seconds())))
+
+
+class TrainRecipeTest(unittest.TestCase):
+    def test_recipe_matches_gsplat_defaults(self):
+        r = train_blender.RECIPE
+        self.assertEqual(r["max_steps"], 30_000)
+        self.assertEqual(r["eval_steps"], [7_000, 30_000])
+        self.assertAlmostEqual(r["shN_lr"], r["sh0_lr"] / 20)
+        self.assertEqual(r["ssim_lambda"], 0.2)
+        self.assertEqual(r["background"], [1.0, 1.0, 1.0])
+
+    def test_sh_degree_schedule(self):
+        self.assertEqual([train_blender.sh_degree_at(s) for s in (0, 999, 1000, 2999, 3000, 29_999)], [0, 0, 1, 2, 3, 3])
+
+    def test_means_lr_reaches_one_percent(self):
+        g = train_blender.means_lr_gamma(30_000)
+        self.assertAlmostEqual(g ** 30_000, 0.01, places=12)
+
+    def test_initial_points(self):
+        recipe = dict(train_blender.RECIPE, init_num_pts=2000)
+        p1, rgb, scales = train_blender.initial_points(5, recipe)
+        p2, _, _ = train_blender.initial_points(5, recipe)
+        np.testing.assert_array_equal(p1, p2)
+        self.assertEqual(p1.shape, (2000, 3))
+        self.assertLessEqual(np.abs(p1).max(), 1.3)
+        self.assertTrue(((rgb >= 0) & (rgb <= 1)).all())
+        self.assertEqual(scales.shape, (2000, 3))
+        # Mean spacing of 2000 points in a 2.6 m cube is about 0.2 m; log of that is about -1.6.
+        self.assertTrue(-3.0 < float(np.median(scales)) < -0.8)
+        self.assertFalse(np.array_equal(p1, train_blender.initial_points(6, recipe)[0]))
+
+    def test_refuses_an_existing_output_and_bad_eval_steps(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "x.json"
+            out.write_text("{}")
+            import contextlib
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(train_blender.main(["--scene-dir", d, "--seed", "0", "--out", str(out)]), 2)
+                self.assertEqual(train_blender.main(["--scene-dir", d, "--seed", "0", "--out", str(Path(d) / "y.json"),
+                                                     "--max-steps", "100", "--eval-steps", "200"]), 2)
+
+
+class SummarizeTest(unittest.TestCase):
+    def fit(self, scene, seed, psnr, version="1.5.3", error=None):
+        if error:
+            return {"scene": scene, "seed": seed, "error": error}
+        ev = {"psnr": psnr, "ssim": 0.9, "lpips_vgg": 0.1, "lpips_vgg_3dgs": 0.12, "train_seconds": 100.0, "render_ms_median": 2.0,
+              "gaussians": 1000, "peak_reserved_mib": 500.0}
+        return {"scene": scene, "seed": seed, "nvml_peak_mib": 700,
+                "versions": {"gsplat": version, "torch": "2.7.1", "torch_cuda": "12.8", "lpips": "0.1.4",
+                             "driver": "595.99.02", "gpu": "card"},
+                "evals": [dict(ev, step=7000), dict(ev, step=30000, psnr=psnr + 1)]}
+
+    def write(self, d: Path, fits):
+        for f in fits:
+            (d / f"{f['scene']}-s{f['seed']}.json").write_text(json.dumps(f))
+        (d / "lego-s0.log").write_text("not a fit")
+
+    def test_aggregates_by_scene_and_step(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            self.write(d, [self.fit("lego", 0, 30.0), self.fit("lego", 1, 32.0), self.fit("ficus", 0, 28.0)])
+            s = summarize.summarize(summarize.load_fits(d))
+            rows = {(r["scene"], r["step"]): r for r in s["table"]}
+            self.assertEqual(rows[("lego", 7000)]["psnr"]["mean"], 31.0)
+            self.assertAlmostEqual(rows[("lego", 7000)]["psnr"]["std"], math.sqrt(2))
+            self.assertNotIn("std", rows[("ficus", 30000)]["psnr"])
+            self.assertEqual(rows[("ficus", 30000)]["psnr"]["mean"], 29.0)
+            import contextlib
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(summarize.main([str(d)]), 0)
+            self.assertIn("| lego | 7000 | 0,1 | 31.00 ± 1.41 |", (d / "summary.md").read_text())
+
+    def test_failed_fits_and_version_drift_fail(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            self.write(d, [self.fit("lego", 0, 30.0), self.fit("ship", 0, 0, error="RuntimeError: boom")])
+            import contextlib
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(summarize.main([str(d)]), 1)
+            self.assertIn("FAILED ship-s0.json", (d / "summary.md").read_text())
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            self.write(d, [self.fit("lego", 0, 30.0), self.fit("lego", 1, 30.0, version="1.5.2")])
+            s = summarize.summarize(summarize.load_fits(d))
+            self.assertEqual(s["versions_disagree"], {"gsplat": ["1.5.2", "1.5.3"]})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ch 13 Phase 0 Scripts</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 40px auto; max-width: 980px; line-height: 1.5; color: #1f2937; padding: 0 16px; }
+    code, pre { background: #f3f4f6; border-radius: 4px; }
+    code { padding: 2px 5px; }
+    pre { padding: 10px 14px; overflow-x: auto; font-size: 13px; }
+    .hero { background: linear-gradient(135deg, #ecfdf5, #eff6ff); padding: 24px; border-radius: 16px; }
+    .note { background: #fefce8; border-left: 4px solid #ca8a04; padding: 10px 14px; }
+    ul { padding-left: 20px; }
+    table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 8px 0 12px; }
+    th, td { border: 1px solid #e5e7eb; padding: 6px 10px; text-align: left; vertical-align: top; }
+    th { background: #f9fafb; }
+    .pass { color: #047857; font-weight: 600; }
+    .wrap { overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <h1>Chapter 13, Phase 0: the gsplat baseline, ready to run</h1>
+    <p><b>The scripts for Phase 0 of the tet-splatting plan (draft 3) are written and tested.</b> They cover both envs, the dataset, a gsplat trainer for the Blender format, and the Ray job for the 2080 Ti. Written 2026-11-11.</p>
+    <p><b>Nothing has run on the node.</b> Nothing was downloaded, submitted to Ray or sent to a model. The eval session runs these steps, in order, once the user approves each download: the dataset, the two envs, and the LPIPS weights.</p>
+    <p><b>Tests:</b> <span class="pass">32 unit tests and 47 script tests pass</span> on the Mac, with stubs standing in for the card, Ray, conda and curl. Neither PyTorch nor gsplat ran: the trainer's GPU path is checked first on the node, by the toolchain job.</p>
+  </div>
+
+  <h2>What is in <code>bench/tet-campaign</code></h2>
+  <div class="wrap"><table>
+    <tr><th>File</th><th>What it does</th></tr>
+    <tr><td><code>phase0/env/build_env.sh</code>, <code>versions.env</code></td><td>Builds the <code>tet</code> and <code>gsplat</code> conda envs in scratch, one at a time. Each gets Python 3.11, CUDA 12.8 from conda-forge (nvcc plus the headers PyTorch extensions need), torch 2.7.1 and torchvision 0.22.1 from the cu128 index, and <code>TORCH_CUDA_ARCH_LIST=7.5</code>. gsplat 1.5.3 is built from source at install time and goes only into its own env; the script then checks that its compiled extension imports. Each build writes a conda lock, a pip lock and a build record. <code>--from-lock</code> rebuilds from those locks, and <code>lpips-weights</code> fetches the VGG16 backbone with a hash check.</td></tr>
+    <tr><td><code>phase0/env/toolchain_check.py</code></td><td>Runs on the card. It checks that exactly one device is visible, that it is sm_75, that the wheel includes sm_75, and that torch was built for CUDA 12.8. It then compares a GPU matmul with the CPU, and builds and runs an extension with conda's nvcc. With <code>--gsplat</code>, it also rasterizes one Gaussian and runs its backward pass.</td></tr>
+    <tr><td><code>phase0/data/fetch_dataset.sh</code></td><td>Downloads <code>nerf_synthetic.zip</code> once into the DataStore, from Drive's direct endpoint. It refuses a file of the wrong size or one that is not a zip, and records the zip's sha256. An existing zip is checked against its record and never downloaded again.</td></tr>
+    <tr><td><code>phase0/data/unpack.py</code></td><td>Unpacks only lego, ficus, ship and drums. The zip's hash must match its record. Any absolute path, <code>..</code>, backslash or symlink refuses the whole zip. It checks that each scene has 100 train and 200 test frames, and writes a manifest with each scene's tree hash.</td></tr>
+    <tr><td><code>reference/blender.py</code></td><td>The scene reader, which the tet loop will share. It reads OpenGL cameras and returns them in the OpenCV convention. Images are composited on white at 800 px, box-averaged to 400 px, and rounded to 8 bits.</td></tr>
+    <tr><td><code>reference/quality.py</code></td><td>PSNR, and SSIM computed as 3DGS does: an 11×11 Gaussian window, σ 1.5, zero padding. This is the plan's <code>quality.py</code>.</td></tr>
+    <tr><td><code>phase0/gsplat/train_blender.py</code></td><td>The trainer, written against gsplat's <code>rasterization</code> and <code>DefaultStrategy</code> and following <code>simple_trainer.py</code> at v1.5.3 (details below). At 7k and 30k steps it records PSNR, SSIM, LPIPS-VGG in two conventions, training time, render time per frame, Gaussian count, peak VRAM from torch and from nvidia-smi, and versions.</td></tr>
+    <tr><td><code>phase0/gsplat/summarize.py</code></td><td>Collects the fits into <code>summary.json</code> and <code>summary.md</code>: a mean ± standard deviation for each scene and step. It fails if any fit failed or if the fits disagree on versions.</td></tr>
+    <tr><td><code>node/health.sh</code></td><td>The node check before each fit. Ray must have given exactly one card, by UUID. The card must be the named one, with the recorded driver and no compute process on it. No process from an earlier run may survive. It never sets <code>CUDA_VISIBLE_DEVICES</code>.</td></tr>
+    <tr><td><code>node/windows.py</code></td><td>Says how long to wait so that work does not cross 06:00–07:00 or 08:55–09:10 Pacific, including across daylight saving time. The driver will reuse it.</td></tr>
+    <tr><td><code>phase0/job.sh</code>, <code>submit.sh</code>, <code>sync.sh</code></td><td>The Ray entrypoint has two modes. <code>toolchain</code> runs the toolchain check in both envs. <code>baseline</code> runs the fits; by default these are lego with seeds 0, 1 and 2, then ficus, ship and drums with seed 0. Each fit has a 1-hour limit, and a failed fit does not stop the rest. A used run name is refused untouched. <code>submit.sh</code> asks for 1 GPU, 8 CPUs and the resources, which must be <code>vram_mib</code> 8500 and one host resource of 0.001. Its submission id is <code>ch13-p0-&lt;mode&gt;-&lt;name&gt;</code>, it sets metadata, and it passes no key. All paths are absolute and come from the environment.</td></tr>
+  </table></div>
+
+  <h2>The trainer against gsplat's example</h2>
+  <p>gsplat's example trainer reads COLMAP scenes only, so Phase 0 uses a small trainer of its own. Before it was written, the trainer's calls were checked against gsplat's v1.5.3 source: <code>simple_trainer.py</code>, <code>rendering.py</code>, <code>strategy/default.py</code> and <code>cuda/_backend.py</code>.</p>
+  <ul>
+    <li><b>Same as the example:</b> 30k steps, scored at 7k and 30k; learning rates and Adam with ε = 1e-15; the means' rate times the scene scale, decayed to 1 percent; scene scale = 1.1 × the largest camera distance from the cameras' mean; SH degree 3, raised one degree per 1,000 steps; loss 0.8 L1 + 0.2 (1 − SSIM with valid padding); <code>DefaultStrategy</code> defaults; unpacked classic rasterization; the optimizer step before <code>step_post_backward</code>.</li>
+    <li><b>Needed for Blender scenes:</b> there is no SfM, so it starts from 100,000 random points in [−1.3, 1.3]³, as 3DGS does for these scenes, and renders on a white background.</li>
+    <li><b>Its own:</b> the loss's SSIM is a PyTorch convolution, not the <code>fused_ssim</code> package, which saves a download. At startup it is checked against <code>quality.ssim</code> to 1e-9.</li>
+  </ul>
+
+  <h2>Points for Book</h2>
+  <div class="note">
+  <ol>
+    <li><b>7k from the 30k run.</b> As in gsplat's example, the 7k numbers are a checkpoint of the 30k run, whose learning rate is still decaying. A separate run with 7k as its last step would differ slightly. If the plan means separate 7k runs, that is one more job.</li>
+    <li><b>Two LPIPS conventions.</b> gsplat's example passes VGG inputs in [0, 1] without normalizing, which is how 3DGS reports LPIPS. The LPIPS authors map inputs to [−1, 1]. Both are recorded, as <code>lpips_vgg</code> and <code>lpips_vgg_3dgs</code>. The chapter needs to pick one, and the post-hoc grade should use the same.</li>
+    <li><b>Ground truth is rounded to 8 bits</b> after compositing and downsampling, as a 400 px image file would be.</li>
+    <li><b>The card must arrive as a UUID.</b> The plan says Ray sets <code>CUDA_VISIBLE_DEVICES</code> to the 2080 Ti's UUID. The node check refuses an index, because CUDA and nvidia-smi can number cards differently and nothing here may override the variable. If Ray gives an index, we need a decision.</li>
+    <li><b>Host RAM is not declared to Ray.</b> The specified submission flags have no memory option, so each fit records its peak RSS instead. Should <code>--entrypoint-memory</code> be added?</li>
+    <li><b>CUDA comes from conda-forge</b> (<code>cuda-nvcc</code>, <code>cuda-cudart-dev</code>, <code>cuda-libraries-dev</code>, <code>cuda-cccl</code>, pinned with <code>cuda-version=12.8</code>), because PyTorch's extension headers need more than nvcc. The node needs a conda or mamba, and the host's <code>c++</code> must be one nvcc 12.8 accepts. The toolchain job confirms both.</li>
+    <li><b>Download sizes.</b> Two envs each hold a full cu128 torch, so expect about twice the plan's 5–8 GB. That still fits in 50 GB of scratch. If gsplat's PyPI source lacks its CUDA sources, the fallback is its v1.5.3 tag from GitHub, which is one more download to approve.</li>
+    <li><b>The Drive file id</b> must be copied from the folder the <code>bmild/nerf</code> README links. Book reads <code>license_CC_BY.txt</code> there.</li>
+  </ol>
+  </div>
+
+  <h2>How to run the tests</h2>
+  <pre>python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_*.py'
+bash bench/tet-campaign/tests/test_phase0_scripts.sh</pre>
+  <p>The runbook, with every environment variable, is <code>bench/tet-campaign/phase0/README.md</code>.</p>
+</body>
+</html>
