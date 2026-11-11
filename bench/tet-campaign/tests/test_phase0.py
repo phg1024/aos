@@ -161,6 +161,26 @@ class QualityTest(unittest.TestCase):
         self.assertAlmostEqual(quality.ssim(a, b), total / 3, places=12)
         self.assertAlmostEqual(quality.ssim(a, b), quality.ssim(b, a), places=12)
 
+    def test_ssim_valid_matches_a_direct_valid_convolution(self):
+        rng = np.random.default_rng(3)
+        a, b = rng.uniform(size=(30, 25, 3)), rng.uniform(size=(30, 25, 3))
+        g = quality.gaussian_window()
+        w = np.outer(g, g)
+
+        def blur(x):
+            return convolve2d(x, w, mode="valid")
+
+        total = 0.0
+        for c in range(3):
+            x, y = a[..., c], b[..., c]
+            mx, my = blur(x), blur(y)
+            sxx, syy, sxy = blur(x * x) - mx ** 2, blur(y * y) - my ** 2, blur(x * y) - mx * my
+            m = ((2 * mx * my + quality.C1) * (2 * sxy + quality.C2)) / ((mx ** 2 + my ** 2 + quality.C1) * (sxx + syy + quality.C2))
+            self.assertEqual(m.shape, (20, 15))
+            total += m.mean()
+        self.assertAlmostEqual(quality.ssim_valid(a, b), total / 3, places=12)
+        self.assertNotAlmostEqual(quality.ssim_valid(a, b), quality.ssim(a, b), places=4)
+
     def test_window(self):
         g = quality.gaussian_window()
         self.assertEqual(len(g), 11)
@@ -249,6 +269,29 @@ class UnpackTest(unittest.TestCase):
                 unpack.unpack(path, d / "out", ("lego",))
             self.assertFalse((d / "out" / "nerf_synthetic" / "lego").exists())
 
+    def test_refuses_scenes_over_the_size_cap(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            z = self.make_zip(d)
+            with self.assertRaisesRegex(ValueError, "would unpack to"):
+                unpack.unpack(z, d / "out", ("lego",), max_bytes=1000)
+            self.assertFalse((d / "out" / "nerf_synthetic" / "lego").exists())
+            self.assertGreater(unpack.MAX_UNPACKED_BYTES, 1 << 30)
+
+    def test_refuses_a_member_whose_crc_does_not_match(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            z = self.make_zip(d, extra=[(zipfile.ZipInfo("nerf_synthetic/lego/evidence.txt"), b"A" * 64)], record=False)
+            data = bytearray(z.read_bytes())
+            at = data.index(b"A" * 64)
+            data[at] = ord("B")  # stored, not deflated: the CRC no longer matches
+            z.write_bytes(bytes(data))
+            z.with_suffix(".json").write_text(json.dumps({"sha256": unpack.file_sha256(z)}))
+            with self.assertRaisesRegex(zipfile.BadZipFile, "CRC"):
+                unpack.unpack(z, d / "out", ("lego",))
+            self.assertFalse((d / "out" / "nerf_synthetic" / "lego").exists())
+            self.assertEqual([p.name for p in (d / "out" / "nerf_synthetic").iterdir()], [])
+
     def test_main_reports_failure(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
@@ -285,6 +328,21 @@ class WindowsTest(unittest.TestCase):
         self.assertEqual(windows.planned_start(now, 6 * 3600), now)
         # Would end at 06:30; from 07:00 it would cross 08:55; so 09:10.
         self.assertEqual(windows.planned_start(now, 7.5 * 3600), self.at("2026-11-12T09:10:00-08:00"))
+
+    def test_spans_across_the_fall_back_are_measured_in_real_time(self):
+        # 01:30 PDT on the day summer time ends; 5 real hours later it is 05:30 PST, before 06:00.
+        now = self.at("2026-11-01T01:30:00-07:00")
+        self.assertEqual(windows.planned_start(now, 5 * 3600), now)
+        # Five and a half hours end at 06:00 PST, the window's start: still clear; one second more is not.
+        self.assertEqual(windows.planned_start(now, 5.5 * 3600), now)
+        # From 07:00 it would cross 08:55 too, so 09:10.
+        self.assertEqual(windows.planned_start(now, 5.5 * 3600 + 1), self.at("2026-11-01T09:10:00-08:00"))
+
+    def test_spans_across_the_spring_forward(self):
+        # 01:30 PST on the day summer time starts; 3.5 real hours later it is 06:00 PDT.
+        now = self.at("2026-03-08T01:30:00-08:00")
+        self.assertEqual(windows.planned_start(now, 3.5 * 3600), now)
+        self.assertEqual(windows.planned_start(now, 3.5 * 3600 + 1), self.at("2026-03-08T09:10:00-07:00"))
 
     def test_daylight_saving(self):
         # Pacific wall-clock windows in summer time; now given in UTC.
@@ -351,7 +409,7 @@ class SummarizeTest(unittest.TestCase):
         if error:
             return {"scene": scene, "seed": seed, "error": error}
         ev = {"psnr": psnr, "ssim": 0.9, "lpips_vgg": 0.1, "lpips_vgg_3dgs": 0.12, "train_seconds": 100.0, "render_ms_median": 2.0,
-              "gaussians": 1000, "peak_reserved_mib": 500.0}
+              "gaussians": 1000, "train_peak_reserved_mib": 500.0, "eval_peak_reserved_mib": 300.0}
         return {"scene": scene, "seed": seed, "nvml_peak_mib": 700,
                 "versions": {"gsplat": version, "torch": "2.7.1", "torch_cuda": "12.8", "lpips": "0.1.4",
                              "driver": "595.99.02", "gpu": "card"},
@@ -376,6 +434,26 @@ class SummarizeTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(summarize.main([str(d)]), 0)
             self.assertIn("| lego | 7000 | 0,1 | 31.00 ± 1.41 |", (d / "summary.md").read_text())
+
+    def test_missing_and_unfinished_fits_fail_but_keep_their_numbers(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            partial = self.fit("ship", 0, 28.0)
+            partial["evals"] = partial["evals"][:1]
+            partial["complete"] = False
+            self.write(d, [self.fit("lego", 0, 30.0), partial])
+            s = summarize.summarize(summarize.load_fits(d), ["lego:0", "ship:0", "drums:0"])
+            self.assertEqual(sorted((f["file"], f["error"]) for f in s["failed"]),
+                             [("drums-s0.json", "missing"), ("ship-s0.json", "it did not finish")])
+            rows = {(r["scene"], r["step"]) for r in s["table"]}
+            self.assertIn(("ship", 7000), rows)
+            self.assertNotIn(("ship", 30000), rows)
+            import contextlib
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(summarize.main([str(d), "--expect", "lego:0"]), 1)
+                self.assertEqual(summarize.main([str(d), "--expect"]), 1)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(summarize.main([str(d), "lego:0"]), 2)
 
     def test_failed_fits_and_version_drift_fail(self):
         with tempfile.TemporaryDirectory() as d:

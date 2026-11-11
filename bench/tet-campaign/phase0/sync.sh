@@ -5,6 +5,9 @@ set -e
 : ${AOS_CH13_HOST:?}; : ${AOS_CH13_SCRATCH:?}
 [[ $AOS_CH13_SCRATCH == /* ]] || { echo "sync: AOS_CH13_SCRATCH must be absolute" >&2; exit 2; }
 campaign=${0:A:h:h}
-ssh $AOS_CH13_HOST "mkdir -p $AOS_CH13_SCRATCH/code"
-rsync -a --delete --exclude __pycache__ $campaign/phase0 $campaign/node $campaign/reference "$AOS_CH13_HOST:$AOS_CH13_SCRATCH/code/"
+[[ $AOS_CH13_SCRATCH =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "sync: AOS_CH13_SCRATCH must be a plain absolute path" >&2; exit 2; }
+# The remote shell reads the path again, so it goes quoted.
+ssh $AOS_CH13_HOST "mkdir -p ${(q)AOS_CH13_SCRATCH}/code"
+rsync -a --delete --exclude __pycache__ $campaign/phase0 $campaign/node $campaign/reference \
+  "$AOS_CH13_HOST:${(q)AOS_CH13_SCRATCH}/code/"
 echo synced

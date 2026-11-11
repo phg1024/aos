@@ -11,15 +11,21 @@ raised one degree per 1,000 steps, loss 0.8 L1 + 0.2 (1 - SSIM), and
 gsplat's DefaultStrategy for densification. Two choices the example cannot
 make for Blender scenes: 100,000 random initial points in the cube
 [-1.3, 1.3]^3, as 3DGS does for these scenes, and a white background.
-As in the example, one 30,000-step run is scored at 7,000 and 30,000 steps.
+As in the example, one 30,000-step run is scored at 7,000 and 30,000 steps:
+the 7,000-step numbers are a checkpoint of that run, whose learning rate is
+still decaying, not a run that ends at 7,000.
 
 At each evaluation step it records test PSNR and SSIM (reference/quality.py,
-as 3DGS computes them); LPIPS-VGG twice, with images mapped to [-1, 1] as the
-LPIPS authors intend (lpips_vgg) and passed as [0, 1], as 3DGS and gsplat's
-example report it (lpips_vgg_3dgs); the training time so far (the loop only,
-not setup or evaluation), the render time per frame over the test views,
-the Gaussian count and peak VRAM. The LPIPS backbone must already be in
-TORCH_HOME: nothing is downloaded here.
+as 3DGS computes them); LPIPS-VGG twice: lpips_vgg, the primary, with images
+mapped to [-1, 1] as the LPIPS authors intend, and lpips_vgg_3dgs, a secondary
+for comparison with published 3DGS tables only, with images passed as [0, 1]
+as 3DGS reports it (gsplat's example reports LPIPS-alex by default, and this
+convention only with --lpips_net vgg); the training time so far (the loop
+only, not setup or evaluation), the render time per frame over the test
+views, the Gaussian count, and peak VRAM for training and for evaluation
+apart. The report is written after each evaluation, so a fit killed after
+7,000 steps keeps its 7,000-step numbers; "complete" says whether it finished.
+The LPIPS backbone must already be in TORCH_HOME: nothing is downloaded here.
 Exit status: 0 fitted and scored, 1 failed, 2 usage.
 """
 
@@ -125,17 +131,19 @@ def ssim_torch(img, gt, padding: str):
     return m.mean()
 
 
-def check_ssim_matches() -> float:
-    """The loss's SSIM, with same padding, against the scored one; returns the difference."""
+def check_ssim_matches() -> dict:
+    """The loss's SSIM against quality.py's, with both paddings; returns the differences."""
     import torch
 
     rng = np.random.default_rng(0)
     a, b = rng.uniform(size=(48, 40, 3)), rng.uniform(size=(48, 40, 3))
-    ours = ssim_torch(torch.as_tensor(a)[None], torch.as_tensor(b)[None], "same").item()
-    diff = abs(ours - quality.ssim(a, b))
-    if diff > 1e-9:
-        raise RuntimeError(f"the torch SSIM differs from quality.ssim by {diff}")
-    return diff
+    ta, tb = torch.as_tensor(a)[None], torch.as_tensor(b)[None]
+    diffs = {"same": abs(ssim_torch(ta, tb, "same").item() - quality.ssim(a, b)),
+             "valid": abs(ssim_torch(ta, tb, "valid").item() - quality.ssim_valid(a, b))}
+    for padding, diff in diffs.items():
+        if not diff <= 1e-9:
+            raise RuntimeError(f"the torch SSIM with {padding} padding differs from quality.py by {diff}")
+    return diffs
 
 
 class VramPoller:
@@ -150,7 +158,7 @@ class VramPoller:
         pid = str(os.getpid())
         while not self._stop.wait(1.0):
             try:
-                out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory",
+                out = subprocess.run(["nvidia-smi", *card_id(), "--query-compute-apps=pid,used_memory",
                                       "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout
             except (OSError, subprocess.SubprocessError):
                 continue
@@ -168,9 +176,15 @@ class VramPoller:
         self._thread.join(timeout=15)
 
 
+def card_id() -> list[str]:
+    """nvidia-smi's selector for Ray's card, so that nothing about another card is read."""
+    card = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    return [f"--id={card}"] if card else []
+
+
 def driver_version() -> str:
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+        out = subprocess.run(["nvidia-smi", *card_id(), "--query-gpu=driver_version", "--format=csv,noheader"],
                              capture_output=True, text=True, timeout=30).stdout.split()
         return out[0] if out else ""
     except (OSError, subprocess.SubprocessError):
@@ -187,7 +201,8 @@ def lpips_weights_present() -> Path:
     return path
 
 
-def fit(scene_dir: Path, seed: int, recipe: dict, size: int) -> dict:
+def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save) -> None:
+    """Fits the scene, filling in report and calling save() after each evaluation."""
     import random
 
     import gsplat
@@ -201,15 +216,14 @@ def fit(scene_dir: Path, seed: int, recipe: dict, size: int) -> dict:
     np.random.seed(seed)
     torch.manual_seed(seed)
     dev = torch.device("cuda")
-    report = {
-        "scene": scene_dir.name, "seed": seed, "size": size, "recipe": recipe,
+    report.update({
+        "size": size, "recipe": recipe,
         "versions": {"gsplat": gsplat.__version__, "torch": torch.__version__, "torch_cuda": torch.version.cuda,
                      "lpips": getattr(lpips, "__version__", ""), "python": platform.python_version(),
                      "driver": driver_version(), "gpu": torch.cuda.get_device_name(0),
                      "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", "")},
-        "ssim_check_difference": check_ssim_matches(),
-        "evals": [],
-    }
+        "ssim_check_differences": check_ssim_matches(),
+    })
     lpips_weights_present()
     lpips_net = lpips.LPIPS(net="vgg", verbose=False).to(dev).eval()
 
@@ -278,12 +292,18 @@ def fit(scene_dir: Path, seed: int, recipe: dict, size: int) -> dict:
                 "lpips_vgg": float(np.mean(lpipss)), "lpips_vgg_3dgs": float(np.mean(lpipss_3dgs)),
                 "psnr_per_view": psnrs,
                 "render_ms_median": 1e3 * float(np.median(times)), "render_ms_mean": 1e3 * float(np.mean(times)),
-                "gaussians": int(params["means"].shape[0]),
-                "peak_allocated_mib": torch.cuda.max_memory_allocated() / 2 ** 20,
-                "peak_reserved_mib": torch.cuda.max_memory_reserved() / 2 ** 20}
+                "gaussians": int(params["means"].shape[0])}
+
+    def peaks(prefix: str) -> dict:
+        """Peak memory since the last call, which resets the counters."""
+        out = {f"{prefix}_peak_allocated_mib": torch.cuda.max_memory_allocated() / 2 ** 20,
+               f"{prefix}_peak_reserved_mib": torch.cuda.max_memory_reserved() / 2 ** 20}
+        torch.cuda.reset_peak_memory_stats()
+        return out
 
     torch.cuda.synchronize()
     report["setup_seconds"] = time.perf_counter() - PROCESS_START
+    report.update(peaks("setup"))
     gen = torch.Generator().manual_seed(seed)
     views = len(train.names)
     train_seconds = 0.0
@@ -308,17 +328,20 @@ def fit(scene_dir: Path, seed: int, recipe: dict, size: int) -> dict:
         if step + 1 in recipe["eval_steps"]:
             torch.cuda.synchronize()
             train_seconds += time.perf_counter() - t0
+            train_peaks = peaks("train")
             result = evaluate(step + 1, sh_degree)
+            result.update(train_peaks)
+            result.update(peaks("eval"))
             result["train_seconds"] = train_seconds
             result["loss"] = loss.item()
             result["wall_seconds"] = time.perf_counter() - PROCESS_START
             report["evals"].append(result)
+            save()
             print(f"step {step + 1}: psnr {result['psnr']:.3f} ssim {result['ssim']:.4f} lpips {result['lpips_vgg']:.4f} "
                   f"train {train_seconds:.1f}s gaussians {result['gaussians']}", file=sys.stderr, flush=True)
             t0 = time.perf_counter()
         if step % 1000 == 0 and not math.isfinite(loss.item()):
             raise RuntimeError(f"loss is {loss.item()} at step {step}")
-    return report
 
 
 def main(argv=None) -> int:
@@ -338,17 +361,29 @@ def main(argv=None) -> int:
         print(f"train_blender: {out} exists", file=sys.stderr)
         return 2
     recipe = dict(RECIPE, max_steps=args.max_steps, eval_steps=sorted(set(args.eval_steps)))
+    report = {"scene": Path(args.scene_dir).name, "seed": args.seed, "complete": False, "evals": []}
     with VramPoller() as poller:
+        def save():
+            report["nvml_peak_mib"] = poller.peak_mib
+            report["max_rss_mib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+            report["total_wall_seconds"] = time.perf_counter() - PROCESS_START
+            write_report(out, report)
+
         try:
-            report = fit(Path(args.scene_dir), args.seed, recipe, args.size)
+            fit(Path(args.scene_dir), args.seed, recipe, args.size, report, save)
+            report["complete"] = True
         except Exception as e:  # noqa: BLE001 - recorded, then the run fails
-            report = {"scene": Path(args.scene_dir).name, "seed": args.seed, "error": f"{type(e).__name__}: {e}",
-                      "trace": traceback.format_exc()[-2000:]}
-    report["nvml_peak_mib"] = poller.peak_mib
-    report["max_rss_mib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-    report["total_wall_seconds"] = time.perf_counter() - PROCESS_START
-    out.write_text(json.dumps(report, indent=2) + "\n")
+            report["error"] = f"{type(e).__name__}: {e}"
+            report["trace"] = traceback.format_exc()[-2000:]
+        save()
     return 1 if "error" in report else 0
+
+
+def write_report(out: Path, report: dict) -> None:
+    """Replaces out in one step, so a kill never leaves half a report."""
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_text(json.dumps(report, indent=2) + "\n")
+    os.replace(tmp, out)
 
 
 if __name__ == "__main__":

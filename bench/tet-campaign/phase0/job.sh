@@ -5,17 +5,26 @@
 # Needs AOS_CH13_SCRATCH (code in <scratch>/code, envs in <scratch>/envs, data in <scratch>/data,
 # LPIPS weights in <scratch>/torch-home), AOS_GPU_NAME (spaces as underscores) and AOS_EXPECT_DRIVER.
 # Writes everything to <scratch>/phase0/runs/<name> as it happens; a used name is refused untouched.
-# Before each fit: the node check (node/health.sh) and the quiet windows (node/windows.py), waiting
-# across a window. Each fit runs under a limit, AOS_P0_FIT_SECONDS (default 3600), and a failed fit
+#
+# Each fit, and each toolchain check, runs under timeout in a process group of its own, whose id is in
+# <run>/fit.pgid while it runs, with AOS_CH13_RUN=<run dir> in its environment. Only that group is ever
+# killed: when it ends, and from the TERM trap when the job is stopped. Before each one: the node check
+# (node/health.sh), and the quiet windows (node/windows.py). Work that would cross a window is not
+# started: the job ends and writes the fits left to <run>/remaining.txt for a new submission, so the
+# card never sits idle waiting. Each fit's limit is AOS_P0_FIT_SECONDS (default 3600); a failed fit
 # does not stop the rest. No model, no key, no network.
 # Exit status: 0 all passed, 2 usage, 3 the node check failed, 5 the run name was used,
-# 6 a toolchain check failed, 7 a fit failed.
+# 6 a toolchain check failed, 7 a fit failed, 8 stopped before a quiet window, 143 stopped.
 set -u
 name=${1:?run name}; mode=${2:?toolchain or baseline}; shift 2
 : "${AOS_CH13_SCRATCH:?}" "${AOS_GPU_NAME:?}" "${AOS_EXPECT_DRIVER:?}"
 root=$AOS_CH13_SCRATCH
 code=$(cd "$(dirname "$0")/.." && pwd)
 fit_limit=${AOS_P0_FIT_SECONDS:-3600}
+kill_after=60
+# What the windows must leave room for beyond a limit: timeout's kill-after, and setup or a slow exit.
+margin=120
+toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
 [[ $fit_limit =~ ^[1-9][0-9]*$ ]] || { echo "job: AOS_P0_FIT_SECONDS must be whole seconds" >&2; exit 2; }
 case $mode in toolchain|baseline) ;; *) echo "job: mode must be toolchain or baseline" >&2; exit 2 ;; esac
@@ -26,9 +35,24 @@ mkdir -p "$runs"
 # mkdir without -p: one of two jobs with the same name wins, and the other touches nothing.
 mkdir "$run_dir" 2>/dev/null || { echo "job: $run_dir exists: this run name was used: nothing ran" >&2; exit 5; }
 
+group=
+# Kills the running group, if any: TERM, then KILL within 2 s, because Ray's own stop sends
+# SIGKILL a few seconds after SIGTERM and this must finish first.
+stop_group() {
+  [[ -n $group ]] || return 0
+  kill -TERM -- "-$group" 2>/dev/null
+  local i
+  for i in 1 2 3 4; do
+    pgrep -g "$group" > /dev/null 2>&1 || break
+    sleep 0.5
+  done
+  kill -KILL -- "-$group" 2>/dev/null
+  rm -f "$run_dir/fit.pgid"
+  group=
+}
 cleanup() {
   local status=$?
-  pkill -9 -f -- "$run_dir/" 2>/dev/null
+  stop_group
   { date -u +%FT%TZ; echo "exit=$status"; } > "$run_dir/job.ended"
 }
 trap cleanup EXIT
@@ -38,7 +62,7 @@ trap 'exit 143' TERM INT
 export PATH=${AOS_P0_EXTRA_PATH:+$AOS_P0_EXTRA_PATH:}/usr/bin:/bin
 export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
 export TORCH_HOME=$root/torch-home TORCH_EXTENSIONS_DIR=$run_dir/torch-extensions
-export AOS_LEFTOVER_PATTERN=$runs/
+export AOS_CH13_RUNS=$runs
 { date -u +%FT%TZ; echo "mode=$mode"; echo "args=$*"; echo "cuda_visible_devices=${CUDA_VISIBLE_DEVICES-}"; } > "$run_dir/job.started"
 
 health() {
@@ -48,27 +72,46 @@ health() {
   }
 }
 
-# Waits until work of this many seconds would cross no quiet window.
-wait_for_window() {
+# True when work of this many seconds, started now, crosses no quiet window.
+window_clear() {
   local wait
-  wait=$(python3 -I "$code/node/windows.py" --seconds "$1" ${AOS_P0_NOW:+--now "$AOS_P0_NOW"} 2>> "$run_dir/windows.txt") || {
-    echo "job: no gap between windows fits $1 s" >&2; exit 2; }
-  if (( wait > 0 )); then
-    echo "job: waiting $wait s for a quiet window to pass" >&2
-    sleep "$wait"
-  fi
+  wait=$(python3 -I "$code/node/windows.py" --seconds "$1" ${AOS_P0_NOW:+--now "$AOS_P0_NOW"} 2>> "$run_dir/windows.txt") || return 1
+  [[ $wait == 0 ]]
+}
+
+# run_in_group LIMIT OUT ERR COMMAND...: runs COMMAND under timeout in its own process group and waits.
+# Returns its status. Whatever is left in the group afterwards is killed.
+run_in_group() {
+  local limit=$1 out=$2 err=$3 status
+  shift 3
+  set -m
+  env AOS_CH13_RUN="$run_dir" timeout --signal=TERM --kill-after="$kill_after" "$limit" "$@" > "$out" 2> "$err" &
+  group=$!
+  set +m
+  echo "$group" > "$run_dir/fit.pgid"
+  wait "$group"
+  status=$?
+  stop_group
+  return $status
 }
 
 if [[ $mode == toolchain ]]; then
-  wait_for_window 900
+  if ! window_clear $((2 * (toolchain_limit + kill_after) + margin)); then
+    echo "job: the toolchain checks would cross a quiet window: nothing ran" >&2
+    echo toolchain > "$run_dir/remaining.txt"
+    exit 8
+  fi
   health
   failed=0
   for env in tet gsplat; do
     extra=()
     [[ $env == gsplat ]] && extra=(--gsplat)
-    CUDA_HOME=$root/envs/$env PATH=$root/envs/$env/bin:$PATH timeout --signal=TERM --kill-after=30 600 \
-      "$root/envs/$env/bin/python" -I "$code/phase0/env/toolchain_check.py" --gpu-name "$AOS_GPU_NAME" \
-      --build-dir "$run_dir/ext-$env" ${extra[@]+"${extra[@]}"} > "$run_dir/toolchain-$env.json" 2> "$run_dir/toolchain-$env.log"
+    prefix=$root/envs/$env
+    # ninja from the env, and conda-forge's CUDA 12 layout for headers and libraries.
+    CUDA_HOME=$prefix CUDA_INC_PATH=$prefix/targets/x86_64-linux/include PATH=$prefix/bin:$PATH \
+      run_in_group "$toolchain_limit" "$run_dir/toolchain-$env.json" "$run_dir/toolchain-$env.log" \
+      "$prefix/bin/python" -I "$code/phase0/env/toolchain_check.py" --gpu-name "$AOS_GPU_NAME" \
+      --build-dir "$run_dir/ext-$env" ${extra[@]+"${extra[@]}"}
     status=$?
     echo "job: toolchain $env: exit $status"
     (( status == 0 )) || failed=1
@@ -85,18 +128,39 @@ for fit in "${fits[@]}"; do
 done
 [[ -r $TORCH_HOME/hub/checkpoints/vgg16-397923af.pth ]] || { echo "job: no LPIPS backbone in $TORCH_HOME" >&2; exit 2; }
 py=$root/envs/gsplat/bin/python
-failed=0
+failed=0 stopped=0 done_fits=()
 for fit in "${fits[@]}"; do
   scene=${fit%%:*} seed=${fit##*:}
-  wait_for_window "$fit_limit"
+  if ! window_clear $((fit_limit + kill_after + margin)); then
+    stopped=1
+    echo "job: $fit would cross a quiet window: it and the fits after it are left for a new submission" >&2
+    break
+  fi
   health
   echo "job: fitting $scene seed $seed"
-  timeout --signal=TERM --kill-after=60 "$fit_limit" "$py" -I "$code/phase0/gsplat/train_blender.py" \
-    --scene-dir "$root/data/nerf_synthetic/$scene" --seed "$seed" --out "$run_dir/$scene-s$seed.json" \
-    > "$run_dir/$scene-s$seed.log" 2>&1
+  out=$run_dir/$scene-s$seed.json
+  run_in_group "$fit_limit" "$run_dir/$scene-s$seed.log" "$run_dir/$scene-s$seed.err" \
+    "$py" -I "$code/phase0/gsplat/train_blender.py" --scene-dir "$root/data/nerf_synthetic/$scene" \
+    --seed "$seed" --out "$out"
   status=$?
   echo "job: $scene seed $seed: exit $status"
-  (( status == 0 )) || failed=1
+  done_fits+=("$fit")
+  if (( status != 0 )); then
+    failed=1
+    # The trainer writes its report after each evaluation; a killed fit keeps what it had, marked failed.
+    python3 -I -c '
+import json, os, sys
+out, status, scene, seed = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+why = {124: "timed out", 137: "killed after the time limit"}.get(status, "exit %d" % status)
+report = json.load(open(out)) if os.path.exists(out) else {"scene": scene, "seed": seed, "evals": []}
+report.setdefault("error", why + ("" if os.path.exists(out) else ", no report"))
+report["exit"] = status
+json.dump(report, open(out, "w"), indent=2)' "$out" "$status" "$scene" "$seed"
+  fi
 done
-"$py" -I "$code/phase0/gsplat/summarize.py" "$run_dir" || failed=1
+if (( stopped )); then
+  printf '%s\n' "${fits[@]:${#done_fits[@]}}" > "$run_dir/remaining.txt"
+fi
+python3 -I "$code/phase0/gsplat/summarize.py" "$run_dir" --expect ${done_fits[@]+"${done_fits[@]}"} || failed=1
 (( failed == 0 )) || exit 7
+(( stopped == 0 )) || exit 8

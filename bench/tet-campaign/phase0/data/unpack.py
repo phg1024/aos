@@ -5,7 +5,9 @@
 The zip's sha256 must match the record fetch_dataset.sh wrote beside it
 (nerf_synthetic.json). Only members under nerf_synthetic/<scene>/ for the
 chosen scenes are extracted; an absolute path, a `..`, a backslash or a
-symlink anywhere in those refuses the whole zip. Scenes land in
+symlink anywhere in those refuses the whole zip, and so do members that
+would unpack to more than 2 GiB in all (four scenes are about 0.6 GB), or
+whose CRC does not match. Scenes land in
 OUT_DIR/nerf_synthetic/<scene>, which must not exist, and each must have
 100 train and 200 test frames whose images exist. OUT_DIR/nerf_synthetic/
 manifest.json records the zip's hash and each scene's tree hash.
@@ -27,6 +29,7 @@ from pathlib import Path, PurePosixPath
 SCENES = ("lego", "ficus", "ship", "drums")
 ROOT = "nerf_synthetic"
 FRAMES = {"train": 100, "test": 200}
+MAX_UNPACKED_BYTES = 2 << 30
 CHUNK = 1 << 20
 
 
@@ -50,7 +53,8 @@ def tree_hash(root: Path) -> tuple[str, int, int]:
     return h.hexdigest(), count, size
 
 
-def members_to_extract(zf: zipfile.ZipFile, scenes: tuple[str, ...]) -> list[zipfile.ZipInfo]:
+def members_to_extract(zf: zipfile.ZipFile, scenes: tuple[str, ...],
+                       max_bytes: int = MAX_UNPACKED_BYTES) -> list[zipfile.ZipInfo]:
     """The members of the chosen scenes; raises ValueError on anything unsafe among them."""
     wanted = []
     for info in zf.infolist():
@@ -66,6 +70,9 @@ def members_to_extract(zf: zipfile.ZipFile, scenes: tuple[str, ...]) -> list[zip
     names = [i.filename for i in wanted]
     if len(names) != len(set(names)):
         raise ValueError("duplicate member names")
+    total = sum(i.file_size for i in wanted)
+    if total > max_bytes:
+        raise ValueError(f"the scenes would unpack to {total} bytes, more than {max_bytes}")
     missing = [s for s in scenes if not any(PurePosixPath(n).parts[1] == s for n in names)]
     if missing:
         raise ValueError(f"scenes not in the zip: {missing}")
@@ -88,7 +95,7 @@ def check_scene(scene_dir: Path) -> dict:
     return counts
 
 
-def unpack(zip_path: Path, out_dir: Path, scenes: tuple[str, ...]) -> dict:
+def unpack(zip_path: Path, out_dir: Path, scenes: tuple[str, ...], max_bytes: int = MAX_UNPACKED_BYTES) -> dict:
     record = json.loads(zip_path.with_suffix(".json").read_text())
     zip_sha = file_sha256(zip_path)
     if zip_sha != record["sha256"]:
@@ -101,7 +108,8 @@ def unpack(zip_path: Path, out_dir: Path, scenes: tuple[str, ...]) -> dict:
     tmp = Path(tempfile.mkdtemp(prefix=".unpack-", dir=dest))
     try:
         with zipfile.ZipFile(zip_path) as zf:
-            for info in members_to_extract(zf, scenes):
+            # extract checks each member's CRC as it goes and raises BadZipFile on a mismatch.
+            for info in members_to_extract(zf, scenes, max_bytes):
                 zf.extract(info, tmp)
         manifest = {"zip": zip_path.name, "zip_sha256": zip_sha, "scenes": {}}
         for scene in scenes:

@@ -36,19 +36,33 @@ def _blur(x: np.ndarray, g: np.ndarray) -> np.ndarray:
     return correlate1d(x, g, axis=1, mode="constant", cval=0.0)
 
 
-def ssim(a: np.ndarray, b: np.ndarray) -> float:
+def ssim_map(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """The [H, W, C] SSIM map, zero padded."""
     a = np.asarray(a, np.float64)
     b = np.asarray(b, np.float64)
     if a.shape != b.shape or a.ndim != 3:
         raise ValueError(f"want two [H, W, C] images of one shape, got {a.shape} and {b.shape}")
     g = gaussian_window()
-    total = 0.0
+    maps = []
     for c in range(a.shape[2]):
         x, y = a[..., c], b[..., c]
         mu_x, mu_y = _blur(x, g), _blur(y, g)
         sxx = _blur(x * x, g) - mu_x ** 2
         syy = _blur(y * y, g) - mu_y ** 2
         sxy = _blur(x * y, g) - mu_x * mu_y
-        m = ((2 * mu_x * mu_y + C1) * (2 * sxy + C2)) / ((mu_x ** 2 + mu_y ** 2 + C1) * (sxx + syy + C2))
-        total += float(m.mean())
-    return total / a.shape[2]
+        maps.append(((2 * mu_x * mu_y + C1) * (2 * sxy + C2)) / ((mu_x ** 2 + mu_y ** 2 + C1) * (sxx + syy + C2)))
+    return np.stack(maps, axis=-1)
+
+
+def ssim(a: np.ndarray, b: np.ndarray) -> float:
+    return float(ssim_map(a, b).mean())
+
+
+def ssim_valid(a: np.ndarray, b: np.ndarray) -> float:
+    """SSIM over the pixels whose whole window lies inside the image: no padding.
+
+    The loss uses it (as gsplat's example does); zero padding never reaches
+    those pixels, so they are the padded map's interior.
+    """
+    r = WINDOW // 2
+    return float(ssim_map(a, b)[r:-r, r:-r].mean())

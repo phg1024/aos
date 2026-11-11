@@ -1,31 +1,78 @@
 #!/bin/zsh
-# Submits one Phase 0 job to Ray. Usage: submit.sh <run name> <toolchain|baseline> [scene:seed ...]
-# The submission id is ch13-p0-<mode>-<name>. The job takes the whole 2080 Ti: one GPU, 8 CPUs and
-# the entrypoint resources in AOS_RAY_RESOURCES, which must hold vram_mib 8500 and one host_* resource
-# of 0.001, or the driver could land on the head or beside another job. Everything about the cluster
-# comes from the environment; nothing passed to the job is a key, and Phase 0 calls no model.
-# Every value passed is one shell word (spaces in the card's name as underscores), because Ray runs
-# the entrypoint as one command line.
+# Submits one Phase 0 job to Ray. Usage:
+#   submit.sh <run name> toolchain
+#   submit.sh <run name> baseline [scene:seed ...]
+#   submit.sh <run name> build <tet|gsplat|lpips-weights> [--from-lock DIR]
+# The submission id is ch13-p0-<mode>-<name>. toolchain and baseline take the whole 2080 Ti: one GPU,
+# 8 CPUs and AOS_RAY_RESOURCES, which must hold vram_mib 8500 and one host_* resource of 0.001, or the
+# driver could land on the head or beside another job. build takes no GPU, 4 CPUs and only that host
+# resource. Every job also reserves AOS_RAY_MEMORY bytes of host memory (default 17179869184, 16 GiB;
+# the lab sets entrypoint resources always; jobs must really stay under it, since Ray's memory
+# monitor kills workers near full). A job whose worst-case span, started now, would cross a quiet
+# window is refused here (node/windows.py). Everything about the cluster comes from the environment;
+# nothing passed to the job is a key, and Phase 0 calls no model. Every value passed is one shell word
+# (spaces in the card's name as underscores), because Ray runs the entrypoint as one command line.
 set -e
-name=${1:?run name}; mode=${2:?toolchain or baseline}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline or build}; shift 2
 : ${AOS_RAY:?the ray command}; : ${AOS_RAY_ADDRESS:?}; : ${AOS_RAY_RESOURCES:?entrypoint resources are required}
-: ${AOS_CH13_SCRATCH:?}; : ${AOS_GPU_NAME:?}; : ${AOS_EXPECT_DRIVER:?}
+: ${AOS_CH13_SCRATCH:?}
+memory=${AOS_RAY_MEMORY:-17179869184}
+fit_limit=${AOS_P0_FIT_SECONDS:-3600}
+build_limit=${AOS_BUILD_SECONDS:-7200}
+campaign=${0:A:h:h}
+# Must match job.sh and build_job.sh: timeout's kill-after and the margin beyond each limit.
+kill_after=60 margin=120 toolchain_limit=600
 [[ $name =~ '^[a-z0-9][a-z0-9-]{0,40}$' ]] || { echo "submit: bad run name: $name" >&2; exit 2; }
-[[ $mode == toolchain || $mode == baseline ]] || { echo "submit: mode must be toolchain or baseline" >&2; exit 2; }
 [[ $AOS_CH13_SCRATCH == /* ]] || { echo "submit: AOS_CH13_SCRATCH must be absolute" >&2; exit 2; }
-for value in $AOS_CH13_SCRATCH $AOS_GPU_NAME $AOS_EXPECT_DRIVER $@; do
+for value in $memory $fit_limit $build_limit; do
+  [[ $value =~ '^[1-9][0-9]*$' ]] || { echo "submit: not a whole number: $value" >&2; exit 2; }
+done
+for value in $AOS_CH13_SCRATCH $@; do
   [[ $value =~ '^[A-Za-z0-9._/:-]+$' ]] || { echo "submit: not one plain word: $value" >&2; exit 2; }
 done
-python3 -I -c '
+# vram_mib 8500 and one host_* of 0.001; prints that host resource alone for a build.
+host_only=$(python3 -I -c '
 import json, sys
 r = json.loads(sys.argv[1])
 hosts = [k for k in r if k.startswith("host_")]
-ok = r.get("vram_mib") == 8500 and len(r) == 2 and len(hosts) == 1 and r[hosts[0]] == 0.001
-sys.exit(0 if ok else 1)' $AOS_RAY_RESOURCES 2>/dev/null ||
+if not (r.get("vram_mib") == 8500 and len(r) == 2 and len(hosts) == 1 and r[hosts[0]] == 0.001):
+    sys.exit(1)
+print(json.dumps({hosts[0]: 0.001}, separators=(",", ":")))' $AOS_RAY_RESOURCES 2>/dev/null) ||
   { echo "submit: AOS_RAY_RESOURCES must be vram_mib 8500 and one host_* of 0.001: $AOS_RAY_RESOURCES" >&2; exit 2; }
+
+case $mode in
+  toolchain|baseline)
+    : ${AOS_GPU_NAME:?}; : ${AOS_EXPECT_DRIVER:?}
+    for value in $AOS_GPU_NAME $AOS_EXPECT_DRIVER; do
+      [[ $value =~ '^[A-Za-z0-9._/:-]+$' ]] || { echo "submit: not one plain word: $value" >&2; exit 2; }
+    done
+    if [[ $mode == toolchain ]]; then
+      (( $# == 0 )) || { echo "submit: toolchain takes no arguments" >&2; exit 2; }
+      span=$(( 2 * (toolchain_limit + kill_after) + margin ))
+    else
+      fits=$#
+      (( fits )) || fits=6
+      span=$(( fits * (fit_limit + kill_after + margin) ))
+    fi
+    resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES)
+    entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_GPU_NAME=$AOS_GPU_NAME AOS_EXPECT_DRIVER=$AOS_EXPECT_DRIVER
+      AOS_P0_FIT_SECONDS=$fit_limit $AOS_CH13_SCRATCH/code/phase0/job.sh $name $mode $@) ;;
+  build)
+    [[ ${1:-} == (tet|gsplat|lpips-weights) ]] || { echo "submit: build tet, gsplat or lpips-weights" >&2; exit 2; }
+    span=$(( build_limit + kill_after + margin ))
+    resources=(--entrypoint-num-cpus 4 --entrypoint-resources $host_only)
+    entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_BUILD_SECONDS=$build_limit
+      $AOS_CH13_SCRATCH/code/phase0/env/build_job.sh $name $@) ;;
+  *) echo "submit: mode must be toolchain, baseline or build" >&2; exit 2 ;;
+esac
+# windows.py prints the planned start on stderr and the seconds to wait, last, on stdout.
+planned=$(python3 -I $campaign/node/windows.py --seconds $span ${AOS_P0_NOW:+--now} ${AOS_P0_NOW:-} 2>&1) ||
+  { echo "submit: a $span s job fits between no two quiet windows" >&2; exit 3; }
+if [[ ${planned##*$'\n'} != 0 ]]; then
+  echo "submit: a $span s job started now would cross a quiet window; ${${planned%$'\n'*}#windows: }" >&2
+  exit 3
+fi
 id=ch13-p0-$mode-$name
 exec $AOS_RAY job submit --address $AOS_RAY_ADDRESS --submission-id $id --no-wait \
   --metadata-json "{\"name\":\"$name\",\"owner\":\"aos\",\"chapter\":\"13\",\"phase\":\"0\",\"mode\":\"$mode\"}" \
-  --entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES \
-  -- env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_GPU_NAME=$AOS_GPU_NAME AOS_EXPECT_DRIVER=$AOS_EXPECT_DRIVER \
-  $AOS_CH13_SCRATCH/code/phase0/job.sh $name $mode $@
+  $resources --entrypoint-memory $memory -- $entry

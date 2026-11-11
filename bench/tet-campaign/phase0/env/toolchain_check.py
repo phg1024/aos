@@ -1,5 +1,6 @@
-"""Proves an env on the card: PyTorch sees one sm_75 GPU, its CUDA is 12.8, and conda's nvcc
-builds and runs an extension for it. With --gsplat, gsplat's prebuilt extension rasterizes a
+"""Proves an env on the card: PyTorch sees one sm_75 GPU, its CUDA is 12.8, the build tools are
+the env's own (ninja on PATH; conda-forge's CUDA headers in CUDA_INC_PATH and libraries beside
+them), and conda's nvcc builds and runs an extension for it. With --gsplat, gsplat's prebuilt extension rasterizes a
 Gaussian and its backward runs.
 
     <env>/bin/python -I toolchain_check.py --gpu-name NAME [--gsplat] [--build-dir DIR]
@@ -85,6 +86,26 @@ def main(argv=None) -> int:
             raise RuntimeError(f"GPU matmul differs from CPU by {err}")
         return {"max_abs_error": err}
 
+    def build_tools():
+        import glob
+        import shutil
+        import subprocess
+
+        from torch.utils.cpp_extension import CUDA_HOME, is_ninja_available
+        if not is_ninja_available():
+            raise RuntimeError("no ninja on PATH: extensions would build one file at a time")
+        inc = os.environ.get("CUDA_INC_PATH", "")
+        if not os.path.isfile(os.path.join(inc, "cuda_runtime.h")):
+            raise RuntimeError(f"no cuda_runtime.h in CUDA_INC_PATH {inc!r}")
+        lib = os.path.join(CUDA_HOME or "", "targets", "x86_64-linux", "lib")
+        cudart = glob.glob(os.path.join(lib, "libcudart.so*"))
+        if not cudart:
+            raise RuntimeError(f"no libcudart.so in {lib}")
+        cxx = shutil.which("c++") or ""
+        cxx_version = subprocess.run([cxx, "--version"], capture_output=True, text=True).stdout.split("\n")[0] if cxx else ""
+        return {"ninja": shutil.which("ninja"), "cuda_home": CUDA_HOME, "cuda_include": inc, "cudart": sorted(cudart),
+                "cxx": cxx, "cxx_version": cxx_version}
+
     def extension():
         from torch.utils.cpp_extension import CUDA_HOME, load_inline
         build = args.build_dir or tempfile.mkdtemp(prefix="toolchain-ext-")
@@ -124,6 +145,7 @@ def main(argv=None) -> int:
     check(report, "device", device)
     check(report, "wheel", wheel)
     check(report, "matmul", matmul)
+    check(report, "build_tools", build_tools)
     check(report, "extension", extension)
     if args.gsplat:
         check(report, "gsplat", gsplat_raster)

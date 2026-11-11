@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 import math
 import sys
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
@@ -23,14 +23,19 @@ WINDOWS = ((time(6, 0), time(7, 0)), (time(8, 55), time(9, 10)))
 
 
 def windows_near(start: datetime, seconds: float) -> list[tuple[datetime, datetime]]:
-    """Every window on the days the span [start, start + seconds] can touch, as aware datetimes."""
+    """Every window on the days the span [start, start + seconds] can touch, in UTC.
+
+    Python adds a timedelta to an aware datetime in wall-clock time, which is an
+    hour off across a daylight saving change, so all arithmetic here is in UTC.
+    """
     local = start.astimezone(PACIFIC)
     days = math.ceil(seconds / 86400) + 2
     out = []
     for d in range(-1, days + 1):
         day = local.date() + timedelta(days=d)
         for a, b in WINDOWS:
-            out.append((datetime.combine(day, a, PACIFIC), datetime.combine(day, b, PACIFIC)))
+            out.append((datetime.combine(day, a, PACIFIC).astimezone(timezone.utc),
+                        datetime.combine(day, b, PACIFIC).astimezone(timezone.utc)))
     return sorted(out)
 
 
@@ -38,7 +43,7 @@ def planned_start(now: datetime, seconds: float) -> datetime:
     """The earliest start at or after now whose span overlaps no window."""
     if now.tzinfo is None:
         raise ValueError("now must carry a time zone")
-    start = now
+    start = now.astimezone(timezone.utc)
     for _ in range(64):
         end = start + timedelta(seconds=seconds)
         blocking = [(a, b) for a, b in windows_near(start, seconds) if a < end and start < b]

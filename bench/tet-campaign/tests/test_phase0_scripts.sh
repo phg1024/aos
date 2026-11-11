@@ -1,17 +1,35 @@
 #!/bin/bash
-# Tests job.sh, submit.sh, node/health.sh, build_env.sh and fetch_dataset.sh with stubs of nvidia-smi,
-# timeout, sleep, the envs' pythons, Ray, conda and curl. Nothing here touches a GPU or the network.
+# Tests job.sh, build_job.sh, submit.sh, node/health.sh, build_env.sh and fetch_dataset.sh with stubs of
+# nvidia-smi, the envs' pythons, Ray, conda, curl, systemd-run, systemctl and ionice. Nothing here touches
+# a GPU or the network. Where GNU timeout and /proc exist (Linux), the stop, timeout and leftover cases
+# run against them; elsewhere a stub timeout stands in and the /proc-only cases are skipped, by name.
 # Usage: test_phase0_scripts.sh
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 campaign=$(dirname "$here")
 T=$(mktemp -d "${TMPDIR:-/tmp}/aos-p0-test.XXXXXX")
-leftover=
-trap 'kill $leftover 2>/dev/null; rm -rf "$T"' EXIT
-failed=0 n=0
+bystanders=()
+trap 'for p in ${bystanders[@]+"${bystanders[@]}"}; do kill -KILL -- "$p" 2>/dev/null; done; rm -rf "$T"' EXIT
+failed=0 n=0 skipped=0
 outcome() {
   n=$((n + 1))
-  if [[ -n $2 ]]; then echo "FAIL $1: $2"; sed 's/^/  /' "$T/out"; failed=1; else echo "ok   $1"; fi
+  if [[ -n $2 ]]; then echo "FAIL $1: $2"; sed 's/^/  /' "$T/out" 2>/dev/null; failed=1; else echo "ok   $1"; fi
+}
+skip() { skipped=$((skipped + 1)); echo "skip $1"; }
+REAL_PY=$(command -v python3)
+REAL_TIMEOUT=$(timeout --version > /dev/null 2>&1 && command -v timeout || true)
+HAVE_PROC=0
+[[ -r /proc/self/environ ]] && HAVE_PROC=1
+# Starts a process in a group of its own; prints its pid, which is the group id.
+in_group() { set -m; "$@" > /dev/null 2>&1 & local pid=$!; set +m; echo "$pid"; }
+# True while the group has a member that is not a zombie (a container's PID 1 may never reap them).
+group_alive() {
+  local pid state
+  for pid in $(pgrep -g "$1" 2>/dev/null); do
+    state=$(ps -o stat= -p "$pid" 2>/dev/null)
+    [[ -n $state && $state != Z* ]] && return 0
+  done
+  return 1
 }
 
 # The node: code in <scratch>/code as sync.sh lays it out, data and LPIPS weights in place.
@@ -23,7 +41,6 @@ for scene in lego ficus ship drums; do
   mkdir -p "$S/data/nerf_synthetic/$scene"
   echo '{}' > "$S/data/nerf_synthetic/$scene/transforms_train.json"
 done
-
 cat > "$T/bin/nvidia-smi" <<'STUB'
 #!/bin/bash
 case "$*" in
@@ -34,23 +51,39 @@ case "$*" in
 esac
 exit 0
 STUB
-cat > "$T/bin/timeout" <<'STUB'
+if [[ -z $REAL_TIMEOUT ]]; then
+  cat > "$T/bin/timeout" <<'STUB'
 #!/bin/bash
 while [[ $1 == --* ]]; do shift; done
 shift
 exec "$@"
 STUB
-cat > "$T/bin/sleep" <<'STUB'
+fi
+cat > "$T/bin/ionice" <<'STUB'
 #!/bin/bash
-echo "$1" >> "$STUB_LOG/slept"
+shift 2
+exec "$@"
 STUB
-# Both envs' python: records each call; fakes the toolchain check and the fits, runs the rest for real.
+# systemd-run: the probe fails when STUB_NO_SCOPE is set; a real scope records its unit and runs the command.
+cat > "$T/bin/systemd-run" <<'STUB'
+#!/bin/bash
+echo "$*" >> "$STUB_LOG/systemd-run"
+[[ -n ${STUB_NO_SCOPE:-} ]] && exit 1
+while [[ $1 != -- && $# -gt 0 ]]; do [[ $1 == true ]] && exit 0; shift; done
+shift
+exec "$@"
+STUB
+cat > "$T/bin/systemctl" <<'STUB'
+#!/bin/bash
+echo "$*" >> "$STUB_LOG/systemctl"
+STUB
+# Both envs' python: records each call with its marker; fakes the toolchain check and the fits.
 for env in tet gsplat; do
   mkdir -p "$S/envs/$env/bin"
   cat > "$S/envs/$env/bin/python" <<STUB
 #!/bin/bash
 script=\$(basename "\$2")
-echo "$env \$script CUDA_HOME=\${CUDA_HOME-} \${*:3}" >> "\$STUB_LOG/calls"
+echo "$env \$script CUDA_HOME=\${CUDA_HOME-} CUDA_INC_PATH=\${CUDA_INC_PATH-} RUN=\${AOS_CH13_RUN-} \${*:3}" >> "\$STUB_LOG/calls"
 case \$script in
   toolchain_check.py)
     echo '{"passed": true}'
@@ -58,29 +91,33 @@ case \$script in
     exit 0 ;;
   train_blender.py)
     while (( \$# )); do case \$1 in --out) out=\$2 ;; --scene-dir) scene=\$(basename "\$2") ;; --seed) seed=\$2 ;; esac; shift; done
-    if [[ \${STUB_FIT_FAIL:-} == \$scene ]]; then
-      printf '{"scene": "%s", "seed": %s, "error": "RuntimeError: stub"}\n' "\$scene" "\$seed" > "\$out"; exit 1
-    fi
-    /usr/bin/python3 -I -c '
+    steps=7000,30000
+    [[ \${STUB_FIT_PARTIAL:-} == \$scene ]] && steps=7000
+    "$REAL_PY" -I -c '
 import json, sys
-scene, seed, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-ev = {"psnr": 30.0 + seed, "ssim": 0.95, "lpips_vgg": 0.05, "lpips_vgg_3dgs": 0.06, "train_seconds": 300.0, "render_ms_median": 2.5,
-      "gaussians": 200000, "peak_reserved_mib": 3000.0}
+scene, seed, out, steps = sys.argv[1], int(sys.argv[2]), sys.argv[3], [int(s) for s in sys.argv[4].split(",")]
+ev = {"psnr": 30.0 + seed, "ssim": 0.95, "lpips_vgg": 0.05, "lpips_vgg_3dgs": 0.06, "train_seconds": 300.0,
+      "render_ms_median": 2.5, "gaussians": 200000, "train_peak_reserved_mib": 3000.0, "eval_peak_reserved_mib": 2000.0}
 v = {"gsplat": "1.5.3", "torch": "2.7.1", "torch_cuda": "12.8", "lpips": "0.1.4", "driver": "595.99.02", "gpu": "card"}
-json.dump({"scene": scene, "seed": seed, "versions": v, "nvml_peak_mib": 3500,
-           "evals": [dict(ev, step=7000), dict(ev, step=30000)]}, open(out, "w"))' "\$scene" "\$seed" "\$out" ;;
-  *) exec /usr/bin/python3 "\$@" ;;
+json.dump({"scene": scene, "seed": seed, "versions": v, "nvml_peak_mib": 3500, "complete": len(steps) == 2,
+           "evals": [dict(ev, step=s) for s in steps]}, open(out, "w"))' "\$scene" "\$seed" "\$out" "\$steps"
+    [[ \${STUB_FIT_SLEEP_SCENE:-} == \$scene ]] && sleep "\${STUB_FIT_SLEEP:-30}"
+    [[ \${STUB_FIT_PARTIAL:-} == \$scene ]] && exit 1
+    [[ \${STUB_FIT_FAIL:-} == \$scene ]] && { rm -f "\$out"; exit 1; }
+    exit 0 ;;
+  *) exec "$REAL_PY" "\$@" ;;
 esac
 STUB
 done
 chmod +x "$T/bin/"* "$S/envs/"*/bin/python
+ln -s "$REAL_PY" "$T/bin/python3"
 export STUB_LOG=$T/log
 mkdir -p "$STUB_LOG"
 
+job_env=(AOS_CH13_SCRATCH="$S" AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_P0_EXTRA_PATH="$T/bin")
 job() {
-  rm -f "$STUB_LOG/calls" "$STUB_LOG/slept"
-  env AOS_CH13_SCRATCH="$S" AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_P0_EXTRA_PATH="$T/bin" \
-    CUDA_VISIBLE_DEVICES=${CVD-GPU-aaaa} AOS_P0_NOW=${NOW:-2026-11-11T10:00:00-08:00} \
+  rm -f "$STUB_LOG/calls"
+  env "${job_env[@]}" CUDA_VISIBLE_DEVICES=${CVD-GPU-aaaa} AOS_P0_NOW=${NOW:-2026-11-11T10:00:00-08:00} \
     "$@" bash "$S/code/phase0/job.sh" "${args[@]}" > "$T/out" 2>&1
 }
 # expect_job <title> <exit> <run name> [env assignments...] -- <job args...>
@@ -96,33 +133,41 @@ expect_job() {
   (( status == want )) || bad="exit $status, wanted $want"
   if [[ -d $S/phase0/runs/$name && $want != 5 ]]; then
     [[ $(sed -n 2p "$S/phase0/runs/$name/job.ended" 2>/dev/null) == "exit=$want" ]] || bad="$bad; job.ended lacks exit=$want"
+    [[ -e $S/phase0/runs/$name/fit.pgid ]] && bad="$bad; fit.pgid left behind"
   fi
   outcome "job.sh: $title" "$bad"
 }
 
 expect_job "toolchain passes in both envs" 0 tc1 -- toolchain
 bad=
-grep -q "^tet toolchain_check.py CUDA_HOME=$S/envs/tet --gpu-name RTX_2080_Ti --build-dir $S/phase0/runs/tc1/ext-tet\$" "$STUB_LOG/calls" || bad="tet call: $(cat "$STUB_LOG/calls")"
+grep -q "^tet toolchain_check.py CUDA_HOME=$S/envs/tet CUDA_INC_PATH=$S/envs/tet/targets/x86_64-linux/include RUN=$S/phase0/runs/tc1 --gpu-name RTX_2080_Ti --build-dir $S/phase0/runs/tc1/ext-tet\$" "$STUB_LOG/calls" || bad="tet call: $(cat "$STUB_LOG/calls")"
 grep -q "^gsplat toolchain_check.py CUDA_HOME=$S/envs/gsplat .* --gsplat\$" "$STUB_LOG/calls" || bad="$bad; gsplat call"
 [[ -s $S/phase0/runs/tc1/toolchain-tet.json && -s $S/phase0/runs/tc1/toolchain-gsplat.json ]] || bad="$bad; no reports"
 grep -q "health=ok" "$S/phase0/runs/tc1/health.txt" || bad="$bad; no health record"
-outcome "job.sh: toolchain calls each env with its own CUDA_HOME, gsplat with --gsplat" "$bad"
+outcome "job.sh: toolchain runs each env with its own CUDA_HOME and include path, marked, gsplat with --gsplat" "$bad"
 expect_job "a failed toolchain check fails the job" 6 tc2 STUB_TOOLCHAIN_FAIL=gsplat -- toolchain
+NOW=2026-11-11T05:45:00-08:00 expect_job "toolchain at 05:45 is not started" 8 tc3 -- toolchain
+[[ ! -e $STUB_LOG/calls ]] && grep -qx toolchain "$S/phase0/runs/tc3/remaining.txt"
+outcome "job.sh: toolchain that would cross 06:00 runs nothing and is listed as remaining" "$([[ $? == 0 ]] || echo "it ran")"
 
 expect_job "the default baseline" 0 b1 -- baseline
 bad=
 fits=$(grep -o 'train_blender.py.*' "$STUB_LOG/calls" | sed -E 's/.*nerf_synthetic\/([a-z]+) --seed ([0-9]+).*/\1:\2/' | tr '\n' ' ')
 [[ $fits == "lego:0 lego:1 lego:2 ficus:0 ship:0 drums:0 " ]] || bad="fits were: $fits"
-grep -q "^gsplat summarize.py" "$STUB_LOG/calls" || bad="$bad; no summary"
+[[ $(grep -c "RUN=$S/phase0/runs/b1 " "$STUB_LOG/calls") == 6 ]] || bad="$bad; a fit lacked the run marker"
 grep -qF "| lego | 7000 | 0,1,2 | 31.00 ± 1.00 |" "$S/phase0/runs/b1/summary.md" || bad="$bad; summary.md: $(head -3 "$S/phase0/runs/b1/summary.md")"
 [[ $(grep -c "health=ok" "$S/phase0/runs/b1/health.txt") == 6 ]] || bad="$bad; not one node check per fit"
-[[ -e $STUB_LOG/slept ]] && bad="$bad; it waited outside any window"
-outcome "job.sh: the default baseline fits lego three times and the others once, checks the node before each, summarizes" "$bad"
-expect_job "a failed fit fails the job but not the other fits" 7 b2 STUB_FIT_FAIL=ficus -- baseline lego:0 ficus:0 ship:0
+outcome "job.sh: the default baseline fits lego three times and the others once, marked, node checked, summarized" "$bad"
+
+expect_job "failed fits fail the job but not the other fits" 7 b2 STUB_FIT_FAIL=ficus STUB_FIT_PARTIAL=ship -- baseline lego:0 ficus:0 ship:0 drums:0
 bad=
-[[ -s $S/phase0/runs/b2/ship-s0.json ]] || bad="the fit after the failure did not run"
-grep -q "FAILED ficus-s0.json" "$S/phase0/runs/b2/summary.md" || bad="$bad; the summary lacks the failure"
-outcome "job.sh: the fits after a failed one still run, and the summary names it" "$bad"
+[[ -s $S/phase0/runs/b2/drums-s0.json ]] || bad="the fit after the failures did not run"
+grep -q '"error": "exit 1, no report"' "$S/phase0/runs/b2/ficus-s0.json" || bad="$bad; no error stub for a fit with no report"
+grep -q '"error": "exit 1"' "$S/phase0/runs/b2/ship-s0.json" || bad="$bad; the partial report is not marked failed"
+grep -q "FAILED ficus-s0.json" "$S/phase0/runs/b2/summary.md" || bad="$bad; the summary lacks ficus"
+grep -qF "| ship | 7000 | 0 |" "$S/phase0/runs/b2/summary.md" || bad="$bad; ship's 7k numbers were lost"
+grep -qF "| ship | 30000 |" "$S/phase0/runs/b2/summary.md" && bad="$bad; ship has a 30k row"
+outcome "job.sh: a fit with no report gets an error stub; a killed fit keeps its 7k numbers, marked failed" "$bad"
 expect_job "fits named on the command line" 0 b3 -- baseline drums:4
 [[ $(grep -c train_blender "$STUB_LOG/calls") == 1 ]] && grep -q "drums --seed 4" "$STUB_LOG/calls"
 outcome "job.sh: only the named fit runs" "$([[ $? == 0 ]] || echo "calls: $(cat "$STUB_LOG/calls")")"
@@ -131,16 +176,56 @@ expect_job "a scene with no data" 2 b5 -- baseline lego:0 lego
 mv "$S/torch-home/hub/checkpoints/vgg16-397923af.pth" "$T/vgg"
 expect_job "no LPIPS backbone" 2 b6 -- baseline lego:0
 mv "$T/vgg" "$S/torch-home/hub/checkpoints/vgg16-397923af.pth"
-NOW=2026-11-11T05:30:00-08:00 expect_job "inside a quiet window" 0 w1 -- baseline lego:0
-[[ $(cat "$STUB_LOG/slept" 2>/dev/null) == 5400 ]]
-outcome "job.sh: a one-hour fit at 05:30 waits until 07:00" "$([[ $? == 0 ]] || echo "slept: $(cat "$STUB_LOG/slept" 2>/dev/null)")"
+NOW=2026-11-11T05:30:00-08:00 expect_job "a baseline at 05:30 is not started" 8 w1 -- baseline lego:0 ficus:0
+bad=
+grep -q train_blender "$STUB_LOG/calls" 2>/dev/null && bad="a fit ran"
+[[ $(tr '\n' ' ' < "$S/phase0/runs/w1/remaining.txt") == "lego:0 ficus:0 " ]] || bad="$bad; remaining: $(cat "$S/phase0/runs/w1/remaining.txt")"
+outcome "job.sh: fits that would cross a window wait for a new submission, listed in remaining.txt" "$bad"
 expect_job "a bad run name" 2 Bad_Name -- baseline
 expect_job "a bad mode" 2 m1 -- train
-
 before=$(cat "$S/phase0/runs/b1/job.ended")
 expect_job "a used run name" 5 b1 -- baseline
 [[ $(cat "$S/phase0/runs/b1/job.ended") == "$before" ]]
 outcome "job.sh: a used run name is refused and its run is untouched" "$([[ $? == 0 ]] || echo "job.ended changed")"
+
+# Stopping the job: the fit's group dies, a `tail -f` of its log does not, and job.ended says 143.
+run_dir=$S/phase0/runs/stop1
+mkdir -p "$run_dir"
+touch "$run_dir/lego-s0.log"
+tailer=$(in_group bash -c 'exec -a "tail -f $0" sleep 60' "$run_dir/lego-s0.log")
+bystanders+=("$tailer")
+rmdir "$run_dir" 2>/dev/null || rm -rf "$run_dir"
+(env "${job_env[@]}" CUDA_VISIBLE_DEVICES=GPU-aaaa AOS_P0_NOW=2026-11-11T10:00:00-08:00 STUB_FIT_SLEEP_SCENE=lego STUB_FIT_SLEEP=60 \
+  bash "$S/code/phase0/job.sh" stop1 baseline lego:0 > "$T/out" 2>&1; echo $? > "$T/stop-status") &
+for _ in $(seq 1 100); do [[ -s $run_dir/fit.pgid ]] && break; sleep 0.1; done
+pgid=$(cat "$run_dir/fit.pgid" 2>/dev/null)
+sleep 0.5
+jobpid=$(pgrep -f "phase0/job.sh stop1 baseline" | head -1)
+t0=$SECONDS
+kill -TERM "$jobpid" 2>/dev/null
+wait
+bad=
+[[ -n $pgid ]] || bad="no fit.pgid while the fit ran"
+[[ $(cat "$T/stop-status" 2>/dev/null) == 143 ]] || bad="$bad; exit $(cat "$T/stop-status" 2>/dev/null)"
+(( SECONDS - t0 <= 5 )) || bad="$bad; it took $((SECONDS - t0)) s to stop"
+[[ -n $pgid ]] && group_alive "$pgid" && bad="$bad; the fit's group survived: $(ps -eo pid,ppid,pgid,stat,args 2>/dev/null | awk -v g="$pgid" '$3 == g')"
+[[ -e $run_dir/fit.pgid ]] && bad="$bad; fit.pgid left behind"
+[[ $(sed -n 2p "$run_dir/job.ended" 2>/dev/null) == exit=143 ]] || bad="$bad; job.ended: $(cat "$run_dir/job.ended" 2>/dev/null)"
+kill -0 "$tailer" 2>/dev/null || bad="$bad; the tail -f of the log was killed"
+outcome "job.sh: TERM to the job kills the fit's group within 5 s, spares a tail -f of its log, writes job.ended 143 ($([[ -n $REAL_TIMEOUT ]] && echo "real timeout" || echo "stub timeout"))" "$bad"
+# The tail -f is no leftover for the next job either.
+expect_job "a tail -f of an old run's log does not fail the node check" 0 after-stop -- baseline drums:0
+kill -KILL "$tailer" 2>/dev/null
+
+if [[ -n $REAL_TIMEOUT ]]; then
+  expect_job "a fit over its limit" 7 lim1 AOS_P0_FIT_SECONDS=2 STUB_FIT_SLEEP_SCENE=lego STUB_FIT_SLEEP=30 -- baseline lego:0
+  bad=
+  grep -q '"error": "timed out"' "$S/phase0/runs/lim1/lego-s0.json" || bad="the report does not say it timed out"
+  grep -q '"exit": 124' "$S/phase0/runs/lim1/lego-s0.json" || bad="$bad; no exit 124"
+  outcome "job.sh: with GNU timeout, a fit over its limit is killed and its report says timed out" "$bad"
+else
+  skip "job.sh: a fit over its limit (needs GNU timeout)"
+fi
 
 # The node check, through job.sh: each failure stops before anything runs on the card.
 health_case() {
@@ -155,17 +240,85 @@ health_case "another driver" STUB_DRIVER=590.0
 health_case "another card" "STUB_NAME=NVIDIA GeForce RTX 3080"
 health_case "nvidia-smi fails" STUB_SMI_FAIL=1
 health_case "a process on the card" "STUB_APPS=1234, python, 900 MiB"
+# A live group recorded by an earlier run, marked as ours.
 mkdir -p "$S/phase0/runs/old"
-bash -c 'exec -a "$0" sleep 30' "$S/phase0/runs/old/train" &
-leftover=$!
-sleep 0.3
-health_case "a process from an earlier run survives"
-kill "$leftover" 2>/dev/null; wait "$leftover" 2>/dev/null; leftover=
-grep -q "processes from an earlier run survive" "$S/phase0/runs/h$n/health.txt" 2>/dev/null ||
-  grep -rq "processes from an earlier run survive" "$S/phase0/runs/"h*/health.txt
-outcome "health.sh names the leftover process" "$([[ $? == 0 ]] || echo "no reason recorded")"
+old=$(in_group env AOS_CH13_RUN="$S/phase0/runs/old" sleep 60)
+bystanders+=("$old")
+echo "$old" > "$S/phase0/runs/old/fit.pgid"
+health_case "a recorded group from an earlier run survives"
+grep -q "processes from an earlier run survive: $old" "$S/phase0/runs/h$n/health.txt"
+outcome "health.sh names the leftover and its run" "$([[ $? == 0 ]] || echo "$(tail -1 "$S/phase0/runs/h$n/health.txt")")"
+kill -KILL -- "-$old" 2>/dev/null
+if (( HAVE_PROC )); then
+  # The group id now belongs to an unmarked process: not ours.
+  reused=$(in_group sleep 60)
+  bystanders+=("$reused")
+  echo "$reused" > "$S/phase0/runs/old/fit.pgid"
+  expect_job "a recorded group id reused by an unmarked process is not a leftover" 0 "h$((n + 1))" -- baseline drums:0
+  kill -KILL -- "-$reused" 2>/dev/null
+  rm -f "$S/phase0/runs/old/fit.pgid"
+  stray=$(in_group env AOS_CH13_RUN=/elsewhere sleep 60)
+  bystanders+=("$stray")
+  health_case "a marked process with no recorded group"
+  kill -KILL -- "-$stray" 2>/dev/null
+else
+  rm -f "$S/phase0/runs/old/fit.pgid"
+  skip "health.sh: a reused group id, and a marked process with no recorded group (need /proc)"
+fi
+
+# build_job.sh: in a systemd scope of its own when it can be, stopped by its unit name.
+build_job() {
+  rm -f "$STUB_LOG/systemd-run" "$STUB_LOG/systemctl"
+  env AOS_CH13_SCRATCH="$T/bscratch" AOS_P0_EXTRA_PATH="$T/bin" AOS_P0_NOW=${NOW:-2026-11-11T10:00:00-08:00} \
+    "$@" > "$T/out" 2>&1
+}
+mkdir -p "$T/bscratch/code"
+cp -R "$campaign/phase0" "$campaign/node" "$T/bscratch/code/"
+bj=$T/bscratch/code/phase0/env/build_job.sh
+build_job AOS_ENV_DRY_RUN=1 bash "$bj" bt1 tet
+status=$? bad=
+(( status == 0 )) || bad="exit $status"
+grep -q "^--user -q --scope -p MemoryMax=14G --unit=ch13-build-tet-[0-9t]*-probe true$" "$STUB_LOG/systemd-run" || bad="$bad; probe: $(cat "$STUB_LOG/systemd-run")"
+grep -q "^--user -q --scope -p MemoryMax=14G --unit=ch13-build-tet-[0-9t]* -- nice -n 10 ionice -c 3 timeout --signal=TERM --kill-after=60 7200 bash .*/build_env.sh tet$" "$STUB_LOG/systemd-run" || bad="$bad; scope: $(cat "$STUB_LOG/systemd-run")"
+grep -q "scoped=1 memory_max=14G" "$T/bscratch/phase0/builds/bt1/build.started" || bad="$bad; not recorded as scoped"
+grep -q "max_jobs=3" "$T/bscratch/phase0/builds/bt1/build.started" || bad="$bad; MAX_JOBS"
+grep -q "conda create" "$T/bscratch/phase0/builds/bt1/build.log" || bad="$bad; build_env did not run"
+outcome "build_job.sh: builds in its own scope (MemoryMax=14G), niced, under timeout, recorded" "$bad"
+build_job AOS_ENV_DRY_RUN=1 STUB_NO_SCOPE=1 bash "$bj" bt2 gsplat
+status=$? bad=
+(( status == 0 )) || bad="exit $status"
+grep -q "scoped=0 memory_max=none" "$T/bscratch/phase0/builds/bt2/build.started" || bad="$bad; not recorded as unscoped"
+[[ $(wc -l < "$STUB_LOG/systemd-run") -eq 1 ]] || bad="$bad; it used a scope anyway"
+outcome "build_job.sh: with no user scope, builds anyway and records that it was not scoped" "$bad"
+# A build that hangs, stopped: its unit is stopped by name, its group killed.
+cat > "$T/slowconda" <<'STUB'
+#!/bin/bash
+sleep 60
+STUB
+chmod +x "$T/slowconda"
+(build_job CONDA="$T/slowconda" bash "$bj" bt3 tet; echo $? > "$T/bt3-status") &
+for _ in $(seq 1 100); do pgrep -f "$T/slowconda" > /dev/null && break; sleep 0.1; done
+kill -TERM "$(pgrep -f "build_job.sh bt3 tet" | head -1)" 2>/dev/null
+wait
+bad=
+[[ $(cat "$T/bt3-status") == 143 ]] || bad="exit $(cat "$T/bt3-status")"
+unit=$(sed -n 's/^unit=//p' "$T/bscratch/phase0/builds/bt3/build.started")
+[[ $(cat "$STUB_LOG/systemctl" 2>/dev/null) == "--user stop $unit" ]] || bad="$bad; systemctl: $(cat "$STUB_LOG/systemctl" 2>/dev/null)"
+pgrep -f "$T/slowconda" > /dev/null && bad="$bad; the build survived"
+[[ $(sed -n 2p "$T/bscratch/phase0/builds/bt3/job.ended") == exit=143 ]] || bad="$bad; job.ended"
+outcome "build_job.sh: TERM stops its own unit by name, and nothing else, and kills the build" "$bad"
+pkill -KILL -f "$T/slowconda" 2>/dev/null
+NOW=2026-11-11T07:30:00-08:00 build_job AOS_ENV_DRY_RUN=1 bash "$bj" bt4 tet
+status=$?
+[[ $status == 8 && ! -e $STUB_LOG/systemd-run ]]
+outcome "build_job.sh: a two-hour build at 07:30 would cross 08:55: not started" "$([[ $? == 0 ]] || echo "exit $status")"
+build_job AOS_ENV_DRY_RUN=1 bash "$bj" bt1 tet
+outcome "build_job.sh: a used run name is refused" "$([[ $? == 5 ]] || echo "it was not")"
 
 # submit.sh: what Ray is asked to run.
+if ! command -v zsh > /dev/null; then
+  skip "submit.sh: every case (needs zsh)"
+else
 cat > "$T/ray" <<'STUB'
 #!/bin/bash
 printf '%s\n' "$@" > "$STUB_LOG/ray-args"
@@ -174,32 +327,53 @@ chmod +x "$T/ray"
 submit() {
   rm -f "$STUB_LOG/ray-args"
   env AOS_RAY="$T/ray" AOS_RAY_ADDRESS=http://ray.invalid:8265 AOS_RAY_RESOURCES='{"host_x":0.001,"vram_mib":8500}' \
-    AOS_CH13_SCRATCH="$S" AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 "$@" > "$T/out" 2>&1
+    AOS_CH13_SCRATCH="$S" AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_P0_NOW=${NOW:-2026-11-11T10:00:00-08:00} \
+    "$@" > "$T/out" 2>&1
 }
+ray_args() { tr '\n' ' ' < "$STUB_LOG/ray-args" 2>/dev/null; }
 submit zsh "$campaign/phase0/submit.sh" p1 baseline lego:0 ficus:0
-bad=
-args=$(tr '\n' ' ' < "$STUB_LOG/ray-args" 2>/dev/null)
+bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-baseline-p1 "* ]] || bad="submission id"
-[[ $args == *"--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources {\"host_x\":0.001,\"vram_mib\":8500} "* ]] || bad="$bad; resources"
+[[ $args == *"--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources {\"host_x\":0.001,\"vram_mib\":8500} --entrypoint-memory 17179869184 "* ]] || bad="$bad; resources"
 [[ $args == *'"name":"p1","owner":"aos","chapter":"13","phase":"0","mode":"baseline"'* ]] || bad="$bad; metadata"
-[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 $S/code/phase0/job.sh p1 baseline lego:0 ficus:0 " ]] || bad="$bad; entrypoint"
+[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_P0_FIT_SECONDS=3600 $S/code/phase0/job.sh p1 baseline lego:0 ficus:0 " ]] || bad="$bad; entrypoint"
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
-outcome "submit.sh: one GPU, 8 CPUs, the resources, a readable id and metadata, plain words only" "${bad:+$bad: $args}"
+outcome "submit.sh baseline: one GPU, 8 CPUs, 16 GiB, the resources, a readable id and metadata, plain words only" "${bad:+$bad: $args}"
+submit zsh "$campaign/phase0/submit.sh" e1 build gsplat
+bad= args=$(ray_args)
+[[ $args == *"--submission-id ch13-p0-build-e1 "* ]] || bad="submission id"
+[[ $args == *"--entrypoint-num-cpus 4 --entrypoint-resources {\"host_x\":0.001} --entrypoint-memory 17179869184 "* ]] || bad="$bad; resources"
+[[ $args == *num-gpus* ]] && bad="$bad; asks for a GPU"
+[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_BUILD_SECONDS=7200 $S/code/phase0/env/build_job.sh e1 gsplat " ]] || bad="$bad; entrypoint"
+outcome "submit.sh build: no GPU, 4 CPUs, 16 GiB, the host resource alone" "${bad:+$bad: $args}"
+submit AOS_RAY_MEMORY=8589934592 zsh "$campaign/phase0/submit.sh" e2 build tet
+[[ $(ray_args) == *"--entrypoint-memory 8589934592 "* ]]
+outcome "submit.sh: AOS_RAY_MEMORY overrides the 16 GiB default" "$([[ $? == 0 ]] || echo "$(ray_args)")"
 refuse_submit() {
-  local title=$1; shift
+  local title=$1 want=$2; shift 2
   submit "$@"
   local status=$? bad=
-  (( status == 2 )) || bad="exit $status"
+  (( status == want )) || bad="exit $status"
   [[ -e $STUB_LOG/ray-args ]] && bad="$bad; Ray was called"
   outcome "submit.sh refuses $title" "$bad"
 }
-refuse_submit "more VRAM" AOS_RAY_RESOURCES='{"host_x":0.001,"vram_mib":9000}' zsh "$campaign/phase0/submit.sh" p2 baseline
-refuse_submit "no host resource" AOS_RAY_RESOURCES='{"vram_mib":8500}' zsh "$campaign/phase0/submit.sh" p2 baseline
-refuse_submit "an extra resource" AOS_RAY_RESOURCES='{"host_x":0.001,"vram_mib":8500,"other":1}' zsh "$campaign/phase0/submit.sh" p2 baseline
-refuse_submit "a card name with a space" "AOS_GPU_NAME=RTX 2080 Ti" zsh "$campaign/phase0/submit.sh" p2 baseline
-refuse_submit "a relative scratch" AOS_CH13_SCRATCH=scratch zsh "$campaign/phase0/submit.sh" p2 baseline
-refuse_submit "a bad mode" zsh "$campaign/phase0/submit.sh" p2 live
-refuse_submit "a quoted fit" zsh "$campaign/phase0/submit.sh" p2 baseline 'lego:0;rm'
+refuse_submit "more VRAM" 2 AOS_RAY_RESOURCES='{"host_x":0.001,"vram_mib":9000}' zsh "$campaign/phase0/submit.sh" p2 baseline
+refuse_submit "no host resource" 2 AOS_RAY_RESOURCES='{"vram_mib":8500}' zsh "$campaign/phase0/submit.sh" p2 baseline
+refuse_submit "an extra resource" 2 AOS_RAY_RESOURCES='{"host_x":0.001,"vram_mib":8500,"other":1}' zsh "$campaign/phase0/submit.sh" p2 baseline
+refuse_submit "a card name with a space" 2 "AOS_GPU_NAME=RTX 2080 Ti" zsh "$campaign/phase0/submit.sh" p2 baseline
+refuse_submit "a relative scratch" 2 AOS_CH13_SCRATCH=scratch zsh "$campaign/phase0/submit.sh" p2 baseline
+refuse_submit "a bad mode" 2 zsh "$campaign/phase0/submit.sh" p2 live
+refuse_submit "a quoted fit" 2 zsh "$campaign/phase0/submit.sh" p2 baseline 'lego:0;rm'
+refuse_submit "memory that is not a number" 2 AOS_RAY_MEMORY=16G zsh "$campaign/phase0/submit.sh" p2 baseline
+refuse_submit "a build of something else" 2 zsh "$campaign/phase0/submit.sh" p2 build everything
+refuse_submit "toolchain with arguments" 2 zsh "$campaign/phase0/submit.sh" p2 toolchain lego:0
+NOW=2026-11-11T05:40:00-08:00 refuse_submit "a toolchain job at 05:40, which would cross 06:00" 3 zsh "$campaign/phase0/submit.sh" p2 toolchain
+NOW=2026-11-12T00:30:00-08:00 refuse_submit "six fits (6.3 h) at 00:30, which would cross 06:00" 3 zsh "$campaign/phase0/submit.sh" p2 baseline
+grep -q "start 2026-11-12 09:10:00 PST" "$T/out"
+outcome "submit.sh says when the refused job could start" "$([[ $? == 0 ]] || echo "no start given")"
+NOW=2026-11-11T23:00:00-08:00 submit zsh "$campaign/phase0/submit.sh" p3 baseline lego:0
+outcome "submit.sh: one fit at 23:00 is fine" "$([[ -e $STUB_LOG/ray-args ]] || echo "refused")"
+fi
 
 # build_env.sh, dry: the commands it would run.
 build() { env AOS_CH13_SCRATCH="$T/benv" AOS_ENV_DRY_RUN=1 CONDA=conda "$@" > "$T/out" 2>&1; }
@@ -208,9 +382,12 @@ status=$? bad=
 (( status == 0 )) || bad="exit $status"
 grep -q "conda create -y -p $T/benv/envs/gsplat --override-channels -c conda-forge python=3.11 cuda-version=12.8 cuda-nvcc" "$T/out" || bad="$bad; conda"
 grep -q "install --no-cache-dir --disable-pip-version-check --index-url https://download.pytorch.org/whl/cu128 torch==2.7.1 torchvision==0.22.1" "$T/out" || bad="$bad; torch"
-grep -q -- "--no-build-isolation --no-binary=gsplat gsplat==1.5.3" "$T/out" || bad="$bad; gsplat"
+grep -q "install --no-cache-dir --disable-pip-version-check --no-deps setuptools==80.9.0 wheel==0.45.1 numpy==2.2.6 .* jaxtyping==0.2.36 typeguard==2.13.3 rich==13.9.4" "$T/out" || bad="$bad; pinned deps without resolution"
+grep -q -- "--no-deps --no-build-isolation --no-binary=gsplat gsplat==1.5.3" "$T/out" || bad="$bad; gsplat"
 grep -q "from gsplat import csrc" "$T/out" || bad="$bad; no check of the compiled extension"
-outcome "build_env.sh gsplat: conda's CUDA 12.8, torch from cu128, gsplat built and checked" "$bad"
+grep -q "pip check" "$T/out" || bad="$bad; no pip check"
+grep -q "write locks to $T/benv/envs/locks/gsplat/[0-9]*T[0-9]*Z" "$T/out" || bad="$bad; locks not in a dated directory"
+outcome "build_env.sh gsplat: CUDA 12.8, torch from cu128, every other package pinned with --no-deps, gsplat built and checked" "$bad"
 build bash "$campaign/phase0/env/build_env.sh" tet
 grep -q gsplat "$T/out"
 outcome "build_env.sh tet: no gsplat" "$([[ $? != 0 ]] || echo "gsplat in the tet env")"
@@ -224,43 +401,137 @@ grep -q "TORCH_HOME=$T/benv/torch-home .*load_state_dict_from_url.*check_hash=Tr
 outcome "build_env.sh lpips-weights: into scratch's TORCH_HOME, hash checked" "$([[ $? == 0 ]] || echo missing)"
 build bash "$campaign/phase0/env/build_env.sh" everything
 outcome "build_env.sh refuses an unknown target" "$([[ $? == 2 ]] || echo "it did not refuse")"
+mkdir -p "$T/envcopy"
+cp "$campaign/phase0/env/build_env.sh" "$T/envcopy/"
+sed 's|^GSPLAT_SOURCE=.*|GSPLAT_SOURCE=git+https://github.com/nerfstudio-project/gsplat.git@v1.5.3|' \
+  "$campaign/phase0/env/versions.env" > "$T/envcopy/versions.env"
+rm -rf "$T/benv/envs"
+build bash "$T/envcopy/build_env.sh" gsplat
+status=$?
+grep -q "from PyPI" "$T/out"
+outcome "build_env.sh refuses gsplat from GitHub" "$([[ $status == 2 && $? == 0 ]] || echo "exit $status")"
 
-# fetch_dataset.sh with a stub curl that writes a sparse file of STUB_BYTES, a zip's end record last unless STUB_NOTZIP.
-mkdir -p "$T/curlbin" "$T/store"
-cat > "$T/curlbin/curl" <<'STUB'
+# build_env.sh for real, with a conda that lays out conda-forge's CUDA 12 and a python that records pip.
+cat > "$T/conda" <<STUB
 #!/bin/bash
-while (( $# )); do [[ $1 == --output ]] && out=$2; [[ $1 == https://* ]] && echo "$1" > "$STUB_LOG/url"; shift; done
-/usr/bin/python3 -I -c '
-import os, sys
-out, size, notzip = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1"
+case "\$1" in
+  --version) echo "conda 24.0.0"; exit 0 ;;
+  list) echo "@EXPLICIT"; echo "https://conda.invalid/pkg-\${STUB_LOCK_TAG:-1}.conda"; exit 0 ;;
+esac
+echo "CONDA_PKGS_DIRS=\${CONDA_PKGS_DIRS-}" >> "\$STUB_LOG/conda"
+while [[ \$1 != -p ]]; do shift; done
+p=\$2
+mkdir -p "\$p/bin" "\$p/targets/x86_64-linux/include" "\$p/targets/x86_64-linux/lib"
+[[ -z \${STUB_NO_HEADERS:-} ]] && touch "\$p/targets/x86_64-linux/include/cuda_runtime.h"
+touch "\$p/targets/x86_64-linux/lib/libcudart.so.12"
+printf '#!/bin/bash\necho "Cuda compilation tools, release 12.8, V12.8.93"\n' > "\$p/bin/nvcc"
+printf '#!/bin/bash\necho 1.11.1\n' > "\$p/bin/ninja"
+cat > "\$p/bin/python" <<'PY'
+#!/bin/bash
+echo "\$* PATH=\$PATH MAX_JOBS=\${MAX_JOBS-} CUDA_INC_PATH=\${CUDA_INC_PATH-}" >> "\$STUB_LOG/pip"
+case "\$*" in
+  *"from gsplat import csrc"*) [[ -n \${STUB_NO_EXT:-} ]] && exit 1; echo ok ;;
+  *"pip freeze"*) echo "torch==2.7.1+cu128"; echo "gsplat==1.5.3" ;;
+  *"pip list"*) echo "[]" ;;
+esac
+exit 0
+PY
+chmod +x "\$p/bin/"*
+STUB
+chmod +x "$T/conda"
+real_build() { rm -f "$STUB_LOG/pip" "$STUB_LOG/conda"; env AOS_CH13_SCRATCH="$1" CONDA="$T/conda" "${@:2}" > "$T/out" 2>&1; }
+real_build "$T/r1" bash "$campaign/phase0/env/build_env.sh" gsplat
+status=$? bad=
+(( status == 0 )) || bad="exit $status"
+lock=$(ls -d "$T/r1/envs/locks/gsplat/"*/ 2>/dev/null | head -1)
+[[ -s $lock/pip.lock && -s $lock/conda.lock && -s $lock/build.json ]] || bad="$bad; no locks"
+grep -q "no-binary=gsplat gsplat==1.5.3 PATH=$T/r1/envs/gsplat/bin:.* MAX_JOBS=3 CUDA_INC_PATH=$T/r1/envs/gsplat/targets/x86_64-linux/include" "$STUB_LOG/pip" || bad="$bad; gsplat built without the env's PATH, MAX_JOBS=3 or CUDA_INC_PATH"
+grep -qx "CONDA_PKGS_DIRS=$T/r1/conda-pkgs" "$STUB_LOG/conda" || bad="$bad; conda's cache is not in scratch"
+grep -q '"max_jobs": 3' "$lock/build.json" || bad="$bad; build.json"
+outcome "build_env.sh gsplat: builds with the env's ninja, conda-forge's CUDA layout, 3 jobs, its own package cache; writes locks" "$bad"
+before=$(cat "$lock"/*)
+sleep 1
+rm -rf "$T/r1/envs/gsplat"
+STUB_LOCK_TAG=2 real_build "$T/r1" bash "$campaign/phase0/env/build_env.sh" gsplat --from-lock "$lock"
+status=$? bad=
+(( status == 0 )) || bad="exit $status"
+[[ $(cat "$lock"/*) == "$before" ]] || bad="$bad; the lock it read changed"
+[[ $(ls -d "$T/r1/envs/locks/gsplat/"*/ | wc -l) -eq 2 ]] || bad="$bad; no new lock directory"
+outcome "build_env.sh --from-lock writes new locks beside the one it read, never over it" "$bad"
+real_build "$T/r2" STUB_NO_HEADERS=1 bash "$campaign/phase0/env/build_env.sh" tet
+status=$?
+grep -q "no cuda_runtime.h" "$T/out" && [[ ! -e $STUB_LOG/pip ]]
+outcome "build_env.sh stops before pip when conda's CUDA headers are missing" "$([[ $status == 1 && $? == 0 ]] || echo "exit $status")"
+mkdir -p "$T/lock"
+printf 'torch==2.7.1\ngsplat @ git+https://github.com/nerfstudio-project/gsplat.git@v1.5.3\n' > "$T/lock/pip.lock"
+touch "$T/lock/conda.lock"
+real_build "$T/r3" bash "$campaign/phase0/env/build_env.sh" gsplat --from-lock "$T/lock"
+status=$?
+grep -q "not a PyPI pin" "$T/out" && [[ ! -e $T/r3/envs/gsplat ]]
+outcome "build_env.sh refuses a lock whose gsplat comes from GitHub, before building anything" "$([[ $status == 2 && $? == 0 ]] || echo "exit $status")"
+real_build "$T/r4" STUB_NO_EXT=1 bash "$campaign/phase0/env/build_env.sh" gsplat
+status=$? bad=
+(( status == 1 )) || bad="exit $status"
+grep -q "did not build from gsplat==1.5.3. Stopping" "$T/out" || bad="$bad; no reason given"
+[[ -e $T/r4/envs/locks ]] && bad="$bad; it wrote locks"
+outcome "build_env.sh stops when gsplat's extension did not build, and writes no locks" "$bad"
+
+# fetch_dataset.sh with a stub curl. STUB_CURL lists what each call returns, in order:
+# zip (a sparse 1.18 GB file with a zip's end record), small, notzip, page (Drive's form), bare (a page with no form), fail.
+mkdir -p "$T/curlbin" "$T/store"
+cat > "$T/curlbin/curl" <<STUB
+#!/bin/bash
+while (( \$# )); do [[ \$1 == --output ]] && out=\$2; [[ \$1 == https://* ]] && echo "\$1" >> "\$STUB_LOG/urls"; shift; done
+count=\$(wc -l < "\$STUB_LOG/urls")
+kind=\$(echo "\$STUB_CURL" | cut -d, -f\$count)
+case \$kind in
+  fail) echo "curl: (22) The requested URL returned error: 500" >&2; exit 22 ;;
+  page) printf '<html><form action="https://drive.usercontent.google.com/download"><input type="hidden" name="confirm" value="t"><input type="hidden" name="uuid" value="abc-123_X"></form></html>' > "\$out" ;;
+  bare) printf '<html>Quota exceeded</html>' > "\$out" ;;
+  *) "$REAL_PY" -I -c '
+import sys
+out, kind = sys.argv[1], sys.argv[2]
+size = 5000 if kind == "small" else 1180000000
 with open(out, "wb") as f:
     f.truncate(size - 22)
     f.seek(size - 22)
-    f.write(b"\0" * 22 if notzip else b"PK\x05\x06" + b"\0" * 18)' "$out" "$STUB_BYTES" "${STUB_NOTZIP:-0}"
+    f.write(b"\0" * 22 if kind == "notzip" else b"PK\x05\x06" + b"\0" * 18)' "\$out" "\$kind" ;;
+esac
 STUB
 chmod +x "$T/curlbin/curl"
-fetch() { env PATH="$T/curlbin:$PATH" AOS_DATASTORE="$T/store" "$@" bash "$campaign/phase0/data/fetch_dataset.sh" "${id:-1AbCdEfGhIjKlMnOpQrStUvWx}" > "$T/out" 2>&1; }
-fetch STUB_BYTES=5000
-outcome "fetch_dataset.sh refuses a download of the wrong size" "$([[ $? == 1 && ! -e $T/store/nerf_synthetic.zip ]] || echo "it was accepted")"
-fetch STUB_BYTES=1180000000 STUB_NOTZIP=1
-outcome "fetch_dataset.sh refuses a file that is not a zip" "$([[ $? == 1 && ! -e $T/store/nerf_synthetic.zip ]] || echo "it was accepted")"
-fetch STUB_BYTES=1180000000
+fetch() {
+  rm -f "$STUB_LOG/urls"
+  env PATH="$T/curlbin:$PATH" AOS_DATASTORE="${STORE:-$T/store}" "$@" bash "$campaign/phase0/data/fetch_dataset.sh" \
+    "${id:-1AbCdEfGhIjKlMnOpQrStUvWx}" > "$T/out" 2>&1
+}
+no_leftovers() { [[ ! -e $T/store/nerf_synthetic.zip && ! -e $T/store/nerf_synthetic.zip.partial ]]; }
+fetch STUB_CURL=small
+outcome "fetch_dataset.sh refuses a download of the wrong size and deletes it" "$([[ $? == 1 ]] && no_leftovers || echo "kept")"
+fetch STUB_CURL=notzip
+outcome "fetch_dataset.sh refuses a file that is not a zip and deletes it" "$([[ $? == 1 ]] && no_leftovers || echo "kept")"
+fetch STUB_CURL=fail
+outcome "fetch_dataset.sh fails on a curl failure, leaving nothing" "$([[ $? == 1 ]] && no_leftovers || echo "kept")"
+fetch STUB_CURL=bare
+outcome "fetch_dataset.sh fails on a page with no confirmation form, leaving nothing" "$([[ $? == 1 ]] && no_leftovers || echo "kept")"
+fetch STUB_CURL=page,page
+outcome "fetch_dataset.sh tries only once more" "$([[ $? == 1 && $(wc -l < "$STUB_LOG/urls") -eq 2 ]] && no_leftovers || echo "it did not stop")"
+fetch STUB_CURL=page,zip
 status=$? bad=
 (( status == 0 )) || bad="exit $status"
+[[ $(sed -n 2p "$STUB_LOG/urls") == 'https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQrStUvWx&export=download&confirm=t&uuid=abc-123_X' ]] || bad="$bad; retry url: $(sed -n 2p "$STUB_LOG/urls")"
 grep -q '"bytes": 1180000000' "$T/store/nerf_synthetic.json" 2>/dev/null || bad="$bad; no record"
-grep -qx 'https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQrStUvWx&export=download&confirm=t' "$STUB_LOG/url" || bad="$bad; url"
-outcome "fetch_dataset.sh keeps a good download and records its hash" "$bad"
-rm -f "$STUB_LOG/url"
-fetch STUB_BYTES=1180000000
-status=$? bad=
-(( status == 0 )) || bad="exit $status"
-[[ -e $STUB_LOG/url ]] && bad="$bad; it downloaded again"
-outcome "fetch_dataset.sh does not download a zip that is in place and matches" "$bad"
+[[ -e $T/store/nerf_synthetic.zip.partial ]] && bad="$bad; partial left"
+outcome "fetch_dataset.sh takes confirm and uuid from Drive's page, retries once, keeps the zip and its hash" "$bad"
+fetch STUB_CURL=zip
+outcome "fetch_dataset.sh does not download a zip that is in place and matches" "$([[ $? == 0 && ! -e $STUB_LOG/urls ]] || echo "it downloaded again")"
 printf 'x' >> "$T/store/nerf_synthetic.zip"
-fetch STUB_BYTES=1180000000
+fetch STUB_CURL=zip
 outcome "fetch_dataset.sh fails on a zip that no longer matches its record" "$([[ $? == 1 ]] || echo "it passed")"
-id='../evil' fetch STUB_BYTES=1
+id='../evil' fetch STUB_CURL=zip
 outcome "fetch_dataset.sh refuses something that is not a Drive id" "$([[ $? == 2 ]] || echo "it did not refuse")"
+STORE=store fetch STUB_CURL=zip
+outcome "fetch_dataset.sh refuses a relative DataStore" "$([[ $? == 2 ]] || echo "it did not refuse")"
 
+echo "$n passed or failed, $skipped skipped"
 (( failed == 0 )) && echo "all $n passed"
 exit $failed

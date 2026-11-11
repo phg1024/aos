@@ -12,20 +12,28 @@ dataset, each env, and the LPIPS weights.
 | `AOS_CH13_SCRATCH` | all | absolute scratch directory on the node |
 | `AOS_CH13_HOST` | `sync.sh` | the node's ssh name |
 | `CONDA` | `build_env.sh` | a conda or mamba executable on the node |
-| `AOS_DATASTORE` | `fetch_dataset.sh` | the DataStore directory |
+| `AOS_DATASTORE` | `fetch_dataset.sh` | the absolute DataStore directory |
 | `AOS_GPU_NAME` | `job.sh`, `submit.sh` | part of the card's name, spaces as underscores: `RTX_2080_Ti` |
 | `AOS_EXPECT_DRIVER` | `job.sh`, `submit.sh` | the recorded driver version: `595.99.02` |
 | `AOS_RAY`, `AOS_RAY_ADDRESS` | `submit.sh` | the ray command and the cluster address |
-| `AOS_RAY_RESOURCES` | `submit.sh` | `{"<host resource>":0.001,"vram_mib":8500}` |
-| `AOS_P0_FIT_SECONDS` | `job.sh` | the limit for each fit, default 3600 |
+| `AOS_RAY_RESOURCES` | `submit.sh` | `{"<host resource>":0.001,"vram_mib":8500}`; a build uses the host resource alone |
+| `AOS_RAY_MEMORY` | `submit.sh` | host memory each job reserves, default 17179869184 (16 GiB) |
+| `AOS_P0_FIT_SECONDS` | `submit.sh`, `job.sh` | the limit for each fit, default 3600 |
+| `AOS_BUILD_SECONDS` | `submit.sh`, `build_job.sh` | the limit for a build, default 7200 |
 
 ## Order
 
 1. `sync.sh` copies `phase0`, `node` and `reference` to `<scratch>/code`.
-2. On the node, with no GPU: `env/build_env.sh tet`, `env/build_env.sh gsplat`,
-   then `env/build_env.sh lpips-weights`. Each writes its locks to
-   `<scratch>/envs/locks/<env>/`. Building gsplat compiles its CUDA code with
-   8 jobs; a later rebuild can use `--from-lock`.
+2. The envs, each a Ray job with no GPU (4 CPUs, 16 GiB, the host resource):
+   `submit.sh e-tet build tet`, then `submit.sh e-gsplat build gsplat`, then
+   `submit.sh e-lpips build lpips-weights`. Never run `build_env.sh` on the
+   host by hand: the host is shared with Strata. `build_job.sh` runs it
+   under nice and ionice, with 3 compile jobs, in a `systemd-run --user`
+   scope of its own (`ch13-build-<env>-<UTC time>`, MemoryMax=14G);
+   `<scratch>/phase0/builds/<name>/build.started` says whether the scope
+   was used. Conda's package cache is `<scratch>/conda-pkgs`. Locks go to a
+   new `<scratch>/envs/locks/<env>/<UTC time>/` each time; a rebuild can
+   pass `--from-lock <that dir>`.
 3. `data/fetch_dataset.sh <Drive file id>` puts the zip and its sha256 record in
    the DataStore. Then `python3 -I data/unpack.py <DataStore>/nerf_synthetic.zip
    <scratch>/data` unpacks the four scenes and writes their tree hashes.
@@ -36,8 +44,50 @@ dataset, each env, and the LPIPS weights.
    `<scratch>/phase0/runs/p0/`; the table is in `summary.md`.
 
 The Ray submission id is `ch13-p0-<mode>-<name>`. A used run name is refused.
-Before each fit, `job.sh` runs the node check (`node/health.sh`) and waits
-until the fit's limit fits between the quiet windows (`node/windows.py`).
+
+**Quiet windows** (06:00–07:00 and 08:55–09:10 Pacific). `submit.sh` refuses
+a job whose worst case, started now, would cross one, and says when it could
+start: toolchain 1,380 s; baseline (limit + 180 s) per fit, 6.3 h for the
+default six; a build its limit + 180 s. Inside a job, a fit that would cross a
+window is not started: the job ends with exit 8 and lists the fits left in
+`remaining.txt`, to submit again under a new name. The card never idles
+waiting.
+
+**Processes.** Each fit and toolchain check runs under `timeout` in a process
+group of its own, recorded in `<run>/fit.pgid` while it runs, with
+`AOS_CH13_RUN` in its environment. Only that group is killed, and the node
+check (`node/health.sh`) finds leftovers by those, never by command line, so
+a `tail -f` of a log is safe. A fit writes its report after each evaluation;
+a killed fit keeps its 7k numbers and is marked failed.
+
+**After `ray job stop`:** Ray sends SIGKILL a few seconds after SIGTERM, and
+the job's trap kills its group within 2 s. Then check:
+- for a fit: no `<scratch>/phase0/runs/*/fit.pgid` left, and `nvidia-smi`
+  shows nothing of ours on the card;
+- for a build: `systemctl --user status <unit>` (the unit is in
+  `build.started`) reports it gone. A build's scope leaves Ray's cgroup, so
+  Ray's own stop does not reach it; the job's trap stops that unit by name.
+
+## Recipe and scoring (decided 2026-11-11)
+
+- **Recipe:** gsplat 1.5.3's `simple_trainer.py` defaults, with three
+  choices made for Blender scenes: 100,000 random initial points in
+  [−1.3, 1.3]³ as 3DGS does (there is no SfM), a white background, and the
+  loss's SSIM as its own PyTorch convolution (valid padding) instead of the
+  `fused_ssim` package, checked at startup against `quality.ssim` to 1e-9.
+- **Ground truth:** composited on white at 800 px, box-averaged to 400 px,
+  rounded to 8 bits.
+- **7k:** a checkpoint of the 30k run, whose learning rate is still
+  decaying, as in gsplat's example; not a run that ends at 7k.
+- **LPIPS-VGG:** `lpips_vgg`, with inputs mapped to [−1, 1] (the LPIPS
+  authors' convention), is primary, here and in the post-hoc grade.
+  `lpips_vgg_3dgs`, with inputs passed as [0, 1], is secondary, kept only for
+  comparison with published 3DGS tables.
+- **The card:** Ray must give it by UUID. If `CUDA_VISIBLE_DEVICES` is an
+  index, the node check stops the job and home lab is asked; nothing
+  overrides the variable.
+- **gsplat comes from PyPI only.** If its sdist lacks the CUDA sources, the
+  build stops; fetching it from GitHub is a separate download, not approved.
 
 ## Tests
 

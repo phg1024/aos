@@ -1,13 +1,15 @@
 """Collects a Phase 0 run's fits into summary.json and summary.md.
 
-    python3 -I summarize.py RUN_DIR
+    python3 -I summarize.py RUN_DIR [--expect scene:seed ...]
 
 Reads every <scene>-s<seed>.json train_blender.py wrote in RUN_DIR. Per scene
 and evaluation step it reports the mean (and, with more than one seed, the
 sample standard deviation) of test PSNR, SSIM and LPIPS-VGG, training time,
-render time per frame, Gaussian count and peak VRAM. Failed fits are listed
-with their error. Standard library only. Exit status: 0, or 1 when any fit failed
-or the fits disagree on versions.
+render time per frame, Gaussian count and peak VRAM. A failed fit is listed
+with its error; the evaluations it saved before failing still count, so a
+fit killed after 7,000 steps adds to the 7,000-step row only. Every expected
+fit with no report is listed as failed. Standard library only. Exit status:
+0, or 1 when any fit failed or is missing, or the fits disagree on versions.
 """
 
 from __future__ import annotations
@@ -19,7 +21,8 @@ import sys
 from pathlib import Path
 
 FIT_NAME = re.compile(r"^(?P<scene>[a-z]+)-s(?P<seed>\d+)\.json$")
-MEASURES = ("psnr", "ssim", "lpips_vgg", "lpips_vgg_3dgs", "train_seconds", "render_ms_median", "gaussians", "peak_reserved_mib")
+MEASURES = ("psnr", "ssim", "lpips_vgg", "lpips_vgg_3dgs", "train_seconds", "render_ms_median", "gaussians",
+            "train_peak_reserved_mib", "eval_peak_reserved_mib")
 VERSION_KEYS = ("gsplat", "torch", "torch_cuda", "lpips", "driver", "gpu")
 
 
@@ -41,17 +44,22 @@ def aggregate(values: list[float]) -> dict:
     return out
 
 
-def summarize(fits: list[dict]) -> dict:
+def summarize(fits: list[dict], expect: list[str] | None = None) -> dict:
     failed = [{"file": f["_file"], "error": f["error"]} for f in fits if "error" in f]
-    ok = [f for f in fits if "error" not in f]
+    failed += [{"file": f"{f['scene']}-s{f['seed']}.json", "error": "it did not finish"}
+               for f in fits if "error" not in f and f.get("complete") is False]
+    have = {f"{f['scene']}:{f['seed']}" for f in fits}
+    failed += [{"file": "{}-s{}.json".format(*e.split(":")), "error": "missing"} for e in expect or [] if e not in have]
     versions = {}
-    for f in ok:
+    for f in fits:
+        if "versions" not in f:
+            continue
         for k in VERSION_KEYS:
             versions.setdefault(k, set()).add(str(f["versions"].get(k, "")))
     disagree = {k: sorted(v) for k, v in versions.items() if len(v) > 1}
     rows = {}
-    for f in ok:
-        for e in f["evals"]:
+    for f in fits:
+        for e in f.get("evals", []):
             row = rows.setdefault((f["scene"], e["step"]), {m: [] for m in MEASURES} | {"seeds": [], "nvml_peak_mib": []})
             row["seeds"].append(f["seed"])
             row["nvml_peak_mib"].append(f.get("nvml_peak_mib", 0))
@@ -73,7 +81,7 @@ def markdown(summary: dict) -> str:
         s = format(a["mean"], fmt)
         return s + (" ± " + format(a["std"], fmt) if "std" in a else "")
 
-    lines = ["| scene | step | seeds | PSNR | SSIM | LPIPS-VGG | LPIPS-VGG (3DGS) | train s | render ms | Gaussians | peak MiB |",
+    lines = ["| scene | step | seeds | PSNR | SSIM | LPIPS-VGG | LPIPS-VGG, 3DGS inputs (secondary) | train s | render ms | Gaussians | peak MiB |",
              "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for r in summary["table"]:
         lines.append(f"| {r['scene']} | {r['step']} | {','.join(map(str, r['seeds']))} | {cell(r['psnr'], '.2f')} | "
@@ -88,11 +96,15 @@ def markdown(summary: dict) -> str:
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 1:
-        print("usage: summarize.py RUN_DIR", file=sys.stderr)
+    if not argv:
+        print("usage: summarize.py RUN_DIR [--expect scene:seed ...]", file=sys.stderr)
         return 2
     run_dir = Path(argv[0])
-    summary = summarize(load_fits(run_dir))
+    expect = argv[2:] if argv[1:2] == ["--expect"] else None
+    if len(argv) > 1 and expect is None:
+        print("usage: summarize.py RUN_DIR [--expect scene:seed ...]", file=sys.stderr)
+        return 2
+    summary = summarize(load_fits(run_dir), expect)
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     (run_dir / "summary.md").write_text(markdown(summary))
     print(markdown(summary), end="")
