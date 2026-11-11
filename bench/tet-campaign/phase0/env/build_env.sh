@@ -43,6 +43,7 @@ case $what in
       "import sys, torch.hub; torch.hub.load_state_dict_from_url(sys.argv[1], check_hash=True, progress=False)" "$VGG16_URL"
     weights=$torch_home/hub/checkpoints/${VGG16_URL##*/}
     if [[ $dry != 1 ]]; then
+      [[ -s $weights ]] || { echo "build_env: no weights at $weights after the download" >&2; exit 1; }
       printf '{"url": "%s", "file": "%s", "sha256": "%s"}\n' "$VGG16_URL" "${weights#"$AOS_CH13_SCRATCH"/}" \
         "$(sha256sum "$weights" | cut -d' ' -f1)" > "$torch_home/weights.json"
       cat "$torch_home/weights.json"

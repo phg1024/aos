@@ -11,8 +11,8 @@ dataset, each env, and the LPIPS weights.
 | --- | --- | --- |
 | `AOS_CH13_SCRATCH` | all | absolute scratch directory on the node |
 | `AOS_CH13_HOST` | `sync.sh` | the node's ssh name |
-| `CONDA` | `build_env.sh` | a conda or mamba executable on the node |
-| `AOS_DATASTORE` | `fetch_dataset.sh` | the absolute DataStore directory |
+| `CONDA` | `submit.sh` build | the absolute path of conda or mamba on the node, for the tet and gsplat builds (it is not on the jobs' PATH) |
+| `AOS_DATASTORE` | `submit.sh` data | the absolute DataStore directory on the node |
 | `AOS_GPU_NAME` | `job.sh`, `submit.sh` | part of the card's name, spaces as underscores: `RTX_2080_Ti` |
 | `AOS_EXPECT_DRIVER` | `job.sh`, `submit.sh` | the recorded driver version: `595.99.02` |
 | `AOS_RAY`, `AOS_RAY_ADDRESS` | `submit.sh` | the ray command and the cluster address |
@@ -25,8 +25,9 @@ dataset, each env, and the LPIPS weights.
 
 1. `sync.sh` copies `phase0`, `node` and `reference` to `<scratch>/code`.
 2. The envs, each a Ray job with no GPU (4 CPUs, 16 GiB, the host resource):
-   `submit.sh e-tet build tet`, then `submit.sh e-gsplat build gsplat`, then
-   `submit.sh e-lpips build lpips-weights`. Never run `build_env.sh` on the
+   `CONDA=<conda on the node> submit.sh e-tet build tet`, then the same with
+   `e-gsplat build gsplat`, then `submit.sh e-lpips build lpips-weights`, which
+   needs no conda. Never run `build_env.sh` on the
    host by hand: the host is shared with Strata. `build_job.sh` runs it
    under nice and ionice, with 3 compile jobs, in a `systemd-run --user`
    scope of its own (`ch13-build-<env>-<UTC time>`, MemoryMax=14G);
@@ -34,9 +35,13 @@ dataset, each env, and the LPIPS weights.
    was used. Conda's package cache is `<scratch>/conda-pkgs`. Locks go to a
    new `<scratch>/envs/locks/<env>/<UTC time>/` each time; a rebuild can
    pass `--from-lock <that dir>`.
-3. `data/fetch_dataset.sh <Drive file id>` puts the zip and its sha256 record in
-   the DataStore. Then `python3 -I data/unpack.py <DataStore>/nerf_synthetic.zip
-   <scratch>/data` unpacks the four scenes and writes their tree hashes.
+3. `AOS_DATASTORE=<DataStore on the node> submit.sh d1 data <Drive file id>`:
+   a Ray job with no GPU (2 CPUs, 4 GiB, the host resource) that runs
+   `data/data_job.sh` on the node. It fetches the zip once to the DataStore
+   with its sha256 record (`fetch_dataset.sh`), then unpacks the four scenes
+   to `<scratch>/data` with their tree hashes (`unpack.py`). Logs and the
+   manifest go to `<scratch>/phase0/runs/d1/`. Never run these on the Mac or
+   by hand on the host.
 4. `submit.sh tc1 toolchain`: both envs on the card, written to
    `<scratch>/phase0/runs/tc1/toolchain-{tet,gsplat}.json`.
 5. `submit.sh p0 baseline`: lego with seeds 0, 1 and 2, then ficus, ship and

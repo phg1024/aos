@@ -3,17 +3,21 @@
 #   submit.sh <run name> toolchain
 #   submit.sh <run name> baseline [scene:seed ...]
 #   submit.sh <run name> build <tet|gsplat|lpips-weights> [--from-lock DIR]
+#   submit.sh <run name> data <Drive file id>
 # The submission id is ch13-p0-<mode>-<name>. toolchain and baseline take the whole 2080 Ti: one GPU,
 # 8 CPUs and AOS_RAY_RESOURCES, which must hold vram_mib 8500 and one host_* resource of 0.001, or the
 # driver could land on the head or beside another job. build takes no GPU, 4 CPUs and only that host
-# resource. Every job also reserves AOS_RAY_MEMORY bytes of host memory (default 17179869184, 16 GiB;
-# the lab sets entrypoint resources always; jobs must really stay under it, since Ray's memory
-# monitor kills workers near full). A job whose worst-case span, started now, would cross a quiet
+# resource, and needs CONDA, the absolute path of conda or mamba on the node, for tet and gsplat.
+# data takes no GPU, 2 CPUs, 4 GiB and only that host resource, and needs AOS_DATASTORE, the absolute
+# path of the DataStore on the node. The other jobs reserve AOS_RAY_MEMORY bytes of host memory
+# (default 17179869184, 16 GiB; the lab sets entrypoint resources always; jobs must really stay under
+# it, since Ray's memory monitor kills workers near full). Each entrypoint is exec'd by Ray directly,
+# so each must be executable in git (a test checks). A job whose worst-case span, started now, would cross a quiet
 # window is refused here (node/windows.py). Everything about the cluster comes from the environment;
 # nothing passed to the job is a key, and Phase 0 calls no model. Every value passed is one shell word
 # (spaces in the card's name as underscores), because Ray runs the entrypoint as one command line.
 set -e
-name=${1:?run name}; mode=${2:?toolchain, baseline or build}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, build or data}; shift 2
 : ${AOS_RAY:?the ray command}; : ${AOS_RAY_ADDRESS:?}; : ${AOS_RAY_RESOURCES:?entrypoint resources are required}
 : ${AOS_CH13_SCRATCH:?}
 memory=${AOS_RAY_MEMORY:-17179869184}
@@ -61,9 +65,25 @@ case $mode in
     [[ ${1:-} == (tet|gsplat|lpips-weights) ]] || { echo "submit: build tet, gsplat or lpips-weights" >&2; exit 2; }
     span=$(( build_limit + kill_after + margin ))
     resources=(--entrypoint-num-cpus 4 --entrypoint-resources $host_only)
-    entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_BUILD_SECONDS=$build_limit
+    conda=()
+    if [[ $1 != lpips-weights ]]; then
+      [[ ${CONDA:-} == /* && ${CONDA:-} =~ '^[A-Za-z0-9._/-]+$' ]] ||
+        { echo "submit: CONDA must be the absolute path of conda or mamba on the node: ${CONDA:-unset}" >&2; exit 2; }
+      conda=(CONDA=$CONDA)
+    fi
+    entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_BUILD_SECONDS=$build_limit $conda
       $AOS_CH13_SCRATCH/code/phase0/env/build_job.sh $name $@) ;;
-  *) echo "submit: mode must be toolchain, baseline or build" >&2; exit 2 ;;
+  data)
+    (( $# == 1 )) || { echo "submit: data takes the Drive file id alone" >&2; exit 2; }
+    [[ ${AOS_DATASTORE:-} == /* && ${AOS_DATASTORE:-} =~ '^[A-Za-z0-9._/-]+$' ]] ||
+      { echo "submit: AOS_DATASTORE must be the absolute DataStore path on the node: ${AOS_DATASTORE:-unset}" >&2; exit 2; }
+    # Must match data_job.sh: fetch 3600 s and unpack 1800 s, each with kill-after, and the margin.
+    span=$(( 3600 + 1800 + 2 * kill_after + margin ))
+    memory=4294967296
+    resources=(--entrypoint-num-cpus 2 --entrypoint-resources $host_only)
+    entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_DATASTORE=$AOS_DATASTORE
+      $AOS_CH13_SCRATCH/code/phase0/data/data_job.sh $name $@) ;;
+  *) echo "submit: mode must be toolchain, baseline, build or data" >&2; exit 2 ;;
 esac
 # windows.py prints the planned start on stderr and the seconds to wait, last, on stdout.
 planned=$(python3 -I $campaign/node/windows.py --seconds $span ${AOS_P0_NOW:+--now} ${AOS_P0_NOW:-} 2>&1) ||

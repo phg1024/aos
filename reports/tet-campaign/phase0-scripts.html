@@ -84,6 +84,15 @@
     <tr><td>15</td><td>Tests for the risky paths.</td><td>As listed in this column. One check could not run here: the loss's valid-padding SSIM is compared with <code>quality.ssim_valid</code> only at the trainer's startup, on the node, because no PyTorch is installed here. Its numpy side is tested against a direct valid convolution.</td><td>—</td></tr>
   </table></div>
 
+  <h2>Found by eval before anything ran</h2>
+  <ul>
+    <li><b><code>build_job.sh</code> was mode 100644 in git</b>, and Ray execs it, so it would have failed with 126. Every entrypoint <code>submit.sh</code> hands to Ray (<code>job.sh</code>, <code>env/build_job.sh</code>, <code>data/data_job.sh</code>) is now 100755, and a test asserts the git modes. Another test runs each entrypoint exactly as Ray does: the command line after <code>--</code>, given to <code>/bin/sh</code> with a clean environment and <code>PATH=/usr/bin:/bin</code>. With the exec bit removed, that test fails with 126.</li>
+    <li><b>conda is not on the job's PATH.</b> <code>submit.sh</code> passes <code>CONDA</code>, which must be an absolute path, into tet and gsplat builds, and <code>build_job.sh</code> refuses to start without it. The lpips-weights, data, toolchain and baseline jobs need no conda: they use the envs' own python or the host's <code>python3</code>.</li>
+    <li><b>The dataset step had no place to run.</b> <code>submit.sh &lt;name&gt; data &lt;Drive file id&gt;</code> is a Ray job with no GPU, 2 CPUs, 4 GiB and the host resource. It runs <code>data_job.sh</code>, which fetches and then unpacks, each in a process group of its own, with the quiet-window check and logs in the run.</li>
+    <li>While testing, <code>build_env.sh lpips-weights</code> was found to pass with no file. It now fails if the weights are not there after the download.</li>
+  </ul>
+  <p>Tests now: 38 unit tests; 97 script tests on the Mac and 71 on Linux.</p>
+
   <h2>How to run the tests</h2>
   <pre>python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_*.py'
 bash bench/tet-campaign/tests/test_phase0_scripts.sh</pre>

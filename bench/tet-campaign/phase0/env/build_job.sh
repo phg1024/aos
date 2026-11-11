@@ -1,7 +1,9 @@
 #!/bin/bash
 # One env build as a Ray job on the node, with no GPU; Ray runs it as the entrypoint. Usage:
 #   build_job.sh <run name> <tet|gsplat|lpips-weights> [--from-lock DIR]
-# Runs build_env.sh under nice and ionice, under timeout (AOS_BUILD_SECONDS, default 7200), and, where
+# CONDA must name the conda or mamba executable by absolute path for tet and gsplat (it is not on the
+# job's PATH), and is passed to build_env.sh. Runs build_env.sh under nice and ionice (where the host
+# has ionice; recorded), under timeout (AOS_BUILD_SECONDS, default 7200), and, where
 # `systemd-run --user --scope` works, in a scope of its own named ch13-build-<what>-<UTC time> with
 # MemoryMax=14G (whether it did is in <run>/build.started). The scope leaves Ray's cgroup, so stopping
 # the job stops that unit by its name, and nothing else. A build that would cross a quiet window is not
@@ -19,6 +21,10 @@ memory_max=14G
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "build_job: bad run name: $name" >&2; exit 2; }
 [[ $limit =~ ^[1-9][0-9]*$ ]] || { echo "build_job: AOS_BUILD_SECONDS must be whole seconds" >&2; exit 2; }
 case $what in tet|gsplat|lpips-weights) ;; *) echo "build_job: build tet, gsplat or lpips-weights" >&2; exit 2 ;; esac
+if [[ $what != lpips-weights ]]; then
+  [[ ${CONDA:-} == /* && -x ${CONDA:-} ]] || { echo "build_job: CONDA must be the absolute path of conda or mamba: ${CONDA:-unset}" >&2; exit 2; }
+  export CONDA
+fi
 
 builds=$root/phase0/builds
 run_dir=$builds/$name
@@ -69,7 +75,10 @@ fi
   echo "max_jobs=$MAX_JOBS limit=$limit"
 } > "$run_dir/build.started"
 
-build=(nice -n 10 ionice -c 3 timeout --signal=TERM --kill-after="$kill_after" "$limit"
+io=()
+command -v ionice > /dev/null && io=(ionice -c 3)
+echo "ionice=${#io[@]}" >> "$run_dir/build.started"
+build=(nice -n 10 ${io[@]+"${io[@]}"} timeout --signal=TERM --kill-after="$kill_after" "$limit"
   bash "$code/phase0/env/build_env.sh" "$what" "$@")
 set -m
 if (( scoped )); then

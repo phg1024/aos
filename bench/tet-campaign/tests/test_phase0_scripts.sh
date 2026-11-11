@@ -272,10 +272,16 @@ build_job() {
   env AOS_CH13_SCRATCH="$T/bscratch" AOS_P0_EXTRA_PATH="$T/bin" AOS_P0_NOW=${NOW:-2026-11-11T10:00:00-08:00} \
     "$@" > "$T/out" 2>&1
 }
-mkdir -p "$T/bscratch/code"
+mkdir -p "$T/bscratch/code" "$T/abs"
+printf '#!/bin/bash\nexit 0\n' > "$T/abs/conda"
+chmod +x "$T/abs/conda"
 cp -R "$campaign/phase0" "$campaign/node" "$T/bscratch/code/"
 bj=$T/bscratch/code/phase0/env/build_job.sh
-build_job AOS_ENV_DRY_RUN=1 bash "$bj" bt1 tet
+build_job AOS_ENV_DRY_RUN=1 bash "$bj" bt0 tet
+outcome "build_job.sh refuses tet with no CONDA" "$([[ $? == 2 ]] && grep -q "CONDA must be the absolute path" "$T/out" || echo "it did not")"
+build_job AOS_ENV_DRY_RUN=1 CONDA=conda bash "$bj" bt0b tet
+outcome "build_job.sh refuses a CONDA that is not an absolute path" "$([[ $? == 2 ]] || echo "it did not")"
+build_job AOS_ENV_DRY_RUN=1 CONDA="$T/abs/conda" bash "$bj" bt1 tet
 status=$? bad=
 (( status == 0 )) || bad="exit $status"
 grep -q "^--user -q --scope -p MemoryMax=14G --unit=ch13-build-tet-[0-9t]*-probe true$" "$STUB_LOG/systemd-run" || bad="$bad; probe: $(cat "$STUB_LOG/systemd-run")"
@@ -284,7 +290,7 @@ grep -q "scoped=1 memory_max=14G" "$T/bscratch/phase0/builds/bt1/build.started" 
 grep -q "max_jobs=3" "$T/bscratch/phase0/builds/bt1/build.started" || bad="$bad; MAX_JOBS"
 grep -q "conda create" "$T/bscratch/phase0/builds/bt1/build.log" || bad="$bad; build_env did not run"
 outcome "build_job.sh: builds in its own scope (MemoryMax=14G), niced, under timeout, recorded" "$bad"
-build_job AOS_ENV_DRY_RUN=1 STUB_NO_SCOPE=1 bash "$bj" bt2 gsplat
+build_job AOS_ENV_DRY_RUN=1 STUB_NO_SCOPE=1 CONDA="$T/abs/conda" bash "$bj" bt2 gsplat
 status=$? bad=
 (( status == 0 )) || bad="exit $status"
 grep -q "scoped=0 memory_max=none" "$T/bscratch/phase0/builds/bt2/build.started" || bad="$bad; not recorded as unscoped"
@@ -308,12 +314,56 @@ pgrep -f "$T/slowconda" > /dev/null && bad="$bad; the build survived"
 [[ $(sed -n 2p "$T/bscratch/phase0/builds/bt3/job.ended") == exit=143 ]] || bad="$bad; job.ended"
 outcome "build_job.sh: TERM stops its own unit by name, and nothing else, and kills the build" "$bad"
 pkill -KILL -f "$T/slowconda" 2>/dev/null
-NOW=2026-11-11T07:30:00-08:00 build_job AOS_ENV_DRY_RUN=1 bash "$bj" bt4 tet
+NOW=2026-11-11T07:30:00-08:00 build_job AOS_ENV_DRY_RUN=1 CONDA="$T/abs/conda" bash "$bj" bt4 tet
 status=$?
 [[ $status == 8 && ! -e $STUB_LOG/systemd-run ]]
 outcome "build_job.sh: a two-hour build at 07:30 would cross 08:55: not started" "$([[ $? == 0 ]] || echo "exit $status")"
-build_job AOS_ENV_DRY_RUN=1 bash "$bj" bt1 tet
+build_job AOS_ENV_DRY_RUN=1 CONDA="$T/abs/conda" bash "$bj" bt1 tet
 outcome "build_job.sh: a used run name is refused" "$([[ $? == 5 ]] || echo "it was not")"
+build_job AOS_ENV_DRY_RUN=1 bash "$bj" bt5 lpips-weights
+outcome "build_job.sh: lpips-weights needs no CONDA" "$([[ $? == 0 ]] || echo "exit $?")"
+
+# data_job.sh: fetch, then unpack, on the node. The zip is already in the DataStore with its record,
+# so nothing is downloaded.
+"$REAL_PY" -I - "$T/ds" <<'PY'
+import io, json, hashlib, sys, zipfile
+from pathlib import Path
+d = Path(sys.argv[1]); d.mkdir(parents=True, exist_ok=True)
+z = d / "nerf_synthetic.zip"
+with zipfile.ZipFile(z, "w") as zf:
+    for scene in ("lego", "ficus", "ship", "drums"):
+        for split, n in (("train", 100), ("test", 200)):
+            frames = [{"file_path": f"./{split}/r_{i}", "transform_matrix": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 4], [0, 0, 0, 1]]} for i in range(n)]
+            zf.writestr(f"nerf_synthetic/{scene}/transforms_{split}.json", json.dumps({"camera_angle_x": 0.69, "frames": frames}))
+            for i in range(n):
+                zf.writestr(f"nerf_synthetic/{scene}/{split}/r_{i}.png", b"png")
+(d / "nerf_synthetic.json").write_text(json.dumps({"sha256": hashlib.sha256(z.read_bytes()).hexdigest()}))
+PY
+mkdir -p "$T/dscratch/code"
+cp -R "$campaign/phase0" "$campaign/node" "$T/dscratch/code/"
+dj=$T/dscratch/code/phase0/data/data_job.sh
+data_job() {
+  env AOS_CH13_SCRATCH="$T/dscratch" AOS_DATASTORE="$T/ds" AOS_P0_EXTRA_PATH="$T/bin" \
+    AOS_P0_NOW=${NOW:-2026-11-11T10:00:00-08:00} "$@" > "$T/out" 2>&1
+}
+data_job bash "$dj" d1 1AbCdEfGhIjKlMnOpQrStUvWx
+status=$? bad=
+(( status == 0 )) || bad="exit $status"
+[[ -r $T/dscratch/data/nerf_synthetic/drums/transforms_test.json ]] || bad="$bad; not unpacked"
+grep -q '"lego"' "$T/dscratch/phase0/runs/d1/manifest.json" 2>/dev/null || bad="$bad; no manifest in the run"
+grep -q "already in place" "$T/dscratch/phase0/runs/d1/fetch.log" || bad="$bad; fetch.log"
+[[ $(sed -n 2p "$T/dscratch/phase0/runs/d1/job.ended") == exit=0 ]] || bad="$bad; job.ended"
+outcome "data_job.sh: fetches (here, finds the zip in place), unpacks to scratch, logs in the run" "$bad"
+data_job bash "$dj" d2 1AbCdEfGhIjKlMnOpQrStUvWx
+outcome "data_job.sh: a second unpack is refused, and the job fails" "$([[ $? == 1 ]] && grep -q "already unpacked" "$T/dscratch/phase0/runs/d2/unpack.log" || echo "it was not")"
+data_job bash "$dj" d3 ../evil
+outcome "data_job.sh: a bad Drive id fails the fetch, and nothing is unpacked" "$([[ $? == 1 && ! -e $T/dscratch/phase0/runs/d3/unpack.log ]] || echo "it went on")"
+NOW=2026-11-11T07:30:00-08:00 data_job bash "$dj" d4 1AbCdEfGhIjKlMnOpQrStUvWx
+outcome "data_job.sh: at 07:30 it would cross 08:55: not started" "$([[ $? == 8 && ! -e $T/dscratch/phase0/runs/d4/fetch.log ]] || echo "it ran")"
+data_job AOS_DATASTORE=ds bash "$dj" d5 1AbCdEfGhIjKlMnOpQrStUvWx
+outcome "data_job.sh refuses a relative DataStore" "$([[ $? == 2 ]] || echo "it did not")"
+data_job bash "$dj" d1 1AbCdEfGhIjKlMnOpQrStUvWx
+outcome "data_job.sh: a used run name is refused" "$([[ $? == 5 ]] || echo "it was not")"
 
 # submit.sh: what Ray is asked to run.
 if ! command -v zsh > /dev/null; then
@@ -328,7 +378,7 @@ submit() {
   rm -f "$STUB_LOG/ray-args"
   env AOS_RAY="$T/ray" AOS_RAY_ADDRESS=http://ray.invalid:8265 AOS_RAY_RESOURCES='{"host_x":0.001,"vram_mib":8500}' \
     AOS_CH13_SCRATCH="$S" AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_P0_NOW=${NOW:-2026-11-11T10:00:00-08:00} \
-    "$@" > "$T/out" 2>&1
+    CONDA=/node/anaconda3/bin/conda AOS_DATASTORE=/node/datastore "$@" > "$T/out" 2>&1
 }
 ray_args() { tr '\n' ' ' < "$STUB_LOG/ray-args" 2>/dev/null; }
 submit zsh "$campaign/phase0/submit.sh" p1 baseline lego:0 ficus:0
@@ -344,7 +394,7 @@ bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-build-e1 "* ]] || bad="submission id"
 [[ $args == *"--entrypoint-num-cpus 4 --entrypoint-resources {\"host_x\":0.001} --entrypoint-memory 17179869184 "* ]] || bad="$bad; resources"
 [[ $args == *num-gpus* ]] && bad="$bad; asks for a GPU"
-[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_BUILD_SECONDS=7200 $S/code/phase0/env/build_job.sh e1 gsplat " ]] || bad="$bad; entrypoint"
+[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_BUILD_SECONDS=7200 CONDA=/node/anaconda3/bin/conda $S/code/phase0/env/build_job.sh e1 gsplat " ]] || bad="$bad; entrypoint"
 outcome "submit.sh build: no GPU, 4 CPUs, 16 GiB, the host resource alone" "${bad:+$bad: $args}"
 submit AOS_RAY_MEMORY=8589934592 zsh "$campaign/phase0/submit.sh" e2 build tet
 [[ $(ray_args) == *"--entrypoint-memory 8589934592 "* ]]
@@ -367,6 +417,97 @@ refuse_submit "a quoted fit" 2 zsh "$campaign/phase0/submit.sh" p2 baseline 'leg
 refuse_submit "memory that is not a number" 2 AOS_RAY_MEMORY=16G zsh "$campaign/phase0/submit.sh" p2 baseline
 refuse_submit "a build of something else" 2 zsh "$campaign/phase0/submit.sh" p2 build everything
 refuse_submit "toolchain with arguments" 2 zsh "$campaign/phase0/submit.sh" p2 toolchain lego:0
+refuse_submit "a tet build with no CONDA" 2 CONDA= zsh "$campaign/phase0/submit.sh" p2 build tet
+refuse_submit "a gsplat build with a relative CONDA" 2 CONDA=conda zsh "$campaign/phase0/submit.sh" p2 build gsplat
+submit CONDA= zsh "$campaign/phase0/submit.sh" e3 build lpips-weights
+[[ $(ray_args) == *"AOS_BUILD_SECONDS=7200 $S/code/phase0/env/build_job.sh e3 lpips-weights "* ]]
+outcome "submit.sh: lpips-weights needs no CONDA" "$([[ $? == 0 ]] || echo "$(ray_args)")"
+submit zsh "$campaign/phase0/submit.sh" dd1 data 1AbCdEfGhIjKlMnOpQrStUvWx
+bad= args=$(ray_args)
+[[ $args == *"--submission-id ch13-p0-data-dd1 "* ]] || bad="submission id"
+[[ $args == *"--entrypoint-num-cpus 2 --entrypoint-resources {\"host_x\":0.001} --entrypoint-memory 4294967296 "* ]] || bad="$bad; resources"
+[[ $args == *num-gpus* ]] && bad="$bad; asks for a GPU"
+[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_DATASTORE=/node/datastore $S/code/phase0/data/data_job.sh dd1 1AbCdEfGhIjKlMnOpQrStUvWx " ]] || bad="$bad; entrypoint"
+outcome "submit.sh data: no GPU, 2 CPUs, 4 GiB, the host resource alone, the DataStore on the node" "${bad:+$bad: $args}"
+refuse_submit "data with no DataStore" 2 AOS_DATASTORE= zsh "$campaign/phase0/submit.sh" p2 data 1AbCdEfGhIjKlMnOpQrStUvWx
+refuse_submit "data with no Drive id" 2 zsh "$campaign/phase0/submit.sh" p2 data
+NOW=2026-11-11T07:30:00-08:00 refuse_submit "data at 07:30, which would cross 08:55" 3 zsh "$campaign/phase0/submit.sh" p2 data 1AbCdEfGhIjKlMnOpQrStUvWx
+
+# Each entrypoint as Ray runs it: the command line after --, run by a shell with a clean environment
+# and PATH=/usr/bin:/bin. No bash prefix, no conda on PATH. Only GNU timeout (and, on a Mac, sha256sum),
+# which the node has in /usr/bin, come from a directory of their own.
+R=$T/ray-node
+mkdir -p "$R/code" "$R/gnu" "$R/home"
+cp -R "$campaign/phase0" "$campaign/node" "$campaign/reference" "$R/code/"
+[[ -z $REAL_TIMEOUT ]] && cp "$T/bin/timeout" "$R/gnu/timeout"
+command -v sha256sum > /dev/null && [[ ! -x /usr/bin/sha256sum ]] && ln -s "$(command -v sha256sum)" "$R/gnu/sha256sum"
+mkdir -p "$R/conda/bin"
+cat > "$R/conda/bin/conda" <<'STUB'
+#!/bin/bash
+case "$1" in --version) echo conda 24.0.0; exit 0 ;; list) echo @EXPLICIT; exit 0 ;; esac
+while [[ $1 != -p ]]; do shift; done
+p=$2
+mkdir -p "$p/bin" "$p/targets/x86_64-linux/include" "$p/targets/x86_64-linux/lib"
+touch "$p/targets/x86_64-linux/include/cuda_runtime.h" "$p/targets/x86_64-linux/lib/libcudart.so.12"
+printf '#!/bin/bash
+echo release 12.8
+' > "$p/bin/nvcc"
+printf '#!/bin/bash
+echo 1.11.1
+' > "$p/bin/ninja"
+printf '#!/bin/bash
+exit 0
+' > "$p/bin/python"
+chmod +x "$p/bin/"*
+STUB
+chmod +x "$R/conda/bin/conda"
+as_ray() {
+  local args
+  args=$(awk 'found { printf "%s ", $0 } $0 == "--" { found = 1 }' "$STUB_LOG/ray-args")
+  env -i HOME="$R/home" PATH=/usr/bin:/bin AOS_P0_EXTRA_PATH="$R/gnu" /bin/sh -c "$args" > "$T/out" 2>&1
+}
+for target in lpips-weights tet; do
+  submit AOS_CH13_SCRATCH="$R" CONDA="$R/conda/bin/conda" AOS_P0_NOW= zsh "$campaign/phase0/submit.sh" "ray-$target" build "$target"
+  if [[ ! -e $STUB_LOG/ray-args ]]; then skip "as Ray runs it: build $target (refused now: $(tail -1 "$T/out"))"; continue; fi
+  as_ray
+  status=$?
+  if [[ $target == tet ]]; then
+    bad=
+    (( status == 0 )) || bad="exit $status"
+    compgen -G "$R/envs/locks/tet/*/build.json" > /dev/null || bad="$bad; no locks"
+    outcome "as Ray runs it: build_job.sh starts, finds conda by CONDA alone, builds the tet env" "$bad"
+  else
+    # No tet env here, so build_env.sh refuses: what matters is that the entrypoint ran.
+    outcome "as Ray runs it: build_job.sh lpips-weights starts without CONDA" "$([[ $status == 2 ]] && grep -q "build the tet env first" "$R/phase0/builds/ray-lpips-weights/build.log" || echo "exit $status")"
+  fi
+done
+submit AOS_CH13_SCRATCH="$R" AOS_DATASTORE="$T/ds" AOS_P0_NOW= zsh "$campaign/phase0/submit.sh" ray-data data 1AbCdEfGhIjKlMnOpQrStUvWx
+if [[ -e $STUB_LOG/ray-args ]]; then
+  as_ray
+  outcome "as Ray runs it: data_job.sh starts and unpacks" "$([[ $? == 0 && -r $R/data/nerf_synthetic/lego/transforms_train.json ]] || echo "exit; $(tail -2 "$T/out")")"
+else
+  skip "as Ray runs it: data (refused now: $(tail -1 "$T/out"))"
+fi
+for mode in toolchain baseline; do
+  submit AOS_CH13_SCRATCH="$R" AOS_P0_NOW= zsh "$campaign/phase0/submit.sh" "ray-$mode" $mode
+  if [[ ! -e $STUB_LOG/ray-args ]]; then skip "as Ray runs it: $mode (refused now)"; continue; fi
+  as_ray
+  status=$?
+  # With no card, the job.sh that starts stops at the node check (3), or for baseline at the missing
+  # data (2); 126 or 127 would mean it never started.
+  outcome "as Ray runs it: job.sh $mode starts (exit $status)" "$([[ $status == 2 || $status == 3 || $status == 8 ]] || echo "exit $status: $(tail -2 "$T/out")")"
+done
+# Ray execs each entrypoint, so git must record it as executable.
+if git -C "$campaign" rev-parse --git-dir > /dev/null 2>&1; then
+  bad=
+  for script in phase0/job.sh phase0/env/build_job.sh phase0/data/data_job.sh; do
+    mode=$(git -C "$campaign" ls-files -s "$script" | cut -d' ' -f1)
+    [[ $mode == 100755 ]] || bad="$bad $script is ${mode:-not in git}"
+  done
+  outcome "every script submit.sh hands to Ray is 100755 in git" "$bad"
+else
+  skip "git modes of the entrypoints (not a git checkout)"
+fi
 NOW=2026-11-11T05:40:00-08:00 refuse_submit "a toolchain job at 05:40, which would cross 06:00" 3 zsh "$campaign/phase0/submit.sh" p2 toolchain
 NOW=2026-11-12T00:30:00-08:00 refuse_submit "six fits (6.3 h) at 00:30, which would cross 06:00" 3 zsh "$campaign/phase0/submit.sh" p2 baseline
 grep -q "start 2026-11-12 09:10:00 PST" "$T/out"
