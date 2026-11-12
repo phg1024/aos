@@ -1,0 +1,146 @@
+"""Tests for reference/landlock.py, the child confinement. Standard library only.
+
+The rule tests run anywhere. The child tests need Linux with Landlock ABI 3 or
+later and are skipped elsewhere; they run in the Linux container too:
+
+    python3 -m unittest discover -s bench/tet-campaign/tests -p test_landlock.py
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reference"))
+
+import landlock  # noqa: E402
+
+UUID = "GPU-11111111-2222-3333-4444-555555555555"
+
+
+def fake_cards(root: Path) -> str:
+    for bus, uuid, minor in (("0000:01:00.0", "GPU-other", "0"), ("0000:02:00.0", UUID, "1")):
+        (root / bus).mkdir(parents=True)
+        (root / bus / "information").write_text(f"Model: Test\nGPU UUID: \t {uuid}\nDevice Minor: \t {minor}\n")
+    return str(root)
+
+
+class RuleTest(unittest.TestCase):
+    def test_the_card_is_found_by_uuid(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = fake_cards(Path(d))
+            self.assertEqual(landlock.gpu_devices(UUID, root), ["/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia1"])
+            with self.assertRaisesRegex(landlock.Unavailable, "no NVIDIA card"):
+                landlock.gpu_devices("GPU-absent", root)
+
+    def test_rules_without_a_card(self):
+        granted = dict(landlock.rules(["/env", "/cand"], "/out"))
+        self.assertEqual(granted["/env"], landlock.READ)
+        self.assertEqual(granted["/out"], landlock.OUTPUT)
+        self.assertFalse(granted["/out"] & landlock.EXECUTE)
+        self.assertEqual(granted["/dev/null"] & landlock.WRITE_FILE, landlock.WRITE_FILE)
+        self.assertFalse(any(p.startswith("/dev/nvidia") for p in granted))
+        # /proc is read-only without a card.
+        self.assertEqual([a for p, a in landlock.rules([], "/out") if p == "/proc"], [landlock.READ])
+
+    def test_rules_with_a_card(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = fake_cards(Path(d))
+            granted = landlock.rules([], "/out", UUID, version=6, info_root=root)
+            devices = {p: a for p, a in granted if p.startswith("/dev/nvidia")}
+            self.assertEqual(sorted(devices), ["/dev/nvidia-uvm", "/dev/nvidia1", "/dev/nvidiactl"])
+            self.assertTrue(all(a == landlock.DEVICE for a in devices.values()))
+            self.assertIn(("/proc", landlock.READ | landlock.WRITE_FILE | landlock.TRUNCATE), granted)
+            with self.assertRaisesRegex(landlock.Unavailable, "needs 5"):
+                landlock.rules([], "/out", UUID, version=4, info_root=root)
+
+    def test_ruleset_attr_grows_with_the_abi(self):
+        self.assertEqual(len(landlock.ruleset_attr(3)), 8)
+        self.assertEqual(len(landlock.ruleset_attr(4)), 16)
+        self.assertEqual(len(landlock.ruleset_attr(6)), 24)
+        self.assertTrue(landlock.handled_access(5) & landlock.IOCTL_DEV)
+        self.assertFalse(landlock.handled_access(4) & landlock.IOCTL_DEV)
+
+
+@unittest.skipUnless(landlock.abi() >= 3, "needs Linux with Landlock ABI 3 or later")
+class ChildTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.readable, self.secret, self.out = base / "readable", base / "secret", base / "out"
+        for d in (self.readable, self.secret, self.out):
+            d.mkdir()
+        (self.readable / "in.txt").write_text("visible")
+        (self.secret / "test.png").write_text("hidden")
+        self.base = base
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def child(self, code: str) -> subprocess.CompletedProcess:
+        preexec = landlock.confine([self.readable], self.out)
+        return subprocess.run([sys.executable, "-I", "-c", textwrap.dedent(code)], preexec_fn=preexec,
+                              capture_output=True, text=True, timeout=60)
+
+    def assertChild(self, code: str, want: str):
+        r = self.child(code)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, want), r.stderr)
+
+    def test_reads_what_is_named_and_nothing_else(self):
+        self.assertChild(f"print(open({str(self.readable / 'in.txt')!r}).read())", "visible")
+        self.assertChild(f"""
+            try:
+                open({str(self.secret / 'test.png')!r}).read(); print("read")
+            except PermissionError:
+                print("refused")""", "refused")
+
+    def test_makes_renames_and_removes_inside_its_output_only(self):
+        out = str(self.out)
+        self.assertChild(f"""
+            import os
+            os.makedirs({out!r} + "/ckpt/a")
+            with open({out!r} + "/ckpt/a/m.tmp", "w") as f:
+                f.write("x")
+            os.replace({out!r} + "/ckpt/a/m.tmp", {out!r} + "/ckpt/a/m.npz")
+            os.remove({out!r} + "/ckpt/a/m.npz"); os.rmdir({out!r} + "/ckpt/a")
+            print("ok")""", "ok")
+        for target in (self.readable / "new.txt", self.readable / "in.txt", self.base / "beside.txt"):
+            self.assertChild(f"""
+                try:
+                    open({str(target)!r}, "a").write("x"); print("wrote")
+                except PermissionError:
+                    print("refused")""", "refused")
+
+    @unittest.skipUnless(landlock.abi() >= 4, "TCP is handled from ABI 4")
+    def test_no_tcp(self):
+        self.assertChild("""
+            import socket
+            s = socket.socket()
+            try:
+                s.connect(("127.0.0.1", 9)); print("connected")
+            except PermissionError:
+                print("refused")
+            except OSError as e:
+                print("reached", e.errno)""", "refused")
+
+    @unittest.skipUnless(landlock.abi() >= 6, "signal scoping is from ABI 6")
+    def test_cannot_signal_the_parent(self):
+        self.assertChild(f"""
+            import os
+            try:
+                os.kill({os.getpid()}, 0); print("signalled")
+            except PermissionError:
+                print("refused")""", "refused")
+
+    def test_a_missing_output_directory_is_refused(self):
+        with self.assertRaisesRegex(landlock.Unavailable, "must exist"):
+            landlock.confine([], self.base / "absent")
+
+
+if __name__ == "__main__":
+    unittest.main()

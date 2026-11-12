@@ -1,0 +1,169 @@
+"""What one round came to, from what the run left on disk, for the ledger's round_end.
+
+    python3 -I outcome.py ROUND_DIR --round N --attempt A --aos-exit CODE --seconds S [--candidate-sha256 H]
+    python3 -I outcome.py --infrastructure REASON OUTCOME.json
+
+Prints one JSON object. The second form rewrites an outcome the driver has
+since found was spoiled by the infrastructure (the model endpoint changed or
+went away during the round) as infrastructure, keeping what it had found. It reads, and never trusts an agent's word for:
+
+- the gate's verdict: the latest artifact of type "verification" in
+  ROUND_DIR/state/artifacts (agentflow/engine.go writes it at the root's exit);
+- each gate check's saved report, ROUND_DIR/verification/gate/<name>.json,
+  which must be what the gate hashed (refcommon.report_matches): any check
+  whose report exists, and every check that passed;
+- the bench record, ROUND_DIR/bench/record.json (status, speedups, and an
+  "infrastructure" reason for a busy card or a drift failure);
+- the coordinator's hypothesis, the first line of ROUND_DIR/coordinator/summary.txt.
+
+Outcomes:
+
+    accepted        verdict pass and every one of CHECKS ran and passed
+    refused         any other verdict from a run that ended normally
+    infrastructure  no verdict (the run died or timed out), or the bench record names an infrastructure cause
+    pipeline        the trusted pipeline disagrees with itself: a saved report that is not what the gate
+                    hashed, an accepted candidate whose tree is not the one archived, or an archive work hash
+                    that is not the verdict's
+
+The gate fit reports (gatefit.py) must hold {"fit": {"wall_seconds": float},
+"quality": {"pass": bool}}; the archive report {"candidate_sha256": str,
+"work": {"sha256": str}}. Exit status: 0 printed, 2 usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reference"))
+
+import refcommon  # noqa: E402
+
+CHECKS = ("archive", "recordcheck", "purity", "build", "gradcheck", "renderdiff", "fit-lego", "fit-ficus")
+
+
+def load(path: Path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def latest_verdict(state: Path):
+    index = load(state / "artifacts" / "index.json") or {}
+    verdicts = sorted((a for a in index.values() if a.get("type") == "verification"), key=lambda a: a["id"])
+    if not verdicts:
+        return None, None
+    # The index holds the path on the machine that wrote it; this may be a copy.
+    artifact = verdicts[-1]
+    return artifact["id"], load(state / "artifacts" / "payloads" / f"{artifact['id']}.json")
+
+
+def hypothesis(summary: Path) -> str:
+    try:
+        first = summary.read_text(errors="replace").split("\n", 1)[0].strip()
+    except OSError:
+        return ""
+    return first[len("HYPOTHESIS:"):].strip()[:300] if first.startswith("HYPOTHESIS:") else ""
+
+
+def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None) -> dict:
+    round_dir = Path(round_dir)
+    gate = round_dir / "verification" / "gate"
+    out = {"aos_exit": aos_exit, "verdict": None, "checks": {}, "refused_by": None, "quality": {},
+           "fit_lego_seconds": None, "bench": None, "candidate_sha256": candidate_sha256,
+           "hypothesis": hypothesis(round_dir / "coordinator" / "summary.txt")}
+
+    record = load(round_dir / "bench" / "record.json")
+    if isinstance(record, dict):
+        out["bench"] = {k: record.get(k) for k in ("status", "speedup_fit", "speedup_render", "candidate_sha256",
+                                                   "infrastructure", "reason")}
+
+    verdict_id, verdict = latest_verdict(round_dir / "state")
+    if verdict is None:
+        return {**out, "outcome": "infrastructure",
+                "cause": f"no verdict: aos exited {aos_exit}" + (" (timed out)" if aos_exit in (124, 137) else "")}
+    out["verdict"] = {"id": verdict_id, "status": verdict.get("status"), "reason": verdict.get("reason", "")[:1000],
+                      "verifier_exit": verdict.get("verifier_exit")}
+
+    reports = {}
+    for check in verdict.get("checks") or []:
+        name = check["name"]
+        out["checks"][name] = {"passed": check.get("passed", False), "exit_code": check.get("exit_code"),
+                               "error": check.get("error", "")}
+        report_path = gate / f"{name}.json"
+        if check.get("output_sha256") and (check.get("passed") or report_path.exists()):
+            if not refcommon.report_matches(report_path, check["output_sha256"]):
+                return {**out, "outcome": "pipeline",
+                        "cause": f"the saved report of gate check {name} is not the output the gate hashed"}
+            reports[name] = load(report_path)
+    for name in ("fit-lego", "fit-ficus"):
+        report = reports.get(name) or {}
+        passed = (report.get("quality") or {}).get("pass")
+        if isinstance(passed, bool):
+            out["quality"][name.removeprefix("fit-")] = passed
+    fit = (reports.get("fit-lego") or {}).get("fit") or {}
+    if isinstance(fit.get("wall_seconds"), (int, float)):
+        out["fit_lego_seconds"] = float(fit["wall_seconds"])
+
+    if out["bench"] and out["bench"].get("infrastructure"):
+        return {**out, "outcome": "infrastructure", "cause": f"bench: {out['bench']['infrastructure']}"}
+
+    failed = next((c["name"] for c in verdict.get("checks") or [] if not c.get("passed")), None)
+    ran = [c["name"] for c in verdict.get("checks") or []]
+    if verdict.get("status") != "pass":
+        out["refused_by"] = f"gate check {failed}" if failed else f"verdict {verdict.get('status')}"
+        return {**out, "outcome": "refused", "cause": out["refused_by"]}
+    if tuple(ran) != CHECKS or failed:
+        # A pass with checks missing or failed is the engine contradicting itself.
+        return {**out, "outcome": "pipeline", "cause": f"verdict pass with checks {ran}, failed {failed}"}
+
+    archive = reports.get("archive") or {}
+    work_at_gate = (verdict.get("work_at_gate") or {}).get("sha256")
+    if (archive.get("work") or {}).get("sha256") != work_at_gate:
+        return {**out, "outcome": "pipeline", "cause": "the archive's work hash is not the verdict's work_at_gate"}
+    if candidate_sha256 is not None and archive.get("candidate_sha256") != candidate_sha256:
+        return {**out, "outcome": "pipeline",
+                "cause": "the candidate the driver kept is not the one the archive check recorded"}
+    if out["fit_lego_seconds"] is None:
+        return {**out, "outcome": "pipeline", "cause": "an accepted round's fit-lego report has no wall time"}
+    return {**out, "outcome": "accepted", "cause": "verdict pass and every gate check passed"}
+
+
+def mark_infrastructure(path: Path, reason: str) -> dict:
+    outcome = json.loads(path.read_text())
+    if outcome["outcome"] == "pipeline":
+        # A pipeline failure stands whatever else happened: it stops the campaign for review.
+        outcome["also"] = reason
+    else:
+        outcome.update({"outcome": "infrastructure", "cause": reason, "was": outcome["outcome"]})
+    path.write_text(json.dumps(outcome, sort_keys=True) + "\n")
+    return outcome
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--infrastructure"]:
+        if len(argv) != 3:
+            print("usage: outcome.py --infrastructure REASON OUTCOME.json", file=sys.stderr)
+            return 2
+        mark_infrastructure(Path(argv[2]), argv[1])
+        return 0
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("round_dir")
+    ap.add_argument("--round", type=int, required=True)
+    ap.add_argument("--attempt", type=int, required=True)
+    ap.add_argument("--aos-exit", type=int, required=True)
+    ap.add_argument("--seconds", type=float, required=True)
+    ap.add_argument("--candidate-sha256")
+    args = ap.parse_args(argv)
+    result = classify(Path(args.round_dir), args.aos_exit, args.candidate_sha256)
+    print(json.dumps({"round": args.round, "attempt": args.attempt, "seconds": args.seconds, **result},
+                     sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

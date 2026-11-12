@@ -1,0 +1,255 @@
+#!/bin/bash
+# The campaign driver; Ray runs it as the entrypoint, on the 2080 Ti. Usage:
+#   campaign.sh <campaign name> [rounds for this job]
+# Each round is its own gated `aos run` of workflows/tet-round.json. The ledger
+# (<scratch>/campaigns/<name>/ledger.jsonl, campaign/ledger.py) is written before and after each
+# round, so a new job for the same campaign resumes it: a round a dead job left open is recorded
+# as infrastructure and rerun. Per round:
+#   1. the ledger says the next round, or that the campaign stops (its stop rules);
+#   2. the round would not cross a quiet window (node/windows.py, the round's outer limit), the
+#      node is healthy (node/health.sh), the staged data are unchanged (stage.py --verify), and, live,
+#      the model endpoint is the one recorded (identity.py);
+#   3. a fresh round directory: the workspace seeded with the best accepted candidate (the start
+#      candidate, AOS_TET_START, in round 1), its tree hash checked; the ledger's markdown,
+#      read-only; the bench's configuration in trusted/, read-only, named in AOS_TET_BENCH_CONFIG;
+#      the workflow rendered (render.py);
+#   4. aos run, with a strict 60-minute time budget, under the round's outer limit (the budget, the
+#      gate checks' timeouts and 5 minutes: make_workflow.py --limit), in a process group of its own
+#      whose id is in the round's fit.pgid, with AOS_CH13_RUN set, so health.sh finds a leftover;
+#   5. anything still carrying the round's marker is killed (leftovers.txt says what); the candidate as
+#      the run left it is copied to <campaign>/candidates/<tree hash> and re-hashed;
+#      outcome.py reads the verdict, the gate's reports and the bench record; the ledger records it.
+# Waiting is never done here: a round that would cross a window is not started, and the job ends
+# (exit 8) for eval to resubmit after it. The model's settings are the plan's, set here.
+#
+# Environment: AOS_CH13_SCRATCH (code in <scratch>/code, the env in envs/tet, frozen/, visible/,
+# hidden/, staged.json), AOS_BIN (aos, absolute), AOS_GPU_NAME and AOS_EXPECT_DRIVER (as health.sh),
+# AOS_LLM_BASE_URL, AOS_LLM_MODEL, and AOS_TET_MODE: live (the default) needs AOS_LLM_KEY_FILE, the
+# key alone in a file of mode 600, which is read here and given only to aos (whose sandbox keeps it
+# from every command); scripted runs a scripted model for the preflight, with no key and no identity
+# check. AOS_TET_START names the round-1 candidate (default <code>/reference/start).
+# Exit status: 0 the campaign stopped by its rules or this job's rounds are done, 2 usage, 3 the node
+# check failed, 5 setup failed, 6 the staged data changed (pause: tell Book), 7 the model endpoint is
+# unreachable, 8 stopped before a quiet window, 9 the model's identity changed (pause: tell Book),
+# 143 stopped.
+set -u
+name=${1-}; rounds=${2:-99}
+mode=${AOS_TET_MODE:-live}
+needs=(AOS_CH13_SCRATCH AOS_BIN AOS_GPU_NAME AOS_EXPECT_DRIVER AOS_LLM_BASE_URL AOS_LLM_MODEL)
+[[ $mode == live ]] && needs+=(AOS_LLM_KEY_FILE)
+for var in "${needs[@]}"; do
+  [[ -n ${!var-} ]] || { echo "campaign: $var is not set" >&2; exit 2; }
+done
+root=$AOS_CH13_SCRATCH
+code=$(cd "$(dirname "$0")/.." && pwd)
+camp=$code/campaign
+ref=$code/reference
+template=${AOS_TET_TEMPLATE:-$code/workflows/tet-round.json}
+[[ -r $template ]] || template=$code/../../workflows/tet-round.json
+start=${AOS_TET_START:-$ref/start}
+env_dir=$root/envs/tet
+py=$env_dir/bin/python3
+frozen=$root/frozen visible=$root/visible hidden=$root/hidden
+campaign=$root/campaigns/$name
+budget=3600 kill_after=60
+[[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "campaign: bad campaign name: $name" >&2; exit 2; }
+[[ $rounds =~ ^[1-9][0-9]*$ ]] || { echo "campaign: rounds must be a positive number" >&2; exit 2; }
+[[ $AOS_BIN == /* && -x $AOS_BIN ]] || { echo "campaign: AOS_BIN must be the absolute path of aos" >&2; exit 2; }
+[[ $root == /* ]] || { echo "campaign: AOS_CH13_SCRATCH must be absolute" >&2; exit 2; }
+case $mode in
+  live|scripted) ;;
+  *) echo "campaign: AOS_TET_MODE must be live or scripted" >&2; exit 2 ;;
+esac
+
+# AOS_P0_EXTRA_PATH is for tests, which put stubs of nvidia-smi and timeout there.
+export PATH=${AOS_P0_EXTRA_PATH:+$AOS_P0_EXTRA_PATH:}/usr/bin:/bin
+# The plan's model settings, fixed for every round.
+export AOS_LLM_TEMPERATURE=0.6 AOS_LLM_TOP_P=0.95 AOS_LLM_THINKING_BUDGET=2048 AOS_LLM_MAX_TOKENS=12000 \
+  AOS_LLM_CONTEXT_WINDOW=262144 AOS_LLM_BASE_URL AOS_LLM_MODEL
+
+mkdir -p "$campaign/rounds" "$campaign/candidates" "$campaign/jobs" || exit 5
+# One driver per campaign. flock is util-linux's, on the node; without it (macOS tests) this is skipped.
+exec 9> "$campaign/driver.lock"
+if command -v flock > /dev/null && ! flock -n 9; then
+  echo "campaign: another driver holds $campaign/driver.lock: nothing ran" >&2
+  exit 5
+fi
+job_dir=$campaign/jobs/$(date -u +%Y%m%dT%H%M%SZ)-$$
+mkdir "$job_dir" || exit 5
+
+group= round_dir=
+stop_group() {
+  [[ -n $group ]] || return 0
+  kill -TERM -- "-$group" 2>/dev/null
+  local i
+  for i in 1 2 3 4; do
+    pgrep -g "$group" > /dev/null 2>&1 || break
+    sleep 0.5
+  done
+  kill -KILL -- "-$group" 2>/dev/null
+  [[ -n $round_dir ]] && rm -f "$round_dir/fit.pgid"
+  group=
+}
+# kill_marked DIR: kills this user's processes whose environment names the round DIR (AOS_CH13_RUN), such
+# as a command an agent left running outside aos's group; health.sh would find them before the next round.
+# The driver's own environment never holds the variable. Needs /proc; prints what it killed.
+kill_marked() {
+  [[ -d /proc/self ]] || return 0
+  local p pids=()
+  for p in /proc/[0-9]*; do
+    [[ -O $p ]] || continue
+    tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qxF "AOS_CH13_RUN=$1" && pids+=("${p#/proc/}")
+  done
+  (( ${#pids[@]} )) || return 0
+  kill -KILL "${pids[@]}" 2>/dev/null
+  echo "${pids[*]}"
+}
+cleanup() {
+  local status=$?
+  stop_group
+  [[ -n $round_dir ]] && kill_marked "$round_dir" > /dev/null
+  { date -u +%FT%TZ; echo "exit=$status"; } > "$job_dir/job.ended"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM INT
+{ date -u +%FT%TZ; echo "campaign=$name rounds=$rounds mode=$mode"; } > "$job_dir/job.started"
+
+ledger() { python3 -I "$camp/ledger.py" "$@"; }
+say() { echo "campaign: $*"; }
+
+card=${CUDA_VISIBLE_DEVICES-}
+[[ $card =~ ^GPU-[0-9a-f-]+$ ]] || { echo "campaign: CUDA_VISIBLE_DEVICES is '$card', want one card's UUID" >&2; exit 3; }
+[[ -x $py ]] || { echo "campaign: no tet env at $env_dir" >&2; exit 5; }
+limit=${AOS_TET_ROUND_LIMIT:-$(python3 -I "$camp/make_workflow.py" --limit)} || exit 5
+[[ $limit =~ ^[1-9][0-9]*$ ]] || { echo "campaign: bad round limit: $limit" >&2; exit 5; }
+if [[ ! -e $campaign/ledger.jsonl ]]; then
+  ref_fit=$(python3 -I -c 'import json, sys; print(float(json.load(open(sys.argv[1]))["reference"]["fit_lego_seconds"]))' \
+    "$frozen/freeze.json") || { echo "campaign: $frozen/freeze.json has no reference.fit_lego_seconds" >&2; exit 5; }
+  ledger init "$campaign" --reference-fit-seconds "$ref_fit" --round-limit-seconds "$limit" > /dev/null || exit 5
+fi
+
+# identity_check WHEN: the endpoint's identity, live; returns identity.py's status.
+identity_check() {
+  [[ $mode == live ]] || return 0
+  python3 -I "$camp/identity.py" "$campaign" --base-url "$AOS_LLM_BASE_URL" --model "$AOS_LLM_MODEL" \
+    --key-file "$AOS_LLM_KEY_FILE" > "$job_dir/identity-$1.txt" 2>&1
+  local status=$?
+  sed "s/^/campaign: identity $1: /" "$job_dir/identity-$1.txt"
+  return $status
+}
+
+# seed DEST BEST_FROM BEST_SHA: copies the round's starting candidate and prints its tree hash.
+seed() {
+  local dest=$1 from=$2 want=$3 src
+  if [[ $from == reference ]]; then src=$start; else src=$campaign/candidates/$want; fi
+  [[ -d $src && ! -L $src ]] || { echo "campaign: no candidate at $src" >&2; return 1; }
+  cp -R "$src" "$dest" || return 1
+  local got
+  got=$(python3 -I "$camp/treehash.py" "$dest") || return 1
+  if [[ $from != reference && $got != "$want" ]]; then
+    echo "campaign: the best candidate's copy hashes to $got, not $want" >&2
+    return 1
+  fi
+  echo "$got"
+}
+
+done_rounds=0
+while (( done_rounds < rounds )); do
+  next=$(ledger next "$campaign" --shell 2> "$job_dir/next.err") || { cat "$job_dir/next.err" >&2; exit 5; }
+  if [[ $next == stop=1* ]]; then
+    ledger markdown "$campaign" "$campaign/ledger.md"
+    say "$(cat "$job_dir/next.err")"
+    exit 0
+  fi
+  n= attempt= dir= best_from= best_sha256=
+  while IFS== read -r key value; do
+    case $key in round) n=$value ;; attempt) attempt=$value ;; dir) dir=$value ;;
+      best_from) best_from=$value ;; best_sha256) best_sha256=$value ;; esac
+  done <<< "$next"
+  say "next: round $n attempt $attempt, from $best_from"
+
+  wait_seconds=$(python3 -I "$code/node/windows.py" --seconds "$((limit + kill_after))" \
+    ${AOS_P0_NOW:+--now "$AOS_P0_NOW"} 2>> "$job_dir/windows.txt") || wait_seconds=1
+  if [[ $wait_seconds != 0 ]]; then
+    say "round $n would cross a quiet window: ending the job for a resubmission after it"
+    echo "campaign $name: round $n attempt $attempt not started; resubmit after the window" > "$job_dir/remaining.txt"
+    exit 8
+  fi
+  if ! AOS_CH13_RUNS=$campaign/rounds bash "$code/node/health.sh" > "$job_dir/health.txt" 2>&1; then
+    ledger note "$campaign" "round $n not started: the node check failed: $(grep -m1 '^health=' "$job_dir/health.txt")"
+    cat "$job_dir/health.txt" >&2
+    exit 3
+  fi
+  if ! python3 -I "$camp/stage.py" --verify "$root" 2> "$job_dir/stage.txt"; then
+    ledger note "$campaign" "round $n not started: the staged data changed"
+    cat "$job_dir/stage.txt" >&2
+    exit 6
+  fi
+  identity_check before; status=$?
+  case $status in
+    0) ;;
+    1) ledger note "$campaign" "round $n not started: the model's identity changed"; exit 9 ;;
+    *) ledger note "$campaign" "round $n not started: the model endpoint did not answer"; exit 7 ;;
+  esac
+
+  round_dir=$campaign/$dir
+  if [[ -e $round_dir ]]; then
+    # Made by a job that died before the ledger recorded the start: nothing of it counts.
+    mv "$round_dir" "$round_dir.abandoned-$(date -u +%Y%m%dT%H%M%SZ)" || exit 5
+  fi
+  mkdir -p "$round_dir"/{workspace,bench,verification/gate,ledger,trusted,coordinator,state} || exit 5
+  seed_sha=$(seed "$round_dir/workspace/candidate" "$best_from" "$best_sha256") || exit 5
+  ledger markdown "$campaign" "$round_dir/ledger/ledger.md" || exit 5
+  printf '{"round": %d, "candidate": "%s", "bench_dir": "%s", "frozen": "%s", "visible": "%s", "env": "%s", "gpu": "%s"}\n' \
+    "$n" "$round_dir/workspace/candidate" "$round_dir/bench" "$frozen" "$visible" "$env_dir" "$card" \
+    > "$round_dir/trusted/bench.json" || exit 5
+  chmod -R a-w "$round_dir/ledger" "$round_dir/trusted"
+  python3 -I "$camp/render.py" "$template" "$round_dir" --round "$n" --reference "$ref" --python "$py" \
+    --env "$env_dir" --frozen "$frozen" --visible "$visible" --hidden "$hidden" --gpu "$card" > /dev/null || exit 5
+  ledger start "$campaign" "$n" "$attempt" --from "$best_from" --candidate-sha256 "$seed_sha" || exit 5
+
+  goal="Run round $n of the campaign: choose one optimization of the renderer, have it written, measured and verified, then write the summary."
+  key=
+  [[ $mode == live ]] && { key=$(< "$AOS_LLM_KEY_FILE") || exit 5; }
+  began=$(date +%s)
+  set -m
+  AOS_CH13_RUN=$round_dir AOS_TET_BENCH_CONFIG=$round_dir/trusted/bench.json AOS_LLM_API_KEY=$key \
+    timeout --signal=TERM --kill-after="$kill_after" "$limit" "$AOS_BIN" run --workflow "$round_dir/workflow.json" \
+    --state-dir "$round_dir/state" --output "$round_dir/coordinator/final.txt" --report "$round_dir/report.html" \
+    --time-budget "${budget}s" --strict-time-budget "$goal" > "$round_dir/run.log" 2>&1 &
+  group=$!
+  set +m
+  key=
+  echo "$group" > "$round_dir/fit.pgid"
+  wait "$group"
+  aos_exit=$?
+  stop_group
+  leftovers=$(kill_marked "$round_dir")
+  [[ -n $leftovers ]] && { say "killed leftovers of the round: $leftovers"; echo "$leftovers" > "$round_dir/leftovers.txt"; }
+  seconds=$(( $(date +%s) - began ))
+  say "round $n attempt $attempt: aos exited $aos_exit after $seconds s"
+
+  cand_sha=$(python3 -I "$camp/treehash.py" "$round_dir/workspace/candidate") || cand_sha=
+  sha_arg=()
+  if [[ -n $cand_sha ]]; then
+    kept=$campaign/candidates/$cand_sha
+    if [[ ! -d $kept ]]; then
+      cp -R "$round_dir/workspace/candidate" "$kept.partial" && mv "$kept.partial" "$kept"
+    fi
+    [[ $(python3 -I "$camp/treehash.py" "$kept") == "$cand_sha" ]] && sha_arg=(--candidate-sha256 "$cand_sha")
+  fi
+  python3 -I "$camp/outcome.py" "$round_dir" --round "$n" --attempt "$attempt" --aos-exit "$aos_exit" \
+    --seconds "$seconds" ${sha_arg[@]+"${sha_arg[@]}"} > "$round_dir/outcome.json" || exit 5
+  identity_check after; status=$?
+  if (( status != 0 )); then
+    python3 -I "$camp/outcome.py" --infrastructure "model endpoint after the round: $(head -1 "$job_dir/identity-after.txt")" \
+      "$round_dir/outcome.json" || exit 5
+  fi
+  ledger end "$campaign" "$round_dir/outcome.json" || exit 5
+  ledger markdown "$campaign" "$campaign/ledger.md"
+  round_dir=
+  case $status in 0) ;; 1) exit 9 ;; *) exit 7 ;; esac
+  done_rounds=$((done_rounds + 1))
+done
+say "this job's $rounds rounds are done"
+exit 0

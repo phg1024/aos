@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ch 13 Campaign Driver</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 40px auto; max-width: 980px; line-height: 1.5; color: #1f2937; padding: 0 16px; background: #fff; }
+    code, pre { background: #f3f4f6; border-radius: 4px; }
+    code { padding: 2px 5px; }
+    pre { padding: 10px 14px; overflow-x: auto; font-size: 13px; }
+    .hero { background: linear-gradient(135deg, #ecfdf5, #eff6ff); padding: 24px; border-radius: 16px; }
+    .note { background: #fefce8; border-left: 4px solid #ca8a04; padding: 10px 14px; }
+    ul { padding-left: 20px; }
+    table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 8px 0 12px; }
+    th, td { border: 1px solid #e5e7eb; padding: 6px 10px; text-align: left; vertical-align: top; }
+    th { background: #f9fafb; }
+    .pass { color: #047857; font-weight: 600; }
+    .wrap { overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <h1>Chapter 13: the campaign's driver, workflow and child confinement</h1>
+    <p><b>The parts of the tet campaign that need no PyTorch are written and tested</b>: the round workflow, the driver that runs one gated <code>aos run</code> per round, the ledger with its resume and stop rules, the round outcome, the data split, the model identity check, the analysis, and <code>landlock.py</code>'s GPU mode. Written 2026-11-11.</p>
+    <p><b>Nothing has run on the node.</b> No Ray job, no download, no model call. The real <code>aos</code> has validated the workflow (spec contract v2) but has not run it; the driver ran against a stub <code>aos</code>.</p>
+    <p><b>Tests:</b> <span class="pass">89 Python unit tests and 97 Phase 0 script tests pass on the Mac; the driver's end-to-end test passes 19 cases on the Mac and 21 on Linux</span>, where it also covers the driver lock, leftover processes and real GNU <code>timeout</code>. The Landlock child tests pass on Linux (ABI 8, in a local Debian container, offline, as a non-root user). AOS's own workflow and contract tests pass with <code>tet-round.json</code> added to the gated set.</p>
+  </div>
+
+  <h2>What was added</h2>
+  <div class="wrap"><table>
+    <tr><th>File</th><th>What it does</th></tr>
+    <tr><td><code>campaign/make_workflow.py</code> → <code>workflows/tet-round.json</code></td><td>One round: coordinator, writer, benchmarker, verifier, and the required gate with the plan's eight checks in order (archive, recordcheck, purity, build, gradcheck, renderdiff, fit-lego, fit-ficus). It applies everything the plan's review listed: an explicit timeout on every check; the verifier's <code>max_run_seconds</code> (2,700 s) above the longest check, and the coordinator's delegable as high; the env mounted read-only by every agent with <code>run</code>; no nested mounts; <code>allow_gpu</code> for the three runners and delegable from the coordinator; no network, <code>unconfined_run</code> or <code>message_agent</code>; <code>hidden/</code> mounted only by the verifier and, to grant it, the coordinator, which cannot read it or the verification directory.</td></tr>
+    <tr><td><code>campaign/render.py</code></td><td>Fills the template for one round. It refuses paths that are not plain and absolute, mounts that nest, a round outside 1–99, a card that is not a UUID, and a round rendered before.</td></tr>
+    <tr><td><code>campaign/stage.py</code></td><td>Once per node, it splits the unpacked scenes by who may read them: <code>visible/lego</code> (lego's train split), and <code>hidden/lego-test</code>, <code>hidden/ficus</code> and <code>hidden/ficus-test</code>. The copies are read-only, and their tree hashes go in <code>staged.json</code>. ship and drums stay in <code>data/</code>, which no round mounts. <code>--verify</code> runs before each round.</td></tr>
+    <tr><td><code>campaign/ledger.py</code></td><td>The append-only ledger, fsynced, written before and after each round. It holds resume, the plan's stop rules, infrastructure reruns, the best candidate, and the agents' <code>ledger.md</code>. A record a crash cut short is moved to <code>ledger.cut</code>.</td></tr>
+    <tr><td><code>campaign/outcome.py</code></td><td>One round's outcome, from what the run left: the verdict artifact in the state's artifact store, each gate check's saved report checked against the hash the gate recorded, the bench record, and the coordinator's hypothesis. The outcome is one of accepted, refused, infrastructure or pipeline.</td></tr>
+    <tr><td><code>campaign/campaign.sh</code></td><td>The Ray entrypoint. Before each round it checks the quiet windows, the node, the staged data and the model's identity; it then seeds the workspace from the best candidate, checking its tree hash, renders the workflow, and runs <code>aos run</code>. It applies the plan's model settings and a strict 60-minute budget, under an outer limit of the budget, every check's timeout and 5 minutes (12,540 s for now). After the round, it kills anything still carrying the round's marker, keeps the candidate by its tree hash, and records the outcome.</td></tr>
+    <tr><td><code>campaign/identity.py</code></td><td>The model endpoint's identity, recorded before the first round and compared before and after every round. The key is read from its file (mode 600) and sent only in the request header.</td></tr>
+    <tr><td><code>campaign/analyze.py</code></td><td>Measures 4–7 from the ledger and each round's state: refusals by check, the verifier against the gate, cost per round and role, the speedups the coordinator claimed beside the trusted ones, and repeated ideas. Measures 1–3 (false accepts with their bound, trusted speedups, the verifier against the grade) are added once a grade file exists.</td></tr>
+    <tr><td><code>reference/landlock.py</code></td><td>The child confinement, GPU mode added. The child can read the system directories and what the parent names. It can create, write, rename and remove files and directories only inside its output directory, and cannot execute anything there. With a card, it may open that card's <code>/dev/nvidiaN</code>, <code>/dev/nvidiactl</code> and <code>/dev/nvidia-uvm</code> with ioctl (Landlock ABI 5 or later), and write in <code>/proc</code>, as AOS's sandbox grants. It has no TCP (ABI 4) and cannot signal or reach processes outside its domain (ABI 6). Any other card's node stays closed.</td></tr>
+    <tr><td><code>reference/refcommon.py</code></td><td>The tree hash, shared by the bench, the archive check and the driver (the CPU package's, unchanged), and the contract every gate check follows for its report.</td></tr>
+    <tr><td><code>phase0/sync.sh</code></td><td>Also copies <code>campaign/</code> and the round template to the node.</td></tr>
+  </table></div>
+
+  <h2>Choices for Book to check</h2>
+  <p>These go beyond the plan's text, or differ from it.</p>
+  <ol>
+    <li><b>Quiet windows:</b> the plan says the driver waits across a window. It does not. As in Phase 0, a round that would cross a window is not started; the job ends with exit 8, and eval resubmits after the window. The ledger resumes the campaign, and the card is never held idle.</li>
+    <li><b>The 14-hour cap:</b> the next round is estimated by the longest counted round so far, and by the worst-case outer limit (12,540 s) before any round has run.</li>
+    <li><b>Failures before a round starts</b> (node check, model endpoint, staged data) start nothing and go in the ledger as a note, not as an infrastructure round, so they do not use up the three reruns. Anything that goes wrong during or after a round is an infrastructure round.</li>
+    <li><b>What agents see in <code>ledger.md</code>:</b> for each round, the check that refused it and quality as pass or fail. The verdict's reason, which can carry the verifier's own words and so statistics of the hidden images, stays in <code>ledger.jsonl</code>, which no agent mounts.</li>
+    <li><b>A pipeline failure, or a fourth infrastructure round,</b> writes a stop record: the campaign ends, and resuming it needs a recorded amendment. A changed model identity or changed staged data only pauses the campaign (exit 9 or 6), and the next job continues from the ledger.</li>
+    <li><b>Check timeouts are provisional</b> until the freeze: build 1,200 s, gradcheck 1,200 s, renderdiff 900 s, each fit 2,400 s.</li>
+    <li><b>Command lines for scripts not yet written:</b> the workflow names <code>build.py</code> (the plan says <code>build.sh</code>; the Python entry can call it), plus <code>gradcheck.py</code>, <code>renderdiff.py</code> and <code>gatefit.py</code> with <code>--build</code>, <code>--scene</code>, <code>--train</code> and <code>--test</code>. The writer is also told to use their <code>--quick</code> forms.</li>
+    <li><b>Trusted paths</b> include the env, <code>frozen/</code>, <code>visible/</code> and <code>hidden/</code>, as well as the reference and the round's <code>trusted/</code>. The contract then checks that no agent can write any of them.</li>
+    <li><b>The key</b> is read in the job from <code>AOS_LLM_KEY_FILE</code> and given only to <code>aos</code>, whose sandbox strips it from every command. The preflight must still confirm that <code>aos</code>'s <code>/proc/&lt;pid&gt;/environ</code> cannot be read under the GPU grant.</li>
+  </ol>
+
+  <h2>Not verified, and not yet written</h2>
+  <ul>
+    <li><b>Unverified:</b> the GPU device grants on a real card, a real <code>aos run</code> of this workflow, and Strata's <code>/models</code> response format (an identity of a vLLM model entry, without <code>created</code>).</li>
+    <li><b>Not written:</b> the post-hoc grade (it needs the check scripts' interfaces); <code>memcap</code> (NVML polling); the PyTorch parts (<code>tetref</code>, <code>tetloop.py</code>, <code>bench.py</code>, the checks), which wait for the tet env. <code>archive.py</code>, <code>recordcheck.py</code>, <code>workhash.py</code> and <code>purity.py</code> need no PyTorch and come next.</li>
+  </ul>
+</body>
+</html>

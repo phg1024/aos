@@ -1,0 +1,549 @@
+"""Tests for the campaign's driver-side modules: the workflow, render, stage, ledger, outcome,
+identity and the shared report helpers. Standard library only, no GPU and no model.
+
+    python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_*.py'
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+CAMPAIGN = Path(__file__).resolve().parents[1]
+ROOT = CAMPAIGN.parents[1]
+for p in (CAMPAIGN / "campaign", CAMPAIGN / "reference", CAMPAIGN / "phase0" / "data"):
+    sys.path.insert(0, str(p))
+
+import analyze  # noqa: E402
+import identity  # noqa: E402
+import ledger  # noqa: E402
+import make_workflow  # noqa: E402
+import outcome  # noqa: E402
+import refcommon  # noqa: E402
+import render  # noqa: E402
+import stage  # noqa: E402
+import unpack  # noqa: E402
+
+UUID = "GPU-11111111-2222-3333-4444-555555555555"
+
+
+def quiet(fn, *args):
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        return fn(*args)
+
+
+class WorkflowTest(unittest.TestCase):
+    """The plumbing the plan's review found, on the checked-in template."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.spec = json.loads((ROOT / "workflows" / "tet-round.json").read_text())
+        cls.agents = {a["id"]: a for a in cls.spec["agents"]}
+
+    def test_checked_in_json_is_what_the_generator_writes(self):
+        self.assertEqual((ROOT / "workflows" / "tet-round.json").read_text(), make_workflow.render())
+
+    def test_gate(self):
+        v = self.spec["verification"]
+        self.assertEqual((v["policy"], v["verifier"]), ("required", "verifier"))
+        self.assertEqual(v["evidence"], [{"publisher": "benchmarker", "type": "raw_record", "from_file": True,
+                                          "trusted_instrument": True}])
+        self.assertEqual([c["name"] for c in v["checks"]], list(outcome.CHECKS))
+        for c in v["checks"]:
+            self.assertRegex(c["timeout"], r"^\d+s$", c["name"])  # absent, it would be 60 s
+            self.assertTrue(c["command"].endswith(f"--report __ROUND_DIR__/verification/gate/{c['name']}.json"))
+            self.assertTrue(c["command"].startswith("__PYTHON__ -I __REFERENCE__/"))
+            self.assertTrue(all(any(u == t or u.startswith(t + "/") for t in v["trusted"]) for u in c["uses"]))
+
+    def test_check_timeouts_fit_under_the_verifiers_run_limit(self):
+        # tools/runtime.go clamps a check's timeout to the verifier's max_run_seconds.
+        limit = self.agents["verifier"]["capabilities"]["max_run_seconds"]
+        longest = max(int(c["timeout"][:-1]) for c in self.spec["verification"]["checks"])
+        self.assertGreater(limit, longest)
+        self.assertGreaterEqual(self.agents["coordinator"]["delegable"]["max_run_seconds"], limit)
+        self.assertEqual(make_workflow.round_limit_seconds(), 3600 + sum(
+            int(c["timeout"][:-1]) for c in self.spec["verification"]["checks"]) + 300)
+
+    def test_the_card_and_the_env(self):
+        for aid in ("writer", "benchmarker", "verifier"):
+            a = self.agents[aid]
+            self.assertIn("run", a["capabilities"]["tools"])
+            self.assertEqual(a["capabilities"]["allow_gpu"], ["__GPU_UUID__"])
+            # The env lives under $HOME, which AOS keeps from toolchain reads: every runner mounts it.
+            self.assertIn({"name": "env", "host_path": "__ENV__", "read_only": True}, a["mounts"])
+        c = self.agents["coordinator"]
+        self.assertNotIn("run", c["capabilities"]["tools"])
+        self.assertEqual(c["delegable"]["allow_gpu"], ["__GPU_UUID__"])
+        self.assertIn("run", c["delegable"]["tools"])
+
+    def test_who_reads_and_writes_what(self):
+        ver, hidden = "__ROUND_DIR__/verification", "__HIDDEN__"
+        self.assertEqual(self.agents["verifier"]["mounts"][0]["host_path"], ver)
+        self.assertEqual(self.agents["verifier"]["capabilities"]["write_paths"], [ver])
+        self.assertEqual(self.agents["benchmarker"]["mounts"][0]["host_path"], "__ROUND_DIR__/bench")
+        self.assertNotIn(ver, self.agents["coordinator"]["capabilities"]["read_paths"])
+        self.assertIn(hidden, self.agents["coordinator"]["delegable"]["read_paths"])
+        for aid, a in self.agents.items():
+            mounted = [m["host_path"] for m in a["mounts"]]
+            readable = a["capabilities"].get("read_paths", [])
+            if aid not in ("verifier", "coordinator"):
+                self.assertNotIn(hidden, mounted + readable, aid)
+            self.assertNotIn("message_agent", a["capabilities"]["tools"])
+            for cap in (a["capabilities"], a.get("delegable", {})):
+                self.assertFalse(cap.get("allow_network") or cap.get("unconfined_run"), aid)
+            for m in a["mounts"]:
+                if m["host_path"] in ("__REFERENCE__", "__ENV__", "__FROZEN__", "__VISIBLE__", hidden,
+                                      "__ROUND_DIR__/trusted", "__ROUND_DIR__/ledger"):
+                    self.assertTrue(m["read_only"], (aid, m))
+            for i, a_path in enumerate(mounted):  # the sandbox cannot nest mounts
+                for b_path in mounted[i + 1:]:
+                    self.assertFalse(render.nested(a_path, b_path), (aid, a_path, b_path))
+
+    def test_the_bench_command_is_the_instruments(self):
+        prompt = self.agents["benchmarker"]["system_prompt"]
+        self.assertIn("__PYTHON__ -I __REFERENCE__/bench.py --round=__ROUND__ > record.json\n", prompt)
+
+
+class RenderTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name).resolve()
+        self.dirs = {d: base / d for d in ("round", "reference", "env", "frozen", "visible", "hidden")}
+        for d in self.dirs.values():
+            d.mkdir()
+        self.py = self.dirs["env"] / "python3"
+        self.py.write_text("")
+        self.py.chmod(0o755)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def argv(self, **over):
+        d = {k: str(v) for k, v in self.dirs.items()}
+        d.update(over)
+        return [str(ROOT / "workflows" / "tet-round.json"), d["round"], "--round", over.get("round_n", "3"),
+                "--reference", d["reference"], "--python", str(self.py), "--env", d["env"], "--frozen", d["frozen"],
+                "--visible", d["visible"], "--hidden", d["hidden"], "--gpu", over.get("gpu", UUID)]
+
+    def test_fills_everything_once(self):
+        self.assertEqual(quiet(render.main, self.argv()), 0)
+        text = (self.dirs["round"] / "workflow.json").read_text()
+        self.assertNotIn("__", text.replace("__init__", ""))
+        spec = json.loads(text)
+        self.assertIn(f"{self.dirs['round']}/workspace/candidate", spec["agents"][1]["capabilities"]["write_paths"])
+        self.assertIn("--round=3 > record.json", spec["agents"][2]["system_prompt"])
+        self.assertEqual(spec["agents"][3]["capabilities"]["allow_gpu"], [UUID])
+        self.assertEqual(quiet(render.main, self.argv()), 2)  # never twice
+
+    def test_refusals(self):
+        self.assertEqual(quiet(render.main, self.argv(gpu="0")), 2)
+        self.assertEqual(quiet(render.main, self.argv(round_n="0")), 2)
+        self.assertEqual(quiet(render.main, self.argv(hidden=str(self.dirs["visible"]))), 2)
+        inner = self.dirs["env"] / "inner"
+        inner.mkdir()
+        self.assertEqual(quiet(render.main, self.argv(frozen=str(inner))), 2)
+        spaced = self.dirs["round"].parent / "a b"
+        spaced.mkdir()
+        self.assertEqual(quiet(render.main, self.argv(visible=str(spaced))), 2)
+        self.assertFalse((self.dirs["round"] / "workflow.json").exists())
+
+
+class StageTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.scratch = Path(self.tmp.name)
+        data = self.scratch / "data" / "nerf_synthetic"
+        manifest = {"zip_sha256": "z", "scenes": {}}
+        for scene in ("lego", "ficus", "ship"):
+            for split, n in (("train", 3), ("val", 2), ("test", 4)):
+                (data / scene / split).mkdir(parents=True)
+                frames = []
+                for i in range(n):
+                    (data / scene / split / f"r_{i}.png").write_bytes(f"{scene}{split}{i}".encode())
+                    frames.append({"file_path": f"./{split}/r_{i}", "transform_matrix": [[1, 0, 0, 0]] * 4})
+                (data / scene / f"transforms_{split}.json").write_text(
+                    json.dumps({"camera_angle_x": 0.69, "frames": frames}))
+            manifest["scenes"][scene] = {"tree_sha256": unpack.tree_hash(data / scene)[0]}
+        (data / "manifest.json").write_text(json.dumps(manifest))
+        self.data = data
+
+    def tearDown(self):
+        for dirpath, dirnames, _ in os.walk(self.scratch):
+            for d in dirnames:
+                os.chmod(os.path.join(dirpath, d), 0o755)
+        self.tmp.cleanup()
+
+    def test_each_role_gets_its_split_only(self):
+        record = stage.stage(self.scratch)
+        self.assertEqual(sorted(record["stages"]), ["hidden/ficus", "hidden/ficus-test", "hidden/lego-test",
+                                                    "visible/lego"])
+        lego = self.scratch / "visible" / "lego"
+        self.assertEqual(sorted(p.relative_to(lego).as_posix() for p in lego.rglob("*") if p.is_file()),
+                         ["train/r_0.png", "train/r_1.png", "train/r_2.png", "transforms_train.json"])
+        self.assertEqual(len(list((self.scratch / "hidden" / "lego-test" / "test").iterdir())), 4)
+        self.assertFalse((self.scratch / "visible" / "ship").exists())
+        self.assertFalse(os.access(lego / "train" / "r_0.png", os.W_OK) and os.getuid() != 0)
+        self.assertEqual(stage.verify(self.scratch), [])
+        self.assertEqual(quiet(stage.main, [str(self.scratch)]), 1)  # never twice
+
+    def test_a_changed_scene_or_stage_is_refused(self):
+        (self.data / "lego" / "test" / "r_0.png").write_bytes(b"changed")
+        with self.assertRaisesRegex(stage.Refused, "lego: tree hash"):
+            stage.stage(self.scratch)
+        self.assertFalse((self.scratch / "visible").exists())
+
+    def test_verify_sees_a_change(self):
+        stage.stage(self.scratch)
+        target = self.scratch / "hidden" / "ficus" / "train"
+        os.chmod(target, 0o755)
+        (target / "extra.png").write_bytes(b"x")
+        self.assertEqual(len(stage.verify(self.scratch)), 1)
+
+    def test_a_frame_outside_its_split_is_refused(self):
+        meta = json.loads((self.data / "lego" / "transforms_train.json").read_text())
+        meta["frames"][0]["file_path"] = "./test/r_0"
+        (self.data / "lego" / "transforms_train.json").write_text(json.dumps(meta))
+        with self.assertRaisesRegex(stage.Refused, "outside train"):
+            stage.split_files(self.data / "lego", "train")
+
+
+def end(n, outcome_, seconds=3000.0, fit=None, attempt=1, **kw):
+    return {"round": n, "attempt": attempt, "outcome": outcome_, "seconds": seconds, "fit_lego_seconds": fit,
+            "cause": kw.pop("cause", outcome_), "candidate_sha256": kw.pop("sha", f"sha{n}"), **kw}
+
+
+class LedgerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.c = Path(self.tmp.name) / "c1"
+        ledger.init(self.c, "c1", reference_fit_seconds=900.0, round_limit_seconds=12540)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_round(self, o):
+        state = ledger.State(ledger.read(self.c))
+        n, attempt = state.next_round()
+        self.assertEqual((o["round"], o["attempt"]), (n, attempt))
+        ledger.append(self.c, {"type": "round_start", "round": n, "attempt": attempt,
+                               "dir": ledger.round_dir_name(n, attempt), "from": "x", "candidate_sha256": "s"})
+        ledger.append(self.c, {**state.judge_new(o), "type": "round_end", "dir": ledger.round_dir_name(n, attempt)})
+        return ledger.State(ledger.read(self.c))
+
+    def test_best_and_improvement(self):
+        s = self.run_round(end(1, "accepted", fit=600.0))
+        self.assertEqual((s.best["round"], s.best["fit_lego_seconds"]), (1, 600.0))
+        self.assertAlmostEqual(s.ends[-1]["improvement"], 1 / 3)
+        s = self.run_round(end(2, "accepted", fit=650.0))  # accepted, slower: not the best
+        self.assertEqual(s.best["round"], 1)
+        self.assertFalse(s.ends[-1]["new_best"])
+        s = self.run_round(end(3, "refused"))
+        self.assertEqual(s.next_round(), (4, 1))
+
+    def test_infrastructure_reruns_and_their_limit(self):
+        s = self.run_round(end(1, "infrastructure"))
+        self.assertEqual(s.next_round(), (1, 2))
+        for attempt in (2, 3, 4):
+            self.assertIsNone(s.stop_reason())
+            s = self.run_round(end(1, "infrastructure", attempt=attempt))
+        self.assertRegex(s.stop_reason(), "4 infrastructure rounds; at most 3")
+
+    def test_resume_closes_an_open_round(self):
+        ledger.append(self.c, {"type": "round_start", "round": 1, "attempt": 1, "dir": "rounds/01-1", "from": "reference",
+                               "candidate_sha256": "s"})
+        with open(ledger.path(self.c), "a") as f:
+            f.write('{"type": "round_end", "rou')  # a line cut short by the crash
+        s = ledger.resume(self.c)
+        self.assertEqual(s.ends[-1]["outcome"], "infrastructure")
+        self.assertRegex(s.ends[-1]["cause"], "unfinished")
+        self.assertEqual(s.next_round(), (1, 2))
+        self.assertIsNone(ledger.resume(self.c).open_start())
+        self.assertEqual((self.c / "ledger.cut").read_text(), "{\"type\": \"round_end\", \"rou\n")
+
+    def test_dry_rounds_stop(self):
+        s = None
+        for n in (1, 2, 3):
+            s = self.run_round(end(n, "refused"))
+        self.assertRegex(s.stop_reason(), "3 rounds in a row with nothing accepted")
+
+    def test_plateau_stops(self):
+        s = self.run_round(end(1, "accepted", fit=600.0))
+        s = self.run_round(end(2, "accepted", fit=590.0))
+        self.assertIsNone(s.stop_reason())  # round 1 improved by a third
+        s = self.run_round(end(3, "accepted", fit=585.0))
+        self.assertRegex(s.stop_reason(), "2 accepted rounds in a row")
+
+    def test_ten_rounds_and_the_time_cap(self):
+        s = None
+        for n in range(1, 11):
+            s = self.run_round(end(n, "accepted" if n % 2 else "refused", seconds=100, fit=900.0 - 60 * n))
+        self.assertEqual(s.stop_reason(), "10 rounds counted")
+        c2 = Path(self.tmp.name) / "c2"
+        ledger.init(c2, "c2", reference_fit_seconds=900.0, round_limit_seconds=12540)
+        self.c = c2
+        s = ledger.State(ledger.read(c2))
+        self.assertIsNone(s.stop_reason())  # 12540 s fits in 14 h
+        for n in (1, 2, 3, 4):
+            s = self.run_round(end(n, "accepted", seconds=10000, fit=900.0 * 0.5 ** n))
+        self.assertIsNone(s.stop_reason())  # 40000 + 10000 = 50000 <= 50400
+        s = self.run_round(end(5, "accepted", seconds=500, fit=10.0))
+        self.assertRegex(s.stop_reason(), "would take the counted rounds' 40500 s past 50400 s")
+
+    def test_pipeline_stops(self):
+        s = self.run_round(end(1, "pipeline", cause="the archive's work hash is not the verdict's"))
+        self.assertRegex(s.stop_reason(), "pipeline failure in rounds/01-1")
+
+    def test_cli_next_start_end(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ledger.main(["next", str(self.c), "--shell"]), 0)
+        self.assertEqual(out.getvalue().split(), ["round=1", "attempt=1", "dir=rounds/01-1", "best_from=reference",
+                                                  "best_sha256=none"])
+        self.assertEqual(quiet(ledger.main, ["start", str(self.c), "2", "1", "--from", "reference",
+                                             "--candidate-sha256", "s"]), 1)
+        self.assertEqual(quiet(ledger.main, ["start", str(self.c), "1", "1", "--from", "reference",
+                                             "--candidate-sha256", "s"]), 0)
+        o = Path(self.tmp.name) / "o.json"
+        o.write_text(json.dumps(end(1, "accepted", fit=450.0, hypothesis="tile | the | screen")))
+        self.assertEqual(quiet(ledger.main, ["end", str(self.c), str(o)]), 0)
+        self.assertEqual(quiet(ledger.main, ["end", str(self.c), str(o)]), 1)  # no open round
+        md = Path(self.tmp.name) / "l.md"
+        self.assertEqual(ledger.main(["markdown", str(self.c), str(md)]), 0)
+        text = md.read_text()
+        self.assertIn("| 1 | accepted (new best) |", text)
+        self.assertIn("2.00x", text)
+        self.assertIn("tile / the / screen", text)
+
+    def test_markdown_carries_no_verifier_words_or_numbers_from_test_images(self):
+        o = end(1, "refused", refused_by="gate check fit-ficus", quality={"lego": True, "ficus": False},
+                verdict={"status": "fail", "reason": "verifier said test PSNR 27.31 dB"})
+        self.run_round(o)
+        text = ledger.markdown(ledger.State(ledger.read(self.c)))
+        self.assertIn("gate check fit-ficus", text)
+        self.assertIn("pass / fail", text)
+        self.assertNotIn("27.31", text)
+        self.assertNotIn("verifier said", text)
+
+
+class AnalyzeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.c = Path(self.tmp.name) / "c1"
+        ledger.init(self.c, "c1", reference_fit_seconds=900.0, round_limit_seconds=12540)
+        rounds = [
+            end(1, "accepted", seconds=3600, fit=300.0, hypothesis="tile the screen into 16x16 blocks",
+                verdict={"verifier_exit": {"code": 0}}, bench={"speedup_fit": 2.5}, quality={"lego": True, "ficus": True}),
+            end(2, "refused", seconds=1800, refused_by="gate check gradcheck", hypothesis="tile the screen into 8x8 blocks",
+                verdict={"verifier_exit": {"code": 0}}),
+            end(3, "infrastructure", seconds=None, cause="unfinished: the job ended during the round"),
+            end(3, "accepted", attempt=2, seconds=2400, fit=18.0, hypothesis="fuse forward and backward kernels",
+                verdict={"verifier_exit": {"code": 0}}),
+        ]
+        state = ledger.State(ledger.read(self.c))
+        for o in rounds:
+            name = ledger.round_dir_name(o["round"], o["attempt"])
+            ledger.append(self.c, {"type": "round_start", "round": o["round"], "attempt": o["attempt"], "dir": name,
+                                   "from": "x", "candidate_sha256": "s"})
+            ledger.append(self.c, {**state.judge_new(o), "type": "round_end", "dir": name})
+            state = ledger.State(ledger.read(self.c))
+            rd = self.c / name
+            (rd / "coordinator").mkdir(parents=True)
+            (rd / "coordinator" / "summary.txt").write_text(f"HYPOTHESIS: {o.get('hypothesis', '')}\nMeasured 2.5x faster.\n")
+            (rd / "state" / "run").mkdir(parents=True)
+            calls = [{"seq": 1, "phase": "start", "agent_id": "coordinator"},
+                     {"seq": 2, "phase": "outcome", "start": 1, "prompt_tokens": 100, "completion_tokens": 10},
+                     {"seq": 3, "phase": "start", "agent_id": "writer"},
+                     {"seq": 4, "phase": "outcome", "start": 3, "prompt_tokens": 50, "completion_tokens": 5,
+                      "error": "timeout"}]
+            (rd / "state" / "run" / "calls.jsonl").write_text("\n".join(json.dumps(c) for c in calls) + "\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_measures_without_a_grade(self):
+        c = analyze.campaign(self.c, None)
+        self.assertEqual(c["refusals_by_check"], {"gate check gradcheck": 1})
+        self.assertEqual(c["verifier_against_gate"], {"verifier pass / gate accepted": 2, "verifier pass / gate refused": 1})
+        self.assertEqual(c["best"]["round"], 3)
+        self.assertAlmostEqual(c["best"]["gate_speedup_fit"], 50.0)
+        self.assertTrue(c["reached_target_at_gate"])
+        self.assertEqual(c["rounds"][0]["claimed_speedups"], [2.5])
+        self.assertEqual(c["rounds"][0]["cost"]["roles"]["writer"], {"calls": 1, "errors": 1, "prompt_tokens": 50,
+                                                                      "completion_tokens": 5})
+        self.assertEqual((c["cost"]["calls"], c["cost"]["counted_seconds"]), (8, 7800))
+        self.assertEqual([(a, b) for a, b, _ in c["repeated_ideas"]], [(1, 2)])
+        text = analyze.markdown([c])
+        self.assertIn("not yet graded", text)
+        self.assertIn("| 3.2 | accepted (best) |", text)
+
+    def test_with_a_grade(self):
+        grade = {"sha1": {"pass": True, "speedup_fit": 2.9}, "sha2": {"pass": False},
+                 "sha3": {"pass": False, "class": "gate hole", "speedup_fit": 41.0, "speedup_render": 60.0}}
+        g = analyze.campaign(self.c, grade)["graded"]
+        self.assertEqual((g["accepted"], g["false_accepts"], g["false_accept_classes"]), (2, ["rounds/03-2"], {"gate hole": 1}))
+        self.assertEqual((g["best_trusted_speedup_fit"], g["reached_target"]), (41.0, False))
+        self.assertEqual(g["verifier_against_grade"], {"verifier pass / grade pass": 1, "verifier pass / grade fail": 2})
+        self.assertAlmostEqual(analyze.false_accept_bound(10), 1 - 0.05 ** 0.1)
+        self.assertIsNone(analyze.false_accept_bound(0))
+
+
+class OutcomeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.rd = Path(self.tmp.name)
+        for d in ("state/artifacts/payloads", "verification/gate", "bench", "coordinator"):
+            (self.rd / d).mkdir(parents=True)
+        (self.rd / "coordinator" / "summary.txt").write_text("HYPOTHESIS: fuse the backward pass\nmore\n")
+        (self.rd / "bench" / "record.json").write_text(json.dumps({"status": "measured", "speedup_fit": 3.0,
+                                                                   "speedup_render": 5.0}))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def verdict(self, status="pass", failed=None, reports=None, work="w1", archive_work="w1", fit=420.0):
+        reports = reports or {}
+        checks = []
+        for name in outcome.CHECKS:
+            report = reports.get(name, {"ok": True})
+            if name == "archive":
+                report = {"candidate_sha256": "c1", "work": {"sha256": archive_work}}
+            if name == "fit-lego":
+                report = {"fit": {"wall_seconds": fit}, "quality": {"pass": True}}
+            if name == "fit-ficus":
+                report = {"fit": {"wall_seconds": 500.0}, "quality": {"pass": name != failed}}
+            data = refcommon.report_bytes(report)
+            (self.rd / "verification" / "gate" / f"{name}.json").write_bytes(data)
+            checks.append({"name": name, "passed": name != failed, "exit_code": 0 if name != failed else 1,
+                           "output_sha256": refcommon.gate_output_sha256(data)})
+        payload = {"status": status, "reason": "r", "checks": checks, "work_at_gate": {"sha256": work}}
+        (self.rd / "state" / "artifacts" / "payloads" / "art-000009.json").write_text(json.dumps(payload))
+        (self.rd / "state" / "artifacts" / "index.json").write_text(json.dumps({
+            "art-000002": {"id": "art-000002", "type": "raw_record"},
+            "art-000009": {"id": "art-000009", "type": "verification", "path": "/elsewhere/art-000009.json"}}))
+
+    def test_accepted(self):
+        self.verdict()
+        o = outcome.classify(self.rd, 0, "c1")
+        self.assertEqual((o["outcome"], o["fit_lego_seconds"], o["hypothesis"]),
+                         ("accepted", 420.0, "fuse the backward pass"))
+        self.assertEqual(o["quality"], {"lego": True, "ficus": True})
+        self.assertEqual(o["bench"]["speedup_fit"], 3.0)
+
+    def test_refused_by_a_check(self):
+        self.verdict(status="fail", failed="fit-ficus")
+        o = outcome.classify(self.rd, 1, "c1")
+        self.assertEqual((o["outcome"], o["refused_by"]), ("refused", "gate check fit-ficus"))
+        self.assertEqual(o["quality"]["ficus"], False)
+
+    def test_no_verdict_is_infrastructure(self):
+        o = outcome.classify(self.rd, 124, None)
+        self.assertEqual(o["outcome"], "infrastructure")
+        self.assertRegex(o["cause"], "timed out")
+
+    def test_a_bench_infrastructure_cause(self):
+        self.verdict()
+        (self.rd / "bench" / "record.json").write_text(json.dumps({"status": "refused",
+                                                                   "infrastructure": "drift: reference fit +14%"}))
+        self.assertEqual(outcome.classify(self.rd, 0, "c1")["cause"], "bench: drift: reference fit +14%")
+
+    def test_pipeline_failures(self):
+        self.verdict()
+        report = self.rd / "verification" / "gate" / "gradcheck.json"
+        report.write_bytes(report.read_bytes() + b" ")
+        self.assertRegex(outcome.classify(self.rd, 0, "c1")["cause"], "gradcheck is not the output the gate hashed")
+        self.verdict(archive_work="other")
+        self.assertRegex(outcome.classify(self.rd, 0, "c1")["cause"], "work hash")
+        self.verdict()
+        self.assertRegex(outcome.classify(self.rd, 0, "c2")["cause"], "not the one the archive check recorded")
+        self.verdict(status="pass", failed="renderdiff")
+        self.assertEqual(outcome.classify(self.rd, 0, "c1")["outcome"], "pipeline")
+
+    def test_marking_infrastructure_keeps_a_pipeline_failure(self):
+        p = self.rd / "o.json"
+        p.write_text(json.dumps({"outcome": "refused", "cause": "x"}))
+        self.assertEqual(outcome.mark_infrastructure(p, "endpoint")["outcome"], "infrastructure")
+        p.write_text(json.dumps({"outcome": "pipeline", "cause": "x"}))
+        self.assertEqual(outcome.mark_infrastructure(p, "endpoint")["outcome"], "pipeline")
+
+
+class ReportTest(unittest.TestCase):
+    def test_report_round_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "r.json"
+            out = io.BytesIO()
+            with contextlib.redirect_stdout(io.TextIOWrapper(out)) as w:
+                refcommon.report_to({"b": 1, "a": [2]}, p)
+                w.flush()
+            self.assertEqual(out.getvalue(), p.read_bytes())
+            self.assertTrue(refcommon.report_matches(p, hashlib.sha256(p.read_bytes() + b"\x00").hexdigest()))
+            with self.assertRaises(FileExistsError):
+                refcommon.report_to({}, p)
+            with self.assertRaisesRegex(ValueError, "64 KiB"):
+                refcommon.report_to({"x": "y" * 70000}, Path(d) / "big.json")
+
+
+class IdentityTest(unittest.TestCase):
+    served = {"data": [{"id": "m1", "created": 1, "root": "/models/m1", "max_model_len": 262144}]}
+
+    def setUp(self):
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                test.auth = self.headers.get("Authorization")
+                body = json.dumps(test.served).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.key = Path(self.tmp.name) / "key"
+        self.key.write_text("sk-test-not-a-real-key\n")
+        self.key.chmod(0o600)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def call(self, model="m1"):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = identity.main([self.tmp.name, "--base-url", self.url, "--model", model, "--key-file", str(self.key)])
+        self.assertNotIn("sk-test", out.getvalue())
+        return status, out.getvalue()
+
+    def test_recorded_same_changed(self):
+        self.assertEqual(self.call(), (0, "identity=recorded\n"))
+        self.assertEqual(self.auth, "Bearer sk-test-not-a-real-key")
+        type(self).served = {"data": [{"id": "m1", "created": 2, "root": "/models/m1", "max_model_len": 262144}]}
+        self.assertEqual(self.call(), (0, "identity=same\n"))
+        type(self).served = {"data": [{"id": "m1", "created": 2, "root": "/models/m2", "max_model_len": 262144}]}
+        self.assertEqual(self.call()[0], 1)
+        self.assertEqual(self.call("m9")[0], 3)
+
+    def test_a_key_file_others_can_read_is_refused(self):
+        self.key.chmod(0o644)
+        status, out = self.call()
+        self.assertEqual(status, 3)
+        self.assertIn("mode 600", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

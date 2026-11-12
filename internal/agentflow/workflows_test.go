@@ -26,6 +26,7 @@ func TestCheckedInWorkflowsValidate(t *testing.T) {
 		"rasterizer-bunny-cuda-handles-ipc.json":  "verifier",
 		"rasterizer-bunny-cuda-evidence-ipc.json": "verifier",
 		"pathtracer-bunny-metal.json":             "verifier",
+		"tet-round.json":                          "verifier",
 		"live-reviewed-merge.json":                "review_partner",
 	}
 	paths, err := filepath.Glob(filepath.Join("..", "..", "workflows", "*.json"))

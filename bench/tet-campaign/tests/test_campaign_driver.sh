@@ -1,0 +1,272 @@
+#!/bin/bash
+# Tests campaign/campaign.sh end to end with a stub aos, nvidia-smi and model endpoint: no GPU, no model.
+# Usage: bash test_campaign_driver.sh. Runs on macOS and Linux; the lock case needs flock (Linux).
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+pkg=$(cd "$here/.." && pwd)
+driver=$pkg/campaign/campaign.sh
+T=$(mktemp -d "${TMPDIR:-/tmp}/tet-driver-test.XXXXXX")
+T=$(cd "$T" && pwd -P)
+server=
+cleanup_test() {
+  if [[ -n $server ]]; then kill "$server" 2>/dev/null; wait "$server" 2>/dev/null; fi
+  chmod -R u+w "$T" 2>/dev/null
+  rm -rf "$T"
+}
+trap cleanup_test EXIT
+failed=0 passed=0
+ok() { passed=$((passed + 1)); echo "ok   $1"; }
+bad() { failed=1; echo "FAIL $1: $2"; [[ -r $T/out ]] && sed 's/^/  /' "$T/out" | tail -20; }
+
+UUID=GPU-11111111-2222-3333-4444-555555555555
+S=$T/scratch
+mkdir -p "$T/bin" "$S/envs/tet/bin" "$S/frozen" "$S/visible" "$S/hidden" "$S/start/renderer"
+printf '#!/bin/sh\nexit 0\n' > "$S/envs/tet/bin/python3"
+echo '{"reference": {"fit_lego_seconds": 900.0}}' > "$S/frozen/freeze.json"
+echo '{"stages": {}}' > "$S/staged.json"
+echo 'def render(mesh, params, camera): ...' > "$S/start/renderer/__init__.py"
+
+cat > "$T/bin/nvidia-smi" <<STUB
+#!/bin/bash
+case "\$*" in
+  *query-gpu=uuid,name,driver_version*) echo "$UUID, NVIDIA GeForce RTX 2080 Ti, \${STUB_DRIVER:-595.99.02}" ;;
+  *query-compute-apps*) ;;
+esac
+STUB
+# GNU timeout where there is none (macOS): it only runs what it is given.
+if ! PATH=/usr/bin:/bin command -v timeout > /dev/null; then
+  printf '#!/bin/bash\nwhile [[ $1 == --* ]]; do shift; done\nshift\nexec "$@"\n' > "$T/bin/timeout"
+fi
+# The stub aos: records what it was given, then plays the round STUB_AOS names.
+cat > "$T/aos" <<'STUB'
+#!/usr/bin/env python3
+import json, os, sys, time
+sys.path.insert(0, os.environ["STUB_REF"])
+import refcommon
+args = sys.argv[1:]
+rd = os.path.dirname(args[args.index("--workflow") + 1])
+cand = os.path.join(rd, "workspace", "candidate")
+mode = os.environ.get("STUB_AOS", "accept")
+with open(os.environ["STUB_LOG"], "a") as f:
+    f.write(json.dumps({"args": args, "key": os.environ.get("AOS_LLM_API_KEY", ""), "mode": mode,
+                        "bench_config": os.environ.get("AOS_TET_BENCH_CONFIG"), "run": os.environ.get("AOS_CH13_RUN"),
+                        "temperature": os.environ.get("AOS_LLM_TEMPERATURE"), "seed": refcommon.tree_hash(cand),
+                        "pgid": os.getpgid(0)}) + "\n")
+if mode == "hang":
+    time.sleep(600)
+if mode == "die":
+    sys.exit(1)
+if os.environ.get("STUB_DETACH"):
+    # A command that left aos's group and would outlive the run.
+    import subprocess
+    subprocess.Popen(["sleep", "300"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+with open(os.path.join(cand, "renderer", "__init__.py"), "a") as f:
+    f.write(f"# round dir {os.path.basename(rd)}\n")
+with open(os.path.join(rd, "coordinator", "summary.txt"), "w") as f:
+    f.write(f"HYPOTHESIS: try {mode} in {os.path.basename(rd)}\n")
+with open(os.path.join(rd, "bench", "record.json"), "w") as f:
+    json.dump({"status": "measured", "speedup_fit": 2.0, "speedup_render": 3.0}, f)
+fit = float(os.environ.get("STUB_FIT", "450"))
+checks = []
+for name in ("archive", "recordcheck", "purity", "build", "gradcheck", "renderdiff", "fit-lego", "fit-ficus"):
+    passed = not (mode == "refuse" and name == "fit-ficus")
+    report = {"ok": passed}
+    if name == "archive":
+        report = {"candidate_sha256": refcommon.tree_hash(cand), "work": {"sha256": "w"}}
+    if name.startswith("fit-"):
+        report = {"fit": {"wall_seconds": fit}, "quality": {"pass": passed}}
+    data = refcommon.report_bytes(report)
+    with open(os.path.join(rd, "verification", "gate", f"{name}.json"), "wb") as f:
+        f.write(data)
+    checks.append({"name": name, "passed": passed, "exit_code": 0 if passed else 1,
+                   "output_sha256": refcommon.gate_output_sha256(data)})
+store = os.path.join(rd, "state", "artifacts")
+os.makedirs(os.path.join(store, "payloads"), exist_ok=True)
+with open(os.path.join(store, "payloads", "art-000005.json"), "w") as f:
+    json.dump({"status": "pass" if mode == "accept" else "fail", "reason": "r", "checks": checks,
+               "work_at_gate": {"sha256": "w"}}, f)
+with open(os.path.join(store, "index.json"), "w") as f:
+    json.dump({"art-000005": {"id": "art-000005", "type": "verification"}}, f)
+sys.exit(0 if mode == "accept" else 1)
+STUB
+chmod +x "$T/bin/"* "$T/aos" "$S/envs/tet/bin/python3"
+
+base_env=(AOS_CH13_SCRATCH="$S" AOS_BIN="$T/aos" AOS_GPU_NAME=2080_Ti AOS_EXPECT_DRIVER=595.99.02
+  AOS_LLM_BASE_URL=http://127.0.0.1:9/v1 AOS_LLM_MODEL=scripted AOS_TET_MODE=scripted AOS_TET_START="$S/start"
+  AOS_P0_EXTRA_PATH="$T/bin" AOS_P0_NOW=2026-11-11T12:00:00-08:00 CUDA_VISIBLE_DEVICES=$UUID
+  STUB_REF="$pkg/reference" STUB_LOG="$T/aos.log")
+# drive [VAR=value ...] -- campaign [rounds]: runs the driver; its status is in $status.
+drive() {
+  local extra=()
+  while [[ $1 != -- ]]; do extra+=("$1"); shift; done
+  shift
+  env "${base_env[@]}" ${extra[@]+"${extra[@]}"} bash "$driver" "$@" > "$T/out" 2>&1
+  status=$?
+}
+ends() { grep -c '"type": "round_end"' "$S/campaigns/$1/ledger.jsonl"; }
+field() { python3 -c 'import json,sys; r=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]; r=[x for x in r if x["type"]==sys.argv[2]]; print(r[int(sys.argv[3])].get(sys.argv[4]))' "$S/campaigns/$1/ledger.jsonl" "$2" "$3" "$4"; }
+
+# 1. An accepted round, then a refused one seeded from it.
+drive STUB_AOS=accept -- c1 1
+rd=$S/campaigns/c1/rounds/01-1
+sha=
+if (( status != 0 )); then bad "accepted round" "exit $status"
+else
+  why=
+  [[ $(field c1 round_end 0 outcome) == accepted ]] || why="$why; outcome $(field c1 round_end 0 outcome)"
+  [[ $(field c1 round_end 0 new_best) == True ]] || why="$why; not the new best"
+  sha=$(field c1 round_end 0 candidate_sha256)
+  [[ -d $S/campaigns/c1/candidates/$sha ]] || why="$why; candidate not kept"
+  grep -q "$UUID" "$rd/workflow.json" || why="$why; workflow not filled"
+  grep -q '__' "$rd/workflow.json" && grep -q '__[A-Z_]*__' "$rd/workflow.json" && why="$why; placeholder left"
+  [[ -w $rd/ledger/ledger.md || -w $rd/trusted/bench.json ]] && why="$why; ledger or trusted writable"
+  log=$(tail -1 "$T/aos.log")
+  for want in '"--strict-time-budget"' '"3600s"' "\"bench_config\": \"$rd/trusted/bench.json\"" "\"run\": \"$rd\"" \
+    '"temperature": "0.6"' '"key": ""'; do
+    [[ $log == *"$want"* ]] || why="$why; aos not given $want"
+  done
+  [[ -e $rd/fit.pgid ]] && why="$why; fit.pgid left behind"
+  grep -q '| 1 | accepted (new best) |' "$S/campaigns/c1/ledger.md" || why="$why; ledger.md"
+  [[ -z $why ]] && ok "accepted round: kept, recorded, configured" || bad "accepted round" "${why#; }"
+fi
+
+drive STUB_AOS=refuse -- c1 1
+seed=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readlines()[-1])["seed"])' "$T/aos.log")
+if (( status == 0 )) && [[ $(field c1 round_end 1 outcome) == refused && $seed == "$sha" &&
+  $(field c1 round_start 1 candidate_sha256) == "$sha" && $(field c1 round_end 1 refused_by) == "gate check fit-ficus" ]]; then
+  ok "round 2 starts from the best and is refused by fit-ficus"
+else bad "round 2" "exit $status, seed $seed, best $sha"; fi
+
+# 2. Two more refusals: three in a row stop the campaign, and the job says so with exit 0.
+drive STUB_AOS=refuse -- c1 5
+if (( status == 0 )) && [[ $(ends c1) == 4 ]] && grep -q 'nothing accepted' "$T/out" &&
+  grep -q '"type": "stop"' "$S/campaigns/c1/ledger.jsonl" && grep -q '^Stopped:' "$S/campaigns/c1/ledger.md"; then
+  ok "three refusals in a row stop the campaign"
+else bad "dry stop" "exit $status, $(ends c1) ends"; fi
+drive STUB_AOS=accept -- c1 1
+(( status == 0 )) && [[ $(ends c1) == 4 ]] && ok "a stopped campaign runs nothing more" || bad "stopped stays stopped" "exit $status"
+python3 -I "$pkg/campaign/analyze.py" "$S/campaigns/c1" --json "$T/analysis.json" > "$T/out" 2>&1
+status=$?
+(( status == 0 )) && grep -q '| 1.1 | accepted (best) |' "$T/out" && grep -q 'gate check fit-ficus' "$T/out" &&
+  ok "analyze reads what the driver left" || bad "analyze" "exit $status"
+
+# 3. A run that dies leaves no verdict: infrastructure, rerun as attempt 2 of the same round.
+drive STUB_AOS=die -- c2 1
+drive STUB_AOS=accept -- c2 1
+if [[ $(field c2 round_end 0 outcome) == infrastructure && $(field c2 round_end 1 attempt) == 2 &&
+  $(field c2 round_end 1 round) == 1 && -d $S/campaigns/c2/rounds/01-2 ]]; then
+  ok "a dead run is infrastructure and rerun as attempt 2"
+else bad "dead run" "$(cat "$S/campaigns/c2/ledger.jsonl")"; fi
+
+# 4. A job stopped mid-round: aos's group is killed, and the next job closes the round and reruns it.
+env "${base_env[@]}" STUB_AOS=hang bash "$driver" c3 1 > "$T/out" 2>&1 &
+job=$!
+pgid_file=$S/campaigns/c3/rounds/01-1/fit.pgid
+for _ in $(seq 1 100); do [[ -s $pgid_file ]] && break; sleep 0.1; done
+group=$(cat "$pgid_file" 2>/dev/null)
+sleep 0.5
+kill -TERM "$job"
+wait "$job"
+status=$?
+sleep 0.3
+if (( status == 143 )) && [[ -n $group ]] && ! pgrep -g "$group" > /dev/null 2>&1 && [[ ! -e $pgid_file ]]; then
+  ok "a stopped job kills aos's group and exits 143"
+else bad "stopped job" "exit $status, group $group alive: $(pgrep -g "$group" 2>/dev/null)"; fi
+drive STUB_AOS=accept -- c3 1
+if [[ $(field c3 round_end 0 cause) == "unfinished: the job ended during the round" &&
+  $(field c3 round_end 1 outcome) == accepted && $(field c3 round_end 1 attempt) == 2 ]]; then
+  ok "the next job records the open round as infrastructure and reruns it"
+else bad "resume" "$(cat "$S/campaigns/c3/ledger.jsonl")"; fi
+
+# 5. Nothing starts before a quiet window, when the node is unhealthy, or when the staged data changed.
+before=$(wc -l < "$T/aos.log")
+drive AOS_P0_NOW=2026-11-11T04:30:00-08:00 -- c4 1
+(( status == 8 )) && grep -q 'resubmit after the window' "$S/campaigns/c4/jobs/"*/remaining.txt &&
+  ok "a round that would cross 06:00 is not started (exit 8)" || bad "window" "exit $status"
+drive STUB_DRIVER=590.00.00 -- c4 1
+(( status == 3 )) && grep -q 'node check failed' "$S/campaigns/c4/ledger.jsonl" &&
+  ok "an unhealthy node starts nothing (exit 3)" || bad "health" "exit $status"
+cp "$S/staged.json" "$T/staged.keep"
+echo '{"stages": {"visible/lego": {"tree_sha256": "0000"}}}' > "$S/staged.json"
+mkdir -p "$S/visible/lego"
+drive -- c4 1
+(( status == 6 )) && ok "changed staged data start nothing (exit 6)" || bad "staged" "exit $status"
+cp "$T/staged.keep" "$S/staged.json"
+[[ $(wc -l < "$T/aos.log") == "$before" ]] && ok "aos never ran for those" || bad "refusals" "aos ran"
+
+# 6. Live: the key goes to aos alone, never in its arguments; the identity is recorded, then checked.
+port_file=$T/port ident=$T/ident.json
+echo '{"data": [{"id": "m1", "created": 1, "root": "/m/m1"}]}' > "$ident"
+python3 -c '
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = open(sys.argv[2], "rb").read()
+        self.send_response(200); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(s.server_port))
+s.serve_forever()' "$port_file" "$ident" &
+server=$!
+for _ in $(seq 1 50); do [[ -s $port_file ]] && break; sleep 0.1; done
+key=$T/key
+printf 'sk-test-campaign-key\n' > "$key"
+chmod 600 "$key"
+live=(AOS_TET_MODE=live AOS_LLM_KEY_FILE="$key" AOS_LLM_BASE_URL="http://127.0.0.1:$(cat "$port_file")/v1" AOS_LLM_MODEL=m1)
+drive "${live[@]}" STUB_AOS=accept -- c5 1
+log=$(tail -1 "$T/aos.log")
+if (( status == 0 )) && [[ $log == *'"key": "sk-test-campaign-key"'* ]] &&
+  python3 -c 'import json,sys; sys.exit(any("sk-test" in a for a in json.loads(sys.argv[1])["args"]))' "$log" &&
+  ! grep -rq sk-test "$S/campaigns/c5" "$T/out" && [[ -e $S/campaigns/c5/identity.json ]]; then
+  ok "live: aos alone gets the key, nothing records it, the identity is recorded"
+else bad "live" "exit $status"; fi
+chmod 644 "$key"
+drive "${live[@]}" -- c5 1
+(( status == 7 )) && ok "a key file others can read starts nothing (exit 7)" || bad "key mode" "exit $status"
+chmod 600 "$key"
+echo '{"data": [{"id": "m1", "created": 1, "root": "/m/other"}]}' > "$ident"
+drive "${live[@]}" -- c5 1
+(( status == 9 )) && [[ $(ends c5) == 1 ]] && grep -q "identity changed" "$S/campaigns/c5/ledger.jsonl" &&
+  ok "a changed model identity pauses the campaign (exit 9)" || bad "identity" "exit $status"
+
+# 7. Usage, and the entrypoint as Ray runs it: executable, from a bare environment.
+drive -- 'Bad Name' 1
+(( status == 2 )) && ok "a bad campaign name is refused" || bad "usage" "exit $status"
+drive AOS_TET_MODE=live AOS_LLM_KEY_FILE= -- c6 1
+(( status == 2 )) && ok "live without a key file is refused" || bad "no key file" "exit $status"
+if ! git -C "$pkg" rev-parse --git-dir > /dev/null 2>&1; then
+  echo "skip the git mode (not in a git checkout)"
+elif git -C "$pkg" ls-files -s campaign/campaign.sh | grep -q '^100755'; then
+  ok "campaign.sh is executable in git"
+else bad "mode" "campaign/campaign.sh is not 100755 in git"; fi
+env -i HOME="$HOME" PATH=/usr/bin:/bin "${base_env[@]}" STUB_AOS=accept /bin/sh -c "$driver c7 1" > "$T/out" 2>&1
+status=$?
+(( status == 0 )) && [[ $(field c7 round_end 0 outcome) == accepted ]] && ok "runs as Ray runs it" ||
+  bad "as Ray" "exit $status"
+
+if [[ -d /proc/self ]]; then
+  drive STUB_AOS=accept STUB_DETACH=1 -- c8 1
+  left=$(cat "$S/campaigns/c8/rounds/01-1/leftovers.txt" 2>/dev/null)
+  # Killed means gone or a zombie: a container's PID 1 may never reap the orphan.
+  state=$(awk '{print $3}' "/proc/$left/stat" 2>/dev/null)
+  if (( status == 0 )) && [[ -n $left && ( -z $state || $state == Z ) ]]; then
+    ok "a command left outside aos's group is killed after the round"
+  else bad "leftovers" "exit $status, left '$left'"; fi
+  drive STUB_AOS=accept -- c8 1
+  (( status == 0 )) && ok "and the next round's node check passes" || bad "after leftovers" "exit $status"
+else
+  echo "skip leftovers (no /proc here)"
+fi
+
+if command -v flock > /dev/null; then
+  exec 8> "$S/campaigns/c7/driver.lock"
+  flock -n 8
+  drive -- c7 1
+  (( status == 5 )) && ok "a second driver for the same campaign is refused" || bad "lock" "exit $status"
+  exec 8>&-
+else
+  echo "skip a second driver (no flock here)"
+fi
+
+echo "$passed passed"
+exit $failed
