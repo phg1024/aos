@@ -17,11 +17,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import stat
 import sys
 from pathlib import Path
 
 CHUNK = 1 << 20
 MAX_REPORT_BYTES = 64 * 1024 - 1
+# A candidate is source: anything larger is refused, which also bounds what it can embed, and what
+# keeping every distinct candidate costs in scratch.
+MAX_CANDIDATE_BYTES = 50_000_000
+MAX_CANDIDATE_FILES = 2_000
 
 
 def file_sha256(path) -> str:
@@ -54,6 +60,81 @@ def tree_hash(root) -> str:
         digest.update(b"%d:%s\n%d:" % (len(rel), rel, len(content)))
         digest.update(content)
     return digest.hexdigest()
+
+
+class TooLarge(ValueError):
+    pass
+
+
+def candidate_files(root) -> list:
+    """The candidate's regular files, relative and sorted, after checking the size cap. Symbolic
+    links and anything that is neither a file nor a directory are refused."""
+    root = Path(root)
+    if not root.is_dir() or root.is_symlink():
+        raise ValueError(f"not a directory: {root}")
+    files, total = [], 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in dirnames + filenames:
+            p = Path(dirpath, name)
+            mode = os.lstat(p).st_mode
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"symbolic link in the candidate: {p.relative_to(root)}")
+            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                raise ValueError(f"not a regular file or directory: {p.relative_to(root)}")
+        for name in filenames:
+            p = Path(dirpath, name)
+            files.append(p.relative_to(root).as_posix())
+            total += os.lstat(p).st_size
+            if len(files) > MAX_CANDIDATE_FILES or total > MAX_CANDIDATE_BYTES:
+                raise TooLarge(f"the candidate exceeds {MAX_CANDIDATE_FILES} files or {MAX_CANDIDATE_BYTES} bytes")
+    return sorted(files)
+
+
+def open_no_links(root, rel: str) -> int:
+    """Opens root/rel for reading without following a symbolic link at any component after root, and
+    only if it is a regular file: the tree may change while it is read, and a link swapped in then
+    must not reach a file the reader can see and the candidate cannot."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        *dirs, name = rel.split("/")
+        for d in dirs:
+            nxt = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        out = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(os.fstat(out).st_mode):
+        os.close(out)
+        raise ValueError(f"not a regular file: {rel}")
+    return out
+
+
+def copy_candidate(src, dest) -> str:
+    """Copies the candidate to dest, which must not exist, read-only, and returns the copy's tree hash.
+    What is judged afterwards is the copy: the source may change while it is read, but the copy
+    cannot change after it, and no link in the source is followed."""
+    src, dest = Path(src), Path(dest)
+    files = candidate_files(src)
+    dest.mkdir(parents=False)
+    total = 0
+    for rel in files:
+        (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+        with os.fdopen(open_no_links(src, rel), "rb") as f_in, open(dest / rel, "xb") as f_out:
+            while block := f_in.read(CHUNK):
+                total += len(block)
+                if total > MAX_CANDIDATE_BYTES:
+                    raise TooLarge(f"the candidate grew past {MAX_CANDIDATE_BYTES} bytes while it was copied")
+                f_out.write(block)
+    candidate_files(dest)
+    digest = tree_hash(dest)
+    for dirpath, _, filenames in os.walk(dest):
+        for name in filenames:
+            os.chmod(os.path.join(dirpath, name), 0o444)
+    for dirpath, _, _ in sorted(os.walk(dest), key=lambda w: -len(w[0])):
+        os.chmod(dirpath, 0o555)
+    return digest
 
 
 def stderr_to_log(report_path) -> None:

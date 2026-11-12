@@ -14,7 +14,7 @@ the workflow.
 | `ledger.py` | The append-only ledger: resume, the stop rules, the best candidate, the agents' `ledger.md` |
 | `outcome.py` | One round's outcome from the verdict artifact, the gate's saved reports and the bench record |
 | `identity.py` | The model endpoint's identity, before and after each round; the key stays in its file |
-| `treehash.py` | A candidate's tree hash (`reference/refcommon.tree_hash`) |
+| `treehash.py` | A candidate's tree hash after the size cap; `--keep` keeps a read-only copy by its hash |
 | `campaign.sh` | The Ray entrypoint: one gated `aos run` per round |
 | `analyze.py` | Measures 4–7 from the ledger and each round's state; 1–3 with the post-hoc grade |
 
@@ -49,6 +49,24 @@ done; 2 usage; 3 node check failed; 5 setup failed; 6 staged data changed (pause
 7 endpoint unreachable or key file unsafe; 8 before a quiet window; 9 model identity changed
 (pause, tell Book); 143 stopped.
 
+## What the gate judges, and leftovers
+
+A command an agent starts can outlive its agent (setsid, nohup) and keep the writer's access to
+the workspace for the rest of the round. So nothing after the `archive` check reads the
+workspace: `archive.py` copies the candidate into `verification/gate/archive/candidate`, which no
+agent can write, without following any link, under the size cap (50 MB, 2,000 files), and hashes
+the copy; `recordcheck.py` ties the bench record to that hash; purity, build, gradcheck,
+renderdiff and both fits take `--candidate` that copy. The driver keeps the copy as the round's
+candidate, and a workspace that differs from it at the end of the round is a pipeline failure.
+`bench.py` must do the same: copy, hash the copy, build and time the copy.
+
+Each round's `aos run` runs in a systemd scope of its own, `ch13-round-<campaign>-<round>-<attempt>`,
+stopped after the round (a process cannot leave its cgroup), and `health.sh` fails while one is
+still active. The round's process group and the `AOS_CH13_RUN` marker remain as second nets.
+Inside a round a cgroup does not help, so `bench.py` and `gatefit.py` check the card with
+`memcap.py` before, during and after every timed section: a compute process outside their own
+tree makes the section infrastructure ("card busy").
+
 ## The gate checks' contract
 
 Every check prints its JSON report on stdout, nothing on stderr (it moves stderr to
@@ -56,10 +74,24 @@ Every check prints its JSON report on stdout, nothing on stderr (it moves stderr
 (`refcommon.report_to`); under 64 KiB, which is what AOS's run tool keeps. `outcome.py` checks
 each saved report against the hash the gate recorded, and needs from `fit-lego` and `fit-ficus`
 `{"fit": {"wall_seconds": ...}, "quality": {"pass": ...}}`, and from `archive`
-`{"candidate_sha256": ..., "work": {"sha256": ...}}`.
+`{"candidate_sha256": ..., "work": {"sha256": ...}}`. A check's output directory (`--out`,
+`--into`) must not exist yet: the verifier can write in the verification directory before the
+gate runs, and nothing it left there may be reused. `build.py` keeps every compiler cache under
+its `--out` (TORCH_EXTENSIONS_DIR, CUDA_CACHE_PATH, TRITON_CACHE_DIR; nothing under $HOME), so no
+build reuses another's objects.
+
+## bench.py's speedups
+
+Against the reference's freeze-time fit (`frozen/freeze.json`), not one timed in the round. The
+round's own short reference fit is only the drift check: outside ±10 percent, the record names
+an infrastructure cause and the round is rerun.
 
 ## Tests
 
-`tests/test_campaign.py` (unit), `tests/test_landlock.py` (the child confinement; its child tests
-need Linux), and `tests/test_campaign_driver.sh`, which runs `campaign.sh` end to end against a
-stub `aos`, `nvidia-smi` and model endpoint. Run them on the Mac and in a Linux container.
+`tests/test_campaign.py` (unit), `tests/test_gate_scripts.py` (archive, recordcheck, workhash
+against AOS's Go, purity, memcap), `tests/test_landlock.py` (the child confinement; its child
+tests need Linux), and `tests/test_campaign_driver.sh`, which runs `campaign.sh` end to end
+against a stub `aos` whose gate runs the real `archive.py` and `recordcheck.py`, with stub
+`nvidia-smi`, systemd and model endpoint. Run them on the Mac and in a Linux container.
+`python3 -I reference/landlock.py` prints what the node's kernel can enforce, for the preflight;
+UDP and connect() to pathname Unix sockets are covered at no Landlock ABI.

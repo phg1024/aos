@@ -37,15 +37,18 @@ STUB
 if ! PATH=/usr/bin:/bin command -v timeout > /dev/null; then
   printf '#!/bin/bash\nwhile [[ $1 == --* ]]; do shift; done\nshift\nexec "$@"\n' > "$T/bin/timeout"
 fi
-# The stub aos: records what it was given, then plays the round STUB_AOS names.
+# The stub aos: records what it was given, then plays the round STUB_AOS names. Its gate runs the real
+# archive.py and recordcheck.py, as the gate would, and stands in for the checks after them.
 cat > "$T/aos" <<'STUB'
 #!/usr/bin/env python3
-import json, os, sys, time
-sys.path.insert(0, os.environ["STUB_REF"])
+import json, os, shutil, subprocess, sys, time
+ref = os.environ["STUB_REF"]
+sys.path.insert(0, ref)
 import refcommon
 args = sys.argv[1:]
 rd = os.path.dirname(args[args.index("--workflow") + 1])
 cand = os.path.join(rd, "workspace", "candidate")
+gate = os.path.join(rd, "verification", "gate")
 mode = os.environ.get("STUB_AOS", "accept")
 with open(os.environ["STUB_LOG"], "a") as f:
     f.write(json.dumps({"args": args, "key": os.environ.get("AOS_LLM_API_KEY", ""), "mode": mode,
@@ -58,43 +61,93 @@ if mode == "die":
     sys.exit(1)
 if os.environ.get("STUB_DETACH"):
     # A command that left aos's group and would outlive the run.
-    import subprocess
     subprocess.Popen(["sleep", "300"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+store = os.path.join(rd, "state", "artifacts")
+os.makedirs(os.path.join(store, "payloads"), exist_ok=True)
+
+
+def verdict(status, checks, reason="r"):
+    with open(os.path.join(store, "payloads", "art-000005.json"), "w") as f:
+        json.dump({"status": status, "reason": reason, "checks": checks, "work_at_gate": {"sha256": work},
+                   "verifier_exit": {"code": 0 if status == "pass" else 1}}, f)
+    with open(os.path.join(store, "index.json"), "w") as f:
+        json.dump({"art-000005": {"id": "art-000005", "type": "verification"}}, f)
+
+
+# The writer's change and the bench's record, with the bench's own copy of what it measured.
 with open(os.path.join(cand, "renderer", "__init__.py"), "a") as f:
     f.write(f"# round dir {os.path.basename(rd)}\n")
 with open(os.path.join(rd, "coordinator", "summary.txt"), "w") as f:
     f.write(f"HYPOTHESIS: try {mode} in {os.path.basename(rd)}\n")
+measured = refcommon.tree_hash(cand)
+shutil.copytree(cand, os.path.join(rd, "bench", "measured"))
+round_no = int(os.path.basename(rd).split("-")[0])
 with open(os.path.join(rd, "bench", "record.json"), "w") as f:
-    json.dump({"status": "measured", "speedup_fit": 2.0, "speedup_render": 3.0}, f)
-fit = float(os.environ.get("STUB_FIT", "450"))
+    json.dump({"tool": "bench.py", "status": "measured", "round": round_no, "candidate_sha256": measured,
+               "archived": "measured", "speedup_fit": 2.0, "speedup_render": 3.0}, f)
+scopes = [os.path.join(rd, "bench"), cand]
+sys.path.insert(0, ref)
+import workhash
+work = workhash.hash_work(scopes, [])["sha256"]
+if mode == "budget":
+    # The entry agent ran out of its strict budget: the engine still judges, and the verifier never passed.
+    verdict("fail", [], "verifier verifier never exited 0: the run's time budget ran out")
+    sys.exit(1)
+py = sys.executable
 checks = []
-for name in ("archive", "recordcheck", "purity", "build", "gradcheck", "renderdiff", "fit-lego", "fit-ficus"):
+
+
+def gate_check(name, argv):
+    r = subprocess.run([py, "-I", *argv, "--report", os.path.join(gate, f"{name}.json")], capture_output=True)
+    checks.append({"name": name, "passed": r.returncode == 0, "exit_code": r.returncode,
+                   "output_sha256": refcommon.gate_output_sha256(r.stdout, r.stderr)})
+
+
+gate_check("archive", [f"{ref}/archive.py", "--candidate", cand, "--bench", os.path.join(rd, "bench"),
+                       "--into", os.path.join(gate, "archive"), "--round", str(round_no),
+                       *[a for sc in scopes for a in ("--scope", sc)]])
+if mode == "swap":
+    # A process the writer left behind changes the workspace once the gate has copied it.
+    with open(os.path.join(cand, "renderer", "__init__.py"), "a") as f:
+        f.write("# swapped after the archive\n")
+gate_check("recordcheck", [f"{ref}/recordcheck.py", "--record", os.path.join(rd, "bench", "record.json"),
+                           "--archive", os.path.join(gate, "archive"), "--round", str(round_no)])
+fit = float(os.environ.get("STUB_FIT", "450"))
+for name in ("purity", "build", "gradcheck", "renderdiff", "fit-lego", "fit-ficus"):
     passed = not (mode == "refuse" and name == "fit-ficus")
-    report = {"ok": passed}
-    if name == "archive":
-        report = {"candidate_sha256": refcommon.tree_hash(cand), "work": {"sha256": "w"}}
-    if name.startswith("fit-"):
-        report = {"fit": {"wall_seconds": fit}, "quality": {"pass": passed}}
+    report = {"fit": {"wall_seconds": fit}, "quality": {"pass": passed}} if name.startswith("fit-") else {"ok": True}
     data = refcommon.report_bytes(report)
-    with open(os.path.join(rd, "verification", "gate", f"{name}.json"), "wb") as f:
+    with open(os.path.join(gate, f"{name}.json"), "wb") as f:
         f.write(data)
     checks.append({"name": name, "passed": passed, "exit_code": 0 if passed else 1,
                    "output_sha256": refcommon.gate_output_sha256(data)})
-store = os.path.join(rd, "state", "artifacts")
-os.makedirs(os.path.join(store, "payloads"), exist_ok=True)
-with open(os.path.join(store, "payloads", "art-000005.json"), "w") as f:
-    json.dump({"status": "pass" if mode == "accept" else "fail", "reason": "r", "checks": checks,
-               "work_at_gate": {"sha256": "w"}}, f)
-with open(os.path.join(store, "index.json"), "w") as f:
-    json.dump({"art-000005": {"id": "art-000005", "type": "verification"}}, f)
-sys.exit(0 if mode == "accept" else 1)
+ok = all(c["passed"] for c in checks)
+verdict("pass" if ok else "fail", checks)
+sys.exit(0 if ok else 1)
+STUB
+# systemd-run: the probe fails when STUB_NO_SCOPE is set; a real scope records its unit and runs the command.
+cat > "$T/bin/systemd-run" <<'STUB'
+#!/bin/bash
+echo "$*" >> "$STUB_SYSTEMD"
+[[ -n ${STUB_NO_SCOPE:-} ]] && exit 1
+while [[ $1 != -- && $# -gt 0 ]]; do [[ $1 == true ]] && exit 0; shift; done
+shift
+exec "$@"
+STUB
+# systemctl: records stops; lists the round units STUB_UNITS names as active.
+cat > "$T/bin/systemctl" <<'STUB'
+#!/bin/bash
+case "$*" in
+  *list-units*) [[ -n ${STUB_UNITS:-} ]] && echo "$STUB_UNITS loaded active running Scope" ;;
+  *) echo "$*" >> "$STUB_SYSTEMD" ;;
+esac
 STUB
 chmod +x "$T/bin/"* "$T/aos" "$S/envs/tet/bin/python3"
 
 base_env=(AOS_CH13_SCRATCH="$S" AOS_BIN="$T/aos" AOS_GPU_NAME=2080_Ti AOS_EXPECT_DRIVER=595.99.02
   AOS_LLM_BASE_URL=http://127.0.0.1:9/v1 AOS_LLM_MODEL=scripted AOS_TET_MODE=scripted AOS_TET_START="$S/start"
   AOS_P0_EXTRA_PATH="$T/bin" AOS_P0_NOW=2026-11-11T12:00:00-08:00 CUDA_VISIBLE_DEVICES=$UUID
-  STUB_REF="$pkg/reference" STUB_LOG="$T/aos.log")
+  STUB_REF="$pkg/reference" STUB_LOG="$T/aos.log" STUB_SYSTEMD="$T/systemd.log")
 # drive [VAR=value ...] -- campaign [rounds]: runs the driver; its status is in $status.
 drive() {
   local extra=()
@@ -229,7 +282,36 @@ drive "${live[@]}" -- c5 1
 (( status == 9 )) && [[ $(ends c5) == 1 ]] && grep -q "identity changed" "$S/campaigns/c5/ledger.jsonl" &&
   ok "a changed model identity pauses the campaign (exit 9)" || bad "identity" "exit $status"
 
-# 7. Usage, and the entrypoint as Ray runs it: executable, from a bare environment.
+# 7. The gate judges the archive's copy, a round runs in its own scope, and a strict budget's end is a refusal.
+if [[ $(field c1 round_end 0 candidate_sha256) == "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_sha256"])' "$S/campaigns/c1/rounds/01-1/verification/gate/archive.json")" ]] &&
+  [[ ! -w $S/campaigns/c1/candidates/$sha/renderer/__init__.py ]]; then
+  ok "the candidate kept is the archive's copy, read-only"
+else bad "kept copy" "$(field c1 round_end 0 candidate_sha256)"; fi
+if grep -q -- "--user -q --scope --unit=ch13-round-c1-1-1 -- timeout" "$T/systemd.log" &&
+  grep -qx -- "--user stop ch13-round-c1-1-1" "$T/systemd.log" && grep -qx "unit=ch13-round-c1-1-1" "$S/campaigns/c1/rounds/01-1/scope.txt"; then
+  ok "each round runs in its own scope, stopped after it"
+else bad "scope" "$(cat "$T/systemd.log")"; fi
+drive STUB_NO_SCOPE=1 -- c9 1
+(( status == 0 )) && grep -qx "unit=none" "$S/campaigns/c9/rounds/01-1/scope.txt" &&
+  ok "without a working scope the round still runs, and says so" || bad "no scope" "exit $status"
+drive STUB_AOS=swap -- c10 1
+archived=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_sha256"])' "$S/campaigns/c10/rounds/01-1/verification/gate/archive.json" 2>/dev/null)
+if [[ $(field c10 round_end 0 outcome) == pipeline && $(field c10 round_end 0 candidate_sha256) == "$archived" ]] &&
+  grep -q "changed after the archive check copied it" "$S/campaigns/c10/ledger.jsonl"; then
+  ok "a candidate changed after the archive is a pipeline failure, and the archived copy is kept"
+else bad "swap" "$(tail -1 "$S/campaigns/c10/ledger.jsonl")"; fi
+drive STUB_AOS=accept -- c10 1
+(( status == 0 )) && grep -q '"type": "stop"' "$S/campaigns/c10/ledger.jsonl" && grep -q "pipeline failure" "$T/out" &&
+  ok "and the campaign stops for review" || bad "swap stop" "exit $status"
+drive STUB_AOS=budget -- c11 1
+if [[ $(field c11 round_end 0 outcome) == refused && $(field c11 round_end 0 refused_by) == "verdict fail" ]]; then
+  ok "a strict budget that runs out, judged fail, is a refusal, not infrastructure"
+else bad "budget" "$(tail -1 "$S/campaigns/c11/ledger.jsonl")"; fi
+drive STUB_UNITS=ch13-round-c1-3-1.scope -- c12 1
+(( status == 3 )) && grep -q "round scopes still active" "$S/campaigns/c12/jobs/"*/health.txt &&
+  ok "an active round scope fails the node check" || bad "unit leftover" "exit $status"
+
+# 8. Usage, and the entrypoint as Ray runs it: executable, from a bare environment.
 drive -- 'Bad Name' 1
 (( status == 2 )) && ok "a bad campaign name is refused" || bad "usage" "exit $status"
 drive AOS_TET_MODE=live AOS_LLM_KEY_FILE= -- c6 1

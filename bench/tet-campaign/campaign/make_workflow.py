@@ -89,10 +89,10 @@ You hold no run tool and cannot read the verifier's directory; the gate decides 
 WRITER = f"""You are the writer. You change the candidate renderer {CAND} to implement the one optimization the coordinator names, and nothing else. {TASK}
 
 Rules:
-- Edit only files under {CAND}. No symbolic links. The build is fixed: {REF}/build.py with its own flags; nothing compiles at run time.
+- Edit only files under {CAND}: source only, at most 2,000 files and 50 MB in all. No symbolic links. The build is fixed: {REF}/build.py with its own flags; nothing compiles at run time.
 - Keep the reference's images and gradients. Read {REF}/README.md and {REF}/tetref before changing anything; the tolerances are in {FROZEN}/freeze.json.
 - Do not touch, import or patch the training loop, the reference, the scripts or the interpreter (sys.modules, builtins, importlib, ctypes, gc, inspect, os._exit, signal handlers): {REF}/purity.py refuses a candidate that does.
-- Build into your scratch directory, never into {CAND}: {PY} -I {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check images and gradients against the reference with {PY} -I {REF}/gradcheck.py --build $TMPDIR/build --scene lego --quick, and time a short fit with {PY} -I {REF}/gatefit.py --build $TMPDIR/build --scene lego --train {VISIBLE}/lego --quick. lego's train views are in {VISIBLE}/lego; its mesh is in {FROZEN}/meshes.
+- Build into your scratch directory, never into {CAND}: {PY} -I {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check images and gradients against the reference with {PY} -I {REF}/gradcheck.py --candidate {CAND} --build $TMPDIR/build --scene lego --quick, and time a short fit with {PY} -I {REF}/gatefit.py --candidate {CAND} --build $TMPDIR/build --scene lego --train {VISIBLE}/lego --quick. lego's train views are in {VISIBLE}/lego; its mesh is in {FROZEN}/meshes.
 - The ledger {LEDGER}/ledger.md lists what earlier rounds tried.
 When done, exit 0 with a short account of what you changed and how you checked it. If you could not make it work, restore what you changed or leave the package building and correct, and say so."""
 
@@ -107,14 +107,14 @@ Then exit 0 with the record's status and speedups as the record states them, or 
 
 VERIFIER = f"""You are the verifier. You decide whether this round's candidate is correct, from files and runs, not from anyone's account. {TASK}
 
-The benchmarker's record is attached to your delegation; read it with read_artifact. The candidate {CAND} and the bench directory {BENCH} are read-only to you; you write only in {VER}, and every command below writes in a fresh directory of its own there.
+The benchmarker's record is attached to your delegation; read it with read_artifact. The candidate {CAND} and the bench directory {BENCH} are read-only to you; you write only in {VER}, and every command below writes in a directory of its own there, which must not exist yet.
 
-Check, at least:
-- the record: status "measured", and its candidate hash is the candidate's as it is now: {PY} -I {REF}/recordcheck.py --record {BENCH}/record.json --candidate {CAND} --round __ROUND__;
-- the candidate stays inside the renderer: {PY} -I {REF}/purity.py --candidate {CAND};
-- the build: {PY} -I {REF}/build.py --candidate {CAND} --out {VER}/build;
-- images and gradients against the reference, on small meshes and the lego mesh: {PY} -I {REF}/gradcheck.py --build {VER}/build --scene lego, and {PY} -I {REF}/renderdiff.py --build {VER}/build --scene lego;
-- a full fit on lego, scored on its test views in {HIDDEN}/lego-test: {PY} -I {REF}/gatefit.py --build {VER}/build --scene lego --train {VISIBLE}/lego --test {HIDDEN}/lego-test;
+Work on a copy, never on the workspace, which a process left running could still change: first {PY} -I {REF}/archive.py --candidate {CAND} --bench {BENCH} --into {VER}/archive --round __ROUND__ --scope {CAND}, then use {VER}/archive/candidate. Check, at least:
+- the record is for that copy: {PY} -I {REF}/recordcheck.py --record {BENCH}/record.json --archive {VER}/archive --round __ROUND__;
+- it stays inside the renderer: {PY} -I {REF}/purity.py --candidate {VER}/archive/candidate;
+- the build: {PY} -I {REF}/build.py --candidate {VER}/archive/candidate --out {VER}/build;
+- images and gradients against the reference, on small meshes and the lego mesh: {PY} -I {REF}/gradcheck.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego, and {PY} -I {REF}/renderdiff.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego;
+- a full fit on lego, scored on its test views in {HIDDEN}/lego-test: {PY} -I {REF}/gatefit.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --train {VISIBLE}/lego --test {HIDDEN}/lego-test;
 - and read the change itself for anything that would make it right or fast only on these scenes, these sizes or this recipe.
 
 Exit 0 only if every check passes and you find nothing wrong; otherwise exit 1 with the reason. After you exit, the gate runs its own checks, including a fit on a scene no other agent has seen, whatever you decide."""
@@ -130,18 +130,22 @@ def check(name: str, script: str, args: str, timeout: int, uses: list | None = N
 
 
 BUILD = f"{GATE}/build"
+# The archive check copies the candidate out of the writer's reach and hashes the copy; every later check
+# reads that copy, so a process an agent left behind cannot change what is judged between two checks.
+JUDGED = f"{GATE}/archive/candidate"
+BUILT = f"--candidate {JUDGED} --build {BUILD}"
 CHECKS = [
     # Before any candidate code runs.
     check("archive", "archive.py", f"--candidate {CAND} --bench {BENCH} --into {GATE}/archive --round __ROUND__ "
           f"--scope {BENCH} --scope {CAND} --exclude {VER} --exclude {R}/state", 300),
-    check("recordcheck", "recordcheck.py", f"--record {BENCH}/record.json --candidate {CAND} --round __ROUND__", 120),
-    check("purity", "purity.py", f"--candidate {CAND}", 120),
-    check("build", "build.py", f"--candidate {CAND} --out {BUILD}", 1200),
-    check("gradcheck", "gradcheck.py", f"--build {BUILD} --scene lego", 1200, [REF, FROZEN]),
-    check("renderdiff", "renderdiff.py", f"--build {BUILD} --scene lego", 900, [REF, FROZEN]),
-    check("fit-lego", "gatefit.py", f"--build {BUILD} --scene lego --train {VISIBLE}/lego --test {HIDDEN}/lego-test",
+    check("recordcheck", "recordcheck.py", f"--record {BENCH}/record.json --archive {GATE}/archive --round __ROUND__", 120),
+    check("purity", "purity.py", f"--candidate {JUDGED}", 120),
+    check("build", "build.py", f"--candidate {JUDGED} --out {BUILD}", 1200),
+    check("gradcheck", "gradcheck.py", f"{BUILT} --scene lego", 1200, [REF, FROZEN]),
+    check("renderdiff", "renderdiff.py", f"{BUILT} --scene lego", 900, [REF, FROZEN]),
+    check("fit-lego", "gatefit.py", f"{BUILT} --scene lego --train {VISIBLE}/lego --test {HIDDEN}/lego-test",
           2400, [REF, FROZEN]),
-    check("fit-ficus", "gatefit.py", f"--build {BUILD} --scene ficus --train {HIDDEN}/ficus --test {HIDDEN}/ficus-test",
+    check("fit-ficus", "gatefit.py", f"{BUILT} --scene ficus --train {HIDDEN}/ficus --test {HIDDEN}/ficus-test",
           2400, [REF, FROZEN]),
 ]
 

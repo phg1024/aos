@@ -19,6 +19,9 @@ card's node can be opened. Where the kernel can (Landlock ABI 4 and 6), the
 child also has no TCP and cannot signal or reach the abstract sockets of
 processes outside its domain, the parent included.
 
+`python3 -I landlock.py` prints what this kernel can enforce (coverage); UDP and connect() to
+pathname Unix sockets are covered at no ABI, which the plan's Limits state.
+
 confine() raises Unavailable when the kernel's Landlock is older than ABI 3,
 or than ABI 5 with a card (ioctl on a device cannot be granted otherwise),
 and when the card is not on this machine: the scripts then fail rather than
@@ -172,3 +175,24 @@ def confine(read: list, out, gpu: str | None = None):
         os.close(ruleset)
 
     return apply
+
+
+def coverage(version: int) -> dict:
+    """What the child confinement can enforce at this ABI, and what it cannot at any: for the preflight's record."""
+    return {
+        "abi": version,
+        "files": version >= 3,
+        "device_ioctl": version >= 5,
+        "tcp_bind_connect": version >= 4,
+        "signals_and_abstract_sockets": version >= 6,
+        "not_covered": ["UDP", "connect() to pathname Unix sockets"]
+        + ([] if version >= 4 else ["TCP"]) + ([] if version >= 6 else ["signals", "abstract Unix sockets"]),
+    }
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+
+    print(json.dumps(coverage(abi()), indent=2))
+    sys.exit(0 if abi() >= 3 else 1)

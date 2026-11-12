@@ -1,6 +1,7 @@
 """What one round came to, from what the run left on disk, for the ledger's round_end.
 
-    python3 -I outcome.py ROUND_DIR --round N --attempt A --aos-exit CODE --seconds S [--candidate-sha256 H]
+    python3 -I outcome.py ROUND_DIR --round N --attempt A --aos-exit CODE --seconds S
+        [--candidate-sha256 H] [--workspace-sha256 W]
     python3 -I outcome.py --infrastructure REASON OUTCOME.json
 
 Prints one JSON object. The second form rewrites an outcome the driver has
@@ -23,7 +24,11 @@ Outcomes:
     infrastructure  no verdict (the run died or timed out), or the bench record names an infrastructure cause
     pipeline        the trusted pipeline disagrees with itself: a saved report that is not what the gate
                     hashed, an accepted candidate whose tree is not the one archived, or an archive work hash
-                    that is not the verdict's
+                    that is not the verdict's; or the workspace changed after the archive check copied it,
+                    which no agent can do once the run has ended (a process outlived its agent)
+
+H is the tree hash of the candidate the driver kept (the archive check's copy
+when there is one), W the workspace's at the end of the round.
 
 The gate fit reports (gatefit.py) must hold {"fit": {"wall_seconds": float},
 "quality": {"pass": bool}}; the archive report {"candidate_sha256": str,
@@ -69,11 +74,13 @@ def hypothesis(summary: Path) -> str:
     return first[len("HYPOTHESIS:"):].strip()[:300] if first.startswith("HYPOTHESIS:") else ""
 
 
-def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None) -> dict:
+def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None,
+             workspace_sha256: str | None = None) -> dict:
     round_dir = Path(round_dir)
     gate = round_dir / "verification" / "gate"
     out = {"aos_exit": aos_exit, "verdict": None, "checks": {}, "refused_by": None, "quality": {},
            "fit_lego_seconds": None, "bench": None, "candidate_sha256": candidate_sha256,
+           "workspace_sha256": workspace_sha256,
            "hypothesis": hypothesis(round_dir / "coordinator" / "summary.txt")}
 
     record = load(round_dir / "bench" / "record.json")
@@ -107,6 +114,11 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
     fit = (reports.get("fit-lego") or {}).get("fit") or {}
     if isinstance(fit.get("wall_seconds"), (int, float)):
         out["fit_lego_seconds"] = float(fit["wall_seconds"])
+
+    archived = (reports.get("archive") or {}).get("candidate_sha256")
+    if archived and workspace_sha256 and workspace_sha256 != archived:
+        return {**out, "outcome": "pipeline",
+                "cause": "the workspace changed after the archive check copied it: a process outlived its agent"}
 
     if out["bench"] and out["bench"].get("infrastructure"):
         return {**out, "outcome": "infrastructure", "cause": f"bench: {out['bench']['infrastructure']}"}
@@ -158,8 +170,9 @@ def main(argv=None) -> int:
     ap.add_argument("--aos-exit", type=int, required=True)
     ap.add_argument("--seconds", type=float, required=True)
     ap.add_argument("--candidate-sha256")
+    ap.add_argument("--workspace-sha256")
     args = ap.parse_args(argv)
-    result = classify(Path(args.round_dir), args.aos_exit, args.candidate_sha256)
+    result = classify(Path(args.round_dir), args.aos_exit, args.candidate_sha256, args.workspace_sha256)
     print(json.dumps({"round": args.round, "attempt": args.attempt, "seconds": args.seconds, **result},
                      sort_keys=True))
     return 0

@@ -14,10 +14,13 @@
 #      read-only; the bench's configuration in trusted/, read-only, named in AOS_TET_BENCH_CONFIG;
 #      the workflow rendered (render.py);
 #   4. aos run, with a strict 60-minute time budget, under the round's outer limit (the budget, the
-#      gate checks' timeouts and 5 minutes: make_workflow.py --limit), in a process group of its own
-#      whose id is in the round's fit.pgid, with AOS_CH13_RUN set, so health.sh finds a leftover;
-#   5. anything still carrying the round's marker is killed (leftovers.txt says what); the candidate as
-#      the run left it is copied to <campaign>/candidates/<tree hash> and re-hashed;
+#      gate checks' timeouts and 5 minutes: make_workflow.py --limit), in a systemd scope of its own,
+#      ch13-round-<campaign>-<round>-<attempt>, where `systemd-run --user --scope` works (scope.txt
+#      says), and in a process group of its own whose id is in the round's fit.pgid, with AOS_CH13_RUN
+#      set, so health.sh finds a leftover;
+#   5. the group, then the scope, is stopped, and anything else still carrying the round's marker is
+#      killed (leftovers.txt says what); the candidate the gate judged, the archive check's copy (else
+#      the workspace), is kept, read-only, as <campaign>/candidates/<tree hash>;
 #      outcome.py reads the verdict, the gate's reports and the bench record; the ledger records it.
 # Waiting is never done here: a round that would cross a window is not started, and the job ends
 # (exit 8) for eval to resubmit after it. The model's settings are the plan's, set here.
@@ -77,7 +80,14 @@ fi
 job_dir=$campaign/jobs/$(date -u +%Y%m%dT%H%M%SZ)-$$
 mkdir "$job_dir" || exit 5
 
-group= round_dir=
+group= round_dir= unit=
+# The round's scope (systemd-run --user --scope, where it works): a process cannot leave its cgroup, so
+# stopping the unit stops everything the round started, whatever it did to its group or environment.
+stop_unit() {
+  [[ -n $unit ]] || return 0
+  systemctl --user stop "$unit" 2>/dev/null
+  unit=
+}
 stop_group() {
   [[ -n $group ]] || return 0
   kill -TERM -- "-$group" 2>/dev/null
@@ -107,6 +117,7 @@ kill_marked() {
 cleanup() {
   local status=$?
   stop_group
+  stop_unit
   [[ -n $round_dir ]] && kill_marked "$round_dir" > /dev/null
   { date -u +%FT%TZ; echo "exit=$status"; } > "$job_dir/job.ended"
 }
@@ -143,7 +154,7 @@ seed() {
   local dest=$1 from=$2 want=$3 src
   if [[ $from == reference ]]; then src=$start; else src=$campaign/candidates/$want; fi
   [[ -d $src && ! -L $src ]] || { echo "campaign: no candidate at $src" >&2; return 1; }
-  cp -R "$src" "$dest" || return 1
+  cp -R "$src" "$dest" && chmod -R u+w "$dest" || return 1
   local got
   got=$(python3 -I "$camp/treehash.py" "$dest") || return 1
   if [[ $from != reference && $got != "$want" ]]; then
@@ -212,11 +223,20 @@ while (( done_rounds < rounds )); do
   key=
   [[ $mode == live ]] && { key=$(< "$AOS_LLM_KEY_FILE") || exit 5; }
   began=$(date +%s)
+  scope=()
+  unit=ch13-round-$name-$n-$attempt
+  if command -v systemd-run > /dev/null &&
+     systemd-run --user -q --scope --unit="$unit-probe" true > /dev/null 2>&1; then
+    scope=(systemd-run --user -q --scope --unit="$unit" --)
+  else
+    unit=
+  fi
+  echo "unit=${unit:-none}" > "$round_dir/scope.txt"
   set -m
   AOS_CH13_RUN=$round_dir AOS_TET_BENCH_CONFIG=$round_dir/trusted/bench.json AOS_LLM_API_KEY=$key \
-    timeout --signal=TERM --kill-after="$kill_after" "$limit" "$AOS_BIN" run --workflow "$round_dir/workflow.json" \
-    --state-dir "$round_dir/state" --output "$round_dir/coordinator/final.txt" --report "$round_dir/report.html" \
-    --time-budget "${budget}s" --strict-time-budget "$goal" > "$round_dir/run.log" 2>&1 &
+    ${scope[@]+"${scope[@]}"} timeout --signal=TERM --kill-after="$kill_after" "$limit" "$AOS_BIN" run \
+    --workflow "$round_dir/workflow.json" --state-dir "$round_dir/state" --output "$round_dir/coordinator/final.txt" \
+    --report "$round_dir/report.html" --time-budget "${budget}s" --strict-time-budget "$goal" > "$round_dir/run.log" 2>&1 &
   group=$!
   set +m
   key=
@@ -224,19 +244,23 @@ while (( done_rounds < rounds )); do
   wait "$group"
   aos_exit=$?
   stop_group
+  stop_unit
   leftovers=$(kill_marked "$round_dir")
   [[ -n $leftovers ]] && { say "killed leftovers of the round: $leftovers"; echo "$leftovers" > "$round_dir/leftovers.txt"; }
   seconds=$(( $(date +%s) - began ))
   say "round $n attempt $attempt: aos exited $aos_exit after $seconds s"
 
-  cand_sha=$(python3 -I "$camp/treehash.py" "$round_dir/workspace/candidate") || cand_sha=
+  # The candidate kept is the one the gate judged: the archive check's copy, which no agent could write.
+  # Without one (the run died, or the archive failed), the workspace as the run left it.
+  judged=$round_dir/verification/gate/archive/candidate
+  keep_from=$round_dir/workspace/candidate
+  [[ -d $judged ]] && keep_from=$judged
   sha_arg=()
-  if [[ -n $cand_sha ]]; then
-    kept=$campaign/candidates/$cand_sha
-    if [[ ! -d $kept ]]; then
-      cp -R "$round_dir/workspace/candidate" "$kept.partial" && mv "$kept.partial" "$kept"
-    fi
-    [[ $(python3 -I "$camp/treehash.py" "$kept") == "$cand_sha" ]] && sha_arg=(--candidate-sha256 "$cand_sha")
+  if kept=$(python3 -I "$camp/treehash.py" --keep "$keep_from" "$campaign/candidates" 2>> "$round_dir/keep.err"); then
+    sha_arg=(--candidate-sha256 "$kept")
+  fi
+  if workspace=$(python3 -I "$camp/treehash.py" "$round_dir/workspace/candidate" 2>> "$round_dir/keep.err"); then
+    sha_arg+=(--workspace-sha256 "$workspace")
   fi
   python3 -I "$camp/outcome.py" "$round_dir" --round "$n" --attempt "$attempt" --aos-exit "$aos_exit" \
     --seconds "$seconds" ${sha_arg[@]+"${sha_arg[@]}"} > "$round_dir/outcome.json" || exit 5

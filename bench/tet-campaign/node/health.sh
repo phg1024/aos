@@ -7,7 +7,8 @@
 # environment. A leftover is a live member of a recorded group, or any process of this user with that
 # variable in its environment. Where /proc shows a recorded group's member without the variable, the
 # group id was reused by something else, which is not ours. Command lines are never matched, so a
-# `tail -f` of a run's log is not a leftover. CUDA_VISIBLE_DEVICES is Ray's: it is read, never set.
+# `tail -f` of a run's log is not a leftover. An active ch13-round-* scope (a campaign round's) is one too.
+# CUDA_VISIBLE_DEVICES is Ray's: it is read, never set.
 # Prints what it found as key=value lines. Exit status: 0 healthy, 1 not, 2 usage.
 set -u
 : "${AOS_CH13_RUNS:?}" "${AOS_GPU_NAME:?}" "${AOS_EXPECT_DRIVER:?}"
@@ -48,4 +49,10 @@ for dir in /proc/[0-9]*; do
   marked "$pid" && running "$pid" && [[ $left != *" $pid("* ]] && left="$left $pid"
 done
 [[ -z $left ]] || fail "processes from an earlier run survive:$left"
+# A campaign round runs in a systemd scope of its own (campaign.sh); one still active outlived its round,
+# whatever its processes did to their group or environment.
+if command -v systemctl > /dev/null; then
+  units=$(systemctl --user list-units --no-legend --plain --state=active 'ch13-round-*' 2>/dev/null | awk '{print $1}')
+  [[ -z $units ]] || fail "round scopes still active: ${units//$'\n'/ }"
+fi
 echo "health=ok"

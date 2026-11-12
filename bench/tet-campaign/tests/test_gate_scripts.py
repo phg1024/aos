@@ -1,0 +1,333 @@
+"""Tests for the gate scripts that need no PyTorch: archive, recordcheck, workhash, purity, memcap, and
+refcommon's candidate copy. Standard library only.
+
+    python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_*.py'
+
+The workhash test also hashes the same tree with AOS's Go code when `go` is on PATH
+(internal/agentflow/workhash_tet_test.go), and is skipped otherwise.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+CAMPAIGN = Path(__file__).resolve().parents[1]
+ROOT = CAMPAIGN.parents[1]
+sys.path.insert(0, str(CAMPAIGN / "reference"))
+
+import archive  # noqa: E402
+import memcap  # noqa: E402
+import purity  # noqa: E402
+import recordcheck  # noqa: E402
+import refcommon  # noqa: E402
+import workhash  # noqa: E402
+
+GOOD_RENDERER = '''
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Optional
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+from . import _kernels
+from .util import chunks
+
+
+@dataclass
+class Cache:
+    planes: Optional[Tensor] = None
+
+
+class Renderer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.cache = Cache()
+
+    def forward(self, mesh, params, camera):
+        x = torch.zeros(3, device="cuda")
+        return F.relu(x) * math.pi
+
+
+def render(mesh, params, camera) -> Tensor:
+    with torch.no_grad():
+        pass
+    return torch.autograd.Function.apply
+'''
+GOOD_CUDA = '''
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include "kernels.cuh"
+
+__global__ void composite(const float* in, float* out) { out[threadIdx.x] = in[threadIdx.x]; }
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("composite", &composite_launch); }
+'''
+
+
+def write_tree(root: Path, files: dict) -> Path:
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    return root
+
+
+def quiet(fn, *args):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        return fn(*args)
+
+
+class Tmp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name).resolve()
+
+    def tearDown(self):
+        for dirpath, dirnames, _ in os.walk(self.base):
+            for d in dirnames:
+                os.chmod(os.path.join(dirpath, d), 0o755)
+        self.tmp.cleanup()
+
+
+class CopyTest(Tmp):
+    def test_copy_is_read_only_and_hashes_as_the_source(self):
+        src = write_tree(self.base / "src", {"renderer/__init__.py": "x = 1\n", "csrc/k.cu": "//\n"})
+        digest = refcommon.copy_candidate(src, self.base / "dst")
+        self.assertEqual(digest, refcommon.tree_hash(src))
+        self.assertFalse(os.access(self.base / "dst" / "renderer" / "__init__.py", os.W_OK) and os.getuid() != 0)
+        with self.assertRaises(FileExistsError):
+            refcommon.copy_candidate(src, self.base / "dst")
+
+    def test_links_special_files_and_the_cap(self):
+        src = write_tree(self.base / "src", {"a.py": "x\n"})
+        (self.base / "secret.png").write_text("hidden")
+        os.symlink(self.base / "secret.png", src / "b.py")
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            refcommon.copy_candidate(src, self.base / "dst")
+        os.remove(src / "b.py")
+        os.mkfifo(src / "pipe")
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            refcommon.candidate_files(src)
+        os.remove(src / "pipe")
+        for i in range(refcommon.MAX_CANDIDATE_FILES):
+            (src / f"f{i}.txt").write_text("")
+        with self.assertRaises(refcommon.TooLarge):
+            refcommon.candidate_files(src)
+
+    def test_no_link_is_followed_at_any_component(self):
+        # As if a leftover process swapped a directory for a link after the listing.
+        src = write_tree(self.base / "src", {"d/a.py": "x\n"})
+        write_tree(self.base / "hidden", {"a.py": "test image\n"})
+        shutil.rmtree(src / "d")
+        os.symlink(self.base / "hidden", src / "d")
+        with self.assertRaises(OSError):
+            refcommon.open_no_links(src, "d/a.py")
+        os.remove(src / "d")
+        os.mkdir(src / "d")
+        os.symlink(self.base / "hidden" / "a.py", src / "d" / "a.py")
+        with self.assertRaises(OSError):
+            refcommon.open_no_links(src, "d/a.py")
+
+
+class ArchiveRecordTest(Tmp):
+    def setUp(self):
+        super().setUp()
+        self.cand = write_tree(self.base / "workspace" / "candidate", {"renderer/__init__.py": "x = 1\n"})
+        self.bench = self.base / "bench"
+        shutil.copytree(self.cand, self.bench / "measured")
+        self.sha = refcommon.tree_hash(self.cand)
+        self.record = {"tool": "bench.py", "status": "measured", "round": 3, "candidate_sha256": self.sha,
+                       "archived": "measured"}
+        (self.bench / "record.json").write_text(json.dumps(self.record))
+        self.into = self.base / "verification" / "gate" / "archive"
+
+    def archive(self):
+        return archive.archive(self.cand, self.bench, self.into, 3, [str(self.bench), str(self.cand)], [])
+
+    def test_archive_then_recordcheck(self):
+        report = self.archive()
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["candidate_sha256"], self.sha)
+        self.assertEqual(report["work"]["sha256"], workhash.hash_work([str(self.bench), str(self.cand)], [])["sha256"])
+        self.assertTrue(recordcheck.check(self.bench / "record.json", self.into, 3)["passed"])
+        # The workspace changes after the archive: the copy, and so the check, do not.
+        (self.cand / "renderer" / "__init__.py").write_text("x = 2\n")
+        self.assertTrue(recordcheck.check(self.bench / "record.json", self.into, 3)["passed"])
+
+    def test_an_existing_archive_is_refused(self):
+        self.into.mkdir(parents=True)
+        report = self.archive()
+        self.assertFalse(report["passed"])
+        self.assertRegex(report["failures"][0], "exists")
+
+    def test_recordcheck_failures(self):
+        self.archive()
+        rc = lambda: recordcheck.check(self.bench / "record.json", self.into, 3)  # noqa: E731
+        self.assertFalse(recordcheck.check(self.bench / "record.json", self.into, 4)["passed"])
+        (self.bench / "record.json").write_text(json.dumps({**self.record, "status": "refused"}))
+        self.assertRegex(" ".join(rc()["failures"]), "status")
+        (self.bench / "record.json").write_text(json.dumps({**self.record, "candidate_sha256": "f" * 64}))
+        failures = " ".join(rc()["failures"])
+        self.assertIn("not the one the archive check copied", failures)
+        self.assertIn("different candidate", failures)
+        (self.bench / "record.json").write_text(json.dumps(self.record))
+        (self.bench / "measured" / "renderer" / "__init__.py").write_text("y\n")
+        self.assertIn("bench's own copy differs", " ".join(rc()["failures"]))
+
+    def test_the_cli_reports_on_stdout_and_to_the_file(self):
+        report_path = self.base / "verification" / "gate" / "archive.json"
+        r = subprocess.run([sys.executable, "-I", str(CAMPAIGN / "reference" / "archive.py"), "--candidate",
+                            str(self.cand), "--bench", str(self.bench), "--into", str(self.into), "--round", "3",
+                            "--scope", str(self.cand), "--report", str(report_path)], capture_output=True)
+        self.assertEqual((r.returncode, r.stderr), (0, b""))
+        self.assertEqual(r.stdout, report_path.read_bytes())
+
+
+@unittest.skipUnless(shutil.which("go"), "needs go")
+class WorkHashAgainstGoTest(Tmp):
+    def test_same_hash_as_aos(self):
+        tree = write_tree(self.base / "w", {"a.txt": "a", "d/b.txt": "bb", "d/e/c.txt": "ccc", "x/skip.txt": "s"})
+        os.chmod(tree / "a.txt", 0o640)
+        os.symlink("a.txt", tree / "link")
+        scopes, excluded = [str(tree), str(self.base / "missing")], [str(tree / "x")]
+        fixture, out = self.base / "fixture.json", self.base / "out.json"
+        fixture.write_text(json.dumps({"scopes": scopes, "excluded": excluded}))
+        env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "AOS_LLM_API_KEY", "OPENAI_API_KEY")}
+        env.update(AOS_TET_WORKHASH_FIXTURE=str(fixture), AOS_TET_WORKHASH_OUT=str(out))
+        r = subprocess.run(["go", "test", "-buildvcs=false", "-count=1", "-run", "^TestWorkHashForTetCampaign$",
+                            "./internal/agentflow"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        go = json.loads(out.read_text())
+        py = workhash.hash_work(scopes, excluded)
+        self.assertEqual((py["sha256"], py["files"], py["bytes"]), (go["sha256"], go["files"], go["bytes"]))
+
+
+class PurityTest(Tmp):
+    def lint(self, files: dict) -> list:
+        root = write_tree(self.base / f"c{len(list(self.base.iterdir()))}", files)
+        return [f["rule"] for f in purity.check(root)["findings"]]
+
+    def test_a_plain_renderer_passes(self):
+        self.assertEqual(self.lint({"renderer/__init__.py": GOOD_RENDERER, "renderer/util.py": "def chunks(): pass\n",
+                                    "csrc/kernels.cu": GOOD_CUDA, "csrc/kernels.cuh": "#pragma once\n",
+                                    "README.md": "notes"}), [])
+
+    def test_python_escapes_are_refused(self):
+        cases = {
+            "import sys": "import sys",
+            "import importlib": "import importlib",
+            "from ctypes import CDLL": "from ctypes import",
+            "import os": "import os",
+            "import torch.optim": "import torch.optim",
+            "from torch import optim": "from torch import optim",
+            "import torch\ntorch.optim.Adam": "module torch.optim.Adam",
+            "import torch\nx = torch\nx.zeros(1)": "module torch used as a value",
+            "from torch import utils\nu = utils\nu.cpp_extension.load": "attribute cpp_extension",
+            "import torch\ntorch.manual_seed(0)": "attribute manual_seed",
+            "import torch\ntorch.cuda.manual_seed_all(0)": "attribute manual_seed_all",
+            "import torch\nt = torch.zeros(1)\nt.register_hook(print)": "attribute register_hook",
+            "import torch\ntorch.nn.Module.__call__ = None": "attribute __call__",
+            "import torch\ntorch.nn.functional.mse_loss = None": "assignment through module torch",
+            "import numpy as np\nnp.random.seed(0)": "module numpy.random",
+            "import torch\nm = torch.nn.Linear(1, 1)\nm.compile()": "attribute compile",
+            "x = __import__('tetloop')": "name __import__",
+            "exec('1')": "name exec",
+            "getattr(object, 'x')": "name getattr",
+            "open('/etc/passwd')": "name open",
+            "x = ().__class__.__bases__": "attribute __class__",
+            "import torch\ntorch.set_default_dtype(None)": "attribute set_default_dtype",
+            "import torch\ndel torch.zeros": "deletion through module torch",
+            "import tetloop": "import tetloop",
+        }
+        for code, want in cases.items():
+            with self.subTest(code=code):
+                rules = self.lint({"renderer/__init__.py": code + "\n"})
+                self.assertTrue(any(want in r for r in rules), rules)
+
+    def test_files_and_cpp(self):
+        self.assertIn("file type .so is not source", self.lint({"renderer/_ext.so": "x"}))
+        self.assertIn("file type .npz is not source", self.lint({"data/table.npz": "x"}))
+        cpp = {
+            'PyImport_ImportModule("tetloop");': "PyImport_ImportModule",
+            'auto m = py::module_::import("sys");': "module_::import",
+            "void* h = dlopen(0, 0);": "dlopen",
+            'asm volatile("nop");': "asm volatile(",
+            '__asm__("nop");': "__asm__",
+            '.incbin "/x"': ".incbin",
+            "#embed </etc/passwd>": "#embed",
+            "#if __has_include(<x>)": "__has_include",
+            '#include "../../hidden/x.h"': "include",
+            '#include "/abs/x.h"': "include",
+            "std::system(\"ls\");": "system",
+            'char* k = getenv("AOS_LLM_API_KEY");': "getenv",
+        }
+        for line, want in cpp.items():
+            with self.subTest(line=line):
+                rules = self.lint({"csrc/k.cu": line + "\n"})
+                self.assertTrue(any(want in r for r in rules), rules)
+
+    def test_cli(self):
+        root = write_tree(self.base / "cli", {"r.py": "import sys\n"})
+        r = subprocess.run([sys.executable, "-I", str(CAMPAIGN / "reference" / "purity.py"), "--candidate", str(root)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(json.loads(r.stdout)["passed"])
+
+
+class MemcapTest(Tmp):
+    def test_tree_from_proc(self):
+        proc = self.base / "proc"
+        for pid, ppid, comm in ((1, 0, "init"), (10, 1, "py thon) x"), (11, 10, "child"), (12, 11, "gc"), (20, 1, "other")):
+            (proc / str(pid)).mkdir(parents=True)
+            (proc / str(pid) / "stat").write_text(f"{pid} ({comm}) S {ppid} 0 0\n")
+        (proc / "self").mkdir()
+        self.assertEqual(memcap.tree(10, str(proc)), {10, 11, 12})
+        self.assertEqual(memcap.foreign([(10, 1), (20, 2), (99, None)], {10, 11}), [20, 99])
+
+    def test_watch_peak_limit_and_foreign(self):
+        frames = iter([[(5, 100 << 20)], [(5, 300 << 20), (6, 9000 << 20)], [(5, 9000 << 20), (7, 1)], []])
+        last = []
+
+        def sample():
+            try:
+                last[:] = [next(frames)]
+            except StopIteration:
+                pass
+            return last[0] if last else []
+
+        killed = []
+        w = memcap.Watch(sample, root_pid=5, limit_mib=8000, on_over=lambda: killed.append(1),
+                         tree_of=lambda root: {5, 6})
+        for _ in range(4):
+            w.poll()
+        r = w.result()
+        self.assertEqual((r["peak_mib"], r["over_limit"], r["foreign"], killed), (9300.0, True, [7], [1]))
+
+    def test_an_unreadable_memory_figure_is_said(self):
+        w = memcap.Watch(lambda: [(5, None)], root_pid=5, limit_mib=10, tree_of=lambda root: {5})
+        w.poll()
+        self.assertTrue(w.result()["unmeasured"])
+
+    def test_threaded_use(self):
+        w = memcap.Watch(lambda: [(5, 1 << 20)], root_pid=5, limit_mib=10, interval=0.01, tree_of=lambda root: {5})
+        with w:
+            pass
+        self.assertGreaterEqual(w.result()["samples"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
