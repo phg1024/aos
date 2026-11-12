@@ -16,6 +16,10 @@ A section with any foreign compute process on the card, before, during or
 after it, was not measured on an idle card: its script reports it as
 infrastructure ("card busy"), which outcome.py maps to a rerun. A child over
 limit_mib is killed by on_over, and its section fails memcap.
+
+The limit counts only the memory NVML lists against the child's own processes,
+never the card's used total: an idle card already shows memory in use (282 MiB
+on the node's 2080 Ti, with no compute process), and that is not the child's.
 """
 
 from __future__ import annotations
@@ -41,6 +45,11 @@ class ProcessInfo(ctypes.Structure):
                 ("gpuInstanceId", ctypes.c_uint), ("computeInstanceId", ctypes.c_uint)]
 
 
+class MemoryInfo(ctypes.Structure):
+    # nvmlMemory_t.
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+
 class Nvml:
     def __init__(self, library: str = "libnvidia-ml.so.1"):
         try:
@@ -58,6 +67,13 @@ class Nvml:
         handle = ctypes.c_void_p()
         self.call("nvmlDeviceGetHandleByUUID", ctypes.c_char_p(uuid.encode()), ctypes.byref(handle))
         return handle
+
+    def memory(self, handle) -> tuple:
+        """(used, total) bytes of the whole card: everyone's, the driver's own included. For the record
+        only: the limit counts the child's processes alone (Watch), never this."""
+        info = MemoryInfo()
+        self.call("nvmlDeviceGetMemoryInfo", handle, ctypes.byref(info))
+        return info.used, info.total
 
     def processes(self, handle) -> list:
         """[(pid, used bytes or None)] of the compute processes on the card."""

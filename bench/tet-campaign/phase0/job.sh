@@ -12,7 +12,7 @@
 # (node/health.sh), and the quiet windows (node/windows.py). Work that would cross a window is not
 # started: the job ends and writes the fits left to <run>/remaining.txt for a new submission, so the
 # card never sits idle waiting. Each fit's limit is AOS_P0_FIT_SECONDS (default 3600); a failed fit
-# does not stop the rest. No model, no key, no network.
+# does not stop the rest. TORCH_CUDA_ARCH_LIST comes from env/versions.env. No model, no key, no network.
 # Exit status: 0 all passed, 2 usage, 3 the node check failed, 5 the run name was used,
 # 6 a toolchain check failed, 7 a fit failed, 8 stopped before a quiet window, 143 stopped.
 set -u
@@ -62,6 +62,10 @@ trap 'exit 143' TERM INT
 export PATH=${AOS_P0_EXTRA_PATH:+$AOS_P0_EXTRA_PATH:}/usr/bin:/bin
 export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
 export TORCH_HOME=$root/torch-home TORCH_EXTENSIONS_DIR=$run_dir/torch-extensions
+# The card's arch for every extension build in either mode, from the pins (the plan's 7.5).
+TORCH_CUDA_ARCH_LIST=$(sed -n 's/^TORCH_CUDA_ARCH_LIST=//p' "$code/phase0/env/versions.env")
+[[ $TORCH_CUDA_ARCH_LIST =~ ^[0-9]+\.[0-9]+$ ]] || { echo "job: no TORCH_CUDA_ARCH_LIST in versions.env" >&2; exit 2; }
+export TORCH_CUDA_ARCH_LIST
 export AOS_CH13_RUNS=$runs
 { date -u +%FT%TZ; echo "mode=$mode"; echo "args=$*"; echo "cuda_visible_devices=${CUDA_VISIBLE_DEVICES-}"; } > "$run_dir/job.started"
 

@@ -67,6 +67,10 @@ esac
 
 # AOS_P0_EXTRA_PATH is for tests, which put stubs of nvidia-smi and timeout there.
 export PATH=${AOS_P0_EXTRA_PATH:+$AOS_P0_EXTRA_PATH:}/usr/bin:/bin
+# The card's arch for every extension a round builds, from the pins (the plan's 7.5).
+TORCH_CUDA_ARCH_LIST=$(sed -n 's/^TORCH_CUDA_ARCH_LIST=//p' "$code/phase0/env/versions.env")
+[[ $TORCH_CUDA_ARCH_LIST =~ ^[0-9]+\.[0-9]+$ ]] || { echo "campaign: no TORCH_CUDA_ARCH_LIST in versions.env" >&2; exit 2; }
+export TORCH_CUDA_ARCH_LIST
 # The plan's model settings, fixed for every round.
 export AOS_LLM_TEMPERATURE=0.6 AOS_LLM_TOP_P=0.95 AOS_LLM_THINKING_BUDGET=2048 AOS_LLM_MAX_TOKENS=12000 \
   AOS_LLM_CONTEXT_WINDOW=262144 AOS_LLM_BASE_URL AOS_LLM_MODEL

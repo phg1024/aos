@@ -93,6 +93,18 @@
   </ul>
   <p>Tests now: 38 unit tests; 97 script tests on the Mac and 71 on Linux.</p>
 
+  <h2>After tc1 (2026-11-12)</h2>
+  <p>tc1 passed every tet check (torch 2.7.1+cu128, sm_75, and a <code>load_inline</code> extension that computed correct squares on the card). It failed the gsplat check with exit 6. gsplat 1.5.3's <code>rasterize_to_pixels</code> asserts <code>backgrounds.shape == image_dims + (channels,)</code>, with <code>image_dims = means2d.shape[:-2]</code>. The check never passed <code>packed</code>, so it got gsplat's default, <code>packed=True</code>. In packed mode <code>means2d</code> is <code>[nnz, 2]</code>, so the assertion wants <code>[3]</code>, and the check passed <code>[1, 3]</code>. eval read this from the installed source. The trainer uses <code>packed=False</code>, where <code>[1, 3]</code> is right, so it was not affected. What changed:</p>
+  <ul>
+    <li><b>One set of options.</b> <code>train_blender.raster_options()</code> gives the arguments the recipe fixes: packed, rasterize mode, and a background shaped for packed or unpacked. The trainer and the toolchain check both rasterize with it. A unit test encodes 1.5.3's rule from that source and checks the trainer's background against it, both as the trainer calls it (<code>[1, 3]</code>, unpacked) and for the packed case that failed. A second test checks that neither file passes <code>backgrounds=</code> or <code>packed=</code> to rasterization() any other way.</li>
+    <li><b>The check now runs csrc forward and backward.</b> One Gaussian, slightly off the axis so that symmetry cannot zero the gradient. The check wants alpha above 0.5 at the center, the white background at a corner, and a finite, non-zero gradient on the mean. The report records the gradient.</li>
+    <li><b>LPIPS-VGG offline</b> (gsplat env). The check first confirms that the VGG16 backbone is in <code>TORCH_HOME</code> and that its sha256 starts with the hash in its file name. It then loads LPIPS with the network shut: any socket connect, name lookup or <code>torch.hub</code> download raises an error and is recorded, and any attempt fails the check. It scores an image against itself (0) and against a noised copy.</li>
+    <li><b><code>TORCH_CUDA_ARCH_LIST=7.5</code></b> is exported by <code>job.sh</code> for both modes and by <code>campaign.sh</code>, read from <code>env/versions.env</code>. The toolchain check fails if it is anything else.</li>
+    <li><b>VRAM in the report.</b> The report now has PyTorch's peak allocated and reserved memory. From NVML, it records the card's whole used figure before and after, beside the memory NVML lists for this process. The idle card shows 282 MiB in use with no compute process. memcap's 8,000 MiB limit counts only the memory NVML lists against the child's own processes, never the card's total; this was already so, and a test and memcap's docstring now say it. The vram check fails if NVML lists no memory figure for this process, because memcap could not measure a child either.</li>
+    <li><b>Whole tracebacks.</b> A failed check, or a failed fit, keeps the start and the end of its traceback. The report used to keep only the last 800 characters, which lost tc1's first frames.</li>
+  </ul>
+  <p>Tests: 122 unit tests on the Mac. Phase 0's scripts: 94 on the Mac and 64 on Linux. The campaign driver: 30 on the Mac and 32 on Linux. None of this has run on the card yet; tc2 is the first run.</p>
+
   <h2>How to run the tests</h2>
   <pre>python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_*.py'
 bash bench/tet-campaign/tests/test_phase0_scripts.sh</pre>

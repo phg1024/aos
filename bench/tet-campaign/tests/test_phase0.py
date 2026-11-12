@@ -24,12 +24,14 @@ from PIL import Image
 from scipy.signal import convolve2d
 
 CAMPAIGN = Path(__file__).resolve().parents[1]
-for p in (CAMPAIGN / "reference", CAMPAIGN / "node", CAMPAIGN / "phase0" / "data", CAMPAIGN / "phase0" / "gsplat"):
+for p in (CAMPAIGN / "reference", CAMPAIGN / "node", CAMPAIGN / "phase0" / "data", CAMPAIGN / "phase0" / "gsplat",
+          CAMPAIGN / "phase0" / "env"):
     sys.path.insert(0, str(p))
 
 import blender  # noqa: E402
 import quality  # noqa: E402
 import summarize  # noqa: E402
+import toolchain_check  # noqa: E402
 import train_blender  # noqa: E402
 import unpack  # noqa: E402
 import windows  # noqa: E402
@@ -373,6 +375,44 @@ class TrainRecipeTest(unittest.TestCase):
         self.assertEqual(r["ssim_lambda"], 0.2)
         self.assertEqual(r["background"], [1.0, 1.0, 1.0])
 
+    @staticmethod
+    def gsplat_background_shape(means_shape, viewmats_shape, channels, packed):
+        """gsplat 1.5.3's rule, from its installed source on the node (read by eval, 2026-11-12):
+        rendering.py batch_dims = means.shape[:-2], C = viewmats.shape[-3]; projection gives means2d
+        [*batch_dims, C, N, 2] unpacked, [nnz, 2] packed; RGB leaves backgrounds as passed; and
+        cuda/_wrapper.py rasterize_to_pixels asserts backgrounds.shape == image_dims + (channels,)
+        with image_dims = means2d.shape[:-2]."""
+        batch_dims = tuple(means_shape[:-2])
+        n, c = means_shape[-2], viewmats_shape[-3]
+        means2d = (17, 2) if packed else batch_dims + (c, n, 2)
+        return means2d[:-2] + (channels,)
+
+    def test_background_matches_gsplat_153(self):
+        # As the trainer calls it: means [N, 3], one view (train_w2c[i:i + 1], [1, 4, 4]), RGB colors from SH.
+        n = 100_000
+        rule = self.gsplat_background_shape((n, 3), (1, 4, 4), 3, train_blender.RECIPE["packed"])
+        options = train_blender.raster_options(train_blender.RECIPE, cameras=1)
+        self.assertEqual(options["backgrounds"].shape, rule)
+        self.assertEqual(rule, (1, 3))
+        np.testing.assert_array_equal(options["backgrounds"], [[1.0, 1.0, 1.0]])
+        self.assertEqual((options["packed"], options["rasterize_mode"]), (False, "classic"))
+        # tc1's failure: gsplat's default, packed, wants [3]; [1, 3] was refused.
+        packed = dict(train_blender.RECIPE, packed=True)
+        self.assertEqual(train_blender.raster_options(packed, 1)["backgrounds"].shape,
+                         self.gsplat_background_shape((n, 3), (1, 4, 4), 3, True))
+        self.assertEqual(train_blender.raster_options(train_blender.RECIPE, 4)["backgrounds"].shape,
+                         self.gsplat_background_shape((n, 3), (4, 4, 4), 3, False))
+
+    def test_trainer_and_toolchain_check_rasterize_with_the_same_options(self):
+        trainer = (CAMPAIGN / "phase0" / "gsplat" / "train_blender.py").read_text()
+        check = (CAMPAIGN / "phase0" / "env" / "toolchain_check.py").read_text()
+        for source in (trainer, check):
+            self.assertIn("raster_options(", source)
+            self.assertNotIn("backgrounds=", source)
+            self.assertNotIn("packed=", source.replace("packed=recipe[\"packed\"])", ""))
+        self.assertIn("**options", trainer)
+        self.assertIn("**options)", check)
+
     def test_sh_degree_schedule(self):
         self.assertEqual([train_blender.sh_degree_at(s) for s in (0, 999, 1000, 2999, 3000, 29_999)], [0, 0, 1, 2, 3, 3])
 
@@ -416,6 +456,65 @@ class TrainRecipeTest(unittest.TestCase):
                 self.assertEqual(train_blender.main(["--scene-dir", d, "--seed", "0", "--out", str(out)]), 2)
                 self.assertEqual(train_blender.main(["--scene-dir", d, "--seed", "0", "--out", str(Path(d) / "y.json"),
                                                      "--max-steps", "100", "--eval-steps", "200"]), 2)
+
+
+class ToolchainCheckTest(unittest.TestCase):
+    def test_a_long_trace_keeps_its_first_frames_and_its_error(self):
+        for module in (toolchain_check, train_blender):
+            try:
+                raise AssertionError("first-frame " + "x" * 40_000 + " the-error")
+            except AssertionError:
+                text = module.trace_text(1000)
+            self.assertLessEqual(len(text), 1010)
+            self.assertIn("Traceback", text)
+            self.assertTrue(text.rstrip().endswith("the-error"))
+
+    def test_network_shut_refuses_and_lists_every_attempt_then_restores(self):
+        import socket
+        import types
+        import urllib.request
+        from unittest import mock
+
+        def download(url, dst, *args, **kwargs):
+            raise AssertionError("the real download ran")
+
+        hub = types.SimpleNamespace(download_url_to_file=download)
+        torch = types.ModuleType("torch")
+        torch.hub = hub
+        saved = (socket.socket.connect, socket.create_connection, socket.getaddrinfo)
+        attempts = []
+        with mock.patch.dict(sys.modules, {"torch": torch, "torch.hub": hub}):
+            with toolchain_check.network_shut(attempts):
+                with self.assertRaises(OSError):
+                    urllib.request.urlopen("http://127.0.0.1:9/x", timeout=1)
+                with self.assertRaises(OSError):
+                    hub.download_url_to_file("https://download.pytorch.org/models/x.pth", "/nonexistent")
+                with self.assertRaises(OSError):
+                    socket.socket().connect(("127.0.0.1", 9))
+            self.assertIs(hub.download_url_to_file, download)
+        self.assertEqual((socket.socket.connect, socket.create_connection, socket.getaddrinfo), saved)
+        self.assertGreaterEqual(len(attempts), 3)
+        self.assertTrue(any(a.startswith("download") for a in attempts))
+
+    def test_card_view_sets_this_process_apart(self):
+        import os
+
+        class Nvml:
+            def memory(self, card):
+                return (282 + 900) << 20, 11264 << 20
+
+            def processes(self, card):
+                return [(os.getpid(), 900 << 20), (4242, None)]
+
+        view = toolchain_check.card_view(Nvml(), None)
+        self.assertEqual((view["card_used_mib"], view["this_process_mib"], view["other_pids"]), (1182.0, 900.0, [4242]))
+
+        class Unlisted(Nvml):
+            def processes(self, card):
+                return []
+
+        view = toolchain_check.card_view(Unlisted(), None)
+        self.assertEqual((view["this_process_mib"], view["this_process_listed"]), (None, False))
 
 
 class SummarizeTest(unittest.TestCase):

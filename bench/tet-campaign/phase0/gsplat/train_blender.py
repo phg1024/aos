@@ -98,6 +98,23 @@ def means_lr_gamma(max_steps: int, recipe: dict = RECIPE) -> float:
     return recipe["means_lr_final_ratio"] ** (1.0 / max_steps)
 
 
+def trace_text(limit: int = 16_000) -> str:
+    """The current exception's traceback; when long, its start and its end, never only one."""
+    text = traceback.format_exc()
+    return text if len(text) <= limit else text[:limit // 2] + "\n[...]\n" + text[-limit // 2:]
+
+
+def raster_options(recipe: dict = RECIPE, cameras: int = 1) -> dict:
+    """The rasterization() arguments the recipe fixes, for `cameras` views and no batch dims; the
+    background as a numpy array, [cameras, 3]. gsplat 1.5.3 wants backgrounds of shape image_dims +
+    (channels,), with image_dims = means2d.shape[:-2]: (C,) unpacked, but () packed, so the background's
+    shape depends on packed. toolchain_check.py rasterizes with these same options."""
+    background = np.asarray(recipe["background"], np.float32)
+    if not recipe["packed"]:
+        background = np.repeat(background[None], cameras, axis=0)
+    return {"packed": recipe["packed"], "rasterize_mode": recipe["rasterize_mode"], "backgrounds": background}
+
+
 def initial_points(seed: int, recipe: dict = RECIPE) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Points uniform in the cube, random colors, and log scales from the 3 nearest neighbors."""
     from scipy.spatial import cKDTree
@@ -255,7 +272,8 @@ def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save)
     train_w2c = torch.as_tensor(train.w2c, **f32)
     test_w2c = torch.as_tensor(test.w2c, **f32)
     K = torch.as_tensor(train.K, **f32)[None]
-    bg = torch.tensor([recipe["background"]], **f32)
+    options = raster_options(recipe, cameras=1)  # one view per step and per evaluation render
+    options["backgrounds"] = torch.as_tensor(options["backgrounds"], **f32)
 
     points, rgb, log_scales = initial_points(seed, recipe)
     n = points.shape[0]
@@ -284,7 +302,7 @@ def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save)
             means=params["means"], quats=params["quats"], scales=torch.exp(params["scales"]),
             opacities=torch.sigmoid(params["opacities"]), colors=colors, viewmats=w2c, Ks=K,
             width=size, height=size, near_plane=recipe["near_plane"], far_plane=recipe["far_plane"],
-            sh_degree=sh_degree, packed=recipe["packed"], rasterize_mode=recipe["rasterize_mode"], backgrounds=bg)
+            sh_degree=sh_degree, **options)
 
     @torch.no_grad()
     def evaluate(step: int, sh_degree: int) -> dict:
@@ -395,7 +413,7 @@ def main(argv=None) -> int:
             report["complete"] = True
         except Exception as e:  # noqa: BLE001 - recorded, then the run fails
             report["error"] = f"{type(e).__name__}: {e}"
-            report["trace"] = traceback.format_exc()[-2000:]
+            report["trace"] = trace_text()
         save()
     return 1 if "error" in report else 0
 

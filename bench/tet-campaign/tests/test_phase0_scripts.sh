@@ -83,7 +83,7 @@ for env in tet gsplat; do
   cat > "$S/envs/$env/bin/python" <<STUB
 #!/bin/bash
 script=\$(basename "\$2")
-echo "$env \$script CUDA_HOME=\${CUDA_HOME-} CUDA_INC_PATH=\${CUDA_INC_PATH-} RUN=\${AOS_CH13_RUN-} \${*:3}" >> "\$STUB_LOG/calls"
+echo "$env \$script CUDA_HOME=\${CUDA_HOME-} CUDA_INC_PATH=\${CUDA_INC_PATH-} RUN=\${AOS_CH13_RUN-} ARCH=\${TORCH_CUDA_ARCH_LIST-} \${*:3}" >> "\$STUB_LOG/calls"
 case \$script in
   toolchain_check.py)
     echo '{"passed": true}'
@@ -140,11 +140,11 @@ expect_job() {
 
 expect_job "toolchain passes in both envs" 0 tc1 -- toolchain
 bad=
-grep -q "^tet toolchain_check.py CUDA_HOME=$S/envs/tet CUDA_INC_PATH=$S/envs/tet/targets/x86_64-linux/include RUN=$S/phase0/runs/tc1 --gpu-name RTX_2080_Ti --build-dir $S/phase0/runs/tc1/ext-tet\$" "$STUB_LOG/calls" || bad="tet call: $(cat "$STUB_LOG/calls")"
+grep -q "^tet toolchain_check.py CUDA_HOME=$S/envs/tet CUDA_INC_PATH=$S/envs/tet/targets/x86_64-linux/include RUN=$S/phase0/runs/tc1 ARCH=7.5 --gpu-name RTX_2080_Ti --build-dir $S/phase0/runs/tc1/ext-tet\$" "$STUB_LOG/calls" || bad="tet call: $(cat "$STUB_LOG/calls")"
 grep -q "^gsplat toolchain_check.py CUDA_HOME=$S/envs/gsplat .* --gsplat\$" "$STUB_LOG/calls" || bad="$bad; gsplat call"
 [[ -s $S/phase0/runs/tc1/toolchain-tet.json && -s $S/phase0/runs/tc1/toolchain-gsplat.json ]] || bad="$bad; no reports"
 grep -q "health=ok" "$S/phase0/runs/tc1/health.txt" || bad="$bad; no health record"
-outcome "job.sh: toolchain runs each env with its own CUDA_HOME and include path, marked, gsplat with --gsplat" "$bad"
+outcome "job.sh: toolchain runs each env with its own CUDA_HOME and include path, TORCH_CUDA_ARCH_LIST=7.5, marked, gsplat with --gsplat" "$bad"
 expect_job "a failed toolchain check fails the job" 6 tc2 STUB_TOOLCHAIN_FAIL=gsplat -- toolchain
 NOW=2026-11-11T05:45:00-08:00 expect_job "toolchain at 05:45 is not started" 8 tc3 -- toolchain
 [[ ! -e $STUB_LOG/calls ]] && grep -qx toolchain "$S/phase0/runs/tc3/remaining.txt"
@@ -154,7 +154,7 @@ expect_job "the default baseline" 0 b1 -- baseline
 bad=
 fits=$(grep -o 'train_blender.py.*' "$STUB_LOG/calls" | sed -E 's/.*nerf_synthetic\/([a-z]+) --seed ([0-9]+).*/\1:\2/' | tr '\n' ' ')
 [[ $fits == "lego:0 lego:1 lego:2 ficus:0 ship:0 drums:0 " ]] || bad="fits were: $fits"
-[[ $(grep -c "RUN=$S/phase0/runs/b1 " "$STUB_LOG/calls") == 6 ]] || bad="$bad; a fit lacked the run marker"
+[[ $(grep -c "RUN=$S/phase0/runs/b1 ARCH=7.5 " "$STUB_LOG/calls") == 6 ]] || bad="$bad; a fit lacked the run marker or the arch list"
 grep -qF "| lego | 7000 | 0,1,2 | 31.00 ± 1.00 |" "$S/phase0/runs/b1/summary.md" || bad="$bad; summary.md: $(head -3 "$S/phase0/runs/b1/summary.md")"
 [[ $(grep -c "health=ok" "$S/phase0/runs/b1/health.txt") == 6 ]] || bad="$bad; not one node check per fit"
 outcome "job.sh: the default baseline fits lego three times and the others once, marked, node checked, summarized" "$bad"

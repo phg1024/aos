@@ -317,6 +317,22 @@ class MemcapTest(Tmp):
         r = w.result()
         self.assertEqual((r["peak_mib"], r["over_limit"], r["foreign"], killed), (9300.0, True, [7], [1]))
 
+    def test_the_limit_counts_our_processes_not_the_card(self):
+        # The idle card shows 282 MiB in use with no compute process; Watch never reads that figure.
+        class Lib:
+            def nvmlDeviceGetMemoryInfo(self, handle, ref):
+                info = ref._obj
+                info.total, info.used = 11264 * memcap.MIB, (282 + 7900) * memcap.MIB
+                info.free = info.total - info.used
+                return memcap.NVML_SUCCESS
+
+        nvml = object.__new__(memcap.Nvml)
+        nvml.lib = Lib()
+        self.assertEqual(nvml.memory(None), ((282 + 7900) * memcap.MIB, 11264 * memcap.MIB))
+        w = memcap.Watch(lambda: [(5, 7900 << 20)], root_pid=5, limit_mib=8000, tree_of=lambda root: {5})
+        w.poll()
+        self.assertEqual((w.result()["peak_mib"], w.result()["over_limit"]), (7900.0, False))
+
     def test_an_unreadable_memory_figure_is_said(self):
         w = memcap.Watch(lambda: [(5, None)], root_pid=5, limit_mib=10, tree_of=lambda root: {5})
         w.poll()

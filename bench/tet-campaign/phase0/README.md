@@ -45,7 +45,11 @@ dataset, each env, and the LPIPS weights.
    manifest go to `<scratch>/phase0/runs/d1/`. Never run these on the Mac or
    by hand on the host.
 4. `submit.sh tc1 toolchain`: both envs on the card, written to
-   `<scratch>/phase0/runs/tc1/toolchain-{tet,gsplat}.json`.
+   `<scratch>/phase0/runs/tc1/toolchain-{tet,gsplat}.json`. In the gsplat env,
+   csrc rasterizes and backpropagates with the trainer's own options
+   (`train_blender.raster_options`), and LPIPS-VGG loads from `TORCH_HOME`
+   with the network shut. Each report records peak VRAM: PyTorch's peak, and
+   NVML's view of the card, its whole used figure beside this process's own.
 5. `submit.sh p0 baseline`: lego with seeds 0, 1 and 2, then ficus, ship and
    drums with seed 0, each scored at 7k and 30k steps. Results go to
    `<scratch>/phase0/runs/p0/`; the table is in `summary.md`.
