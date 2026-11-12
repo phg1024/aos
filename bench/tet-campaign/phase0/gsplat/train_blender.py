@@ -1,7 +1,7 @@
 """Phase 0: fits one NeRF synthetic scene with gsplat and scores it on the test views.
 
     <gsplat env>/bin/python -I train_blender.py --scene-dir DIR --seed N --out OUT.json
-        [--max-steps 30000] [--eval-steps 7000 30000] [--size 400]
+        [--max-steps 30000] [--eval-steps 7000 30000] [--size 400] [--visuals]
 
 gsplat's example trainer reads COLMAP scenes only, so this is a small trainer
 against gsplat's rasterization API that follows the example's default recipe
@@ -28,6 +28,10 @@ and 99.9 percentiles and the min and max of the means of Gaussians with
 opacity above 0.05), the evidence for the tet mesh's +-1.5 cube. The report is written after each evaluation, so a fit killed after
 7,000 steps keeps its 7,000-step numbers; "complete" says whether it finished.
 The LPIPS backbone must already be in TORCH_HOME: nothing is downloaded here.
+With --visuals (off by default), each evaluation also writes the model and
+pictures to OUT's stem + "-visuals" (visuals.py says what): after the
+evaluation's numbers are taken and outside the training time, and the report
+gains a "visuals" entry. Without it, nothing of this runs.
 Exit status: 0 fitted and scored, 1 failed, 2 usage.
 """
 
@@ -54,6 +58,7 @@ import numpy as np  # noqa: E402
 
 import blender  # noqa: E402
 import quality  # noqa: E402
+import visuals as visual_files  # noqa: E402
 
 # gsplat 1.5's simple_trainer defaults, for one image per step.
 RECIPE = {
@@ -113,6 +118,19 @@ def raster_options(recipe: dict = RECIPE, cameras: int = 1) -> dict:
     if not recipe["packed"]:
         background = np.repeat(background[None], cameras, axis=0)
     return {"packed": recipe["packed"], "rasterize_mode": recipe["rasterize_mode"], "backgrounds": background}
+
+
+def rasterize(rasterization, params, w2c, K, size: int, sh_degree: int, recipe: dict, options: dict):
+    """gsplat's rasterization() of params (as the optimizer holds them) for the views w2c [C, 4, 4].
+    The trainer and render_gaussians.py both render through this."""
+    import torch
+
+    colors = torch.cat([params["sh0"], params["shN"]], 1)
+    return rasterization(
+        means=params["means"], quats=params["quats"], scales=torch.exp(params["scales"]),
+        opacities=torch.sigmoid(params["opacities"]), colors=colors, viewmats=w2c, Ks=K,
+        width=size, height=size, near_plane=recipe["near_plane"], far_plane=recipe["far_plane"],
+        sh_degree=sh_degree, **options)
 
 
 def initial_points(seed: int, recipe: dict = RECIPE) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -237,8 +255,10 @@ def lpips_weights_present() -> Path:
     return path
 
 
-def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save) -> None:
-    """Fits the scene, filling in report and calling save() after each evaluation."""
+def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save, visuals: Path | None = None) -> None:
+    """Fits the scene, filling in report and calling save() after each evaluation. With visuals, a
+    directory, also writes the model and the pictures there at each evaluation (visuals.py), after the
+    evaluation's numbers are taken and outside the training time."""
     import random
 
     import gsplat
@@ -297,12 +317,36 @@ def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save)
     state = strategy.initialize_state(scene_scale=scale)
 
     def render(w2c, sh_degree):
-        colors = torch.cat([params["sh0"], params["shN"]], 1)
-        return rasterization(
-            means=params["means"], quats=params["quats"], scales=torch.exp(params["scales"]),
-            opacities=torch.sigmoid(params["opacities"]), colors=colors, viewmats=w2c, Ks=K,
-            width=size, height=size, near_plane=recipe["near_plane"], far_plane=recipe["far_plane"],
-            sh_degree=sh_degree, **options)
+        return rasterize(rasterization, params, w2c, K, size, sh_degree, recipe, options)
+
+    if visuals is not None:
+        visual_ids = [visual_files.view_index(test.names, v) for v in visual_files.VIEWS]
+        report["visuals"] = {"dir": visuals.name, "views": list(visual_files.VIEWS), "steps": []}
+
+        @torch.no_grad()
+        def write_visuals(step: int, sh_degree: int, result: dict) -> None:
+            """The model, the four comparisons and, at the last evaluation, the contact sheet."""
+            step_dir = visuals / f"step-{step:05d}"
+            step_dir.mkdir(parents=True)
+            meta = {"scene": scene_dir.name, "seed": seed, "step": step, "sh_degree": sh_degree, "size": size,
+                    "K": train.K.tolist(), "recipe": recipe, "gaussians": int(params["means"].shape[0])}
+            visual_files.save_model(step_dir / "model.npz", {k: params[k].detach().cpu().numpy()
+                                                             for k in visual_files.PARAMS}, meta)
+            views, renders = {}, []
+            for name, i in zip(visual_files.VIEWS, visual_ids):
+                img = render(test_w2c[i:i + 1], sh_degree)[0].clamp(0.0, 1.0)[0].double().cpu().numpy()
+                gt = test.images[i]
+                # As evaluate() has it: float32 divided by 255, then float64.
+                gt_f = (gt.astype(np.float32) / np.float32(255.0)).astype(np.float64)
+                views[name] = (gt, img, quality.psnr(img, gt_f), result["psnr_per_view"][i])
+                renders.append(img)
+            visual_files.write_views(step_dir, views, meta)
+            if step == max(recipe["eval_steps"]):
+                visual_files.contact_sheet(visuals / f"{scene_dir.name}-s{seed}-contact.png", renders)
+            entry = {"step": step, "dir": step_dir.name}
+            entry.update(peaks("visuals"))
+            entry.update(visual_files.budget_check(visuals))
+            report["visuals"]["steps"].append(entry)
 
     @torch.no_grad()
     def evaluate(step: int, sh_degree: int) -> dict:
@@ -378,6 +422,9 @@ def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save)
             save()
             print(f"step {step + 1}: psnr {result['psnr']:.3f} ssim {result['ssim']:.4f} lpips {result['lpips_vgg']:.4f} "
                   f"train {train_seconds:.1f}s gaussians {result['gaussians']}", file=sys.stderr, flush=True)
+            if visuals is not None:
+                write_visuals(step + 1, sh_degree, result)
+                save()
             t0 = time.perf_counter()
         if step % 1000 == 0 and not math.isfinite(loss.item()):
             raise RuntimeError(f"loss is {loss.item()} at step {step}")
@@ -391,14 +438,18 @@ def main(argv=None) -> int:
     ap.add_argument("--max-steps", type=int, default=RECIPE["max_steps"])
     ap.add_argument("--eval-steps", type=int, nargs="+", default=RECIPE["eval_steps"])
     ap.add_argument("--size", type=int, default=blender.SIZE)
+    ap.add_argument("--visuals", action="store_true",
+                    help="also save the model and pictures at each evaluation, in <out stem>-visuals/")
     args = ap.parse_args(argv)
     if any(s < 1 or s > args.max_steps for s in args.eval_steps):
         print("train_blender: eval steps must lie in 1..max-steps", file=sys.stderr)
         return 2
     out = Path(args.out)
-    if out.exists():
-        print(f"train_blender: {out} exists", file=sys.stderr)
-        return 2
+    visuals = out.with_name(out.stem + "-visuals") if args.visuals else None
+    for path in (out, visuals):
+        if path is not None and path.exists():
+            print(f"train_blender: {path} exists", file=sys.stderr)
+            return 2
     recipe = dict(RECIPE, max_steps=args.max_steps, eval_steps=sorted(set(args.eval_steps)))
     report = {"scene": Path(args.scene_dir).name, "seed": args.seed, "complete": False, "evals": []}
     with VramPoller() as poller:
@@ -409,7 +460,7 @@ def main(argv=None) -> int:
             write_report(out, report)
 
         try:
-            fit(Path(args.scene_dir), args.seed, recipe, args.size, report, save)
+            fit(Path(args.scene_dir), args.seed, recipe, args.size, report, save, visuals)
             report["complete"] = True
         except Exception as e:  # noqa: BLE001 - recorded, then the run fails
             report["error"] = f"{type(e).__name__}: {e}"

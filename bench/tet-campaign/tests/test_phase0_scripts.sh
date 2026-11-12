@@ -171,6 +171,18 @@ outcome "job.sh: a fit with no report gets an error stub; a killed fit keeps its
 expect_job "fits named on the command line" 0 b3 -- baseline drums:4
 [[ $(grep -c train_blender "$STUB_LOG/calls") == 1 ]] && grep -q "drums --seed 4" "$STUB_LOG/calls"
 outcome "job.sh: only the named fit runs" "$([[ $? == 0 ]] || echo "calls: $(cat "$STUB_LOG/calls")")"
+grep -q -- "--visuals" "$STUB_LOG/calls"
+outcome "job.sh: a baseline fit is not given --visuals" "$([[ $? != 0 ]] || echo "calls: $(cat "$STUB_LOG/calls")")"
+expect_job "visuals by default" 0 v1 -- visuals
+bad=
+fits=$(grep -o 'train_blender.py.*' "$STUB_LOG/calls" | sed -E 's/.*nerf_synthetic\/([a-z]+) --seed ([0-9]+).*/\1:\2/' | tr '\n' ' ')
+[[ $fits == "lego:0 ficus:0 " ]] || bad="fits were: $fits"
+[[ $(grep -c -- "--out $S/phase0/runs/v1/[a-z]*-s0.json --visuals\$" "$STUB_LOG/calls") == 2 ]] || bad="$bad; calls: $(cat "$STUB_LOG/calls")"
+[[ -s $S/phase0/runs/v1/summary.md ]] || bad="$bad; no summary"
+outcome "job.sh: visuals fits lego:0 and ficus:0 with --visuals, and summarizes them" "$bad"
+expect_job "visuals with named fits" 0 v2 -- visuals ship:1
+grep -q -- "ship --seed 1 --out $S/phase0/runs/v2/ship-s1.json --visuals\$" "$STUB_LOG/calls"
+outcome "job.sh: visuals runs only the named fit, with --visuals" "$([[ $? == 0 ]] || echo "calls: $(cat "$STUB_LOG/calls")")"
 expect_job "a fit that is not scene:seed" 2 b4 -- baseline chair:0
 expect_job "a scene with no data" 2 b5 -- baseline lego:0 lego
 mv "$S/torch-home/hub/checkpoints/vgg16-397923af.pth" "$T/vgg"
@@ -407,6 +419,18 @@ bad= args=$(ray_args)
 [[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_P0_FIT_SECONDS=3600 $S/code/phase0/job.sh p1 baseline lego:0 ficus:0 " ]] || bad="$bad; entrypoint"
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
 outcome "submit.sh baseline: one GPU, 8 CPUs, 16 GiB, the resources, a readable id and metadata, plain words only" "${bad:+$bad: $args}"
+submit zsh "$campaign/phase0/submit.sh" v1 visuals
+bad= args=$(ray_args)
+[[ $args == *"--submission-id ch13-p0-visuals-v1 "* ]] || bad="submission id"
+[[ $args == *"--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources {\"host_x\":0.001,\"vram_mib\":8500} --entrypoint-memory 17179869184 "* ]] || bad="$bad; resources"
+[[ $args == *'"mode":"visuals"'* ]] || bad="$bad; metadata"
+[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_P0_FIT_SECONDS=3600 $S/code/phase0/job.sh v1 visuals " ]] || bad="$bad; entrypoint"
+outcome "submit.sh visuals: the baseline's GPU, CPUs, memory and resources, its own id" "${bad:+$bad: $args}"
+# 03:00 Pacific leaves 3 h before 06:00: two fits (2 x 3,780 s) fit, the baseline's six do not.
+NOW=2026-11-11T03:00:00-08:00 submit zsh "$campaign/phase0/submit.sh" v3 visuals
+outcome "submit.sh visuals: two fits' span, so it starts at 03:00" "$([[ $? == 0 ]] || cat "$T/out")"
+NOW=2026-11-11T03:00:00-08:00 submit zsh "$campaign/phase0/submit.sh" p3 baseline
+outcome "submit.sh baseline: six fits' span, refused at 03:00" "$([[ $? == 3 ]] || echo "it was not")"
 submit zsh "$campaign/phase0/submit.sh" e1 build gsplat
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-build-e1 "* ]] || bad="submission id"

@@ -105,6 +105,18 @@
   </ul>
   <p>Tests: 122 unit tests on the Mac. Phase 0's scripts: 94 on the Mac and 64 on Linux. The campaign driver: 30 on the Mac and 32 on Linux. None of this has run on the card yet; tc2 is the first run.</p>
 
+  <h2>Pictures and saved models (2026-11-12)</h2>
+  <p>The trainer saved neither images nor the model. <code>train_blender.py --visuals</code>, which is off by default, now writes both at each evaluation. It runs after that evaluation's numbers are taken and outside the training time. Its peak memory is recorded on its own, so it does not count toward the next training peak. Each fit writes to <code>&lt;scene&gt;-s&lt;seed&gt;-visuals/</code>:</p>
+  <ul>
+    <li><b>The model:</b> <code>step-NNNNN/model.npz</code> holds the parameters as the optimizer holds them, plus the recipe, step, SH degree, size and intrinsics. <code>render_gaussians.py</code> renders it again for any views, through the trainer's own <code>rasterize()</code> and <code>raster_options()</code>. shN is stored as float16: it is 45 of a Gaussian's 59 numbers, and this cuts a Gaussian from 236 to 146 bytes a step. So a re-render is close to the trainer's, not bit-equal. The rest is stored as float32.</li>
+    <li><b>Comparisons:</b> for r_0, r_50, r_100 and r_150, one 1200 &times; 400 PNG per view: ground truth | render | error. The error is the mean over RGB of |render &minus; truth|, on a fixed scale of 0 to 0.25, clipped above, with an inferno colormap. <code>views.json</code> records the scale and each view's PSNR. Those PSNRs are computed the way <code>evaluate()</code> computes them, next to the report's own figure for the view. The render is over the recipe's white background and the truth is composited on white, as the metrics have them.</li>
+    <li><b>Contact sheet:</b> the four renders at 30k side by side (1600 &times; 400). Every image is at the native 400 pixels.</li>
+    <li><b>Size:</b> the report records each step's total against a 90 MB budget. At 250,000 Gaussians, the two models come to about 73 MB before compression, and the PNGs to about 9 MB. That's under 100 MB, but not by a wide margin if a scene grows past that count.</li>
+  </ul>
+  <p><b>Without the flag, nothing changes.</b> Every statement in <code>fit()</code> that touches the visuals sits under <code>if visuals is not None:</code>, and a test walks fit()'s syntax tree to enforce that. A mutation check confirmed the test fails on an unguarded call. The trainer's rendering moved into <code>rasterize()</code>, with the same arguments. A test of main() shows that without the flag it passes <code>visuals=None</code> and writes only the report, with the same keys as before. The fits' numbers themselves cannot be compared byte for byte on the Mac. They are not bit-reproducible on the GPU either, since gsplat's backward uses atomics.</p>
+  <p><code>submit.sh v1 visuals</code> runs lego:0 and ficus:0 by default, with the baseline's resources and run-name rules. Its window span covers two fits, not six.</p>
+  <p>Tests: 132 unit tests on the Mac. Phase 0's scripts: 102 on the Mac and 69 on Linux. The GPU paths (the trainer's write_visuals and render_gaussians' rendering) have not run yet; v1 is their first run.</p>
+
   <h2>How to run the tests</h2>
   <pre>python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_*.py'
 bash bench/tet-campaign/tests/test_phase0_scripts.sh</pre>

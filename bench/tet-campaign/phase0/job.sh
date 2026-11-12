@@ -2,6 +2,8 @@
 # One Phase 0 job on the 2080 Ti; Ray runs it as the entrypoint. Usage:
 #   job.sh <run name> toolchain                 both envs proved on the card (toolchain_check.py)
 #   job.sh <run name> baseline [scene:seed ...]  gsplat fits, by default lego:0 lego:1 lego:2 ficus:0 ship:0 drums:0
+#   job.sh <run name> visuals [scene:seed ...]   the same fits with --visuals (model and pictures), by default
+#                                                lego:0 ficus:0
 # Needs AOS_CH13_SCRATCH (code in <scratch>/code, envs in <scratch>/envs, data in <scratch>/data,
 # LPIPS weights in <scratch>/torch-home), AOS_GPU_NAME (spaces as underscores) and AOS_EXPECT_DRIVER.
 # Writes everything to <scratch>/phase0/runs/<name> as it happens; a used name is refused untouched.
@@ -16,7 +18,7 @@
 # Exit status: 0 all passed, 2 usage, 3 the node check failed, 5 the run name was used,
 # 6 a toolchain check failed, 7 a fit failed, 8 stopped before a quiet window, 143 stopped.
 set -u
-name=${1:?run name}; mode=${2:?toolchain or baseline}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline or visuals}; shift 2
 : "${AOS_CH13_SCRATCH:?}" "${AOS_GPU_NAME:?}" "${AOS_EXPECT_DRIVER:?}"
 root=$AOS_CH13_SCRATCH
 code=$(cd "$(dirname "$0")/.." && pwd)
@@ -27,7 +29,7 @@ margin=120
 toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
 [[ $fit_limit =~ ^[1-9][0-9]*$ ]] || { echo "job: AOS_P0_FIT_SECONDS must be whole seconds" >&2; exit 2; }
-case $mode in toolchain|baseline) ;; *) echo "job: mode must be toolchain or baseline" >&2; exit 2 ;; esac
+case $mode in toolchain|baseline|visuals) ;; *) echo "job: mode must be toolchain, baseline or visuals" >&2; exit 2 ;; esac
 
 runs=$root/phase0/runs
 run_dir=$runs/$name
@@ -125,7 +127,11 @@ if [[ $mode == toolchain ]]; then
 fi
 
 fits=("$@")
-(( ${#fits[@]} )) || fits=(lego:0 lego:1 lego:2 ficus:0 ship:0 drums:0)
+if (( ${#fits[@]} == 0 )); then
+  if [[ $mode == visuals ]]; then fits=(lego:0 ficus:0); else fits=(lego:0 lego:1 lego:2 ficus:0 ship:0 drums:0); fi
+fi
+visual_flag=()
+[[ $mode == visuals ]] && visual_flag=(--visuals)
 for fit in "${fits[@]}"; do
   [[ $fit =~ ^(lego|ficus|ship|drums):[0-9]+$ ]] || { echo "job: bad fit $fit, want scene:seed" >&2; exit 2; }
   [[ -r $root/data/nerf_synthetic/${fit%%:*}/transforms_train.json ]] || { echo "job: no data for ${fit%%:*}" >&2; exit 2; }
@@ -145,7 +151,7 @@ for fit in "${fits[@]}"; do
   out=$run_dir/$scene-s$seed.json
   run_in_group "$fit_limit" "$run_dir/$scene-s$seed.log" "$run_dir/$scene-s$seed.err" \
     "$py" -I "$code/phase0/gsplat/train_blender.py" --scene-dir "$root/data/nerf_synthetic/$scene" \
-    --seed "$seed" --out "$out"
+    --seed "$seed" --out "$out" ${visual_flag[@]+"${visual_flag[@]}"}
   status=$?
   echo "job: $scene seed $seed: exit $status"
   done_fits+=("$fit")

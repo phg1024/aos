@@ -2,9 +2,10 @@
 # Submits one Phase 0 job to Ray. Usage:
 #   submit.sh <run name> toolchain
 #   submit.sh <run name> baseline [scene:seed ...]
+#   submit.sh <run name> visuals [scene:seed ...]     baseline fits with --visuals, by default lego:0 ficus:0
 #   submit.sh <run name> build <tet|gsplat|lpips-weights> [--from-lock DIR]
 #   submit.sh <run name> data <Drive file id> [--license-id <Drive file id>]
-# The submission id is ch13-p0-<mode>-<name>. toolchain and baseline take the whole 2080 Ti: one GPU,
+# The submission id is ch13-p0-<mode>-<name>. toolchain, baseline and visuals take the whole 2080 Ti: one GPU,
 # 8 CPUs and AOS_RAY_RESOURCES, which must hold vram_mib 8500 and one host_* resource of 0.001, or the
 # driver could land on the head or beside another job. build takes no GPU, 4 CPUs and only that host
 # resource, and needs CONDA, the absolute path of conda or mamba on the node, for tet and gsplat.
@@ -17,7 +18,7 @@
 # nothing passed to the job is a key, and Phase 0 calls no model. Every value passed is one shell word
 # (spaces in the card's name as underscores), because Ray runs the entrypoint as one command line.
 set -e
-name=${1:?run name}; mode=${2:?toolchain, baseline, build or data}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, build or data}; shift 2
 : ${AOS_RAY:?the ray command}; : ${AOS_RAY_ADDRESS:?}; : ${AOS_RAY_RESOURCES:?entrypoint resources are required}
 : ${AOS_CH13_SCRATCH:?}
 memory=${AOS_RAY_MEMORY:-17179869184}
@@ -45,7 +46,7 @@ print(json.dumps({hosts[0]: 0.001}, separators=(",", ":")))' $AOS_RAY_RESOURCES 
   { echo "submit: AOS_RAY_RESOURCES must be vram_mib 8500 and one host_* of 0.001: $AOS_RAY_RESOURCES" >&2; exit 2; }
 
 case $mode in
-  toolchain|baseline)
+  toolchain|baseline|visuals)
     : ${AOS_GPU_NAME:?}; : ${AOS_EXPECT_DRIVER:?}
     for value in $AOS_GPU_NAME $AOS_EXPECT_DRIVER; do
       [[ $value =~ '^[A-Za-z0-9._/:-]+$' ]] || { echo "submit: not one plain word: $value" >&2; exit 2; }
@@ -55,7 +56,7 @@ case $mode in
       span=$(( 2 * (toolchain_limit + kill_after) + margin ))
     else
       fits=$#
-      (( fits )) || fits=6
+      (( fits )) || fits=$([[ $mode == visuals ]] && echo 2 || echo 6)
       span=$(( fits * (fit_limit + kill_after + margin) ))
     fi
     resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES)
@@ -87,7 +88,7 @@ case $mode in
     resources=(--entrypoint-num-cpus 2 --entrypoint-resources $host_only)
     entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_DATASTORE=$AOS_DATASTORE
       $AOS_CH13_SCRATCH/code/phase0/data/data_job.sh $name $@) ;;
-  *) echo "submit: mode must be toolchain, baseline, build or data" >&2; exit 2 ;;
+  *) echo "submit: mode must be toolchain, baseline, visuals, build or data" >&2; exit 2 ;;
 esac
 # windows.py prints the planned start on stderr and the seconds to wait, last, on stdout.
 planned=$(python3 -I $campaign/node/windows.py --seconds $span ${AOS_P0_NOW:+--now} ${AOS_P0_NOW:-} 2>&1) ||

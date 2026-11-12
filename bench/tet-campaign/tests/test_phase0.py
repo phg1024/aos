@@ -8,6 +8,7 @@ its recipe and its numpy parts only.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import math
@@ -32,8 +33,10 @@ import blender  # noqa: E402
 import quality  # noqa: E402
 import summarize  # noqa: E402
 import toolchain_check  # noqa: E402
+import render_gaussians  # noqa: E402
 import train_blender  # noqa: E402
 import unpack  # noqa: E402
+import visuals  # noqa: E402
 import windows  # noqa: E402
 
 
@@ -490,7 +493,8 @@ class ToolchainCheckTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     hub.download_url_to_file("https://download.pytorch.org/models/x.pth", "/nonexistent")
                 with self.assertRaises(OSError):
-                    socket.socket().connect(("127.0.0.1", 9))
+                    with socket.socket() as sk:
+                        sk.connect(("127.0.0.1", 9))
             self.assertIs(hub.download_url_to_file, download)
         self.assertEqual((socket.socket.connect, socket.create_connection, socket.getaddrinfo), saved)
         self.assertGreaterEqual(len(attempts), 3)
@@ -515,6 +519,155 @@ class ToolchainCheckTest(unittest.TestCase):
 
         view = toolchain_check.card_view(Unlisted(), None)
         self.assertEqual((view["this_process_mib"], view["this_process_listed"]), (None, False))
+
+
+class VisualsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_view_index_finds_the_four_views_by_stem(self):
+        names = [f"test/r_{i}.png" for i in range(200)]
+        self.assertEqual([visuals.view_index(names, v) for v in visuals.VIEWS], [0, 50, 100, 150])
+        with self.assertRaises(ValueError):
+            visuals.view_index(names, "r_200")
+
+    def test_heat_runs_from_the_first_stop_to_the_last_and_clips(self):
+        h = visuals.heat(np.array([[0.0, visuals.ERROR_MAX / 2, visuals.ERROR_MAX, 1.0]]))
+        np.testing.assert_array_equal(h[0, 0], visuals.COLORMAP[0])
+        np.testing.assert_array_equal(h[0, 1], visuals.COLORMAP[2])
+        np.testing.assert_array_equal(h[0, 2], visuals.COLORMAP[-1])
+        np.testing.assert_array_equal(h[0, 3], visuals.COLORMAP[-1])
+
+    def test_comparison_is_truth_render_error_at_the_native_size(self):
+        rng = np.random.default_rng(0)
+        gt = rng.integers(0, 256, size=(400, 400, 3), dtype=np.uint8)
+        render = gt / 255.0
+        c = visuals.comparison(gt, render)
+        self.assertEqual(c.shape, (400, 1200, 3))
+        np.testing.assert_array_equal(c[:, :400], gt)
+        np.testing.assert_array_equal(c[:, 400:800], gt)  # the render rounds back to the truth
+        self.assertTrue((c[:, 800:] == visuals.COLORMAP[0]).all())  # no error: the first stop
+        with self.assertRaises(ValueError):
+            visuals.comparison(gt, render[:200])
+
+    def test_write_views_and_contact_sheet(self):
+        from PIL import Image
+        gt = np.full((400, 400, 3), 255, np.uint8)
+        render = np.ones((400, 400, 3))
+        render[:100] = 0.0  # a dark band: error 1, clipped to the top of the scale
+        views = {v: (gt, render, 12.5, 12.5) for v in visuals.VIEWS}
+        side = visuals.write_views(self.dir / "step-30000", views, {"scene": "lego", "seed": 0, "step": 30000})
+        for v in visuals.VIEWS:
+            with Image.open(self.dir / "step-30000" / f"{v}.png") as im:
+                self.assertEqual((im.size, im.mode), ((1200, 400), "RGB"))
+                img = np.asarray(im)
+            np.testing.assert_array_equal(img[0, 1000], visuals.COLORMAP[-1])
+            np.testing.assert_array_equal(img[399, 1000], visuals.COLORMAP[0])
+        saved = json.loads((self.dir / "step-30000" / "views.json").read_text())
+        self.assertEqual(saved, side)
+        self.assertEqual(saved["error"]["scale"], [0.0, visuals.ERROR_MAX])
+        self.assertEqual(saved["views"]["r_50"], {"file": "r_50.png", "psnr": 12.5, "psnr_in_report": 12.5})
+        visuals.contact_sheet(self.dir / "lego-s0-contact.png", [render] * 4)
+        with Image.open(self.dir / "lego-s0-contact.png") as im:
+            self.assertEqual(im.size, (1600, 400))
+
+    def params(self, n, seed=0):
+        rng = np.random.default_rng(seed)
+        return {"means": rng.normal(size=(n, 3)), "quats": rng.normal(size=(n, 4)), "scales": rng.normal(-4, 1, (n, 3)),
+                "opacities": rng.normal(size=n), "sh0": rng.normal(size=(n, 1, 3)), "shN": rng.normal(0, 0.1, (n, 15, 3))}
+
+    def test_model_round_trip(self):
+        params = self.params(1000)
+        meta = {"scene": "lego", "seed": 0, "step": 7000, "sh_degree": 3, "size": 400, "K": [[1.0]],
+                "recipe": train_blender.RECIPE}
+        visuals.save_model(self.dir / "model.npz", params, meta)
+        got, got_meta = visuals.load_model(self.dir / "model.npz")
+        for k in ("means", "quats", "scales", "opacities", "sh0"):
+            np.testing.assert_array_equal(got[k], params[k].astype(np.float32))
+            self.assertEqual(got[k].dtype, np.float32)
+        np.testing.assert_allclose(got["shN"], params["shN"], rtol=1e-3, atol=1e-4)
+        self.assertEqual(got_meta["recipe"], train_blender.RECIPE)
+        self.assertEqual((got_meta["step"], got_meta["format"]), (7000, visuals.MODEL_FORMAT))
+        np.savez(self.dir / "other.npz", meta=np.array(json.dumps({"format": "x"})), **params)
+        with self.assertRaises(ValueError):
+            visuals.load_model(self.dir / "other.npz")
+
+    def test_size_per_gaussian(self):
+        # Random parameters barely compress, so this is the worst case: at most 150 bytes a Gaussian a step.
+        n = 20_000
+        visuals.save_model(self.dir / "model.npz", self.params(n), {"step": 1})
+        per = (self.dir / "model.npz").stat().st_size / n
+        self.assertLess(per, 150)
+        self.assertEqual(visuals.budget_check(self.dir)["over_budget"], False)
+        self.assertTrue(visuals.budget_check(self.dir, budget=1000)["over_budget"])
+
+    def test_render_gaussians_refuses_before_any_gpu_work(self):
+        (self.dir / "out").mkdir()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(render_gaussians.main(["m.npz", "--scene-dir", ".", "--out", str(self.dir / "out")]), 2)
+            np.savez(self.dir / "bad.npz", meta=np.array(json.dumps({"format": "x"})))
+            self.assertEqual(render_gaussians.main([str(self.dir / "bad.npz"), "--scene-dir", ".",
+                                                    "--out", str(self.dir / "new")]), 1)
+
+
+class TrainerVisualsOffTest(unittest.TestCase):
+    """Without --visuals, fit() and main() must do exactly what they did before visuals existed."""
+
+    def test_every_visuals_statement_in_fit_is_under_its_guard(self):
+        import ast
+        tree = ast.parse((CAMPAIGN / "phase0" / "gsplat" / "train_blender.py").read_text())
+        fit = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "fit")
+        guarded = set()
+
+        def is_guard(node):
+            return (isinstance(node, ast.If) and isinstance(node.test, ast.Compare)
+                    and isinstance(node.test.left, ast.Name) and node.test.left.id == "visuals"
+                    and isinstance(node.test.ops[0], ast.IsNot) and not node.orelse)
+
+        for node in ast.walk(fit):
+            if is_guard(node):
+                for stmt in node.body:
+                    guarded.update(id(n) for n in ast.walk(stmt))
+        names = {"visuals", "visual_files", "write_visuals", "visual_ids"}
+        loose = [n.lineno for n in ast.walk(fit) if isinstance(n, ast.Name) and n.id in names
+                 and id(n) not in guarded and not any(is_guard(g) and g.test.left is n for g in ast.walk(fit))]
+        self.assertEqual(loose, [], "a use of the visuals outside `if visuals is not None:`")
+        self.assertEqual(fit.args.defaults[-1].value, None)
+
+    def run_main(self, d, *extra):
+        calls = []
+
+        def fake_fit(scene_dir, seed, recipe, size, report, save, visuals=None):
+            calls.append(visuals)
+            report["evals"].append({"step": 7000, "psnr": 30.0})
+            save()
+
+        from unittest import mock
+        with mock.patch.object(train_blender, "fit", fake_fit), contextlib.redirect_stderr(io.StringIO()):
+            status = train_blender.main(["--scene-dir", str(Path(d) / "lego"), "--seed", "0",
+                                         "--out", str(Path(d) / "lego-s0.json"), *extra])
+        return status, calls
+
+    def test_main_without_the_flag_passes_none_and_writes_only_the_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            status, calls = self.run_main(d)
+            self.assertEqual((status, calls), (0, [None]))
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["lego-s0.json"])
+            report = json.loads((Path(d) / "lego-s0.json").read_text())
+            self.assertEqual(sorted(report), ["complete", "evals", "max_rss_mib", "nvml_peak_mib", "scene", "seed",
+                                              "total_wall_seconds"])
+
+    def test_main_with_the_flag_names_the_visuals_dir_and_refuses_a_used_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            status, calls = self.run_main(d, "--visuals")
+            self.assertEqual((status, calls), (0, [Path(d) / "lego-s0-visuals"]))
+            (Path(d) / "lego-s0.json").unlink()
+            (Path(d) / "lego-s0-visuals").mkdir()
+            self.assertEqual(self.run_main(d, "--visuals"), (2, []))
 
 
 class SummarizeTest(unittest.TestCase):

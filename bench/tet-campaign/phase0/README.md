@@ -53,6 +53,13 @@ dataset, each env, and the LPIPS weights.
 5. `submit.sh p0 baseline`: lego with seeds 0, 1 and 2, then ficus, ship and
    drums with seed 0, each scored at 7k and 30k steps. Results go to
    `<scratch>/phase0/runs/p0/`; the table is in `summary.md`.
+6. `submit.sh v1 visuals`: lego and ficus with seed 0, the baseline's fits
+   with `--visuals`. Beside each fit's report, `<scene>-s<seed>-visuals/`
+   holds, for 7k and 30k, `step-NNNNN/model.npz` (the Gaussians, re-renderable
+   with `gsplat/render_gaussians.py`), one PNG per view for r_0, r_50, r_100
+   and r_150 (ground truth | render | error on a fixed 0 to 0.25 scale), and
+   `views.json` with each view's PSNR; and `<scene>-s<seed>-contact.png`, the
+   four renders at 30k. 146 bytes a Gaussian a step, plus about 1 MB a PNG.
 
 The Ray submission id is `ch13-p0-<mode>-<name>`. A used run name is refused.
 
