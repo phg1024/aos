@@ -355,14 +355,20 @@ grep -q "already in place" "$T/dscratch/phase0/runs/d1/fetch.log" || bad="$bad; 
 [[ $(sed -n 2p "$T/dscratch/phase0/runs/d1/job.ended") == exit=0 ]] || bad="$bad; job.ended"
 outcome "data_job.sh: fetches (here, finds the zip in place), unpacks to scratch, logs in the run" "$bad"
 data_job bash "$dj" d2 1AbCdEfGhIjKlMnOpQrStUvWx
-outcome "data_job.sh: a second unpack is refused, and the job fails" "$([[ $? == 1 ]] && grep -q "already unpacked" "$T/dscratch/phase0/runs/d2/unpack.log" || echo "it was not")"
+outcome "data_job.sh: scenes already unpacked from this zip are not unpacked again, and the job passes" "$([[ $? == 0 ]] && grep -q "the unpack is skipped" "$T/dscratch/phase0/runs/d2/unpack.log" && [[ -r $T/dscratch/phase0/runs/d2/manifest.json ]] || echo "exit $?: $(cat "$T/dscratch/phase0/runs/d2/unpack.log")")"
+cp "$T/dscratch/data/nerf_synthetic/manifest.json" "$T/manifest.keep"
+"$REAL_PY" -I -c 'import json, sys; m = json.load(open(sys.argv[1])); m["zip_sha256"] = "0" * 64; json.dump(m, open(sys.argv[1], "w"))' \
+  "$T/dscratch/data/nerf_synthetic/manifest.json"
+data_job bash "$dj" d2b 1AbCdEfGhIjKlMnOpQrStUvWx
+outcome "data_job.sh: scenes unpacked from another zip fail the job" "$([[ $? == 1 ]] && grep -q "unpacked from a zip with sha256 0000" "$T/dscratch/phase0/runs/d2b/unpack.log" || echo "it did not")"
+cp "$T/manifest.keep" "$T/dscratch/data/nerf_synthetic/manifest.json"
 data_job bash "$dj" d3 ../evil
 outcome "data_job.sh: a bad Drive id fails the fetch, and nothing is unpacked" "$([[ $? == 1 && ! -e $T/dscratch/phase0/runs/d3/unpack.log ]] || echo "it went on")"
 NOW=2026-11-11T07:30:00-08:00 data_job bash "$dj" d4 1AbCdEfGhIjKlMnOpQrStUvWx
 outcome "data_job.sh: at 07:30 it would cross 08:55: not started" "$([[ $? == 8 && ! -e $T/dscratch/phase0/runs/d4/fetch.log ]] || echo "it ran")"
 data_job AOS_DATASTORE=ds bash "$dj" d5 1AbCdEfGhIjKlMnOpQrStUvWx
 outcome "data_job.sh refuses a relative DataStore" "$([[ $? == 2 ]] || echo "it did not")"
-# The license, in place with its record, so nothing is downloaded; the unpack then refuses a second unpack.
+# The license, in place with its record, so nothing is downloaded; the scenes are unpacked already.
 printf 'Creative Commons Attribution\n' > "$T/ds/license_CC_BY.txt"
 "$REAL_PY" -I -c 'import hashlib, json, sys; d = open(sys.argv[1], "rb").read(); print(json.dumps({"sha256": hashlib.sha256(d).hexdigest()}))' \
   "$T/ds/license_CC_BY.txt" > "$T/ds/license_CC_BY.json"
@@ -370,7 +376,8 @@ data_job bash "$dj" d6 1AbCdEfGhIjKlMnOpQrStUvWx --license-id 1PHCpUEbjsrSyDEqXk
 bad=
 grep -q "license_CC_BY.txt already in place" "$T/dscratch/phase0/runs/d6/fetch.log" || bad="the license was not checked"
 grep -q "license=1PHCpUEbjsrSyDEqXk2kzBMqL7tuSU7t0" "$T/dscratch/phase0/runs/d6/job.started" || bad="$bad; job.started"
-outcome "data_job.sh passes --license-id to the fetch" "$bad"
+[[ $(sed -n 2p "$T/dscratch/phase0/runs/d6/job.ended") == exit=0 ]] || bad="$bad; job.ended: $(cat "$T/dscratch/phase0/runs/d6/job.ended")"
+outcome "data_job.sh passes --license-id to the fetch, and a job for the license alone ends 0" "$bad"
 data_job bash "$dj" d7 1AbCdEfGhIjKlMnOpQrStUvWx --other x
 outcome "data_job.sh refuses anything but --license-id after the id" "$([[ $? == 2 ]] || echo "it did not")"
 data_job bash "$dj" d1 1AbCdEfGhIjKlMnOpQrStUvWx
