@@ -1,6 +1,7 @@
 """The campaign ledger: append-only, written before and after each round, and everything derived from it.
 
     python3 -I ledger.py init CAMPAIGN_DIR --reference-fit-seconds S --round-limit-seconds L
+    python3 -I ledger.py open CAMPAIGN_DIR          # prints "round=N attempt=A" of a round left open, if any
     python3 -I ledger.py next CAMPAIGN_DIR [--shell]  # resumes, then prints the next round, or the stop
     python3 -I ledger.py start CAMPAIGN_DIR ROUND ATTEMPT --from WHERE --candidate-sha256 H
     python3 -I ledger.py end CAMPAIGN_DIR OUTCOME.json
@@ -273,6 +274,10 @@ def main(argv=None) -> int:
                 # The driver reads these as key=value lines; every value is a plain word.
                 print("\n".join(f"{k}={v}" for k, v in nxt.items()) if "--shell" in rest
                       else json.dumps(nxt, sort_keys=True))
+        elif command == "open":
+            start = State(read(campaign)).open_start()
+            if start is not None:
+                print(f"round={int(start['round'])}\nattempt={int(start['attempt'])}")
         elif command == "start":
             n, attempt = int(rest[0]), int(rest[1])
             state = State(read(campaign))

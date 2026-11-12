@@ -34,7 +34,8 @@ mkdir "$run_dir" 2>/dev/null || { echo "build_job: $run_dir exists: this run nam
 unit=ch13-build-$what-$(date -u +%Y%m%dt%H%M%S)
 scoped=0 group=
 stop_build() {
-  (( scoped )) && systemctl --user stop "$unit" 2>/dev/null
+  # The unit is a scope; a name without a suffix would mean a .service.
+  (( scoped )) && systemctl --user stop "$unit.scope" 2>/dev/null
   if [[ -n $group ]]; then
     kill -TERM -- "-$group" 2>/dev/null
     local i

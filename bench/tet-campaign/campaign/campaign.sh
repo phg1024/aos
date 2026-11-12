@@ -15,13 +15,14 @@
 #      the workflow rendered (render.py);
 #   4. aos run, with a strict 60-minute time budget, under the round's outer limit (the budget, the
 #      gate checks' timeouts and 5 minutes: make_workflow.py --limit), in a systemd scope of its own,
-#      ch13-round-<campaign>-<round>-<attempt>, where `systemd-run --user --scope` works (scope.txt
-#      says), and in a process group of its own whose id is in the round's fit.pgid, with AOS_CH13_RUN
+#      ch13-round-<campaign>-<round>-<attempt>: required live, optional scripted (scope.txt says),
+#      and in a process group of its own whose id is in the round's fit.pgid, with AOS_CH13_RUN
 #      set, so health.sh finds a leftover;
 #   5. the group, then the scope, is stopped, and anything else still carrying the round's marker is
 #      killed (leftovers.txt says what); the candidate the gate judged, the archive check's copy (else
 #      the workspace), is kept, read-only, as <campaign>/candidates/<tree hash>;
 #      outcome.py reads the verdict, the gate's reports and the bench record; the ledger records it.
+# A round a killed job left open has its scope stopped, by name, before anything else.
 # Waiting is never done here: a round that would cross a window is not started, and the job ends
 # (exit 8) for eval to resubmit after it. The model's settings are the plan's, set here.
 #
@@ -32,7 +33,7 @@
 # from every command); scripted runs a scripted model for the preflight, with no key and no identity
 # check. AOS_TET_START names the round-1 candidate (default <code>/reference/start).
 # Exit status: 0 the campaign stopped by its rules or this job's rounds are done, 2 usage, 3 the node
-# check failed, 5 setup failed, 6 the staged data changed (pause: tell Book), 7 the model endpoint is
+# check failed, 5 setup failed (live, no systemd scope among them), 6 the staged data changed (pause: tell Book), 7 the model endpoint is
 # unreachable, 8 stopped before a quiet window, 9 the model's identity changed (pause: tell Book),
 # 143 stopped.
 set -u
@@ -72,6 +73,8 @@ export AOS_LLM_TEMPERATURE=0.6 AOS_LLM_TOP_P=0.95 AOS_LLM_THINKING_BUDGET=2048 A
 
 mkdir -p "$campaign/rounds" "$campaign/candidates" "$campaign/jobs" || exit 5
 # One driver per campaign. flock is util-linux's, on the node; without it (macOS tests) this is skipped.
+# aos never inherits the lock's descriptor: a round's scope can outlive a killed driver, and must not hold
+# the lock the next driver needs to clear it.
 exec 9> "$campaign/driver.lock"
 if command -v flock > /dev/null && ! flock -n 9; then
   echo "campaign: another driver holds $campaign/driver.lock: nothing ran" >&2
@@ -85,7 +88,8 @@ group= round_dir= unit=
 # stopping the unit stops everything the round started, whatever it did to its group or environment.
 stop_unit() {
   [[ -n $unit ]] || return 0
-  systemctl --user stop "$unit" 2>/dev/null
+  # The unit is a scope; a name without a suffix would mean a .service.
+  systemctl --user stop "$unit.scope" 2>/dev/null
   unit=
 }
 stop_group() {
@@ -164,6 +168,23 @@ seed() {
   echo "$got"
 }
 
+# A round a killed job left open (Ray's SIGKILL skips the TERM trap) may have left its scope running,
+# which would fail every later node check. Its name is known from the ledger: stop that unit, and only it.
+open_round=$(ledger open "$campaign") || exit 5
+if [[ -n $open_round ]]; then
+  stale_n= stale_attempt=
+  while IFS== read -r key value; do
+    case $key in round) stale_n=$value ;; attempt) stale_attempt=$value ;; esac
+  done <<< "$open_round"
+  [[ $stale_n =~ ^[0-9]+$ && $stale_attempt =~ ^[0-9]+$ ]] || { echo "campaign: bad open round: $open_round" >&2; exit 5; }
+  stale=ch13-round-$name-$stale_n-$stale_attempt.scope
+  if command -v systemctl > /dev/null && systemctl --user is-active --quiet "$stale" 2>/dev/null; then
+    systemctl --user stop "$stale" 2>/dev/null
+    say "stopped $stale, left running by the job that ran round $stale_n attempt $stale_attempt"
+    ledger note "$campaign" "stopped the scope $stale, left running by the job that ran round $stale_n attempt $stale_attempt"
+  fi
+fi
+
 done_rounds=0
 while (( done_rounds < rounds )); do
   next=$(ledger next "$campaign" --shell 2> "$job_dir/next.err") || { cat "$job_dir/next.err" >&2; exit 5; }
@@ -217,26 +238,34 @@ while (( done_rounds < rounds )); do
   chmod -R a-w "$round_dir/ledger" "$round_dir/trusted"
   python3 -I "$camp/render.py" "$template" "$round_dir" --round "$n" --reference "$ref" --python "$py" \
     --env "$env_dir" --frozen "$frozen" --visible "$visible" --hidden "$hidden" --gpu "$card" > /dev/null || exit 5
+  # The round's scope, decided before the ledger records a start. Live, a round never runs without one: the
+  # cgroup is what stops everything the round started. Scripted runs and tests may go without.
+  scope=() round_unit=ch13-round-$name-$n-$attempt
+  if command -v systemd-run > /dev/null &&
+     systemd-run --user -q --scope --unit="$round_unit-probe" true > /dev/null 2>&1; then
+    scope=(systemd-run --user -q --scope --unit="$round_unit" --)
+    echo "unit=$round_unit" > "$round_dir/scope.txt"
+  else
+    echo "unit=none" > "$round_dir/scope.txt"
+    if [[ $mode == live ]]; then
+      ledger note "$campaign" "round $n not started: systemd-run --user --scope does not work here"
+      echo "campaign: a live round needs a systemd scope, and systemd-run --user --scope failed: nothing started" >&2
+      exit 5
+    fi
+    round_unit=
+  fi
   ledger start "$campaign" "$n" "$attempt" --from "$best_from" --candidate-sha256 "$seed_sha" || exit 5
 
   goal="Run round $n of the campaign: choose one optimization of the renderer, have it written, measured and verified, then write the summary."
   key=
   [[ $mode == live ]] && { key=$(< "$AOS_LLM_KEY_FILE") || exit 5; }
   began=$(date +%s)
-  scope=()
-  unit=ch13-round-$name-$n-$attempt
-  if command -v systemd-run > /dev/null &&
-     systemd-run --user -q --scope --unit="$unit-probe" true > /dev/null 2>&1; then
-    scope=(systemd-run --user -q --scope --unit="$unit" --)
-  else
-    unit=
-  fi
-  echo "unit=${unit:-none}" > "$round_dir/scope.txt"
+  unit=$round_unit
   set -m
   AOS_CH13_RUN=$round_dir AOS_TET_BENCH_CONFIG=$round_dir/trusted/bench.json AOS_LLM_API_KEY=$key \
     ${scope[@]+"${scope[@]}"} timeout --signal=TERM --kill-after="$kill_after" "$limit" "$AOS_BIN" run \
     --workflow "$round_dir/workflow.json" --state-dir "$round_dir/state" --output "$round_dir/coordinator/final.txt" \
-    --report "$round_dir/report.html" --time-budget "${budget}s" --strict-time-budget "$goal" > "$round_dir/run.log" 2>&1 &
+    --report "$round_dir/report.html" --time-budget "${budget}s" --strict-time-budget "$goal" > "$round_dir/run.log" 2>&1 9>&- &
   group=$!
   set +m
   key=

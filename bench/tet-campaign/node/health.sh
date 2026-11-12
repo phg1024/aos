@@ -30,7 +30,7 @@ echo "driver=$driver"
 apps=$(nvidia-smi --id="$card" --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>&1) ||
   fail "nvidia-smi compute apps: $apps"
 [[ -z $apps ]] || fail "compute processes on the card: ${apps//$'\n'/; }"
-marked() { tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | grep -q '^AOS_CH13_RUN='; }
+marked() { { tr '\0' '\n' < "/proc/$1/environ"; } 2>/dev/null | grep -q '^AOS_CH13_RUN='; }
 # A zombie holds nothing (no memory, no card) and only waits for its parent to reap it.
 running() { local state; state=$(ps -o stat= -p "$1" 2>/dev/null); [[ -n $state && $state != Z* ]]; }
 left=

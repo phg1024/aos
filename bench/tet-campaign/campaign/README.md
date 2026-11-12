@@ -62,7 +62,12 @@ candidate, and a workspace that differs from it at the end of the round is a pip
 
 Each round's `aos run` runs in a systemd scope of its own, `ch13-round-<campaign>-<round>-<attempt>`,
 stopped after the round (a process cannot leave its cgroup), and `health.sh` fails while one is
-still active. The round's process group and the `AOS_CH13_RUN` marker remain as second nets.
+still active. Live, a round never runs without one: if `systemd-run --user --scope` fails, the
+driver starts nothing (exit 5). A driver SIGKILLed by Ray skips its trap and leaves its round's
+scope running; the next driver reads the open round from the ledger and stops exactly that unit,
+`ch13-round-<campaign>-<n>-<attempt>.scope`, never a pattern or another campaign's, and notes it.
+(The `.scope` suffix matters: `systemctl stop NAME` without one means `NAME.service`.) `aos` does
+not inherit the driver's lock, so a scope that outlives its driver cannot hold it. The round's process group and the `AOS_CH13_RUN` marker remain as second nets.
 Inside a round a cgroup does not help, so `bench.py` and `gatefit.py` check the card with
 `memcap.py` before, during and after every timed section: a compute process outside their own
 tree makes the section infrastructure ("card busy").

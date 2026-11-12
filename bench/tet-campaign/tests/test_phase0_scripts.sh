@@ -309,7 +309,7 @@ wait
 bad=
 [[ $(cat "$T/bt3-status") == 143 ]] || bad="exit $(cat "$T/bt3-status")"
 unit=$(sed -n 's/^unit=//p' "$T/bscratch/phase0/builds/bt3/build.started")
-[[ $(cat "$STUB_LOG/systemctl" 2>/dev/null) == "--user stop $unit" ]] || bad="$bad; systemctl: $(cat "$STUB_LOG/systemctl" 2>/dev/null)"
+[[ $(cat "$STUB_LOG/systemctl" 2>/dev/null) == "--user stop $unit.scope" ]] || bad="$bad; systemctl: $(cat "$STUB_LOG/systemctl" 2>/dev/null)"
 pgrep -f "$T/slowconda" > /dev/null && bad="$bad; the build survived"
 [[ $(sed -n 2p "$T/bscratch/phase0/builds/bt3/job.ended") == exit=143 ]] || bad="$bad; job.ended"
 outcome "build_job.sh: TERM stops its own unit by name, and nothing else, and kills the build" "$bad"

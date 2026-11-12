@@ -125,29 +125,44 @@ ok = all(c["passed"] for c in checks)
 verdict("pass" if ok else "fail", checks)
 sys.exit(0 if ok else 1)
 STUB
-# systemd-run: the probe fails when STUB_NO_SCOPE is set; a real scope records its unit and runs the command.
+# systemd-run: the probe fails when STUB_NO_SCOPE is set. A real scope is recorded as active, with the
+# process it runs (whose group stands for its cgroup), and runs the command.
 cat > "$T/bin/systemd-run" <<'STUB'
 #!/bin/bash
 echo "$*" >> "$STUB_SYSTEMD"
 [[ -n ${STUB_NO_SCOPE:-} ]] && exit 1
-while [[ $1 != -- && $# -gt 0 ]]; do [[ $1 == true ]] && exit 0; shift; done
+unit=
+while [[ $1 != -- && $# -gt 0 ]]; do
+  [[ $1 == true ]] && exit 0
+  [[ $1 == --unit=* ]] && unit=${1#--unit=}.scope
+  shift
+done
 shift
+echo "$unit" >> "$STUB_ACTIVE"
+echo $$ > "$STUB_ACTIVE.$unit"
 exec "$@"
 STUB
-# systemctl: records stops; lists the round units STUB_UNITS names as active.
+# systemctl: the active scopes are the lines of STUB_ACTIVE; stopping one kills what it ran.
 cat > "$T/bin/systemctl" <<'STUB'
 #!/bin/bash
 case "$*" in
-  *list-units*) [[ -n ${STUB_UNITS:-} ]] && echo "$STUB_UNITS loaded active running Scope" ;;
-  *) echo "$*" >> "$STUB_SYSTEMD" ;;
+  *list-units*) [[ -s $STUB_ACTIVE ]] && sed 's/$/ loaded active running Scope/' "$STUB_ACTIVE" ;;
+  *is-active*) grep -qxF -- "${@: -1}" "$STUB_ACTIVE" 2>/dev/null ;;
+  *)
+    echo "$*" >> "$STUB_SYSTEMD"
+    if [[ $1 == --user && $2 == stop ]]; then
+      [[ -r $STUB_ACTIVE.$3 ]] && kill -KILL -- "-$(cat "$STUB_ACTIVE.$3")" 2>/dev/null
+      grep -vxF -- "$3" "$STUB_ACTIVE" > "$STUB_ACTIVE.new" 2>/dev/null; mv "$STUB_ACTIVE.new" "$STUB_ACTIVE"
+    fi ;;
 esac
+exit 0
 STUB
 chmod +x "$T/bin/"* "$T/aos" "$S/envs/tet/bin/python3"
 
 base_env=(AOS_CH13_SCRATCH="$S" AOS_BIN="$T/aos" AOS_GPU_NAME=2080_Ti AOS_EXPECT_DRIVER=595.99.02
   AOS_LLM_BASE_URL=http://127.0.0.1:9/v1 AOS_LLM_MODEL=scripted AOS_TET_MODE=scripted AOS_TET_START="$S/start"
   AOS_P0_EXTRA_PATH="$T/bin" AOS_P0_NOW=2026-11-11T12:00:00-08:00 CUDA_VISIBLE_DEVICES=$UUID
-  STUB_REF="$pkg/reference" STUB_LOG="$T/aos.log" STUB_SYSTEMD="$T/systemd.log")
+  STUB_REF="$pkg/reference" STUB_LOG="$T/aos.log" STUB_SYSTEMD="$T/systemd.log" STUB_ACTIVE="$T/active-units")
 # drive [VAR=value ...] -- campaign [rounds]: runs the driver; its status is in $status.
 drive() {
   local extra=()
@@ -155,6 +170,14 @@ drive() {
   shift
   env "${base_env[@]}" ${extra[@]+"${extra[@]}"} bash "$driver" "$@" > "$T/out" 2>&1
   status=$?
+}
+# group_alive PGID: a member that is not a zombie (a container's PID 1 may never reap what was killed).
+group_alive() {
+  local pid
+  for pid in $(pgrep -g "$1" 2>/dev/null); do
+    [[ $(ps -o stat= -p "$pid" 2>/dev/null) == Z* ]] || return 0
+  done
+  return 1
 }
 ends() { grep -c '"type": "round_end"' "$S/campaigns/$1/ledger.jsonl"; }
 field() { python3 -c 'import json,sys; r=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]; r=[x for x in r if x["type"]==sys.argv[2]]; print(r[int(sys.argv[3])].get(sys.argv[4]))' "$S/campaigns/$1/ledger.jsonl" "$2" "$3" "$4"; }
@@ -288,7 +311,7 @@ if [[ $(field c1 round_end 0 candidate_sha256) == "$(python3 -c 'import json,sys
   ok "the candidate kept is the archive's copy, read-only"
 else bad "kept copy" "$(field c1 round_end 0 candidate_sha256)"; fi
 if grep -q -- "--user -q --scope --unit=ch13-round-c1-1-1 -- timeout" "$T/systemd.log" &&
-  grep -qx -- "--user stop ch13-round-c1-1-1" "$T/systemd.log" && grep -qx "unit=ch13-round-c1-1-1" "$S/campaigns/c1/rounds/01-1/scope.txt"; then
+  grep -qx -- "--user stop ch13-round-c1-1-1.scope" "$T/systemd.log" && grep -qx "unit=ch13-round-c1-1-1" "$S/campaigns/c1/rounds/01-1/scope.txt"; then
   ok "each round runs in its own scope, stopped after it"
 else bad "scope" "$(cat "$T/systemd.log")"; fi
 drive STUB_NO_SCOPE=1 -- c9 1
@@ -307,9 +330,45 @@ drive STUB_AOS=budget -- c11 1
 if [[ $(field c11 round_end 0 outcome) == refused && $(field c11 round_end 0 refused_by) == "verdict fail" ]]; then
   ok "a strict budget that runs out, judged fail, is a refusal, not infrastructure"
 else bad "budget" "$(tail -1 "$S/campaigns/c11/ledger.jsonl")"; fi
-drive STUB_UNITS=ch13-round-c1-3-1.scope -- c12 1
+echo ch13-round-c1-3-1.scope >> "$T/active-units"
+drive -- c12 1
 (( status == 3 )) && grep -q "round scopes still active" "$S/campaigns/c12/jobs/"*/health.txt &&
   ok "an active round scope fails the node check" || bad "unit leftover" "exit $status"
+: > "$T/active-units"
+
+# A job SIGKILLed mid-round (no trap) leaves its scope running; the next job stops that unit by name, and
+# only it, then reruns the round.
+env "${base_env[@]}" STUB_AOS=hang bash "$driver" c13 1 > "$T/out" 2>&1 &
+job=$!
+pgid_file=$S/campaigns/c13/rounds/01-1/fit.pgid
+for _ in $(seq 1 100); do [[ -s $pgid_file ]] && break; sleep 0.1; done
+group=$(cat "$pgid_file" 2>/dev/null)
+kill -KILL "$job"
+wait "$job" 2>/dev/null
+echo ch13-round-other-1-1.scope >> "$T/active-units"
+if grep -qx ch13-round-c13-1-1.scope "$T/active-units" && group_alive "$group"; then
+  ok "a killed driver leaves its round's scope and aos running"
+else bad "stale setup" "units $(cat "$T/active-units"), group $group"; fi
+drive STUB_AOS=accept -- c13 1
+if (( status == 3 )) && grep -qx -- "--user stop ch13-round-c13-1-1.scope" "$T/systemd.log" &&
+  ! grep -q "stop ch13-round-other" "$T/systemd.log" && grep -qx ch13-round-other-1-1.scope "$T/active-units" &&
+  ! group_alive "$group" && grep -q "stopped the scope ch13-round-c13-1-1.scope" "$S/campaigns/c13/ledger.jsonl"; then
+  ok "the next job stops exactly the stale round's unit, noted; another campaign's stays"
+else bad "stale stop" "exit $status, units $(cat "$T/active-units")"; fi
+: > "$T/active-units"
+drive STUB_AOS=accept -- c13 1
+if (( status == 0 )) && [[ $(field c13 round_end 0 cause) == "unfinished: the job ended during the round" &&
+  $(field c13 round_end 1 outcome) == accepted && $(field c13 round_end 1 attempt) == 2 ]]; then
+  ok "and once the node is clear, the round is rerun"
+else bad "stale rerun" "exit $status"; fi
+
+# Live, a round never runs without a scope.
+before=$(wc -l < "$T/aos.log")
+drive "${live[@]}" STUB_NO_SCOPE=1 -- c14 1
+if (( status == 5 )) && [[ $(wc -l < "$T/aos.log") == "$before" ]] && grep -qx "unit=none" "$S/campaigns/c14/rounds/01-1/scope.txt" &&
+  ! grep -q '"type": "round_start"' "$S/campaigns/c14/ledger.jsonl" && grep -q "systemd-run --user --scope does not work" "$S/campaigns/c14/ledger.jsonl"; then
+  ok "live, a round without a working scope starts nothing (exit 5)"
+else bad "live no scope" "exit $status"; fi
 
 # 8. Usage, and the entrypoint as Ray runs it: executable, from a bare environment.
 drive -- 'Bad Name' 1
