@@ -3,7 +3,7 @@
 #   submit.sh <run name> toolchain
 #   submit.sh <run name> baseline [scene:seed ...]
 #   submit.sh <run name> build <tet|gsplat|lpips-weights> [--from-lock DIR]
-#   submit.sh <run name> data <Drive file id>
+#   submit.sh <run name> data <Drive file id> [--license-id <Drive file id>]
 # The submission id is ch13-p0-<mode>-<name>. toolchain and baseline take the whole 2080 Ti: one GPU,
 # 8 CPUs and AOS_RAY_RESOURCES, which must hold vram_mib 8500 and one host_* resource of 0.001, or the
 # driver could land on the head or beside another job. build takes no GPU, 4 CPUs and only that host
@@ -74,7 +74,11 @@ case $mode in
     entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_BUILD_SECONDS=$build_limit $conda
       $AOS_CH13_SCRATCH/code/phase0/env/build_job.sh $name $@) ;;
   data)
-    (( $# == 1 )) || { echo "submit: data takes the Drive file id alone" >&2; exit 2; }
+    (( $# == 1 )) || [[ $# == 3 && $2 == --license-id ]] ||
+      { echo "submit: data takes the Drive file id, and optionally --license-id <id>" >&2; exit 2; }
+    for drive_id in $1 ${3:-}; do
+      [[ $drive_id =~ '^[A-Za-z0-9_-]{20,}$' ]] || { echo "submit: not a Drive file id: $drive_id" >&2; exit 2; }
+    done
     [[ ${AOS_DATASTORE:-} == /* && ${AOS_DATASTORE:-} =~ '^[A-Za-z0-9._/-]+$' ]] ||
       { echo "submit: AOS_DATASTORE must be the absolute DataStore path on the node: ${AOS_DATASTORE:-unset}" >&2; exit 2; }
     # Must match data_job.sh: fetch 3600 s and unpack 1800 s, each with kill-after, and the margin.

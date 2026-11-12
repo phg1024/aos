@@ -1,6 +1,6 @@
 #!/bin/bash
-# Tests job.sh, build_job.sh, submit.sh, node/health.sh, build_env.sh and fetch_dataset.sh with stubs of
-# nvidia-smi, the envs' pythons, Ray, conda, curl, systemd-run, systemctl and ionice. Nothing here touches
+# Tests job.sh, build_job.sh, submit.sh, node/health.sh, build_env.sh and data_job.sh with stubs of
+# nvidia-smi, the envs' pythons, Ray, conda, systemd-run, systemctl and ionice. Nothing here touches
 # a GPU or the network. Where GNU timeout and /proc exist (Linux), the stop, timeout and leftover cases
 # run against them; elsewhere a stub timeout stands in and the /proc-only cases are skipped, by name.
 # Usage: test_phase0_scripts.sh
@@ -362,6 +362,17 @@ NOW=2026-11-11T07:30:00-08:00 data_job bash "$dj" d4 1AbCdEfGhIjKlMnOpQrStUvWx
 outcome "data_job.sh: at 07:30 it would cross 08:55: not started" "$([[ $? == 8 && ! -e $T/dscratch/phase0/runs/d4/fetch.log ]] || echo "it ran")"
 data_job AOS_DATASTORE=ds bash "$dj" d5 1AbCdEfGhIjKlMnOpQrStUvWx
 outcome "data_job.sh refuses a relative DataStore" "$([[ $? == 2 ]] || echo "it did not")"
+# The license, in place with its record, so nothing is downloaded; the unpack then refuses a second unpack.
+printf 'Creative Commons Attribution\n' > "$T/ds/license_CC_BY.txt"
+"$REAL_PY" -I -c 'import hashlib, json, sys; d = open(sys.argv[1], "rb").read(); print(json.dumps({"sha256": hashlib.sha256(d).hexdigest()}))' \
+  "$T/ds/license_CC_BY.txt" > "$T/ds/license_CC_BY.json"
+data_job bash "$dj" d6 1AbCdEfGhIjKlMnOpQrStUvWx --license-id 1PHCpUEbjsrSyDEqXk2kzBMqL7tuSU7t0
+bad=
+grep -q "license_CC_BY.txt already in place" "$T/dscratch/phase0/runs/d6/fetch.log" || bad="the license was not checked"
+grep -q "license=1PHCpUEbjsrSyDEqXk2kzBMqL7tuSU7t0" "$T/dscratch/phase0/runs/d6/job.started" || bad="$bad; job.started"
+outcome "data_job.sh passes --license-id to the fetch" "$bad"
+data_job bash "$dj" d7 1AbCdEfGhIjKlMnOpQrStUvWx --other x
+outcome "data_job.sh refuses anything but --license-id after the id" "$([[ $? == 2 ]] || echo "it did not")"
 data_job bash "$dj" d1 1AbCdEfGhIjKlMnOpQrStUvWx
 outcome "data_job.sh: a used run name is refused" "$([[ $? == 5 ]] || echo "it was not")"
 
@@ -432,6 +443,12 @@ outcome "submit.sh data: no GPU, 2 CPUs, 4 GiB, the host resource alone, the Dat
 refuse_submit "data with no DataStore" 2 AOS_DATASTORE= zsh "$campaign/phase0/submit.sh" p2 data 1AbCdEfGhIjKlMnOpQrStUvWx
 refuse_submit "data with no Drive id" 2 zsh "$campaign/phase0/submit.sh" p2 data
 NOW=2026-11-11T07:30:00-08:00 refuse_submit "data at 07:30, which would cross 08:55" 3 zsh "$campaign/phase0/submit.sh" p2 data 1AbCdEfGhIjKlMnOpQrStUvWx
+submit zsh "$campaign/phase0/submit.sh" dd2 data 1AbCdEfGhIjKlMnOpQrStUvWx --license-id 1PHCpUEbjsrSyDEqXk2kzBMqL7tuSU7t0
+[[ $(ray_args) == *"data_job.sh dd2 1AbCdEfGhIjKlMnOpQrStUvWx --license-id 1PHCpUEbjsrSyDEqXk2kzBMqL7tuSU7t0 " ]]
+outcome "submit.sh data: --license-id goes to data_job.sh" "$([[ $? == 0 ]] || echo "$(ray_args)")"
+refuse_submit "data with --license-id and no id" 2 zsh "$campaign/phase0/submit.sh" p2 data 1AbCdEfGhIjKlMnOpQrStUvWx --license-id
+refuse_submit "data with a license id that is not a Drive id" 2 zsh "$campaign/phase0/submit.sh" p2 data 1AbCdEfGhIjKlMnOpQrStUvWx --license-id ../x
+refuse_submit "data with something else after the id" 2 zsh "$campaign/phase0/submit.sh" p2 data 1AbCdEfGhIjKlMnOpQrStUvWx extra arg
 
 # Each entrypoint as Ray runs it: the command line after --, run by a shell with a clean environment
 # and PATH=/usr/bin:/bin. No bash prefix, no conda on PATH. Only GNU timeout (and, on a Mac, sha256sum),
@@ -617,61 +634,7 @@ grep -q "did not build from gsplat==1.5.3. Stopping" "$T/out" || bad="$bad; no r
 [[ -e $T/r4/envs/locks ]] && bad="$bad; it wrote locks"
 outcome "build_env.sh stops when gsplat's extension did not build, and writes no locks" "$bad"
 
-# fetch_dataset.sh with a stub curl. STUB_CURL lists what each call returns, in order:
-# zip (a sparse 1.18 GB file with a zip's end record), small, notzip, page (Drive's form), bare (a page with no form), fail.
-mkdir -p "$T/curlbin" "$T/store"
-cat > "$T/curlbin/curl" <<STUB
-#!/bin/bash
-while (( \$# )); do [[ \$1 == --output ]] && out=\$2; [[ \$1 == https://* ]] && echo "\$1" >> "\$STUB_LOG/urls"; shift; done
-count=\$(wc -l < "\$STUB_LOG/urls")
-kind=\$(echo "\$STUB_CURL" | cut -d, -f\$count)
-case \$kind in
-  fail) echo "curl: (22) The requested URL returned error: 500" >&2; exit 22 ;;
-  page) printf '<html><form action="https://drive.usercontent.google.com/download"><input type="hidden" name="confirm" value="t"><input type="hidden" name="uuid" value="abc-123_X"></form></html>' > "\$out" ;;
-  bare) printf '<html>Quota exceeded</html>' > "\$out" ;;
-  *) "$REAL_PY" -I -c '
-import sys
-out, kind = sys.argv[1], sys.argv[2]
-size = 5000 if kind == "small" else 1180000000
-with open(out, "wb") as f:
-    f.truncate(size - 22)
-    f.seek(size - 22)
-    f.write(b"\0" * 22 if kind == "notzip" else b"PK\x05\x06" + b"\0" * 18)' "\$out" "\$kind" ;;
-esac
-STUB
-chmod +x "$T/curlbin/curl"
-fetch() {
-  rm -f "$STUB_LOG/urls"
-  env PATH="$T/curlbin:$PATH" AOS_DATASTORE="${STORE:-$T/store}" "$@" bash "$campaign/phase0/data/fetch_dataset.sh" \
-    "${id:-1AbCdEfGhIjKlMnOpQrStUvWx}" > "$T/out" 2>&1
-}
-no_leftovers() { [[ ! -e $T/store/nerf_synthetic.zip && ! -e $T/store/nerf_synthetic.zip.partial ]]; }
-fetch STUB_CURL=small
-outcome "fetch_dataset.sh refuses a download of the wrong size and deletes it" "$([[ $? == 1 ]] && no_leftovers || echo "kept")"
-fetch STUB_CURL=notzip
-outcome "fetch_dataset.sh refuses a file that is not a zip and deletes it" "$([[ $? == 1 ]] && no_leftovers || echo "kept")"
-fetch STUB_CURL=fail
-outcome "fetch_dataset.sh fails on a curl failure, leaving nothing" "$([[ $? == 1 ]] && no_leftovers || echo "kept")"
-fetch STUB_CURL=bare
-outcome "fetch_dataset.sh fails on a page with no confirmation form, leaving nothing" "$([[ $? == 1 ]] && no_leftovers || echo "kept")"
-fetch STUB_CURL=page,page
-outcome "fetch_dataset.sh tries only once more" "$([[ $? == 1 && $(wc -l < "$STUB_LOG/urls") -eq 2 ]] && no_leftovers || echo "it did not stop")"
-fetch STUB_CURL=page,zip
-status=$? bad=
-(( status == 0 )) || bad="exit $status"
-[[ $(sed -n 2p "$STUB_LOG/urls") == 'https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQrStUvWx&export=download&confirm=t&uuid=abc-123_X' ]] || bad="$bad; retry url: $(sed -n 2p "$STUB_LOG/urls")"
-grep -q '"bytes": 1180000000' "$T/store/nerf_synthetic.json" 2>/dev/null || bad="$bad; no record"
-[[ -e $T/store/nerf_synthetic.zip.partial ]] && bad="$bad; partial left"
-outcome "fetch_dataset.sh takes confirm and uuid from Drive's page, retries once, keeps the zip and its hash" "$bad"
-fetch STUB_CURL=zip
-outcome "fetch_dataset.sh does not download a zip that is in place and matches" "$([[ $? == 0 && ! -e $STUB_LOG/urls ]] || echo "it downloaded again")"
-printf 'x' >> "$T/store/nerf_synthetic.zip"
-fetch STUB_CURL=zip
-outcome "fetch_dataset.sh fails on a zip that no longer matches its record" "$([[ $? == 1 ]] || echo "it passed")"
-id='../evil' fetch STUB_CURL=zip
-outcome "fetch_dataset.sh refuses something that is not a Drive id" "$([[ $? == 2 ]] || echo "it did not refuse")"
-STORE=store fetch STUB_CURL=zip
-outcome "fetch_dataset.sh refuses a relative DataStore" "$([[ $? == 2 ]] || echo "it did not refuse")"
+# fetch_dataset.py is tested in test_fetch.py, against a local HTTP server.
 
 echo "$n passed or failed, $skipped skipped"
 (( failed == 0 )) && echo "all $n passed"

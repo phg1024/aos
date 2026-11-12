@@ -2,7 +2,7 @@
 
     python3 -I unpack.py ZIP OUT_DIR [--scenes lego ficus ship drums]
 
-The zip's sha256 must match the record fetch_dataset.sh wrote beside it
+The zip's sha256 must match the record fetch_dataset.py wrote beside it
 (nerf_synthetic.json). Only members under nerf_synthetic/<scene>/ for the
 chosen scenes are extracted; an absolute path, a `..`, a backslash or a
 symlink anywhere in those refuses the whole zip, and so do members that

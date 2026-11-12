@@ -35,10 +35,12 @@ dataset, each env, and the LPIPS weights.
    was used. Conda's package cache is `<scratch>/conda-pkgs`. Locks go to a
    new `<scratch>/envs/locks/<env>/<UTC time>/` each time; a rebuild can
    pass `--from-lock <that dir>`.
-3. `AOS_DATASTORE=<DataStore on the node> submit.sh d1 data <Drive file id>`:
+3. `AOS_DATASTORE=<DataStore on the node> submit.sh d1 data <Drive file id> [--license-id <id>]`:
    a Ray job with no GPU (2 CPUs, 4 GiB, the host resource) that runs
    `data/data_job.sh` on the node. It fetches the zip once to the DataStore
-   with its sha256 record (`fetch_dataset.sh`), then unpacks the four scenes
+   with its sha256 record (`fetch_dataset.py`, with the host's python3 alone:
+   the node has no curl) and, only with `--license-id`, the folder's
+   `license_CC_BY.txt` beside it, then unpacks the four scenes
    to `<scratch>/data` with their tree hashes (`unpack.py`). Logs and the
    manifest go to `<scratch>/phase0/runs/d1/`. Never run these on the Mac or
    by hand on the host.
