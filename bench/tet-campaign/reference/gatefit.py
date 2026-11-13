@@ -5,7 +5,7 @@ process, scored by the reference on images the candidate never sees.
         [--device cuda] [--report OUT.json]
     python3 -I gatefit.py --candidate DIR --build DIR --scene lego --frozen DIR --train DIR --quick
     python3 -I gatefit.py --freeze --scene lego|ficus --mesh MESH.npz --train DIR --test DIR --out DIR
-        [--seeds 0,1,...] [--short 0,1,...] [--device cuda]
+        [--seeds 0,1,...] [--short 0,1,...] [--renders K] [--device cuda]
 
 The parent imports neither torch nor the candidate. It runs two confined children (fitrun.py), each in its
 own fresh directory under the check's own:
@@ -28,7 +28,9 @@ quality.pass: the test PSNR and SSIM (quality.py, every test view) at least <fro
 refused with --report. --freeze: the reference's fits over --seeds (tetloop --seed), and short fits (a
 fifth of the iterations) over --short, timed and scored exactly as a candidate's, appended to
 <out>/<scene>.json (seeds already there are skipped, so a run stopped for a quiet window is continued by
-another); with every --seeds fit present it adds the thresholds (thresholds()) and the medians.
+another); with every --seeds fit present it adds the thresholds (thresholds()) and the medians. It keeps seed
+0's model as <out>/<scene>-model.npz, and with --renders K measures the reference's render speed K times
+with bench's own protocol (bench.render_speed) on it, for the median render_ms.
 
 Exit status: 0 pass, 1 fail.
 """
@@ -47,6 +49,8 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import numpy as np  # noqa: E402
+
 import fitrun  # noqa: E402
 import landlock  # noqa: E402
 import refcommon  # noqa: E402
@@ -58,7 +62,6 @@ FIT_LIMIT = 1800.0
 SCORE_LIMIT = 300.0
 QUICK_ITERATIONS = tetloop.RECIPE["iterations"] // 5
 QUICK_VIEWS = 25
-MIN_RESUME_SECONDS = 60.0
 PSNR_MARGIN_DB, SSIM_MARGIN = 0.2, 0.01  # the plan's floor under 3 standard deviations
 HEALTH = HERE.parent / "node" / "health.sh"
 
@@ -93,28 +96,9 @@ def trimmed(run: dict) -> dict:
 
 
 def fit(argv: list, read: list, out: Path, gpu, nvml, confine, health, limit: float = FIT_LIMIT) -> dict:
-    """The fit, with the one resume: {"kind", "reason", "wall_seconds", "runs", "resumed", "resumed_from",
-    "first_failure", "summary"}."""
-    first = fitrun.run(argv, read, out, gpu, limit, nvml, confine, tetloop.ALLOC_CONF)
-    kind, reason = fitrun.classify(first, health)
-    runs, resumed, resumed_from, first_failure = [first], False, None, None
-    if kind == "infrastructure":
-        first_failure = reason
-        checkpoint, why = fitrun.resumable(first["checkpoints"], out, tetloop.RECIPE["checkpoint_every"])
-        left = limit - first["seconds"]
-        if checkpoint is None:
-            reason = f"{reason}; no resume: {why}"
-        elif left < MIN_RESUME_SECONDS:
-            reason = f"{reason}; no resume: {left:.0f} s left"
-        else:
-            second = fitrun.run(argv + ["--resume", str(checkpoint)], read, out, gpu, left, nvml, confine,
-                                tetloop.ALLOC_CONF)
-            runs.append(second)
-            resumed, resumed_from = True, int(checkpoint.name[11:17])
-            kind, reason = fitrun.classify(second, health)
-    return {"kind": kind, "reason": reason, "wall_seconds": round(sum(r["seconds"] for r in runs), 3),
-            "runs": runs, "resumed": resumed, "resumed_from": resumed_from, "first_failure": first_failure,
-            "summary": fitrun.summary(runs[-1])}
+    """fitrun.fit with tetloop's checkpoint interval and allocator."""
+    return fitrun.fit(argv, read, out, gpu, nvml, confine, health, limit, tetloop.RECIPE["checkpoint_every"],
+                      tetloop.ALLOC_CONF)
 
 
 def score(python: str, model: Path, mesh: Path, scene_dir: Path, split: str, views, work: Path, device: str,
@@ -223,7 +207,7 @@ def thresholds(records: list) -> dict:
 
 def freeze(scene: str, mesh: Path, train: Path, test: Path, out: Path, seeds: list, short: list, device: str = "cuda",
            confine=landlock.confine, python: str = sys.executable, nvml=None, health=node_healthy,
-           check_mesh: bool = True) -> dict:
+           check_mesh: bool = True, renders: int = 0) -> dict:
     sha = tetmesh.load(mesh).meta["sha256"]
     want = json.loads((HERE / "freeze-size.json").read_text())["scenes"][scene]["mesh_sha256"]
     if check_mesh and sha != want:
@@ -264,6 +248,9 @@ def freeze(scene: str, mesh: Path, train: Path, test: Path, out: Path, seeds: li
                     entry.update(score_kind=sc["kind"], score_reason=sc["reason"])
                     if sc["kind"] == "ok":
                         entry.update(psnr=sc["scores"]["psnr"], ssim=sc["scores"]["ssim"])
+                        model = out / f"{scene}-model.npz"
+                        if seed == 0 and not model.exists():  # frozen/models/<scene>.npz, for gradcheck and bench
+                            shutil.copyfile(fit_out / "model.npz", model)
                 if f["kind"] == "ok" and (kind == "short" or entry.get("score_kind") == "ok"):
                     record[kind].append(entry)
                 else:
@@ -271,6 +258,35 @@ def freeze(scene: str, mesh: Path, train: Path, test: Path, out: Path, seeds: li
                 save()
             finally:
                 shutil.rmtree(work, ignore_errors=True)
+    # The reference's render speed, as bench measures a candidate's: K runs of the pipe protocol on the fitted
+    # model (seed 0's, kept above) or, without one, a sampled one.
+    while len(record.setdefault("render", [])) < renders:
+        import bench
+        work = Path(tempfile.mkdtemp(prefix=f"freeze-{scene}-render-", dir=out))
+        try:
+            params = out / f"{scene}-model.npz"
+            if not params.exists():
+                import gradcheck
+                m = tetmesh.load(mesh)
+                sample = gradcheck.sample_params(np.random.default_rng(0), m.vertices, m.tets)
+                params = work / "params.npz"
+                np.savez(params, density=sample["density"].astype(np.float32), sh=sample["sh"].astype(np.float32))
+            import renderdiff
+            rng = np.random.default_rng(int.from_bytes(os.urandom(8), "little"))
+            poses = [renderdiff.ring_pose(rng) for _ in range(bench.WARMUP + bench.POSES)]
+            spec = {"renderer": "tetref", "mesh": str(mesh.resolve()), "params": str(params.resolve()), "device": device,
+                    "dtype": "float32", "out": str(work), "poses": None}
+            r = bench.render_speed(python, spec, [HERE, mesh.resolve(), params.resolve()], work, poses, gpu, nvml, confine)
+            if r["error"] or r["status"] != 0 or (r.get("nvml") or {}).get("foreign"):
+                record.setdefault("failed", []).append({"of": "render", "error": r["error"], "status": r["status"]})
+                save()
+                break
+            record["render"].append({"ms": r["ms"], "median": statistics.median(r["ms"]), "params": params.name})
+            save()
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    if record.get("render"):
+        record["render_ms"] = statistics.median(r["median"] for r in record["render"])
     good = record["fits"]
     if good and all(any(r["seed"] == s for r in good) for s in seeds):
         record["quality"] = thresholds(good)
@@ -297,6 +313,7 @@ def main(argv=None) -> int:
     ap.add_argument("--out")
     ap.add_argument("--seeds", default="0,1,2,3,4,5,6,7,8,9")
     ap.add_argument("--short", default="")
+    ap.add_argument("--renders", type=int, default=0)
     args = ap.parse_args(argv)
     fitrun.subreaper()
     if args.freeze:
@@ -304,8 +321,8 @@ def main(argv=None) -> int:
             ap.error("--freeze needs --mesh, --test and --out")
         ints = lambda s: [int(x) for x in s.split(",") if x != ""]  # noqa: E731
         record = freeze(args.scene, Path(args.mesh), Path(args.train), Path(args.test), Path(args.out), ints(args.seeds),
-                        ints(args.short), args.device)
-        print(json.dumps({k: record.get(k) for k in ("scene", "quality", "fit_seconds", "short_fit_seconds")}))
+                        ints(args.short), args.device, renders=args.renders)
+        print(json.dumps({k: record.get(k) for k in ("scene", "quality", "fit_seconds", "short_fit_seconds", "render_ms")}))
         return 0
     if not (args.candidate and args.build and args.frozen):
         ap.error("the check needs --candidate, --build and --frozen")

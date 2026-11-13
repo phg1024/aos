@@ -19,8 +19,9 @@
 #                                                          reference's fits (gatefit.py --freeze), one at a
 #                                                          time, each window-checked, into
 #                                                          <scratch>/phase1/freeze/<set>/<scene>.json; seeds are
-#                                                          comma lists (0,1,2); work a window would cut is
-#                                                          left in remaining.txt, as for the baseline
+#                                                          comma lists (0,1,2); for lego it ends with the
+#                                                          reference's render speed (10 runs); work a window
+#                                                          would cut is left in remaining.txt
 # options, passed to train_blender.py as given (its defaults otherwise): --size 400|800,
 # --opacity-reset 3dgs|none, --opacities-lr 0.NNN, --ssim-padding valid|same, --init-colors uniform|3dgs,
 # --init-quats random|identity. At --size 800 a fit's limit defaults to 7200 s, at 400 to 3600.
@@ -50,7 +51,7 @@ toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
 case $mode in toolchain|baseline|visuals|sizing|calibrate|freeze-fits) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing, calibrate or freeze-fits" >&2; exit 2 ;; esac
 # A reference fit and its scoring (gatefit's FIT_LIMIT and SCORE_LIMIT, a resume inside them), and a short fit.
-freeze_fit_limit=2400 freeze_short_limit=900
+freeze_fit_limit=2400 freeze_short_limit=900 freeze_render_limit=1200 freeze_renders=10
 if [[ $mode == freeze-fits ]]; then
   [[ ($# == 3 || $# == 4) && $1 =~ ^[a-z0-9][a-z0-9-]{0,30}$ && $2 =~ ^(lego|ficus)$ && $3 =~ ^[0-9]+(,[0-9]+)*$ &&
      ${4:-0} =~ ^[0-9]+(,[0-9]+)*$ ]] ||
@@ -273,6 +274,20 @@ if [[ $mode == freeze-fits ]]; then
       if [[ $kind == fit ]]; then done_seeds+=("$seed"); else done_shorts+=("$seed"); fi
     done
   done
+  # lego's reference render speed (bench's protocol, freeze_renders runs), once its fits are in: freeze skips
+  # the runs already measured, so a continuation finishes it.
+  if (( ! stopped )) && [[ $scene == lego ]]; then
+    if window_clear $((freeze_render_limit + kill_after + margin)); then
+      run_in_group "$freeze_render_limit" "$run_dir/render.log" "$run_dir/render.err" "$py" -I "$code/reference/gatefit.py" \
+        --freeze --scene lego --mesh "$run_dir/lego.npz" --train "$data" --test "$data" --out "$out" --seeds= --short= \
+        --renders "$freeze_renders"
+      status=$?
+      echo "job: lego render speed: exit $status"
+      (( status == 0 )) || exit 7
+    else
+      stopped=1
+    fi
+  fi
   if (( stopped )); then
     left_seeds=$(python3 -I -c 'import sys; a, d = sys.argv[1].split(","), set(sys.argv[2].split(",")); print(",".join(x for x in a if x not in d))' "$3" "$(IFS=,; echo "${done_seeds[*]-}")")
     left_shorts=$(python3 -I -c 'import sys; a, d = [x for x in sys.argv[1].split(",") if x], set(sys.argv[2].split(",")); print(",".join(x for x in a if x not in d))' "${4:-}" "$(IFS=,; echo "${done_shorts[*]-}")")

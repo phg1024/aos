@@ -3,6 +3,7 @@
     run = fitrun.run(argv, read=[...], out=DIR, gpu=UUID, limit=SECONDS, nvml=memcap.Nvml())
     kind, reason = fitrun.classify(run, health)
     checkpoint = fitrun.resumable(run["checkpoints"], out, every)   # after an infrastructure failure only
+    result = fitrun.fit(argv, read, out, gpu, nvml, confine, health, limit, every, alloc_conf)  # all of it
 
 run() starts a child (tetloop.py, normally) in a session of its own, confined (landlock.confine: it reads
 `read` and the interpreter, writes `out`, a directory the caller made, and opens the card), with a cleared
@@ -47,6 +48,7 @@ import memcap
 
 LIMIT_MIB = 8000
 POLL_SECONDS = 5.0
+MIN_RESUME_SECONDS = 60.0
 XID_WAIT_MS = 200
 CHECKPOINT = re.compile(r"^checkpoint-(\d{6})\.pt$")
 PR_SET_CHILD_SUBREAPER = 36
@@ -245,3 +247,28 @@ def resumable(seen: list, out: Path, every: int):
             continue
         return path, None
     return None, "no checkpoint the parent hashed, unchanged, with every earlier one seen before it"
+
+
+def fit(argv: list, read: list, out: Path, gpu, nvml, confine, health, limit: float, every: int,
+        alloc_conf: str, min_resume: float = MIN_RESUME_SECONDS) -> dict:
+    """The fit, with the one resume: {"kind", "reason", "wall_seconds", "runs", "resumed", "resumed_from",
+    "first_failure", "summary"}."""
+    first = run(argv, read, out, gpu, limit, nvml, confine, alloc_conf)
+    kind, reason = classify(first, health)
+    runs, resumed, resumed_from, first_failure = [first], False, None, None
+    if kind == "infrastructure":
+        first_failure = reason
+        checkpoint, why = resumable(first["checkpoints"], out, every)
+        left = limit - first["seconds"]
+        if checkpoint is None:
+            reason = f"{reason}; no resume: {why}"
+        elif left < min_resume:
+            reason = f"{reason}; no resume: {left:.0f} s left"
+        else:
+            second = run(argv + ["--resume", str(checkpoint)], read, out, gpu, left, nvml, confine, alloc_conf)
+            runs.append(second)
+            resumed, resumed_from = True, int(checkpoint.name[11:17])
+            kind, reason = classify(second, health)
+    return {"kind": kind, "reason": reason, "wall_seconds": round(sum(r["seconds"] for r in runs), 3),
+            "runs": runs, "resumed": resumed, "resumed_from": resumed_from, "first_failure": first_failure,
+            "summary": summary(runs[-1])}
