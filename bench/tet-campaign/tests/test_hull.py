@@ -181,6 +181,9 @@ class HullTest(unittest.TestCase):
         self.assertGreater(d[np.argmin(r)], RADIUS / voxel * 0.8)
         self.assertGreater(d[np.argmax(r)], (math.sqrt(3) * 1.5 - RADIUS) / voxel * 0.8)
 
+    def test_the_default_placement_is_h2s_winner(self):
+        self.assertEqual(hull.PLACEMENT, {"mode": "shell", "inside": 0.9, "shell_voxels": 4.0})
+
     def test_refusals(self):
         region = hull.dilate(self.hull, self.n, 1)
         rng = np.random.default_rng(0)

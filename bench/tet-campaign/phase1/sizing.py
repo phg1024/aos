@@ -95,15 +95,14 @@ PLANS = {
                           for mode, inside in (("shell", 0.8), ("fill", 0.8), ("shell", 0.9))],
                "iterations": 1500, "levels": [500, 1000, 1500], "profile_mesh": None, "chunk_rows": [],
                "render_views": 24, "profile_views": 5, "train_views": 25, "alloc_ab": None, "variants": False},
-    # The linear color layouts on one hull mesh, 100k points, shell 0.8, 1500 iterations: per tet corner
-    # and per mesh vertex, barycentrically interpolated. The control, one color per tet, is h1's
-    # shell-0.8-100k (25.02 dB test, 0.368 s an iteration): the same mesh and recipe. h2 kept shell 0.8
-    # (shell 0.9 was 0.10 dB better at 50k, under the 0.2 dB that would have switched it). The profile
-    # and chunk sweep on the per-vertex fit, for its memory.
-    "color-a": {"meshes": [{"name": f"shell-0.8-100k-{color}", "points": 100_000, "builder": "hull",
-                            "placement": {"mode": "shell", "inside": 0.8}, "color": color}
+    # The linear color layouts on h2's winning mesh, shell 0.9 at 50k points, 1500 iterations: per tet
+    # corner and per mesh vertex, barycentrically interpolated. The control, one color per tet, is h2's
+    # shell-0.9-50k (24.571 dB test, 0.275 s an iteration): the same mesh, recipe and seed, and h1 and h2
+    # reproduced each other to 2e-5 dB. The profile and chunk sweep on the per-vertex fit, for its memory.
+    "color-a": {"meshes": [{"name": f"shell-0.9-50k-{color}", "points": 50_000, "builder": "hull",
+                            "placement": {"mode": "shell", "inside": 0.9}, "color": color}
                            for color in ("corner", "vertex")],
-                "iterations": 1500, "levels": [500, 1000, 1500], "profile_mesh": "shell-0.8-100k-vertex",
+                "iterations": 1500, "levels": [500, 1000, 1500], "profile_mesh": "shell-0.9-50k-vertex",
                 "chunk_rows": [32, 64], "render_views": 24, "profile_views": 5, "train_views": 25,
                 "alloc_ab": None, "variants": False},
 }

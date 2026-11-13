@@ -82,9 +82,9 @@ class SizingTest(unittest.TestCase):
         plan = sizing.PLANS["color-a"]
         self.assertEqual([m["color"] for m in plan["meshes"]], ["corner", "vertex"])  # the control is h1's
         self.assertEqual({(m["points"], m["builder"], m["placement"]["mode"], m["placement"]["inside"]) for m in plan["meshes"]},
-                         {(100_000, "hull", "shell", 0.8)})
+                         {(50_000, "hull", "shell", 0.9)})
         self.assertEqual(sizing.schedule(plan, plan["meshes"][0]), (1500, [500, 1000, 1500]))
-        self.assertEqual(sizing.profile_mesh(plan), "shell-0.8-100k-vertex")
+        self.assertEqual(sizing.profile_mesh(plan), "shell-0.9-50k-vertex")
 
     def test_child_env_sets_or_clears_the_allocator(self):
         import os

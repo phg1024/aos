@@ -1,6 +1,6 @@
 """The scene's tet mesh from its visual hull: points where the object is, from the train views alone.
 
-    python3 -I hull.py OUT.npz --scene-dir DIR --points N [--placement shell|fill] [--inside 0.8]
+    python3 -I hull.py OUT.npz --scene-dir DIR --points N [--placement shell|fill] [--inside 0.9]
         [--shell-voxels 4]
 
 The synthetic scenes have no SfM points, and points uniform in the +-1.5 cube put about 95 percent of
@@ -41,7 +41,9 @@ GRID = 128
 ALPHA = 127  # alpha > 127 of 255: above one half
 DILATION_PX = 2
 MARGIN_VOXELS = 2
-PLACEMENT = {"mode": "shell", "inside": 0.8, "shell_voxels": 4.0}
+# h2 (lego, 50k points, 1500 iterations): shell 0.9 24.571 dB test at 0.275 s an iteration, shell 0.8
+# 24.473 at 0.307, fill 0.8 24.222 at 0.307. Shell 0.9 led on quality, speed and memory.
+PLACEMENT = {"mode": "shell", "inside": 0.9, "shell_voxels": 4.0}
 MODES = ("shell", "fill")
 
 
