@@ -54,7 +54,7 @@ done; 2 usage; 3 node check failed; 5 setup failed; 6 staged data changed (pause
 A command an agent starts can outlive its agent (setsid, nohup) and keep the writer's access to
 the workspace for the rest of the round. So nothing after the `archive` check reads the
 workspace: `archive.py` copies the candidate into `verification/gate/archive/candidate`, which no
-agent can write, without following any link, under the size cap (50 MB, 2,000 files), and hashes
+agent can write, without following any link, under the size cap (2 MB, 2,000 files), and hashes
 the copy; `recordcheck.py` ties the bench record to that hash; purity, build, gradcheck,
 renderdiff and both fits take `--candidate` that copy. The driver keeps the copy as the round's
 candidate, and a workspace that differs from it at the end of the round is a pipeline failure.

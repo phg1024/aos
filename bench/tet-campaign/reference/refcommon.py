@@ -24,9 +24,10 @@ from pathlib import Path
 
 CHUNK = 1 << 20
 MAX_REPORT_BYTES = 64 * 1024 - 1
-# A candidate is source: anything larger is refused, which also bounds what it can embed, and what
-# keeping every distinct candidate costs in scratch.
-MAX_CANDIDATE_BYTES = 50_000_000
+# A candidate is source: anything larger is refused, which also bounds what it can embed (lego's fitted
+# model is about 35 MB even in float16: it must not fit), and what keeping every distinct candidate costs
+# in scratch.
+MAX_CANDIDATE_BYTES = 2_000_000
 MAX_CANDIDATE_FILES = 2_000
 
 

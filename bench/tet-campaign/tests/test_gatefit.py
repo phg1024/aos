@@ -1,0 +1,385 @@
+"""Tests for reference/gatefit.py, fitrun.py and scorechild.py's model checks. numpy only.
+
+A stub stands in for the interpreter that runs tetloop.py and scorechild.py: it reads what it should do
+from mode.json beside it (fitrun clears the child's environment), writes checkpoints and a real-format
+model.npz, prints tetloop's summary, kills itself with a signal, or scores. The confinement is a stub;
+the subreaper and the leftover check need Linux and /proc and are tested where they exist. The real fit
+(torch) is test_tetloop's.
+
+    python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_gatefit.py'
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import platform
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+CAMPAIGN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CAMPAIGN / "reference"))
+
+import build  # noqa: E402
+import fitrun  # noqa: E402
+import gatefit  # noqa: E402
+import scorechild  # noqa: E402
+import tetloop  # noqa: E402
+import tetmesh  # noqa: E402
+
+STUB = f"""#!{sys.executable}
+import json, os, signal, sys, time
+from pathlib import Path
+sys.path.insert(0, {str(CAMPAIGN / "reference")!r})
+import numpy as np, tetloop, tetmesh
+here = Path(__file__).resolve().parent
+mode = json.loads((here / "mode.json").read_text())["mode"]
+script, args = Path(sys.argv[2]).name, sys.argv[3:]
+if script == "scorechild.py":
+    spec = json.loads(args[0])
+    if mode == "refusemodel":
+        (Path(spec["out"]) / "refused.json").write_text(json.dumps({{"reason": "density float64"}}))
+        sys.exit(3)
+    psnr = 10.0 if mode == "badquality" else 30.0
+    (Path(spec["out"]) / "scores.json").write_text(json.dumps({{"psnr": psnr, "ssim": 0.95, "views": 3,
+                                                                 "psnr_per_view": [psnr] * 3}}))
+    sys.exit(0)
+opt = dict(zip(args[::2], args[1::2]))
+out = Path(opt["--out"])
+resuming = "--resume" in opt
+seed = int(opt.get("--seed", 0))
+every = tetloop.RECIPE["checkpoint_every"]
+iterations = int(opt.get("--iterations", tetloop.RECIPE["iterations"]))
+
+def checkpoints(upto):
+    for it in range(every, upto + 1, every):
+        p = out / f"checkpoint-{{it:06d}}.pt"
+        if not p.exists():
+            (out / "tmp").write_bytes(b"state %d" % it)
+            os.replace(out / "tmp", p)
+            time.sleep(0.15)
+
+if mode == "crash":
+    print("Traceback: CUDA error: an illegal memory access", file=sys.stderr)
+    sys.exit(1)
+if mode == "killed_early" or (mode == "killed_after_checkpoints" and not resuming):
+    if mode == "killed_after_checkpoints":
+        checkpoints(2 * every)
+    os.kill(os.getpid(), signal.SIGKILL)
+if mode == "tampered_ckpt":
+    (out / "checkpoint-002000.pt").write_bytes(b"x")
+    time.sleep(0.2)
+    os.kill(os.getpid(), signal.SIGKILL)
+if mode == "sleep":
+    time.sleep(60)
+checkpoints(iterations - every)
+mesh = tetmesh.load(Path(opt["--mesh"]))
+T = len(mesh.tets)
+if mode != "nomodel":
+    recipe = dict(tetloop.RECIPE, seed=seed, iterations=iterations)
+    tetloop.save_model(out / "model.npz", {{"density": np.zeros(T), "sh": np.zeros((T, 4, 3))}},
+                       {{"recipe": recipe, "iterations": iterations, "mesh_sha256": mesh.meta["sha256"]}})
+conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
+if mode == "alloc":
+    conf = "garbage"
+print(json.dumps({{"iterations": iterations, "resumed_from": int(opt["--resume"][-9:-3]) if resuming else 0,
+                  "alloc_conf_at_start": conf, "alloc_conf_at_end": conf}}))
+"""
+
+
+def no_confinement(calls: list):
+    def confine(read, out, gpu=None):
+        calls.append({"read": [str(p) for p in read], "out": str(out), "gpu": gpu})
+        return None
+    return confine
+
+
+class Tmp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.stub = self.base / "stub" / "python"
+        self.stub.parent.mkdir()
+        self.stub.write_text(STUB)
+        self.stub.chmod(0o755)
+        self.mode("ok")
+
+    def mode(self, m: str):
+        (self.stub.parent / "mode.json").write_text(json.dumps({"mode": m}))
+
+    def tearDown(self):
+        for dirpath, _, _ in os.walk(self.base):
+            os.chmod(dirpath, 0o755)
+        self.tmp.cleanup()
+
+
+class ClassifyTest(unittest.TestCase):
+    def test_parent_side_signals_only(self):
+        base = {"status": 0, "signal": None, "killed_by_parent": None, "leftovers": [], "xid": [], "nvml": {}}
+        cases = [
+            ({}, "ok"),
+            ({"nvml": {"foreign": [4242]}}, "infrastructure"),
+            ({"status": 1, "xid": [79]}, "infrastructure"),
+            ({"status": -9, "signal": 9}, "infrastructure"),
+            ({"status": -9, "signal": 9, "killed_by_parent": "memcap"}, "refused"),
+            ({"status": -9, "signal": 9, "killed_by_parent": "timeout"}, "refused"),
+            ({"leftovers": [77]}, "refused"),
+            ({"status": 1, "stderr_tail": "Traceback"}, "refused"),
+        ]
+        for extra, want in cases:
+            with self.subTest(extra=extra):
+                self.assertEqual(fitrun.classify(dict(base, **extra))[0], want)
+        kind, why = fitrun.classify(dict(base, status=1), health=lambda: False)
+        self.assertEqual(kind, "infrastructure")
+        self.assertIn("node check failed", why)
+        # What the child prints never makes it infrastructure.
+        self.assertEqual(fitrun.classify(dict(base, status=1, stderr_tail="Xid 79 card busy"))[0], "refused")
+
+
+class ResumableTest(Tmp):
+    def seen(self, names_at: list) -> list:
+        out = []
+        for name, at in names_at:
+            (self.base / name).write_bytes(name.encode())
+            out.append({"name": name, "iteration": int(name[11:17]), "sha256": fitrun.file_sha256(self.base / name),
+                        "size": len(name), "at": at})
+        return out
+
+    def test_the_rule(self):
+        seen = self.seen([("checkpoint-000500.pt", 10.0), ("checkpoint-001000.pt", 20.0), ("checkpoint-001500.pt", 30.0)])
+        self.assertEqual(fitrun.resumable(seen, self.base, 500)[0].name, "checkpoint-001500.pt")
+        (self.base / "checkpoint-001500.pt").write_bytes(b"changed after it was hashed")
+        self.assertEqual(fitrun.resumable(seen, self.base, 500)[0].name, "checkpoint-001000.pt")
+        # 2000 without 500..1500 seen first: refused, as is one whose predecessors appeared after it.
+        alone = self.seen([("checkpoint-002000.pt", 1.0)])
+        self.assertIsNone(fitrun.resumable(alone, self.base, 500)[0])
+        late = self.seen([("checkpoint-000500.pt", 9.0), ("checkpoint-001000.pt", 5.0)])
+        self.assertEqual(fitrun.resumable(late, self.base, 500)[0].name, "checkpoint-000500.pt")
+        self.assertIsNone(fitrun.resumable([], self.base, 500)[0])
+
+
+class RunTest(Tmp):
+    def test_timing_checkpoints_and_signals(self):
+        out = self.base / "fit"
+        out.mkdir()
+        self.mode("killed_after_checkpoints")
+        mesh = self.base / "m.npz"
+        tetmesh.save(tetmesh.build(40, seed=1), mesh)
+        argv = [str(self.stub), "-I", str(CAMPAIGN / "reference" / "tetloop.py"), "--out", str(out), "--mesh", str(mesh)]
+        calls = []
+        run = fitrun.run(argv, ["/r"], out, None, 30.0, None, no_confinement(calls), poll=0.05)
+        self.assertEqual((run["status"], run["signal"], run["killed_by_parent"]), (-9, 9, None))
+        self.assertEqual([c["iteration"] for c in run["checkpoints"]], [500, 1000])
+        # Seen in order; under load both may first be seen by the same poll, so the times may be equal.
+        self.assertLessEqual(run["checkpoints"][0]["at"], run["checkpoints"][1]["at"])
+        self.assertGreater(run["seconds"], 0.2)
+        self.assertEqual(calls, [{"read": ["/r"], "out": str(out), "gpu": None}])
+        env_file = out / ".fit-0.stdout"
+        self.assertTrue(env_file.exists())
+
+    def test_the_time_limit(self):
+        out = self.base / "fit"
+        out.mkdir()
+        self.mode("sleep")
+        mesh = self.base / "m.npz"
+        tetmesh.save(tetmesh.build(40, seed=1), mesh)
+        run = fitrun.run([str(self.stub), "-I", "tetloop.py", "--out", str(out), "--mesh", str(mesh)], [], out, None,
+                         1.0, None, no_confinement([]), poll=0.05)
+        self.assertEqual(run["killed_by_parent"], "timeout")
+        self.assertEqual(fitrun.classify(run)[0], "refused")
+
+    @unittest.skipUnless(platform.system() == "Linux" and os.path.isdir("/proc"), "needs Linux's subreaper and /proc")
+    def test_a_leftover_process_fails_the_fit(self):
+        self.assertTrue(fitrun.subreaper())
+        out = self.base / "fit"
+        out.mkdir()
+        script = self.base / "orphan.py"
+        script.write_text("import os, subprocess, sys\nsubprocess.Popen(['setsid', 'sleep', '60'])\n")
+        run = fitrun.run([sys.executable, "-I", str(script)], [], out, None, 30.0, None, no_confinement([]), poll=0.05)
+        self.assertEqual(run["status"], 0)
+        self.assertTrue(run["leftovers"])
+        self.assertEqual(fitrun.classify(run)[0], "refused")
+
+
+class ScoreChildTest(Tmp):
+    def setUp(self):
+        super().setUp()
+        self.mesh = tetmesh.build(40, seed=2)
+        self.T = len(self.mesh.tets)
+        self.spec = {"recipe": tetloop.RECIPE, "mesh_sha256": self.mesh.meta["sha256"], "max_bytes": gatefit.model_bytes(self.T)}
+
+    def model(self, name="m.npz", **kw) -> Path:
+        path = self.base / name
+        meta = {"format": tetloop.MODEL_FORMAT, "color": "tet", "recipe": tetloop.RECIPE, "mesh_sha256": self.mesh.meta["sha256"]}
+        arrays = {"density": np.zeros(self.T, np.float32), "sh": np.zeros((self.T, 4, 3), np.float32)}
+        arrays.update(kw.pop("arrays", {}))
+        meta.update(kw.pop("meta", {}))
+        np.savez(path, meta=np.array(json.dumps(meta)), **arrays)
+        return path
+
+    def test_a_good_model_passes(self):
+        scorechild.check_model(self.model(), self.mesh, self.spec)
+
+    def test_refusals(self):
+        cases = {
+            "density float64": {"arrays": {"density": np.zeros(self.T)}},
+            "sh float32 (": {"arrays": {"sh": np.zeros((self.T, 4, 4, 3), np.float32)}},
+            "holds": {"arrays": {"extra": np.zeros(1)}},
+            "not finite": {"arrays": {"density": np.full(self.T, np.nan, np.float32)}},
+            "frozen recipe": {"meta": {"recipe": dict(tetloop.RECIPE, iterations=10)}},
+            "color": {"meta": {"color": "corner"}},
+        }
+        for want, kw in cases.items():
+            with self.subTest(want=want):
+                with self.assertRaisesRegex(scorechild.Refused, want.split(" (")[0]):
+                    scorechild.check_model(self.model(**kw), self.mesh, self.spec)
+        with self.assertRaisesRegex(scorechild.Refused, "bytes"):
+            scorechild.check_model(self.model(), self.mesh, dict(self.spec, max_bytes=100))
+        pickled = self.base / "p.npz"
+        np.savez(pickled, density=np.array([{"x": 1}], dtype=object), sh=np.zeros(1), meta=np.array("{}"))
+        with self.assertRaises((ValueError, scorechild.Refused)):
+            scorechild.check_model(pickled, self.mesh, self.spec)
+
+
+class CheckTest(Tmp):
+    def setUp(self):
+        super().setUp()
+        self.frozen = self.base / "frozen"
+        (self.frozen / "meshes").mkdir(parents=True)
+        tetmesh.save(tetmesh.build(40, seed=3), self.frozen / "meshes" / "lego.npz")
+        (self.frozen / "freeze.json").write_text(json.dumps({"quality": {"lego": {"psnr_min": 25.0, "ssim_min": 0.9}}}))
+        cand = self.base / "cand-src"
+        (cand / "tetcand").mkdir(parents=True)
+        (cand / "tetcand" / "__init__.py").write_text("")
+        self.cand, self.build = cand, self.base / "cand-build"
+        self.assertTrue(build.build(cand, self.build)["passed"])
+        self.train, self.test = self.base / "train", self.base / "test"
+        self.train.mkdir()
+        self.test.mkdir()
+        self.work = self.base / "work"
+        self.work.mkdir()
+
+    def run_check(self, mode="ok", quick=False, health=lambda: True) -> dict:
+        self.mode(mode)
+        self.calls = []
+        with mock.patch.object(gatefit, "frozen_mesh", return_value=self.frozen / "meshes" / "lego.npz"), \
+                mock.patch.object(fitrun, "POLL_SECONDS", 0.05):
+            report = gatefit.check(self.cand, self.build, "lego", self.frozen, self.train, None if quick else self.test,
+                                   quick, "cpu", no_confinement(self.calls), str(self.stub), health=health,
+                                   workdir=self.work)
+        self.assertEqual(list(self.work.iterdir()), [])
+        json.dumps(report)
+        return report
+
+    def test_a_good_fit_passes_and_is_timed_by_the_parent(self):
+        r = self.run_check()
+        self.assertTrue(r["passed"], r.get("reason"))
+        self.assertEqual((r["fit"]["resumed"], len(r["fit"]["children"]), r["infrastructure"]), (False, 1, None))
+        self.assertGreater(r["fit"]["wall_seconds"], 0)
+        self.assertTrue(r["quality"]["pass"])
+        self.assertEqual(r["quality"]["psnr_min"], 25.0)
+        fit_call, score_call = self.calls
+        # The fit reads the build, the train split and the mesh file; never the test split.
+        self.assertIn(str(self.build.resolve()), fit_call["read"])
+        self.assertIn(str(self.train.resolve()), fit_call["read"])
+        self.assertNotIn(str(self.test.resolve()), fit_call["read"])
+        self.assertIn(str((self.frozen / "meshes" / "lego.npz").resolve()), fit_call["read"])
+        self.assertNotIn(str(self.frozen.resolve()), fit_call["read"])
+        # The score reads the test split and never the build.
+        self.assertIn(str(self.test.resolve()), score_call["read"])
+        self.assertNotIn(str(self.build.resolve()), score_call["read"])
+
+    def test_an_infrastructure_kill_resumes_once_from_a_checkpoint(self):
+        r = self.run_check("killed_after_checkpoints")
+        self.assertTrue(r["passed"], r.get("reason"))
+        self.assertEqual((r["fit"]["resumed"], r["fit"]["resumed_from"], len(r["fit"]["children"])), (True, 1000, 2))
+        self.assertIn("signal 9", r["fit"]["first_failure"])
+        self.assertAlmostEqual(r["fit"]["wall_seconds"], sum(c["seconds"] for c in r["fit"]["children"]), places=2)
+        self.assertIn("--resume", r["fit"]["children"][1]["argv_tail"])
+
+    def test_failures(self):
+        cases = {"crash": "exit status 1", "alloc": "allocator", "nomodel": "no model.npz", "badquality": "quality: psnr",
+                 "refusemodel": "the model: density float64"}
+        for mode, want in cases.items():
+            with self.subTest(mode=mode):
+                r = self.run_check(mode)
+                self.assertFalse(r["passed"])
+                self.assertIn(want, r["reason"])
+                self.assertIsNone(r["infrastructure"])
+                self.assertFalse(r.get("fit", {}).get("resumed"))
+
+    def test_infrastructure_without_a_resumable_checkpoint(self):
+        for mode in ("killed_early", "tampered_ckpt"):
+            with self.subTest(mode=mode):
+                r = self.run_check(mode)
+                self.assertFalse(r["passed"])
+                self.assertIn("signal 9", r["infrastructure"])
+                self.assertIn("no resume", r["infrastructure"])
+        r = self.run_check("crash", health=lambda: False)
+        self.assertIn("node check failed", r["infrastructure"])
+
+    def test_quick(self):
+        r = self.run_check(quick=True)
+        self.assertTrue(r["passed"])
+        self.assertNotIn("pass", r["quality"])
+        self.assertEqual(r["quality"]["split"], "train")
+        self.assertIn(str(gatefit.QUICK_ITERATIONS), r["fit"]["children"][0]["argv_tail"])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = gatefit.main(["--candidate", str(self.cand), "--build", str(self.build), "--scene", "lego", "--frozen",
+                               str(self.frozen), "--train", str(self.train), "--quick", "--report", str(self.base / "r.json")])
+        self.assertEqual(rc, 2)
+        self.assertIn("full one", err.getvalue())
+
+
+class FreezeTest(Tmp):
+    def test_seeds_thresholds_and_medians(self):
+        mesh = self.base / "lego.npz"
+        tetmesh.save(tetmesh.build(40, seed=4), mesh)
+        train, test, out = self.base / "train", self.base / "test", self.base / "freeze"
+        train.mkdir()
+        test.mkdir()
+        with mock.patch.object(fitrun, "POLL_SECONDS", 0.05):
+            record = gatefit.freeze("lego", mesh, train, test, out, [0, 1, 2], [0, 1], "cpu", no_confinement([]),
+                                    str(self.stub), health=lambda: True)
+        self.assertEqual([r["seed"] for r in record["fits"]], [0, 1, 2])
+        self.assertEqual(len(record["short"]), 2)
+        self.assertAlmostEqual(record["quality"]["psnr_min"], 30.0 - 0.2)  # sd 0: the 0.2 dB floor
+        self.assertAlmostEqual(record["quality"]["ssim_min"], 0.95 - 0.01)
+        self.assertEqual(record["fit_seconds"], statistics.median(r["wall_seconds"] for r in record["fits"]))
+        self.assertIn("short_fit_seconds", record)
+        self.assertTrue(all("--seed" in r["children"][0]["argv_tail"] and "tetref" in r["children"][0]["argv_tail"]
+                            for r in record["fits"]))
+        # A continuation skips the seeds already there.
+        with mock.patch.object(fitrun, "POLL_SECONDS", 0.05), mock.patch.object(gatefit, "fit") as fit:
+            again = gatefit.freeze("lego", mesh, train, test, out, [0, 1, 2], [0, 1], "cpu", no_confinement([]),
+                                   str(self.stub), health=lambda: True)
+        fit.assert_not_called()
+        self.assertEqual(again["quality"], record["quality"])
+
+    def test_threshold_rule(self):
+        t = gatefit.thresholds([{"psnr": p, "ssim": 0.9} for p in (30.0, 30.6, 29.4)])
+        self.assertAlmostEqual(t["psnr_min"], 30.0 - 3 * 0.6)
+
+
+class CandidateRefusalsTest(unittest.TestCase):
+    def test_tetloop_refuses_a_seed_for_a_candidate(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = tetloop.main(["--scene-dir", d, "--mesh", str(Path(d) / "m.npz"), "--out", d, "--renderer", d,
+                               "--seed", "3"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--seed is for the reference", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

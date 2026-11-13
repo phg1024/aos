@@ -20,7 +20,8 @@ A round counts when it ends accepted or refused. An infrastructure round
 counts toward no rule and is rerun with the next attempt number, at most
 max_infrastructure times in a campaign. Resuming (next) closes a round that
 started and never ended as infrastructure ("unfinished"). The stop rules,
-checked before each round: a pipeline failure; more infrastructure rounds than
+checked before each round: a pipeline failure; the same candidate's round
+ending infrastructure twice in a row; more infrastructure rounds than
 may be rerun; max_rounds counted; dry_rounds counted in a row with nothing
 accepted; plateau_rounds accepted in a row, each improving the best by less
 than min_improvement; or the next round would take the counted rounds past
@@ -159,6 +160,11 @@ class State:
         if self.pipeline:
             last = self.pipeline[-1]
             return f"pipeline failure in {last['dir']}: {last['cause']}"
+        last = self.ends[-2:]
+        if len(last) == 2 and all(e["outcome"] == "infrastructure" for e in last) and \
+                last[0].get("candidate_sha256") and last[0].get("candidate_sha256") == last[1].get("candidate_sha256"):
+            return (f"the same candidate ({last[1]['candidate_sha256'][:12]}) hit infrastructure twice in a row: "
+                    f"{last[1].get('cause')}")
         if len(self.infrastructure) > r["max_infrastructure"]:
             return f"{len(self.infrastructure)} infrastructure rounds; at most {r['max_infrastructure']} may be rerun"
         if len(self.counted) >= r["max_rounds"]:

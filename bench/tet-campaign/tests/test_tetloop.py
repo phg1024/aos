@@ -218,6 +218,31 @@ class FitTest(unittest.TestCase):
                 after = tetloop.evaluate(self.tetref, self.scene, self.mesh_path, out / "model.npz", "train", "cpu")
                 self.assertGreater(after["psnr"], before["psnr"] + 3.0, (color, before["psnr"], after["psnr"]))
 
+    def test_render_may_not_change_the_params(self):
+        import types
+        torch, tetref = self.torch, self.tetref
+
+        def tampering(mesh, params, camera):
+            with torch.no_grad():
+                params["density"].add_(0.0)  # the live parameter, in place
+            return tetref.render(mesh, params, camera)
+
+        cheat = types.SimpleNamespace(prepare=tetref.prepare, render=tampering, __name__="cheat")
+        with self.assertRaisesRegex(tetloop.Tampered, "params modified in place by render"):
+            tetloop.fit(cheat, self.scene, self.mesh_path, Path(self.tmp.name) / "cheat", self.recipe, "cpu")
+
+    def test_checkpoints_are_whole_and_named_by_their_iteration(self):
+        out = Path(self.tmp.name) / "ckpt"
+        self.fit(out)
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["checkpoint-000030.pt", "model.npz"])  # no .tmp
+        moved = out / "checkpoint-000060.pt"
+        (out / "checkpoint-000030.pt").rename(moved)
+        sha = tetmesh.load(self.mesh_path).meta["sha256"]
+        with self.assertRaisesRegex(ValueError, "not its name's"):
+            tetloop.read_checkpoint(moved, self.recipe, sha)
+        moved.rename(out / "checkpoint-000030.pt")
+        self.assertEqual(tetloop.read_checkpoint(out / "checkpoint-000030.pt", self.recipe, sha)["iteration"], 30)
+
     def test_resume_refuses_another_recipe(self):
         out = Path(self.tmp.name) / "other"
         self.fit(out)

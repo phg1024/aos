@@ -25,7 +25,10 @@ Python, by its syntax tree:
   the candidate's own (torch._C, collections._sys);
 - no attribute named in REACH, however reached: the interpreter's modules
   (typing.sys.modules), frames, access by string (attrgetter, str.format),
-  files, .data and the process's float32 matmul precision;
+  files, .data, storages and the autograd graph's leaves, and the process's
+  float32 matmul precision;
+- no string, bytes or list, tuple or set literal over MAX_LITERAL_BYTES of
+  source (an embedded model);
 - no attribute named in BANNED_ATTRS (seeding the RNG, autograd and module
   hooks), so a candidate cannot change the loop's randomness or gradients;
 - no assignment to, or deletion of, anything reached through an imported
@@ -35,7 +38,8 @@ Python, by its syntax tree:
   named as a banned module's last part (optim, cpp_extension, jit, compile,
   ...) however it is reached.
 
-C++ and CUDA, by their text (comments included): none of CPP_BANNED (the
+C++ and CUDA, by their text (comments included): no string literal or brace
+initializer over MAX_LITERAL_BYTES; none of CPP_BANNED (the
 Python C API's import, run, call and attribute calls, pybind11's import,
 exec, eval and .attr(), dynamic loading, process control and signals, files,
 threads and sockets, at::globalContext() and autograd hooks, inline assembly,
@@ -89,9 +93,14 @@ REACH = {
     "load", "save", "savez", "savez_compressed", "fromfile", "tofile", "memmap", "loadtxt", "savetxt", "genfromtxt",
     "fromregex", "DataSource", "from_file", "io", "pathlib", "tempfile", "shelve", "compat", "open", "FileIO",
     "open_code",
-    # a fit's tensors in place, and the process's numerics
-    "data", "set_float32_matmul_precision",
+    # a fit's tensors in place, and the process's numerics: through .data, the storage (which tetloop's
+    # version guard would not see), the autograd graph back to the leaves, or shared memory
+    "data", "set_float32_matmul_precision", "storage", "untyped_storage", "set_", "grad_fn", "next_functions",
+    "dlpack", "to_dlpack", "from_dlpack", "share_memory_",
 }
+# No literal larger than this, in Python or C++: a renderer embeds no model (lego's fitted one is about 35 MB
+# even in float16; the candidate as a whole is capped at refcommon.MAX_CANDIDATE_BYTES).
+MAX_LITERAL_BYTES = 64 * 1024
 BANNED_NAMES = {"__import__", "exec", "eval", "compile", "open", "getattr", "setattr", "delattr", "hasattr", "globals",
                 "locals", "vars", "dir", "breakpoint", "__builtins__", "input", "exit", "quit", "help", "memoryview"}
 # The candidate's own modules: its package and its extensions (build.py's layout).
@@ -138,8 +147,9 @@ def root_name(node):
 
 
 class PyLint(ast.NodeVisitor):
-    def __init__(self, own: set):
+    def __init__(self, own: set, source: str | None = None):
         self.own = own
+        self.source = source
         self.findings = []
         self.aliases = {}  # a name bound by an import -> the module path it stands for
         self.bases = set()  # ids of Name nodes that are an attribute's base
@@ -246,6 +256,31 @@ class PyLint(ast.NodeVisitor):
             self.check_target(t, node, "deletion")
         self.generic_visit(node)
 
+    def big(self, node, what):
+        segment = ast.get_source_segment(self.source, node) if self.source is not None else None
+        size = len(segment) if segment is not None else 0
+        if size > MAX_LITERAL_BYTES:
+            self.flag(node, f"a {what} literal of {size} bytes (at most {MAX_LITERAL_BYTES})")
+            return True
+        return False
+
+    def visit_Constant(self, node):
+        if isinstance(node.value, (str, bytes)) and len(node.value) > MAX_LITERAL_BYTES:
+            self.flag(node, f"a {type(node.value).__name__} literal of {len(node.value)} bytes (at most {MAX_LITERAL_BYTES})")
+        self.generic_visit(node)
+
+    def visit_List(self, node):
+        if not self.big(node, "list"):
+            self.generic_visit(node)
+
+    def visit_Tuple(self, node):
+        if not self.big(node, "tuple"):
+            self.generic_visit(node)
+
+    def visit_Set(self, node):
+        if not self.big(node, "set"):
+            self.generic_visit(node)
+
     def visit_Global(self, node):
         for n in node.names:
             if n in self.aliases:
@@ -266,8 +301,33 @@ def own_modules(root: Path, files: list) -> set:
     return {n for n in names if OWN.match(n)}
 
 
+NUMERIC = set("0123456789.,+-eExXfFuUlLabcdABCD{} \t\n")
+CPP_STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"')
+
+
+def lint_cpp_literals(text: str) -> list:
+    """(line, rule) for a string literal, adjacent ones joined, or a brace initializer without nested braces,
+    over MAX_LITERAL_BYTES."""
+    found = []
+    joined = re.sub(r'"\s*"', "", text)  # "a" "b" is one literal
+    for m in CPP_STRING.finditer(joined):
+        if len(m.group(0)) > MAX_LITERAL_BYTES:
+            found.append((joined.count("\n", 0, m.start()) + 1, f"a string literal of {len(m.group(0))} bytes"))
+    opened = []
+    for i, ch in enumerate(text):
+        if ch == "{":
+            opened.append(i)
+        elif ch == "}" and opened:
+            start = opened.pop()
+            region = text[start:i + 1]
+            # Mostly numbers, so data rather than a long function body: nested ({{...}, {...}}) counts whole.
+            if len(region) > MAX_LITERAL_BYTES and sum(c in NUMERIC for c in region) >= 0.9 * len(region):
+                found.append((text.count("\n", 0, start) + 1, f"a brace initializer of {len(region)} bytes"))
+    return found
+
+
 def lint_cpp(text: str) -> list:
-    findings = []
+    findings = lint_cpp_literals(text)
     for i, line in enumerate(text.splitlines(), 1):
         for m in CPP_BANNED.finditer(line):
             findings.append((i, f"text {m.group(0).strip()}"))
@@ -309,7 +369,7 @@ def check(candidate: Path) -> dict:
             except SyntaxError as e:
                 findings.append({"file": rel, "line": e.lineno or 0, "rule": "does not parse"})
                 continue
-            lint = PyLint(own)
+            lint = PyLint(own, text)
             lint.visit(tree)
             found = lint.findings
         else:

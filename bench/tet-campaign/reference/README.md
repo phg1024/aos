@@ -21,7 +21,8 @@ csrc/**/*.h|.cuh|.hpp      headers; csrc/ is on the include path
   `-O3 -std=c++17 -lineinfo`, for sm_75 only, without `--use_fast_math` (intrinsics such as
   `__expf` remain available). There is no setup.py and no flag of the candidate's own, and nothing
   compiles at run time.
-- Nothing else: no prebuilt files or data, no symbolic links, at most 2,000 files and 50 MB.
+- Nothing else: no prebuilt files or data, no symbolic links, at most 2,000 files and 2 MB, and no
+  single string, bytes or number-list literal over 64 KB (purity.py): a renderer embeds no model.
   `purity.py` says what the source may use.
 
 ## prepare(vertices, tets, neighbors=None, device=None) -> mesh
@@ -47,6 +48,9 @@ anything that depends only on the mesh.
   `tetref/spec.py` defines the image: rays through pixel centres, exact constant-density segments
   in each tet, front-to-back compositing, white background.
 - It may cache anything that depends only on the mesh and the camera.
+- It must not change `params` (they are the fit's own tensors): tetloop reads their version counters
+  before each render and checks them after it and after the backward pass, and refuses a fit where
+  they moved or where the image shares their storage.
 
 ## Early termination
 

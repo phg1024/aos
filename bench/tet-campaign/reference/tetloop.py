@@ -2,7 +2,7 @@
 
     python3 -I tetloop.py --scene-dir DIR --mesh MESH.npz --out DIR [--renderer tetref|DIR]
         [--iterations N] [--lr-density X] [--lr-sh0 X] [--lr-sh1 X] [--color tet|corner|vertex]
-        [--resume CHECKPOINT] [--device cuda]
+        [--seed N] [--resume CHECKPOINT] [--device cuda]
 
 The renderer is a module with prepare(vertices, tets, neighbors=..., device=...) -> mesh, called
 once, and render(mesh, params, camera) -> [H, W, 3], differentiable in params = {"density": [T]} and
@@ -21,9 +21,15 @@ refuses them with a candidate. The loop owns everything else, so a candidate can
   linear SH terms of the recipe's color layout. Densities start at init_density (softplus), colors at
   init_color grey;
 - checkpoints every checkpoint_every iterations (params, Adam, the view order and the generator),
-  and at the end model.npz in the fixed format (save_model). --resume continues from a checkpoint
-  whose recipe and mesh match.
-The iteration count and the learning rates are recipe fields, set at the freeze by the sizing run;
+  each written whole (to a temporary name, synced, then renamed), and at the end model.npz in the
+  fixed format (save_model). --resume continues from a checkpoint whose iteration matches its name and
+  whose recipe and mesh match, read as weights only (no pickled code) and checked before a candidate
+  is imported;
+- the params are the loop's: render() must not change them. Their version counters are read before
+  each render and checked after it and after the backward pass, and the image must not share storage
+  with them; either refuses the fit ("params modified in place by render").
+--seed sets the recipe's seed for the reference only (the freeze's fits over seeds); a candidate runs
+seed 0. The iteration count and the learning rates are recipe fields, set at the freeze by the sizing run;
 freeze-size.json records the frozen size and the measurements behind it.
 It prints one JSON line: iterations, the last loss, the files written, the setup and loop seconds,
 on the card PyTorch's peaks, and PYTORCH_CUDA_ALLOC_CONF as given at the start and as found at the
@@ -38,6 +44,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -159,9 +166,51 @@ def load_renderer(name: str):
     return tetcand
 
 
+CHECKPOINT = re.compile(r"^checkpoint-(\d{6})\.pt$")
+
+
+class Tampered(RuntimeError):
+    pass
+
+
+def read_checkpoint(path: Path, recipe: dict, mesh_sha256: str) -> dict:
+    """A checkpoint's state, read as weights only, after checking that its iteration is its name's and
+    that its recipe and mesh are this fit's; ValueError otherwise."""
+    import torch
+    m = CHECKPOINT.match(Path(path).name)
+    if not m:
+        raise ValueError(f"{path} is not named as a checkpoint")
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if state.get("iteration") != int(m.group(1)):
+        raise ValueError(f"{path} holds iteration {state.get('iteration')}, not its name's")
+    if state.get("recipe") != recipe or state.get("mesh_sha256") != mesh_sha256:
+        raise ValueError(f"{path} was written for another recipe or mesh")
+    return state
+
+
+def save_checkpoint(path: Path, state: dict) -> None:
+    """Whole or not at all: a reader never sees a partly written checkpoint."""
+    import torch
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as f:
+        torch.save(state, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def versions(params: dict) -> list:
+    return [p._version for p in params.values()]
+
+
+def storage_of(t) -> int:
+    return t.untyped_storage().data_ptr()
+
+
 def fit(renderer, scene_dir: Path, mesh_path: Path, out: Path, recipe: dict, device: str = "cuda",
-        resume: Path | None = None) -> dict:
-    """Fits the scene and writes out/model.npz; returns the summary."""
+        resume: Path | None = None, state: dict | None = None) -> dict:
+    """Fits the scene and writes out/model.npz; returns the summary. With resume, state is its content
+    (read_checkpoint), read before the renderer was imported."""
     import torch
 
     t_start = time.perf_counter()
@@ -183,9 +232,7 @@ def fit(renderer, scene_dir: Path, mesh_path: Path, out: Path, recipe: dict, dev
     views, start, order = len(train.names), 0, None
     if resume is not None:
         # On the CPU: the generator's state must stay there; copy_ and Adam move the rest to the params.
-        state = torch.load(resume, map_location="cpu", weights_only=False)
-        if state["recipe"] != recipe or state["mesh_sha256"] != sha:
-            raise ValueError(f"{resume} was written for another recipe or mesh")
+        state = state if state is not None else read_checkpoint(resume, recipe, sha)
         with torch.no_grad():
             for k in params:
                 params[k].copy_(state["params"][k])
@@ -203,11 +250,16 @@ def fit(renderer, scene_dir: Path, mesh_path: Path, out: Path, recipe: dict, dev
         if it % views == 0:
             order = torch.randperm(views, generator=gen).tolist()
         i = order[it % views]
+        before = versions(params)
         img = renderer.render(prepared, render_params(params, color), camera(train, i))
+        if versions(params) != before or storage_of(img) in {storage_of(p) for p in params.values()}:
+            raise Tampered(f"params modified in place by render at iteration {it}")
         gt = images[i]
         loss = (1.0 - lam) * (img - gt).abs().mean() + lam * (1.0 - ssim_torch(img, gt))
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        if versions(params) != before:
+            raise Tampered(f"params modified in place by the backward pass at iteration {it}")
         optimizer.step()
         loss_value = loss.item()
         if not math.isfinite(loss_value):
@@ -215,9 +267,9 @@ def fit(renderer, scene_dir: Path, mesh_path: Path, out: Path, recipe: dict, dev
         done = it + 1
         if done % recipe["checkpoint_every"] == 0 and done < recipe["iterations"]:
             path = out / f"checkpoint-{done:06d}.pt"
-            torch.save({"iteration": done, "params": {k: v.detach() for k, v in params.items()},
-                        "optimizer": optimizer.state_dict(), "generator": gen.get_state(), "order": order,
-                        "recipe": recipe, "mesh_sha256": sha}, path)
+            save_checkpoint(path, {"iteration": done, "params": {k: v.detach() for k, v in params.items()},
+                                   "optimizer": optimizer.state_dict(), "generator": gen.get_state(), "order": order,
+                                   "recipe": recipe, "mesh_sha256": sha})
             written.append(path.name)
     if cuda:
         torch.cuda.synchronize()
@@ -271,11 +323,18 @@ def main(argv=None) -> int:
     ap.add_argument("--lr-sh0", type=float, default=RECIPE["lr_sh0"])
     ap.add_argument("--lr-sh1", type=float, default=RECIPE["lr_sh1"])
     ap.add_argument("--color", choices=spec.COLORS, default=RECIPE["color"])
+    ap.add_argument("--seed", type=int)
     ap.add_argument("--resume")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args(argv)
     recipe = dict(RECIPE, iterations=args.iterations, lr_density=args.lr_density, lr_sh0=args.lr_sh0,
                   lr_sh1=args.lr_sh1, color=args.color)
+    if args.seed is not None:
+        if args.renderer != "tetref":
+            print("tetloop: --seed is for the reference's freeze fits; a candidate runs the recipe's seed",
+                  file=sys.stderr)
+            return 2
+        recipe["seed"] = args.seed
     if recipe["iterations"] < 1 or not all(0 < recipe[k] < 1 for k in ("lr_density", "lr_sh0", "lr_sh1")):
         print("tetloop: iterations must be positive and learning rates in (0, 1)", file=sys.stderr)
         return 2
@@ -288,9 +347,12 @@ def main(argv=None) -> int:
         return 2
     alloc_at_start = os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
     try:
+        state = None
+        if args.resume:  # before the candidate is imported
+            state = read_checkpoint(Path(args.resume), recipe, tetmesh.load(Path(args.mesh)).meta["sha256"])
         renderer = load_renderer(args.renderer)
         summary = fit(renderer, Path(args.scene_dir), Path(args.mesh), out, recipe, args.device,
-                      Path(args.resume) if args.resume else None)
+                      Path(args.resume) if args.resume else None, state)
     except Exception as e:  # noqa: BLE001 - reported, then the run fails
         print(f"tetloop: {type(e).__name__}: {e}", file=sys.stderr)
         return 1

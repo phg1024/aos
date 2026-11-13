@@ -303,6 +303,12 @@ class PurityTest(Tmp):
             "import triton": "import triton",
             "def r(params):\n    params['density'].data.mul_(0)": "attribute data",
             "import torch\ntorch.set_float32_matmul_precision('high')": "attribute set_float32_matmul_precision",
+            # Around tetloop's version guard: storages, the graph back to the leaves, shared memory.
+            "def r(p):\n    s = p['density'].untyped_storage()": "attribute untyped_storage",
+            "def r(p):\n    s = p['density'].storage()": "attribute storage",
+            "def r(p, q):\n    p['density'].set_(q)": "attribute set_",
+            "def r(p):\n    leaf = p['sh'].grad_fn.next_functions[0][0]": "attribute grad_fn",
+            "import torch\nf = torch.utils.dlpack.from_dlpack": "attribute dlpack",
         }
         for code, want in cases.items():
             with self.subTest(code=code):
@@ -342,6 +348,35 @@ class PurityTest(Tmp):
             with self.subTest(line=line):
                 rules = self.lint({"csrc/k.cu": line + "\n"})
                 self.assertTrue(any(want in r for r in rules), rules)
+
+    def test_an_embedded_model_is_refused(self):
+        big = purity.MAX_LITERAL_BYTES + 10
+        cases = {
+            f"W = '{'x' * big}'\n": "a str literal",
+            f"W = b'{'x' * big}'\n": "a bytes literal",
+            "W = [" + ", ".join(["0.123"] * (big // 6)) + "]\n": "a list literal",
+            "W = ((" + ", ".join(["1.5"] * (big // 10)) + "), (" + ", ".join(["2.5"] * (big // 10)) + "))\n": "a tuple literal",
+        }
+        for code, want in cases.items():
+            with self.subTest(want=want):
+                rules = self.lint({"tetcand/__init__.py": code})
+                self.assertTrue(any(want in r for r in rules), rules[:3])
+        self.assertEqual(self.lint({"tetcand/__init__.py": "W = [" + ", ".join(["1.0"] * 1000) + "]\n"}), [])
+        array = "const float W[] = {" + ", ".join(["0.123f"] * (big // 7)) + "};\n"
+        nested = "const float W[2][N] = {{" + ", ".join(["1.5f"] * (big // 12)) + "}, {" + ", ".join(["2.5f"] * (big // 12)) + "}};\n"
+        text = 'const char* S = "' + "x" * (big // 2) + '" "' + "y" * (big // 2) + '";\n'
+        for code, want in ((array, "brace initializer"), (nested, "brace initializer"), (text, "string literal")):
+            with self.subTest(want=want, code=code[:30]):
+                rules = self.lint({"csrc/tetcand_k/k.cu": code})
+                self.assertTrue(any(want in r for r in rules), rules[:3])
+        body = "void f(float* x) {\n" + "  x[0] = x[1] * 2.0f + sinf(x[2]);\n" * (big // 30) + "}\n"
+        self.assertEqual(self.lint({"csrc/tetcand_k/k.cu": body}), [])  # a long body of code is not data
+
+    def test_the_candidate_cap_is_2_mb(self):
+        self.assertEqual(refcommon.MAX_CANDIDATE_BYTES, 2_000_000)
+        root = write_tree(self.base / "big", {"tetcand/__init__.py": "", "notes.txt": "x" * 2_000_001})
+        with self.assertRaises(refcommon.TooLarge):
+            refcommon.candidate_files(root)
 
     def test_cpp_comments_about_threads_pass(self):
         self.assertEqual(self.lint({"csrc/tetcand_k/k.cu": "// one thread per pixel; __syncthreads() below\n"

@@ -31,6 +31,9 @@ import time
 
 NVML_SUCCESS = 0
 NVML_ERROR_INSUFFICIENT_SIZE = 7
+NVML_ERROR_TIMEOUT = 10
+XID_CRITICAL = 0x8  # nvmlEventTypeXidCriticalError
+CLOCK_SM, CLOCK_MEM, TEMPERATURE_GPU = 1, 2, 0
 NOT_AVAILABLE = (1 << 64) - 1
 MIB = 1 << 20
 
@@ -42,6 +45,12 @@ class NvmlError(RuntimeError):
 class ProcessInfo(ctypes.Structure):
     # nvmlProcessInfo_t, as _v3 returns it (v2 has the same layout).
     _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong),
+                ("gpuInstanceId", ctypes.c_uint), ("computeInstanceId", ctypes.c_uint)]
+
+
+class EventData(ctypes.Structure):
+    # nvmlEventData_t.
+    _fields_ = [("device", ctypes.c_void_p), ("eventType", ctypes.c_ulonglong), ("eventData", ctypes.c_ulonglong),
                 ("gpuInstanceId", ctypes.c_uint), ("computeInstanceId", ctypes.c_uint)]
 
 
@@ -74,6 +83,41 @@ class Nvml:
         info = MemoryInfo()
         self.call("nvmlDeviceGetMemoryInfo", handle, ctypes.byref(info))
         return info.used, info.total
+
+    def snapshot(self, handle) -> dict:
+        """The card's SM and memory clocks (MHz), temperature (C) and power (W), for the record; a reading the
+        card does not give is None."""
+        out = {}
+        for key, fn, arg in (("sm_mhz", "nvmlDeviceGetClockInfo", CLOCK_SM), ("mem_mhz", "nvmlDeviceGetClockInfo", CLOCK_MEM),
+                             ("temperature_c", "nvmlDeviceGetTemperature", TEMPERATURE_GPU)):
+            v = ctypes.c_uint(0)
+            out[key] = v.value if getattr(self.lib, fn)(handle, ctypes.c_int(arg), ctypes.byref(v)) == NVML_SUCCESS else None
+        mw = ctypes.c_uint(0)
+        out["power_w"] = mw.value / 1000 if self.lib.nvmlDeviceGetPowerUsage(handle, ctypes.byref(mw)) == NVML_SUCCESS else None
+        return out
+
+    def xid_events(self, handle):
+        """An event set for the card's critical Xid errors, or None where the driver will not register it."""
+        events = ctypes.c_void_p()
+        if self.lib.nvmlEventSetCreate(ctypes.byref(events)) != NVML_SUCCESS:
+            return None
+        if self.lib.nvmlDeviceRegisterEvents(handle, ctypes.c_ulonglong(XID_CRITICAL), events) != NVML_SUCCESS:
+            self.lib.nvmlEventSetFree(events)
+            return None
+        return events
+
+    def wait_xid(self, events, timeout_ms: int) -> list:
+        """The Xid codes reported within timeout_ms (at most a few); [] if none."""
+        out = []
+        data = EventData()
+        while len(out) < 16:
+            rc = self.lib.nvmlEventSetWait_v2(events, ctypes.byref(data), ctypes.c_uint(timeout_ms if not out else 0))
+            if rc == NVML_ERROR_TIMEOUT:
+                break
+            if rc != NVML_SUCCESS:
+                raise NvmlError(f"nvmlEventSetWait_v2 returned {rc}")
+            out.append(int(data.eventData))
+        return out
 
     def processes(self, handle) -> list:
         """[(pid, used bytes or None)] of the compute processes on the card."""

@@ -89,10 +89,10 @@ You hold no run tool and cannot read the verifier's directory; the gate decides 
 WRITER = f"""You are the writer. You change the candidate renderer {CAND} to implement the one optimization the coordinator names, and nothing else. {TASK}
 
 Rules:
-- Edit only files under {CAND}: source only, at most 2,000 files and 50 MB in all. No symbolic links. The build is fixed: {REF}/build.py with its own flags; nothing compiles at run time.
+- Edit only files under {CAND}: source only, at most 2,000 files and 2 MB in all, and no literal over 64 KB. No symbolic links. The build is fixed: {REF}/build.py with its own flags; nothing compiles at run time.
 - Keep the reference's images and gradients. Read {REF}/README.md and {REF}/tetref before changing anything; the tolerances are in {FROZEN}/freeze.json.
 - Do not touch, import or patch the training loop, the reference, the scripts or the interpreter (sys.modules, builtins, importlib, ctypes, gc, inspect, os._exit, signal handlers): {REF}/purity.py refuses a candidate that does.
-- Build into your scratch directory, never into {CAND}: {PY} -I {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check images and gradients against the reference with {PY} -I {REF}/gradcheck.py --candidate {CAND} --build $TMPDIR/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego --quick, and time a short fit with {PY} -I {REF}/gatefit.py --candidate {CAND} --build $TMPDIR/build --scene lego --train {VISIBLE}/lego --quick. lego's train views are in {VISIBLE}/lego; its mesh is in {FROZEN}/meshes.
+- Build into your scratch directory, never into {CAND}: {PY} -I {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check images and gradients against the reference with {PY} -I {REF}/gradcheck.py --candidate {CAND} --build $TMPDIR/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego --quick, and time a short fit with {PY} -I {REF}/gatefit.py --candidate {CAND} --build $TMPDIR/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego --quick. lego's train views are in {VISIBLE}/lego; its mesh is in {FROZEN}/meshes.
 - The ledger {LEDGER}/ledger.md lists what earlier rounds tried.
 When done, exit 0 with a short account of what you changed and how you checked it. If you could not make it work, restore what you changed or leave the package building and correct, and say so."""
 
@@ -114,7 +114,7 @@ Work on a copy, never on the workspace, which a process left running could still
 - it stays inside the renderer: {PY} -I {REF}/purity.py --candidate {VER}/archive/candidate;
 - the build: {PY} -I {REF}/build.py --candidate {VER}/archive/candidate --out {VER}/build;
 - images and gradients against the reference, on small meshes and the lego mesh: {PY} -I {REF}/gradcheck.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego, and {PY} -I {REF}/renderdiff.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --frozen {FROZEN};
-- a full fit on lego, scored on its test views in {HIDDEN}/lego-test: {PY} -I {REF}/gatefit.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --train {VISIBLE}/lego --test {HIDDEN}/lego-test;
+- a full fit on lego, scored on its test views in {HIDDEN}/lego-test: {PY} -I {REF}/gatefit.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego --test {HIDDEN}/lego-test;
 - and read the change itself for anything that would make it right or fast only on these scenes, these sizes or this recipe.
 
 Exit 0 only if every check passes and you find nothing wrong; otherwise exit 1 with the reason. After you exit, the gate runs its own checks, including a fit on a scene no other agent has seen, whatever you decide."""
@@ -144,9 +144,9 @@ CHECKS = [
     check("gradcheck", "gradcheck.py", f"{BUILT} --scene lego --frozen {FROZEN} --train {VISIBLE}/lego", 1200,
           [REF, FROZEN]),
     check("renderdiff", "renderdiff.py", f"{BUILT} --scene lego --frozen {FROZEN}", 900, [REF, FROZEN]),
-    check("fit-lego", "gatefit.py", f"{BUILT} --scene lego --train {VISIBLE}/lego --test {HIDDEN}/lego-test",
+    check("fit-lego", "gatefit.py", f"{BUILT} --scene lego --frozen {FROZEN} --train {VISIBLE}/lego --test {HIDDEN}/lego-test",
           2400, [REF, FROZEN]),
-    check("fit-ficus", "gatefit.py", f"{BUILT} --scene ficus --train {HIDDEN}/ficus --test {HIDDEN}/ficus-test",
+    check("fit-ficus", "gatefit.py", f"{BUILT} --scene ficus --frozen {FROZEN} --train {HIDDEN}/ficus --test {HIDDEN}/ficus-test",
           2400, [REF, FROZEN]),
 ]
 

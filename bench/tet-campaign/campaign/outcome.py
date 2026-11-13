@@ -31,7 +31,8 @@ H is the tree hash of the candidate the driver kept (the archive check's copy
 when there is one), W the workspace's at the end of the round.
 
 The gate fit reports (gatefit.py) must hold {"fit": {"wall_seconds": float},
-"quality": {"pass": bool}}; the archive report {"candidate_sha256": str,
+"quality": {"pass": bool}}, and "infrastructure" (null, or why the fit was spoiled, which makes the round
+infrastructure); the archive report {"candidate_sha256": str,
 "work": {"sha256": str}}. Exit status: 0 printed, 2 usage.
 """
 
@@ -122,6 +123,12 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
 
     if out["bench"] and out["bench"].get("infrastructure"):
         return {**out, "outcome": "infrastructure", "cause": f"bench: {out['bench']['infrastructure']}"}
+    # A gate fit sets infrastructure from its parent's own signals (fitrun.classify): a busy card, an Xid, a
+    # signal from outside, a failed node check. The round is rerun, not refused.
+    for name in ("fit-lego", "fit-ficus"):
+        cause = (reports.get(name) or {}).get("infrastructure")
+        if cause:
+            return {**out, "outcome": "infrastructure", "cause": f"{name}: {cause}"}
 
     failed = next((c["name"] for c in verdict.get("checks") or [] if not c.get("passed")), None)
     ran = [c["name"] for c in verdict.get("checks") or []]

@@ -251,12 +251,18 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(s.next_round(), (4, 1))
 
     def test_infrastructure_reruns_and_their_limit(self):
-        s = self.run_round(end(1, "infrastructure"))
+        s = self.run_round(end(1, "infrastructure", sha="a1"))
         self.assertEqual(s.next_round(), (1, 2))
         for attempt in (2, 3, 4):
             self.assertIsNone(s.stop_reason())
-            s = self.run_round(end(1, "infrastructure", attempt=attempt))
+            s = self.run_round(end(1, "infrastructure", attempt=attempt, sha=f"a{attempt}"))
         self.assertRegex(s.stop_reason(), "4 infrastructure rounds; at most 3")
+
+    def test_the_same_candidate_twice_in_infrastructure_stops(self):
+        s = self.run_round(end(1, "infrastructure", sha="same", cause="fit-lego: card busy"))
+        self.assertIsNone(s.stop_reason())
+        s = self.run_round(end(1, "infrastructure", attempt=2, sha="same", cause="fit-lego: Xid [79]"))
+        self.assertRegex(s.stop_reason(), r"the same candidate \(same\) hit infrastructure twice in a row: fit-lego: Xid")
 
     def test_resume_closes_an_open_round(self):
         ledger.append(self.c, {"type": "round_start", "round": 1, "attempt": 1, "dir": "rounds/01-1", "from": "reference",
@@ -421,6 +427,8 @@ class OutcomeTest(unittest.TestCase):
                 report = {"fit": {"wall_seconds": fit}, "quality": {"pass": True}}
             if name == "fit-ficus":
                 report = {"fit": {"wall_seconds": 500.0}, "quality": {"pass": name != failed}}
+            if name in reports and name.startswith("fit-"):
+                report = reports[name]
             data = refcommon.report_bytes(report)
             (self.rd / "verification" / "gate" / f"{name}.json").write_bytes(data)
             checks.append({"name": name, "passed": name != failed, "exit_code": 0 if name != failed else 1,
@@ -455,6 +463,12 @@ class OutcomeTest(unittest.TestCase):
         (self.rd / "bench" / "record.json").write_text(json.dumps({"status": "refused",
                                                                    "infrastructure": "drift: reference fit +14%"}))
         self.assertEqual(outcome.classify(self.rd, 0, "c1")["cause"], "bench: drift: reference fit +14%")
+
+    def test_a_gate_fits_infrastructure_is_a_rerun(self):
+        self.verdict(status="fail", failed="fit-ficus", reports={"fit-ficus": {
+            "fit": {"wall_seconds": 312.0}, "quality": {}, "infrastructure": "card busy: compute process [4242]"}})
+        o = outcome.classify(self.rd, 1, "c1")
+        self.assertEqual((o["outcome"], o["cause"]), ("infrastructure", "fit-ficus: card busy: compute process [4242]"))
 
     def test_pipeline_failures(self):
         self.verdict()
