@@ -380,7 +380,8 @@ class CalibrationTest(Tmp):
         self.assertEqual(sum(v["kind"] == "variant" for v in variants), 8 * gradcheck.REPEATS)
         self.assertEqual({v["name"] for v in variants if v["kind"] != "variant"},
                          {"stop-1e-4", "stop-1e-3", "fault-sh_degree0", "fault-skip_pixels", "fault-density_half",
-                          "fault-sign_flip"})
+                          "fault-sign_flip", "fault-drop_tau-1e-3", "fault-drop_tau-1e-4"})
+        self.assertEqual([v["threshold"] for v in variants if v.get("fault") == "drop_tau"], [1e-3, 1e-4])
 
 
 @unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU")
@@ -408,7 +409,7 @@ class ChildTest(Tmp):
         truth = self.run_child(inputs, "truth", {"renderer": "tetref", "dtype": "float64", "device": "cpu",
                                                  "variants": [{"name": "truth"}]})
         variants = [{"name": "ref32"}] + [{"name": n, "stop_below": t} for n, t in gradcheck.PROBES.items()] + \
-                   [{"name": f, "fault": f} for f in gradcheck.FAULTS]
+                   [{"name": n, **spec} for n, spec in gradcheck.FAULTS.items()]
         out = self.run_child(inputs, "variants", {"renderer": "tetref", "dtype": "float32", "device": "cpu",
                                                   "variants": variants, "compare_to": str(truth)})
         metrics = json.loads((out / "metrics.json").read_text())
@@ -456,9 +457,16 @@ class ChildTest(Tmp):
             w = gradcheck.worst(metrics["ref32"], classes=classes, cls=cls)
             problems += [f"ref32 {cls} {q} rel_l2 {w[q]['rel_l2']:.2e} > {b:g}" for q, b in qs.items()
                          if w[q]["rel_l2"] > b]
+        ref = gradcheck.worst(metrics["ref32"], classes=classes, cls="regular")
         for fault in gradcheck.FAULTS:
             w = gradcheck.worst(metrics[fault], classes=classes, cls="regular")
-            if max(w["density"]["rel_l2"], w["sh"]["rel_l2"]) <= 1e-2:
+            if fault.startswith("drop_tau"):
+                # Culling thin segments is a gradient fault mostly: seen if some gradient metric is past 4x the
+                # reference's own (what a 4x tolerance would refuse), as stop-1e-4 is by density.bad_fraction.
+                seen = any(w[q][k] > 4 * max(ref[q][k], 1e-12) for q in ("density", "sh") for k in ("rel_l2", "bad_fraction"))
+            else:
+                seen = max(w["density"]["rel_l2"], w["sh"]["rel_l2"]) > 1e-2
+            if not seen:
                 problems.append(f"{fault} not seen: {w}")
         tight = {q: {"rel_l2": 1e-3, "max_abs": 1e-2, "bad_fraction": 1e-2} for q in gradcheck.QUANTITIES}
         bad = sorted(j for j, m in caching.items() if gradcheck.judge(m, tight) and classes[j] == "regular")

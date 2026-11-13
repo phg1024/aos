@@ -515,12 +515,15 @@ bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-calibrate-c1 "* ]] || bad="submission id"
 [[ $args == *"--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources {\"host_x\":0.001,\"vram_mib\":8500} --entrypoint-memory 17179869184 "* ]] || bad="$bad; resources"
 [[ $args == *'"mode":"calibrate"'* ]] || bad="$bad; metadata"
-[[ $args == *"AOS_P0_FIT_SECONDS=3600 AOS_P1_CALIBRATE_SECONDS=2700 $S/code/phase0/job.sh c1 calibrate 2 " ]] || bad="$bad; entrypoint"
+[[ $args == *"AOS_P0_FIT_SECONDS=3600 AOS_P1_CALIBRATE_SECONDS=2100 $S/code/phase0/job.sh c1 calibrate 2 " ]] || bad="$bad; entrypoint"
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
-outcome "submit.sh calibrate: the card, one 45 min limit for both, the seeds passed through, no key" "${bad:+$bad: $args}"
+outcome "submit.sh calibrate: the card, one limit for both (300 + 900 s a seed), the seeds passed through, no key" "${bad:+$bad: $args}"
 refuse_submit "calibration with eleven seeds" 2 zsh "$campaign/phase0/submit.sh" c2 calibrate 11
 NOW=2026-11-11T05:30:00-08:00 submit zsh "$campaign/phase0/submit.sh" c3 calibrate
-outcome "submit.sh calibrate: refused at 05:30, 45 min before 06:00 is too little" "$([[ $? == 3 ]] || echo "exit $?: $(cat "$T/out")")"
+outcome "submit.sh calibrate: refused at 05:30, the 2-seed limit's 39 min do not fit before 06:00" "$([[ $? == 3 ]] || echo "exit $?: $(cat "$T/out")")"
+submit zsh "$campaign/phase0/submit.sh" c4 calibrate 10
+[[ $(ray_args) == *"AOS_P1_CALIBRATE_SECONDS=9300 $S/code/phase0/job.sh c4 calibrate 10 "* ]]
+outcome "submit.sh calibrate: 10 seeds get 300 + 9,000 s" "$([[ $? == 0 ]] || ray_args)"
 submit zsh "$campaign/phase0/submit.sh" e1 build gsplat
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-build-e1 "* ]] || bad="submission id"

@@ -5,7 +5,7 @@
 #   submit.sh <run name> visuals [options] [scene:seed ...]   baseline fits with --visuals, by default lego:0 ficus:0
 #   submit.sh <run name> sizing smoke|grid-1|grid-2|hull-a|hull-b|color-a|equal-tet|equal-corner         Phase 1's sizing on lego (AOS_P1_SIZING_SECONDS, 3600)
 #   submit.sh <run name> calibrate [seeds]   gradcheck's and renderdiff's calibrations on lego, one job
-#                                            (AOS_P1_CALIBRATE_SECONDS, 2700, for both)
+#                                            (AOS_P1_CALIBRATE_SECONDS for both, by default 300 + 900 s a seed)
 # options are job.sh's (--size 400|800, --opacity-reset, and the recipe's choices), passed through.
 #   submit.sh <run name> build <tet|gsplat|lpips-weights> [--from-lock DIR]
 #   submit.sh <run name> data <Drive file id> [--license-id <Drive file id>]
@@ -68,7 +68,8 @@ case $mode in
       span=$(( sizing_limit + kill_after + margin ))
     elif [[ $mode == calibrate ]]; then
       [[ $# -le 1 && ${1:-2} =~ '^([1-9]|10)$' ]] || { echo "submit: calibrate takes a seed count, 1 to 10" >&2; exit 2; }
-      calibrate_limit=${AOS_P1_CALIBRATE_SECONDS:-2700}
+      # Must match job.sh: the mesh's 300 s and 900 s a seed.
+      calibrate_limit=${AOS_P1_CALIBRATE_SECONDS:-$((300 + 900 * ${1:-2}))}
       [[ $calibrate_limit =~ '^[1-9][0-9]*$' ]] || { echo "submit: AOS_P1_CALIBRATE_SECONDS must be whole seconds" >&2; exit 2; }
       span=$(( calibrate_limit + 2 * kill_after + margin ))
     else

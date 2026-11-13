@@ -173,6 +173,7 @@ class PosesTest(Tmp):
         self.assertAlmostEqual(drawn["cap"], renderdiff.PAIR_FACTOR * ring_pairs)
         close = [renderdiff.min_depth(self.mesh.vertices, c) for cl, c, _ in poses if cl == "near"][:4]
         self.assertTrue(all(d < 0.25 for d in close), close)  # the box's face plus NEAR_DEPTH
+        self.assertTrue(all(d < 0.045 for d in close[:2]), close)  # half of them in NEAR_DEPTH_CLOSER
         frames = [c for cl, c, _ in poses if cl == "frame"]
         self.assertEqual([(c["width"], c["height"]) for c in frames[:2]], [(400, 300), (320, 400)])
         self.assertEqual([c["K"][0][2] for c in frames[2:4]], [260.0, 140.0])

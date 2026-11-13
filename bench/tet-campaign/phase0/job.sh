@@ -10,7 +10,8 @@
 #   job.sh <run name> calibrate [seeds]                    Phase 1: lego's frozen mesh (hull.py), then
 #                                                          gradcheck.py --calibrate and renderdiff.py
 #                                                          --calibrate (default 2 seeds each), together under
-#                                                          AOS_P1_CALIBRATE_SECONDS (default 2700); writes
+#                                                          AOS_P1_CALIBRATE_SECONDS (default: the mesh's 300 s
+#                                                          plus 900 s a seed); writes
 #                                                          <run>/calibration/ and <run>/renderdiff/, each with
 #                                                          its calibration.json; nothing frozen
 # options, passed to train_blender.py as given (its defaults otherwise): --size 400|800,
@@ -42,12 +43,13 @@ toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
 case $mode in toolchain|baseline|visuals|sizing|calibrate) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing or calibrate" >&2; exit 2 ;; esac
 sizing_limit=${AOS_P1_SIZING_SECONDS:-3600}
-calibrate_limit=${AOS_P1_CALIBRATE_SECONDS:-2700}
-# The lego mesh's build: about 10 s on the node. The calibrations share what is left: gradcheck gets
-# gradcheck_share percent of it (gc-cal-1: 410 s for 2 seeds), renderdiff whatever gradcheck left.
-mesh_limit=300 gradcheck_share=40
+# The lego mesh's build: about 10 s on the node. A seed costs about 720 s (cal-2: gradcheck 190 s, renderdiff
+# 530 s); the default limit allows 900 s a seed. The calibrations share what the mesh leaves: gradcheck gets
+# gradcheck_share percent of it, renderdiff whatever gradcheck left.
+mesh_limit=300 seed_seconds=900 gradcheck_share=35
 if [[ $mode == calibrate ]]; then
   [[ $# -le 1 && ${1:-2} =~ ^([1-9]|10)$ ]] || { echo "job: calibrate takes a seed count, 1 to 10" >&2; exit 2; }
+  calibrate_limit=${AOS_P1_CALIBRATE_SECONDS:-$((mesh_limit + seed_seconds * ${1:-2}))}
   [[ $calibrate_limit =~ ^[1-9][0-9]*$ ]] && (( calibrate_limit > mesh_limit )) ||
     { echo "job: AOS_P1_CALIBRATE_SECONDS must be whole seconds above $mesh_limit" >&2; exit 2; }
 fi

@@ -98,7 +98,12 @@ FAULT_SEPARATION = 10.0
 VARIANTS = {"sort": ("key", "two"), "scan": ("float64", "float32"), "chunk_rows": (32, 64)}
 REPEATS = 3
 PROBES = {"stop-1e-4": 1e-4, "stop-1e-3": 1e-3}
-FAULTS = ("sh_degree0", "skip_pixels", "density_half", "sign_flip")
+# Simulated bad candidates (gradchild.py). drop_tau culls thin segments, colour, optical depth and gradient:
+# renderdiff cannot see it at 1e-4 (cal-2), so gradcheck must.
+FAULTS = {"sh_degree0": {"fault": "sh_degree0"}, "skip_pixels": {"fault": "skip_pixels"},
+          "density_half": {"fault": "density_half"}, "sign_flip": {"fault": "sign_flip"},
+          "drop_tau-1e-3": {"fault": "drop_tau", "threshold": 1e-3},
+          "drop_tau-1e-4": {"fault": "drop_tau", "threshold": 1e-4}}
 TRUTH_CHUNK_ROWS = 16
 LIMIT_MIB = 8000
 TIME_LIMIT = 500.0
@@ -489,7 +494,7 @@ def calibration_variants() -> list:
                     out.append({"name": f"{sort}-{scan}-{rows}-r{r}", "kind": "variant", "sort": sort, "scan": scan,
                                 "chunk_rows": rows})
     out += [{"name": n, "kind": "probe", "stop_below": t} for n, t in PROBES.items()]
-    out += [{"name": f"fault-{f}", "kind": "fault", "fault": f} for f in FAULTS]
+    out += [{"name": f"fault-{n}", "kind": "fault", **spec} for n, spec in FAULTS.items()]
     return out
 
 

@@ -24,7 +24,8 @@ reused by its jobs in order, as a fit does; each camera has two jobs with differ
 A fault is a simulated bad candidate for the calibration's detection check: "sh_degree0" (the SH
 linear terms dropped), "skip_pixels" (every second pixel left out of the backward),
 "density_half" (the density gradient halved), "sign_flip" (one SH term's gradient negated); and for
-renderdiff's forward mode: "near_clamp" (screen boxes projected with every depth at least NEAR_CLAMP),
+renderdiff's forward mode (and "drop_tau" for gradcheck too): "near_clamp" (screen boxes projected with every depth at least
+NEAR_CLAMP_FACTOR times the pose's nearest vertex's, so it bites whatever the pose),
 "shift_cx" (the principal point moved one pixel), "drop_tau" (segments thinner than the variant's
 "threshold" in optical depth dropped). These replace a function of tetref's for one render.
 """
@@ -43,15 +44,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tetmesh  # noqa: E402
 
 TETREF_OPTIONS = ("chunk_rows", "sort", "scan", "stop_below")
-NEAR_CLAMP = 0.05
+NEAR_CLAMP_FACTOR = 3.0
 
 
 def near_clamped_boxes(torch, vectorized):
-    """screen_boxes as a candidate that clamps depth at NEAR_CLAMP would compute them."""
+    """screen_boxes as a candidate with a near plane at NEAR_CLAMP_FACTOR times the pose's nearest vertex
+    depth would compute them: a fixed near plane would not bite on poses that keep their distance (cal-2)."""
     def boxes(mesh, w2c, K, W, H):
         v = mesh["vertices"].to(torch.float64)
         cam = v @ w2c[:3, :3].T + w2c[:3, 3]
-        z = cam[:, 2].clamp(min=NEAR_CLAMP)
+        z = cam[:, 2].clamp(min=NEAR_CLAMP_FACTOR * float(cam[:, 2].min()))
         u = cam[:, 0] / z * K[0, 0] + K[0, 2]
         w = cam[:, 1] / z * K[1, 1] + K[1, 2]
         tu, tw = u[mesh["tets"]], w[mesh["tets"]]

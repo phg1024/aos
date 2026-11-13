@@ -19,8 +19,9 @@ in one child, so an image cached across a change of params fails.
 
 The poses, in classes (CLASSES), all drawn fresh, none from a test split:
 - ring: radius 4.03 around the object, 400 x 400, the centred K;
-- near: cameras just outside a face of the cube, the nearest mesh vertex at a depth in NEAR_DEPTH,
-  aimed inward; and grazing ones, aimed past the object;
+- near: cameras just outside a face of the mesh's box, at a distance d beyond it in NEAR_DEPTH (half of
+  them in NEAR_DEPTH_CLOSER), aimed inward; and grazing ones, aimed past the object. Each pose's
+  nearest vertex depth is in the report;
 - frame: non-square sizes, an off-centre principal point, a wide and a narrow angle (the interface
   takes any width, height and K).
 A pose with a mesh vertex at depth MIN_DEPTH or less is drawn again (the reference refuses a camera
@@ -80,7 +81,11 @@ BAD_FRACTION_FLOOR = 1e-5  # about one pixel of the smallest frame (320 x 400)
 MARGIN = gradcheck.MARGIN
 POSES = {"ring": 8, "near": 6, "frame": 6}
 QUICK_POSES = {"ring": 2, "near": 1, "frame": 1}
+# A close camera's distance beyond the mesh box's face (not a vertex's depth: its tilt brings the box's far
+# corners closer, about 0.08 of this at the most). Half the close poses are drawn in the nearer range, so
+# vertices at small depths are always present (cal-2: near_clamp went unseen at 0.02-0.2).
 NEAR_DEPTH = (0.02, 0.2)
+NEAR_DEPTH_CLOSER = (0.005, 0.04)
 MIN_DEPTH = 1e-3
 PAIR_FACTOR = 4.0
 REDRAWS = 200
@@ -170,10 +175,10 @@ def ring_pose(rng) -> dict:
     return gradcheck.look_at(gradcheck.sphere_pose(rng, gradcheck.LEGO_RADIUS, (0.05, 1.3)), [0, 0, 0], SIZE, SIZE)
 
 
-def near_pose(rng, vertices: np.ndarray, grazing: bool) -> dict:
-    """A close camera: depth d in NEAR_DEPTH beyond a face of the mesh's box, looking in along the face's
-    normal, tilted by at most 0.4 d (so the box's far corners stay in front); or a grazing one, outside
-    the box's corner sphere, aimed past the object's side."""
+def near_pose(rng, vertices: np.ndarray, grazing: bool, closer: bool = False) -> dict:
+    """A close camera: a distance d in NEAR_DEPTH (NEAR_DEPTH_CLOSER with closer) beyond a face of the
+    mesh's box, looking in along the face's normal, tilted by at most 0.4 d (so the box's far corners
+    stay in front); or a grazing one, outside the box's corner sphere, aimed past the object's side."""
     if grazing:
         pos = gradcheck.sphere_pose(rng, rng.uniform(2.8, 3.5), (-0.2, 0.9))
         side = np.cross(pos, [0.0, 0.0, 1.0])
@@ -181,7 +186,7 @@ def near_pose(rng, vertices: np.ndarray, grazing: bool) -> dict:
         return gradcheck.look_at(pos, target, SIZE, SIZE)
     axis = np.eye(3)[rng.integers(3)] * rng.choice([-1.0, 1.0])
     face = np.abs(vertices.astype(np.float64) @ axis).max() if len(vertices) else tetmesh.EXTENT
-    d = rng.uniform(*NEAR_DEPTH)
+    d = rng.uniform(*(NEAR_DEPTH_CLOSER if closer else NEAR_DEPTH))
     inplane = 1 - np.abs(axis)
     pos = axis * (face + d) + rng.uniform(-0.8, 0.8, 3) * inplane
     tilt = rng.normal(size=3) * inplane
@@ -219,7 +224,8 @@ def draw_poses(rng, vertices: np.ndarray, tets: np.ndarray, counts: dict, capped
         cam = ring_pose(rng)
         poses.append(("ring", cam, candidate_pairs(vertices, tets, cam)))
     cap = PAIR_FACTOR * float(np.median([p for _, _, p in poses])) if capped and poses else None
-    makers = [("near", lambda k: near_pose(rng, vertices, grazing=k >= counts["near"] - counts["near"] // 3)),
+    close = counts["near"] - counts["near"] // 3
+    makers = [("near", lambda k: near_pose(rng, vertices, grazing=k >= close, closer=k < (close + 1) // 2)),
               ("frame", lambda k: frame_pose(rng, k))]
     for cls, make in makers:
         for k in range(counts[cls]):
