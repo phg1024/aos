@@ -105,7 +105,7 @@ work leans on it.
    the paper: lego 35.78, ficus 34.87, ship 30.80, drums 26.15. Any residual
    over 0.5 dB gets a named cause, with a test, never a shrug.
 3. **Then** the 400 px campaign baseline runs again with the final recipe:
-   lego with 3 seeds, the others with 1.
+   lego with 3 seeds, the others with 1. Done: p1, below.
 4. **The recipe's differences from 3DGS** are recipe fields and job options,
    so each can be measured on its own. Since a4 the defaults are 3DGS's
    values; gsplat 1.5.3's example (p0, a1) is one command line away:
@@ -182,6 +182,29 @@ the tet mesh's ±1.5 cube contains every scene's content, and the from-npz
 check of what lay past 1.5 is no longer needed. What lay past 1.5 under
 a1's recipe was presumably floaters, which the better start does not grow;
 that was not checked.
+
+**The campaign quality baseline: p1 (2026-11-12).** It is 400 px with the
+final recipe (9b93f08's defaults), 30k steps, all 200 test views, and the
+default six fits. Every fit is up on p0 (gsplat 1.5.3 as released, gsplat's
+example recipe):
+
+| scene | seeds | PSNR | SSIM | LPIPS-VGG | Gaussians | p0 PSNR |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| lego | 0, 1, 2 | 35.704 ± 0.034 | 0.9877 ± 0.0001 | 0.0112 ± 0.0001 | 275,792 ± 8,981 | 34.660 ± 0.356 |
+| ficus | 0 | 33.226 | 0.9871 | 0.0121 | 211,159 | 27.399 |
+| ship | 0 | 31.577 | 0.9172 | 0.0826 | 263,452 | 25.246 |
+| drums | 0 | 26.784 | 0.9565 | 0.0366 | 265,318 | 25.664 |
+
+- **Lego's seed spread:** 0.034 dB of PSNR over 3 seeds, against p0's 0.356.
+- **Cost:** a fit trains in 367–397 s (412–435 s wall), with NVML peaks of
+  1.10–1.17 GB.
+- **Extents:** the widest is ship's, max |coordinate| 1.368 (max |p99.9| 1.360),
+  inside the ±1.5 cube.
+- **Where it lives:** the reports are in `reports/tet-campaign/phase0-p1/`,
+  `summary.md` among them.
+- **Comparability:** these 400 px numbers are the campaign's reference. They
+  are not comparable to the paper's 800 px table; a4 is the check against
+  that.
 
 **Camera coverage.** `python3 -I reference/coverage.py <scene dir>` prints,
 as JSON, each test view's elevation, azimuth, nearest train camera and the

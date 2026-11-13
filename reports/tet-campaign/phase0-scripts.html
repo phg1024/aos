@@ -159,6 +159,17 @@
   <p><b>The &plusmn;1.5 cube holds.</b> With a4's recipe the largest extent of the fitted Gaussians is ship's: max |coordinate| 1.369 (max |p99.9| 1.363), at 30k. Drums, the only scene past 1.5 under a1's recipe (p99.9 1.715, max 1.862), falls to 1.122. So the tet mesh's &plusmn;1.5 cube contains every scene, and the drums check from the saved model is no longer needed.</p>
   <p>Next: the 400 px campaign baseline runs again with these defaults (lego with 3 seeds, the others with 1). Tests: 155 unit tests (8 skipped) and 113 script tests on the Mac.</p>
 
+  <h2>The campaign quality baseline: p1 (2026-11-12)</h2>
+  <p>p1 is 400 px with the final recipe (9b93f08's defaults: 3DGS opacity resets, SSIM "same", grey initial colours, identity rotations), 30k steps, all 200 test views, and the default six fits. <b>This is the campaign's quality baseline.</b> Every fit is up on p0, which ran gsplat 1.5.3 as released with gsplat's example recipe.</p>
+  <div class="wrap"><table>
+    <tr><th>scene</th><th>seeds</th><th>PSNR</th><th>SSIM</th><th>LPIPS-VGG</th><th>Gaussians</th><th>p0 PSNR</th></tr>
+    <tr><td>lego</td><td>0, 1, 2</td><td>35.704 &plusmn; 0.034</td><td>0.9877 &plusmn; 0.0001</td><td>0.0112 &plusmn; 0.0001</td><td>275,792 &plusmn; 8,981</td><td>34.660 &plusmn; 0.356</td></tr>
+    <tr><td>ficus</td><td>0</td><td>33.226</td><td>0.9871</td><td>0.0121</td><td>211,159</td><td>27.399</td></tr>
+    <tr><td>ship</td><td>0</td><td>31.577</td><td>0.9172</td><td>0.0826</td><td>263,452</td><td>25.246</td></tr>
+    <tr><td>drums</td><td>0</td><td>26.784</td><td>0.9565</td><td>0.0366</td><td>265,318</td><td>25.664</td></tr>
+  </table></div>
+  <p>Lego's seed spread is 0.034 dB of PSNR over 3 seeds, against p0's 0.356. A fit trains in 367&ndash;397 s (412&ndash;435 s wall), with NVML peaks of 1.10&ndash;1.17 GB. The widest extent is ship's, max |coordinate| 1.368 (max |p99.9| 1.360), inside the &plusmn;1.5 cube. These 400 px numbers are the campaign's reference and are not comparable to the paper's 800 px table; a4 is the check against that. The reports are in <code>reports/tet-campaign/phase0-p1/</code>.</p>
+
   <h2>How to run the tests</h2>
   <pre>python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_*.py'
 bash bench/tet-campaign/tests/test_phase0_scripts.sh</pre>
