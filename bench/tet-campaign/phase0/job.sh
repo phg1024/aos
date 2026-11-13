@@ -7,6 +7,10 @@
 #                                                          default lego:0 ficus:0
 #   job.sh <run name> sizing smoke|grid-1|grid-2|hull-a|hull-b|color-a|equal-tet|equal-corner                   Phase 1: phase1/sizing.py on lego in the tet env,
 #                                                          under AOS_P1_SIZING_SECONDS (default 3600)
+#   job.sh <run name> gradcheck-calibrate [seeds]          Phase 1: lego's frozen mesh (hull.py), then
+#                                                          gradcheck.py --calibrate (default 2 seeds) under
+#                                                          AOS_P1_CALIBRATE_SECONDS (default 2700); writes
+#                                                          <run>/calibration/calibration.json, nothing frozen
 # options, passed to train_blender.py as given (its defaults otherwise): --size 400|800,
 # --opacity-reset 3dgs|none, --opacities-lr 0.NNN, --ssim-padding valid|same, --init-colors uniform|3dgs,
 # --init-quats random|identity. At --size 800 a fit's limit defaults to 7200 s, at 400 to 3600.
@@ -22,9 +26,10 @@
 # card never sits idle waiting. Each fit's limit is AOS_P0_FIT_SECONDS (default 3600); a failed fit
 # does not stop the rest. TORCH_CUDA_ARCH_LIST comes from env/versions.env. No model, no key, no network.
 # Exit status: 0 all passed, 2 usage, 3 the node check failed, 5 the run name was used,
-# 6 a toolchain check failed, 7 a fit failed, 8 stopped before a quiet window, 143 stopped.
+# 6 a toolchain check failed, 7 a fit (or the mesh or the calibration) failed, 8 stopped before a quiet
+# window, 143 stopped.
 set -u
-name=${1:?run name}; mode=${2:?toolchain, baseline, visuals or sizing}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing or gradcheck-calibrate}; shift 2
 : "${AOS_CH13_SCRATCH:?}" "${AOS_GPU_NAME:?}" "${AOS_EXPECT_DRIVER:?}"
 root=$AOS_CH13_SCRATCH
 code=$(cd "$(dirname "$0")/.." && pwd)
@@ -33,15 +38,23 @@ kill_after=60
 margin=120
 toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
-case $mode in toolchain|baseline|visuals|sizing) ;; *) echo "job: mode must be toolchain, baseline, visuals or sizing" >&2; exit 2 ;; esac
+case $mode in toolchain|baseline|visuals|sizing|gradcheck-calibrate) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing or gradcheck-calibrate" >&2; exit 2 ;; esac
 sizing_limit=${AOS_P1_SIZING_SECONDS:-3600}
+calibrate_limit=${AOS_P1_CALIBRATE_SECONDS:-2700}
+# The lego mesh's build: about 10 s on the node.
+mesh_limit=300
+if [[ $mode == gradcheck-calibrate ]]; then
+  [[ $# -le 1 && ${1:-2} =~ ^([1-9]|10)$ ]] || { echo "job: gradcheck-calibrate takes a seed count, 1 to 10" >&2; exit 2; }
+  [[ $calibrate_limit =~ ^[1-9][0-9]*$ ]] && (( calibrate_limit > mesh_limit )) ||
+    { echo "job: AOS_P1_CALIBRATE_SECONDS must be whole seconds above $mesh_limit" >&2; exit 2; }
+fi
 if [[ $mode == sizing ]]; then
   [[ ${1:-} =~ ^(smoke|grid-1|grid-2|hull-a|hull-b|color-a|equal-tet|equal-corner)$ && $# == 1 ]] || { echo "job: sizing takes one plan: smoke, grid-1, grid-2, hull-a, hull-b, color-a, equal-tet or equal-corner" >&2; exit 2; }
   [[ $sizing_limit =~ ^[1-9][0-9]*$ ]] || { echo "job: AOS_P1_SIZING_SECONDS must be whole seconds" >&2; exit 2; }
 fi
 # The trainer's options, before the fits.
 size=400 opts=()
-while [[ $mode != toolchain && $mode != sizing && ${1:-} == --* ]]; do
+while [[ $mode == baseline || $mode == visuals ]] && [[ ${1:-} == --* ]]; do
   (( $# >= 2 )) || { echo "job: $1 needs a value" >&2; exit 2; }
   case "$1 $2" in
     "--size 400"|"--size 800") size=$2 ;;
@@ -165,6 +178,32 @@ if [[ $mode == sizing ]]; then
     --out "$run_dir/sizing" --plan "$1" --seconds $((sizing_limit - 120))
   status=$?
   echo "job: sizing $1: exit $status"
+  (( status == 0 )) || exit 7
+  exit 0
+fi
+
+if [[ $mode == gradcheck-calibrate ]]; then
+  if ! window_clear $((calibrate_limit + 2 * kill_after + margin)); then
+    echo "job: the calibration would cross a quiet window: nothing ran" >&2
+    echo "gradcheck-calibrate ${1:-2}" > "$run_dir/remaining.txt"
+    exit 8
+  fi
+  scene=$root/data/nerf_synthetic/lego
+  [[ -r $scene/transforms_train.json ]] || { echo "job: no data for lego" >&2; exit 2; }
+  health
+  py=$root/envs/tet/bin/python
+  # The frozen size's defaults (hull.POINTS, PLACEMENT); gradcheck refuses a mesh that is not the frozen
+  # lego mesh's hash (freeze-size.json) before anything else runs.
+  run_in_group "$mesh_limit" "$run_dir/mesh.log" "$run_dir/mesh.err" \
+    "$py" -I "$code/reference/hull.py" "$run_dir/lego.npz" --scene-dir "$scene"
+  status=$?
+  echo "job: lego mesh: exit $status"
+  (( status == 0 )) || exit 7
+  run_in_group $((calibrate_limit - mesh_limit)) "$run_dir/calibrate.log" "$run_dir/calibrate.err" \
+    "$py" -I "$code/reference/gradcheck.py" --calibrate --mesh "$run_dir/lego.npz" --train "$scene" \
+    --out "$run_dir/calibration" --seeds "${1:-2}"
+  status=$?
+  echo "job: gradcheck calibration: exit $status"
   (( status == 0 )) || exit 7
   exit 0
 fi

@@ -51,6 +51,14 @@ tets behind; whether a candidate may do it, and below what transmittance, is dec
 gradcheck's calibration, which measures it against the frozen tolerances. Until that decision the
 tolerances alone decide.
 
+## Known limits
+
+A ray that lies exactly in a face's plane is on the boundary between the face's two tets, and which
+of them owns it is decided by rounding. In float32 the reference may split such a segment between
+the two tets, give all of it to one, count it in both, or drop it. Such rays have measure zero in
+real renders. gradcheck judges its vertex and face cases in a degenerate tolerance class of their
+own, which absorbs this, and a candidate may use any consistent rule for these ties.
+
 ## How it is judged
 
 `gradcheck.py` and `renderdiff.py` compare images and gradients with `tetref` in float64, on small

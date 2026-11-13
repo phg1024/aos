@@ -88,6 +88,13 @@ case \$script in
   sizing.py)
     [[ \${STUB_SIZING_FAIL:-} == 1 ]] && exit 1
     exit 0 ;;
+  hull.py)
+    [[ \${STUB_MESH_FAIL:-} == 1 ]] && exit 1
+    : > "\$3"
+    exit 0 ;;
+  gradcheck.py)
+    [[ \${STUB_CALIBRATE_FAIL:-} == 1 ]] && exit 1
+    exit 0 ;;
   toolchain_check.py)
     echo '{"passed": true}'
     [[ \${STUB_TOOLCHAIN_FAIL:-} == $env ]] && exit 1
@@ -208,6 +215,21 @@ expect_job "sizing with no plan" 2 si3 -- sizing
 expect_job "sizing with an unknown plan" 2 si4 -- sizing everything
 NOW=2026-11-11T05:30:00-08:00 expect_job "sizing at 05:30 is not started" 8 si5 -- sizing grid-1
 AOS_P1_SIZING_SECONDS=600 NOW=2026-11-11T05:30:00-08:00 expect_job "a 10 min sizing run at 05:30" 0 si6 -- sizing smoke
+expect_job "gradcheck calibration" 0 gc1 -- gradcheck-calibrate
+bad=
+grep -q "^tet hull.py .*RUN=$S/phase0/runs/gc1 ARCH=7.5 $S/phase0/runs/gc1/lego.npz --scene-dir $S/data/nerf_synthetic/lego\$" "$STUB_LOG/calls" || bad="no mesh build"
+grep -q "^tet gradcheck.py .*RUN=$S/phase0/runs/gc1 ARCH=7.5 --calibrate --mesh $S/phase0/runs/gc1/lego.npz --train $S/data/nerf_synthetic/lego --out $S/phase0/runs/gc1/calibration --seeds 2\$" "$STUB_LOG/calls" || bad="$bad; no calibration"
+[[ $(grep -n . "$STUB_LOG/calls" | grep -m1 -o 'hull.py\|gradcheck.py') == hull.py ]] || bad="$bad; not the mesh first"
+outcome "job.sh: gradcheck-calibrate builds lego's mesh, then calibrates 2 seeds against it, marked" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
+expect_job "calibration with 5 seeds" 0 gc2 -- gradcheck-calibrate 5
+grep -q -- "--seeds 5\$" "$STUB_LOG/calls"
+outcome "job.sh: the seed count passes through" "$([[ $? == 0 ]] || cat "$STUB_LOG/calls")"
+expect_job "a failed mesh build" 7 gc3 STUB_MESH_FAIL=1 -- gradcheck-calibrate
+outcome "job.sh: no calibration after a failed mesh build" "$(grep -q gradcheck.py "$STUB_LOG/calls" && echo "it calibrated")"
+expect_job "a failed calibration" 7 gc4 STUB_CALIBRATE_FAIL=1 -- gradcheck-calibrate
+expect_job "eleven seeds" 2 gc5 -- gradcheck-calibrate 11
+expect_job "two seed counts" 2 gc6 -- gradcheck-calibrate 2 3
+NOW=2026-11-11T05:30:00-08:00 expect_job "a calibration at 05:30 is not started" 8 gc7 -- gradcheck-calibrate
 expect_job "a scene with no data" 2 b5 -- baseline lego:0 lego
 mv "$S/torch-home/hub/checkpoints/vgg16-397923af.pth" "$T/vgg"
 expect_job "no LPIPS backbone" 2 b6 -- baseline lego:0
@@ -435,6 +457,15 @@ submit() {
     CONDA=/node/anaconda3/bin/conda AOS_DATASTORE=/node/datastore "$@" > "$T/out" 2>&1
 }
 ray_args() { tr '\n' ' ' < "$STUB_LOG/ray-args" 2>/dev/null; }
+# Defined before its first use: three refusals below once ran before it existed and never ran.
+refuse_submit() {
+  local title=$1 want=$2; shift 2
+  submit "$@"
+  local status=$? bad=
+  (( status == want )) || bad="exit $status"
+  [[ -e $STUB_LOG/ray-args ]] && bad="$bad; Ray was called"
+  outcome "submit.sh refuses $title" "$bad"
+}
 submit zsh "$campaign/phase0/submit.sh" p1 baseline lego:0 ficus:0
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-baseline-p1 "* ]] || bad="submission id"
@@ -473,6 +504,17 @@ bad= args=$(ray_args)
 outcome "submit.sh sizing: the card, its own limit, the plan passed through" "${bad:+$bad: $args}"
 refuse_submit "sizing with an unknown plan" 2 zsh "$campaign/phase0/submit.sh" s2 sizing everything
 refuse_submit "sizing with two plans" 2 zsh "$campaign/phase0/submit.sh" s3 sizing smoke grid-1
+submit zsh "$campaign/phase0/submit.sh" c1 gradcheck-calibrate 2
+bad= args=$(ray_args)
+[[ $args == *"--submission-id ch13-p0-gradcheck-calibrate-c1 "* ]] || bad="submission id"
+[[ $args == *"--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources {\"host_x\":0.001,\"vram_mib\":8500} --entrypoint-memory 17179869184 "* ]] || bad="$bad; resources"
+[[ $args == *'"mode":"gradcheck-calibrate"'* ]] || bad="$bad; metadata"
+[[ $args == *"AOS_P0_FIT_SECONDS=3600 AOS_P1_CALIBRATE_SECONDS=2700 $S/code/phase0/job.sh c1 gradcheck-calibrate 2 " ]] || bad="$bad; entrypoint"
+[[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
+outcome "submit.sh gradcheck-calibrate: the card, its 45 min limit, the seeds passed through, no key" "${bad:+$bad: $args}"
+refuse_submit "calibration with eleven seeds" 2 zsh "$campaign/phase0/submit.sh" c2 gradcheck-calibrate 11
+NOW=2026-11-11T05:30:00-08:00 submit zsh "$campaign/phase0/submit.sh" c3 gradcheck-calibrate
+outcome "submit.sh gradcheck-calibrate: refused at 05:30, 45 min before 06:00 is too little" "$([[ $? == 3 ]] || echo "exit $?: $(cat "$T/out")")"
 submit zsh "$campaign/phase0/submit.sh" e1 build gsplat
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-build-e1 "* ]] || bad="submission id"
@@ -483,14 +525,6 @@ outcome "submit.sh build: no GPU, 4 CPUs, 16 GiB, the host resource alone" "${ba
 submit AOS_RAY_MEMORY=8589934592 zsh "$campaign/phase0/submit.sh" e2 build tet
 [[ $(ray_args) == *"--entrypoint-memory 8589934592 "* ]]
 outcome "submit.sh: AOS_RAY_MEMORY overrides the 16 GiB default" "$([[ $? == 0 ]] || echo "$(ray_args)")"
-refuse_submit() {
-  local title=$1 want=$2; shift 2
-  submit "$@"
-  local status=$? bad=
-  (( status == want )) || bad="exit $status"
-  [[ -e $STUB_LOG/ray-args ]] && bad="$bad; Ray was called"
-  outcome "submit.sh refuses $title" "$bad"
-}
 refuse_submit "more VRAM" 2 AOS_RAY_RESOURCES='{"host_x":0.001,"vram_mib":9000}' zsh "$campaign/phase0/submit.sh" p2 baseline
 refuse_submit "no host resource" 2 AOS_RAY_RESOURCES='{"vram_mib":8500}' zsh "$campaign/phase0/submit.sh" p2 baseline
 refuse_submit "an extra resource" 2 AOS_RAY_RESOURCES='{"host_x":0.001,"vram_mib":8500,"other":1}' zsh "$campaign/phase0/submit.sh" p2 baseline
