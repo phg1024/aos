@@ -348,10 +348,11 @@ class ChildTest(Tmp):
     """The real gradchild on the small cases, on the CPU, unconfined."""
 
     def run_child(self, inputs: Path, name: str, spec_: dict) -> Path:
-        out = self.base / name
-        run = gradcheck.run_child(dict(spec_, inputs=str(inputs), out=str(out)), [inputs], out,
-                                  self.base / f"{name}.log", "cpu", 600.0, no_confinement([]))
-        self.assertEqual(run["status"], 0, (self.base / f"{name}.log").read_text()[-3000:])
+        # Its own prefix: a child's out directory never meets an input or a candidate's source by name.
+        out, log = self.base / f"out-{name}", self.base / f"out-{name}.log"
+        run = gradcheck.run_child(dict(spec_, inputs=str(inputs), out=str(out)), [inputs], out, log, "cpu", 600.0,
+                                  no_confinement([]))
+        self.assertEqual(run["status"], 0, log.read_text()[-3000:])
         return out
 
     def test_float32_reference_faults_and_a_caching_candidate(self):
