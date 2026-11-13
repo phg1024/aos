@@ -119,6 +119,20 @@
   </table></div>
   <p><b>Time, a guess until smoke measures it:</b> roughly 0.1&ndash;0.5 s an iteration at 100k points, so a 3,000-iteration fit takes about 5&ndash;25 minutes. Scoring 300 views takes about a minute a level. grid-b's 400k fit may not fit in one hour; after smoke I'll retune the plans to measured times. Tests: 189 unit tests (21 skipped on the Mac) and 121 script tests.</p>
 
+  <h2>Capacity, and the hull mesh (2026-11-12)</h2>
+  <p><b>The ceiling.</b> In g1 (uniform meshes, lego, 3,000 iterations), test PSNR was 19.65 dB at 10k points and 20.44 at 20k, with train close to test and flat curves: the mesh lacks capacity, the fit is not short of iterations. <code>capacity.py</code> on g1's 20k model (CPU) shows why. The visual hull fills 4.6% of the cube, and holds 4.7% of the tets and 4.5% of a view's hit segments. 95% of the tets outside it are nearly empty (cell alpha below 0.01). The render is a blocky lego, 20.9 dB on view 0.</p>
+  <p><b>The user chose (a): a mesh from the visual hull.</b> <code>reference/hull.py</code> builds it:</p>
+  <ul>
+    <li><b>The hull:</b> carved on a 128&sup3; grid from the train views' alpha masks only (alpha above one half, dilated 2 px at the images' size). A test records every file the build opens and finds only <code>transforms_train.json</code> and the 72 train images of its synthetic scene, though test and val files are present.</li>
+    <li><b>The region:</b> the hull dilated by 2 voxels.</li>
+    <li><b>The points:</b> a fraction <code>inside</code> of them in the region, the rest uniform in the cube, plus the corners. <code>shell</code> placement, the default, weights voxels by their distance to the hull's boundary, decaying over 4 voxels inward and 1 outward, so most points lie just inside the hull's surface, where the object's surface is. <code>fill</code> spreads them evenly.</li>
+    <li><b>The mesh:</b> <code>tetmesh.triangulate</code>, shared with the uniform build, whose meshes are unchanged.</li>
+    <li><b>Determinism and records:</b> everything is drawn from the scene's seed. The metadata records the builder, every parameter, and the hull's own sha256 and share of the cube.</li>
+  </ul>
+  <p>On g1's lego at the same 20k points, an early version (fill placement) put 12 times as many tets in the hull, with edges 2.3 times shorter, and needed 25% fewer hit segments a frame.</p>
+  <p><b>Measuring the placement.</b> The sizing plans <code>hull-a</code> (shell, 80%, at 50k, 100k and 200k points) and <code>hull-b</code> (shell 80%, fill 80% and shell 90%, all at 50k) run to 1,500 iterations. <code>phase1/hits.py</code> counts any scene's hit segments over its train views on the CPU and predicts the step time, so ficus's fit time is known without a fit.</p>
+  <p><b>Allocator.</b> <code>tetloop.ALLOC_CONF</code> is <code>expandable_segments:True</code>. The trusted parent sets it in the child's environment; tetloop records the value it was given and the value at the end; sizing sets it for itself. The bench's refusal of a run without it comes with <code>bench.py</code>.</p>
+
   <div class="note"><b>Run on the node next (CPU, the tet env, no card):</b>
     <pre>cd &lt;scratch&gt;/code
 ../envs/tet/bin/python -I -m unittest discover -s tests -p 'test_tet*.py'</pre>

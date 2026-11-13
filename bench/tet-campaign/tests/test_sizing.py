@@ -22,8 +22,12 @@ class SizingTest(unittest.TestCase):
         for name, plan in sizing.PLANS.items():
             with self.subTest(plan=name):
                 sizing.check_plan(plan, tetloop.RECIPE["checkpoint_every"])
-                self.assertIn(plan["profile_points"], plan["points"])
-                self.assertIn(64, plan["chunk_rows"])  # the current reference's value is always measured
+                names = [m["name"] for m in sizing.mesh_specs(plan)]
+                self.assertEqual(len(names), len(set(names)))
+                profile = sizing.profile_mesh(plan)
+                if profile is not None:
+                    self.assertIn(profile, names)
+                    self.assertIn(64, plan["chunk_rows"])  # the current reference's value is always measured
 
     def test_check_plan_refuses_misaligned_levels(self):
         with self.assertRaises(ValueError):
@@ -43,13 +47,26 @@ class SizingTest(unittest.TestCase):
         self.assertEqual((smoke["points"], smoke["iterations"]), ([20_000], 100))
 
     def test_the_grid_brackets_smoke(self):
-        self.assertEqual(sorted(sizing.PLANS), ["grid-1", "grid-2", "smoke"])
+        self.assertEqual(sorted(sizing.PLANS), ["grid-1", "grid-2", "hull-a", "hull-b", "smoke"])
         self.assertEqual(sizing.PLANS["grid-1"]["points"] + sizing.PLANS["grid-2"]["points"],
                          [10_000, 20_000, 30_000, 40_000])
         for name in ("grid-1", "grid-2"):
             self.assertEqual((sizing.PLANS[name]["iterations"], sizing.PLANS[name]["train_views"]), (3000, 25))
         self.assertEqual(sizing.PLANS["grid-1"]["alloc_ab"], {"points": 20_000, "iterations": 100})
         self.assertEqual(sizing.ALLOC_CONF, "expandable_segments:True")
+
+    def test_hull_plans(self):
+        a, b = sizing.PLANS["hull-a"], sizing.PLANS["hull-b"]
+        self.assertEqual([m["points"] for m in a["meshes"]], [50_000, 100_000, 200_000])
+        self.assertTrue(all(m["builder"] == "hull" and m["placement"] == {"mode": "shell", "inside": 0.8}
+                            for m in a["meshes"]))
+        self.assertEqual([(m["placement"]["mode"], m["placement"]["inside"], m["points"]) for m in b["meshes"]],
+                         [("shell", 0.8, 50_000), ("fill", 0.8, 50_000), ("shell", 0.9, 50_000)])
+        for plan in (a, b):
+            self.assertEqual((plan["iterations"], plan["levels"]), (1500, [500, 1000, 1500]))
+        self.assertEqual(sizing.mesh_specs(sizing.PLANS["grid-1"]),
+                         [{"name": "10000", "points": 10_000, "builder": "uniform"},
+                          {"name": "20000", "points": 20_000, "builder": "uniform"}])
 
     def test_child_env_sets_or_clears_the_allocator(self):
         import os

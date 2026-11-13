@@ -88,14 +88,22 @@ def build_for_scene(scene: str, points: int, extent: float = EXTENT) -> TetMesh:
 
 
 def build(points: int, seed: int, extent: float = EXTENT) -> TetMesh:
-    import scipy
-    from scipy.spatial import Delaunay
-
+    """The uniform mesh: points uniform in the cube."""
     if points < 1:
         raise ValueError("want at least one point inside the cube")
     rng = np.random.default_rng(seed)
+    mesh = triangulate(rng.uniform(-extent, extent, size=(points, 3)), extent)
+    mesh.meta.update({"seed": seed, "points": points, "builder": "uniform"})
+    return mesh
+
+
+def triangulate(inside: np.ndarray, extent: float = EXTENT) -> TetMesh:
+    """The mesh of given points in the cube, with its 8 corners added: Delaunay, flat tets dropped,
+    positive orientation, neighbors, and the arrays' hash in meta."""
+    import scipy
+    from scipy.spatial import Delaunay
+
     corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], np.float64) * extent
-    inside = rng.uniform(-extent, extent, size=(points, 3))
     # float32 first, so that the stored vertices are exactly the ones triangulated.
     vertices = np.concatenate([corners, inside]).astype(np.float32)
     tri = Delaunay(vertices.astype(np.float64))
@@ -114,8 +122,7 @@ def build(points: int, seed: int, extent: float = EXTENT) -> TetMesh:
     if not (volumes > 0).all():
         raise ValueError("a degenerate tet survived orientation")
     tets32, neighbors32 = tets.astype(np.int32), neighbors.astype(np.int32)
-    meta = {"seed": seed, "points": points, "extent": extent, "vertices": int(len(vertices)),
-            "flat_dropped": int(flat.sum()),
+    meta = {"extent": extent, "vertices": int(len(vertices)), "flat_dropped": int(flat.sum()),
             "tets": int(len(tets)), "min_volume": float(volumes.min()), "total_volume": float(volumes.sum()),
             "scipy": scipy.__version__, "numpy": np.__version__,
             "sha256": arrays_sha256(vertices, tets32, neighbors32)}

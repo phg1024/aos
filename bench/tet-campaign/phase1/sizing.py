@@ -1,10 +1,12 @@
 """Phase 1 sizing on the card: how the reference fit's time and quality grow with the tet count and
 the iteration count, on lego, before the freeze picks them.
 
-    <tet env>/bin/python -I sizing.py --scene-dir DIR --out DIR --plan smoke|grid-1|grid-2 [--seconds 3300]
+    <tet env>/bin/python -I sizing.py --scene-dir DIR --out DIR --plan smoke|grid-1|grid-2|hull-a|hull-b
+        [--seconds 3300]
 
-For each point count of the plan (the tets are about 6.5 per point):
-1. the mesh, tetmesh.build_for_scene (the scene's own seed), with its build time;
+For each mesh of the plan (a uniform one by its point count, about 6.5 tets a point, or a hull one by
+its points and placement):
+1. the mesh, tetmesh.build_for_scene or hull.build (the scene's own seed; one carving a job), timed;
 2. one reference fit, `python -I tetloop.py`, in a child process at the plan's largest iteration
    count, timed by this process, with memcap.Watch polling NVML for the child's peak (limit 8000
    MiB). The recipe has no learning-rate schedule, so a fit of N iterations is the first N
@@ -43,17 +45,21 @@ from pathlib import Path
 CODE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE / "reference"))
 
+# This process's own allocator too (its profile and sweeps), set before PyTorch is imported.
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
 import numpy as np  # noqa: E402
 
+import hull  # noqa: E402
 import memcap  # noqa: E402
 import tetloop  # noqa: E402
+assert os.environ["PYTORCH_CUDA_ALLOC_CONF"] == tetloop.ALLOC_CONF
 import tetmesh  # noqa: E402
 
 SCENE = "lego"
 LIMIT_MIB = 8000
-# The fit's allocator. s1 held 7.1 GB on the card for 2.8 GB allocated: the candidate tensors change size
-# from band to band and fragment the default pool. Expandable segments let it grow and reuse in place.
-ALLOC_CONF = "expandable_segments:True"
+# The fit's allocator, tetloop's: s1 held 7.1 GB on the card for 2.8 GB allocated with the default pool.
+ALLOC_CONF = tetloop.ALLOC_CONF
 VARIANTS = [("two", "float64"), ("key", "float64"), ("two", "float32"), ("key", "float32")]
 # Retuned after smoke (s1: 0.32 s an iteration at 20k points, 134k tets, so 3000 iterations take
 # about 16 minutes, the freeze's target). The grid brackets it: 10k to 40k points, each to 3000
@@ -71,7 +77,45 @@ PLANS = {
     "grid-2": {"points": [30_000, 40_000], "iterations": 3000, "levels": [500, 1000, 2000, 3000],
                "profile_points": 40_000, "chunk_rows": [32, 64, 128], "render_views": 24, "profile_views": 5,
                "train_views": 25, "alloc_ab": None},
+    # Hull meshes (hull.py), after g1 and capacity.py: at 20k points the hull mesh had 12 times the
+    # uniform mesh's tets in the hull, 2.3 times finer, and 25 percent fewer hit segments a frame. g1's
+    # curves gained little after 1000 iterations, so 1500. hull-a: the default placement at three
+    # sizes; hull-b: the placements at one size (shell 0.8 again, so the job compares on its own).
+    "hull-a": {"meshes": [{"name": f"shell-0.8-{k}k", "points": k * 1000, "builder": "hull",
+                           "placement": {"mode": "shell", "inside": 0.8}} for k in (50, 100, 200)],
+               "iterations": 1500, "levels": [500, 1000, 1500], "profile_mesh": "shell-0.8-100k",
+               "chunk_rows": [32, 64], "render_views": 24, "profile_views": 5, "train_views": 25,
+               "alloc_ab": None, "variants": False},
+    "hull-b": {"meshes": [{"name": f"{mode}-{inside}-50k", "points": 50_000, "builder": "hull",
+                           "placement": {"mode": mode, "inside": inside}}
+                          for mode, inside in (("shell", 0.8), ("fill", 0.8), ("shell", 0.9))],
+               "iterations": 1500, "levels": [500, 1000, 1500], "profile_mesh": None, "chunk_rows": [],
+               "render_views": 24, "profile_views": 5, "train_views": 25, "alloc_ab": None, "variants": False},
 }
+
+
+def mesh_specs(plan: dict) -> list:
+    """The plan's meshes, by name; a plan of point counts means uniform meshes named by their count."""
+    if "meshes" in plan:
+        return plan["meshes"]
+    return [{"name": str(p), "points": p, "builder": "uniform"} for p in plan["points"]]
+
+
+def profile_mesh(plan: dict):
+    if "profile_mesh" in plan:
+        return plan["profile_mesh"]
+    return str(plan["profile_points"]) if plan.get("profile_points") else None
+
+
+def build_mesh(spec: dict, scene_dir: Path, carved: dict) -> tetmesh.TetMesh:
+    """One plan mesh; carved caches the scene's hull, so a job carves it once."""
+    if spec["builder"] == "uniform":
+        return tetmesh.build_for_scene(SCENE, spec["points"])
+    if spec["builder"] == "hull":
+        if "hull" not in carved:
+            carved["hull"] = hull.scene_hull(scene_dir)
+        return hull.build(scene_dir, SCENE, spec["points"], spec.get("placement"), hull=carved["hull"])
+    raise ValueError(f"builder {spec['builder']!r}")
 
 
 def check_plan(plan: dict, checkpoint_every: int) -> None:
@@ -250,19 +294,21 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
     report = {"plan": plan_name, "settings": plan, "recipe": tetloop.RECIPE, "scene": SCENE, "alloc_conf": ALLOC_CONF,
               "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""), "cells": [], "skipped": []}
     failed = False
-    meshes = {}
-    for points in plan["points"]:
+    meshes, specs, carved = {}, {m["name"]: m for m in mesh_specs(plan)}, {}
+    for name, spec in specs.items():
         t0 = time.perf_counter()
-        mesh = tetmesh.build_for_scene(SCENE, points)
-        path = out / f"mesh-{points}.npz"
+        mesh = build_mesh(spec, scene_dir, carved)
+        path = out / f"mesh-{name}.npz"
         tetmesh.save(mesh, path)
-        meshes[points] = path
-        report.setdefault("meshes", {})[str(points)] = {"tets": mesh.meta["tets"], "build_seconds": time.perf_counter() - t0,
-                                                         "sha256": mesh.meta["sha256"]}
+        meshes[name] = path
+        report.setdefault("meshes", {})[name] = {"tets": mesh.meta["tets"], "build_seconds": time.perf_counter() - t0,
+                                                 "sha256": mesh.meta["sha256"], "builder": spec["builder"],
+                                                 "points": spec["points"], "placement": mesh.meta.get("placement"),
+                                                 "hull": mesh.meta.get("hull")}
     write(out, report)
     ab = plan["alloc_ab"]
     if ab and clock.left() > 600:
-        mesh_path = meshes[ab["points"]]
+        mesh_path = meshes[str(ab["points"])]
         for name, conf in (("default", None), ("expandable", ALLOC_CONF)):
             run = run_fit(scene_dir, mesh_path, out / f"alloc-{name}", ab["iterations"], clock.left() - 30, conf)
             s_ = run["summary"] or {}
@@ -273,21 +319,23 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
                 "torch_peak_reserved_mib": s_.get("torch_peak_reserved_mib")}
             write(out, report)
     fits = {}
-    for points in plan["points"]:
+    for name in specs:
         if clock.left() < 60:
-            report["skipped"].append(f"fit at {points} points: out of time")
+            report["skipped"].append(f"fit of mesh {name}: out of time")
             continue
-        cell = out / f"fit-{points}"
-        fits[points] = fit = run_fit(scene_dir, meshes[points], cell, plan["iterations"], clock.left() - 30)
-        report.setdefault("fits", {})[str(points)] = fit
+        cell = out / f"fit-{name}"
+        fits[name] = fit = run_fit(scene_dir, meshes[name], cell, plan["iterations"], clock.left() - 30)
+        report.setdefault("fits", {})[name] = fit
         failed |= fit["exit"] != 0 and not fit["timed_out"]
         write(out, report)
     import tetref
     import torch  # the card, from here on in this process too
-    for points, fit in fits.items():
-        cell, summary = out / f"fit-{points}", fit["summary"]
+    for name, fit in fits.items():
+        cell, summary = out / f"fit-{name}", fit["summary"]
         for level in plan["levels"]:
-            entry = {"points": points, "tets": report["meshes"][str(points)]["tets"], "iterations": level}
+            entry = {"mesh": name, "points": specs[name]["points"], "builder": specs[name]["builder"],
+                     "placement": specs[name].get("placement"), "tets": report["meshes"][name]["tets"],
+                     "iterations": level}
             have = (cell / "model.npz").exists() if level == plan["iterations"] else \
                 (cell / f"checkpoint-{level:06d}.pt").exists()
             if not have:
@@ -298,7 +346,7 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
                 try:
                     model = model_at(cell, level, plan["iterations"])
                     for split in ("train", "test"):
-                        ev = tetloop.evaluate(tetref, scene_dir, meshes[points], model, split, "cuda",
+                        ev = tetloop.evaluate(tetref, scene_dir, meshes[name], model, split, "cuda",
                                               plan["train_views"] if split == "train" else None)
                         entry[split] = {"psnr": ev["psnr"], "ssim": ev["ssim"], "views": ev["views"]}
                     if summary:
@@ -317,15 +365,17 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
             write(out, report)
         if (cell / "model.npz").exists() and clock.left() > 120:
             test = load_scene(scene_dir, "test", tetloop.RECIPE["size"])
-            prepared, params, _ = gpu_model(meshes[points], cell / "model.npz")
-            report.setdefault("render_ms_per_frame", {})[str(points)] = median_ms(
+            prepared, params, _ = gpu_model(meshes[name], cell / "model.npz")
+            report.setdefault("render_ms_per_frame", {})[name] = median_ms(
                 render_times(prepared, params, test, plan["render_views"]))
             del prepared, params
             torch.cuda.empty_cache()
             write(out, report)
-    points = plan["profile_points"]
-    model = out / f"fit-{points}" / "model.npz"
-    if not model.exists():
+    points = profile_mesh(plan)
+    model = out / f"fit-{points}" / "model.npz" if points else None
+    if points is None:
+        pass
+    elif not model.exists():
         report["skipped"].append("profile, variants and chunk sweep: no model at the profile size")
     else:
         train = load_scene(scene_dir, "train", tetloop.RECIPE["size"])
@@ -336,11 +386,11 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
             mem = {k: stages.pop(k) for k in ("candidate_pairs", "hit_segments", "torch_peak_allocated_mib",
                                               "torch_peak_reserved_mib")}
             report["profile"] = {"points": points, "views": views, "stages_ms": stages, "memory": mem,
-                                 "allocator": "PyTorch's default (this process)"}
+                                 "allocator": os.environ.get("PYTORCH_CUDA_ALLOC_CONF")}
             write(out, report)
         with torch.no_grad():
             base = tetref.render(prepared, params, tetloop.camera(train, 0)).cpu().numpy()
-        for sort, scan in VARIANTS:
+        for sort, scan in (VARIANTS if plan.get("variants", True) else []):
             if clock.left() < 120:
                 report["skipped"].append(f"variant {sort}/{scan}: out of time")
                 continue

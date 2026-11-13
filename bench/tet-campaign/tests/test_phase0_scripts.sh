@@ -201,6 +201,9 @@ expect_job "sizing smoke" 0 si1 -- sizing smoke
 grep -q "^tet sizing.py .*RUN=$S/phase0/runs/si1 ARCH=7.5 --scene-dir $S/data/nerf_synthetic/lego --out $S/phase0/runs/si1/sizing --plan smoke --seconds 3480\$" "$STUB_LOG/calls"
 outcome "job.sh: sizing runs phase1/sizing.py in the tet env on lego, marked, 120 s inside its limit" "$([[ $? == 0 ]] || echo "calls: $(cat "$STUB_LOG/calls" 2>/dev/null)")"
 expect_job "a failed sizing run" 7 si2 STUB_SIZING_FAIL=1 -- sizing smoke
+expect_job "sizing hull-a" 0 si7 -- sizing hull-a
+grep -q -- "--plan hull-a --seconds 3480\$" "$STUB_LOG/calls"
+outcome "job.sh: the hull plans are sizing plans" "$([[ $? == 0 ]] || echo "calls: $(cat "$STUB_LOG/calls" 2>/dev/null)")"
 expect_job "sizing with no plan" 2 si3 -- sizing
 expect_job "sizing with an unknown plan" 2 si4 -- sizing everything
 NOW=2026-11-11T05:30:00-08:00 expect_job "sizing at 05:30 is not started" 8 si5 -- sizing grid-1

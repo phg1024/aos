@@ -1,0 +1,75 @@
+{
+ "scene": "lego",
+ "grid": 128,
+ "hull_fraction_of_cube": 0.0460820198059082,
+ "mesh": {
+  "tets": 133914,
+  "tets_in_hull": 0.046746419343757936,
+  "volume_in_hull": 0.04589693336646527,
+  "candidate_pairs": 44004541,
+  "hit_segments": 20478485,
+  "hit_segments_in_hull": 0.04469153846097502
+ },
+ "cell_alpha": {
+  "in_hull": {
+   "histogram": [
+    129,
+    397,
+    677,
+    2650,
+    2035,
+    371,
+    1
+   ],
+   "edges": [
+    0,
+    0.01,
+    0.05,
+    0.1,
+    0.3,
+    0.6,
+    0.9,
+    1.0001
+   ],
+   "median": 0.2407728322029533
+  },
+  "out_of_hull": {
+   "histogram": [
+    121806,
+    3275,
+    976,
+    1137,
+    395,
+    65,
+    0
+   ],
+   "edges": [
+    0,
+    0.01,
+    0.05,
+    0.1,
+    0.3,
+    0.6,
+    0.9,
+    1.0001
+   ],
+   "median": 5.147430529589547e-05
+  }
+ },
+ "view": {
+  "index": 0,
+  "psnr": 20.896572813089826
+ },
+ "hull_sketch": {
+  "points": 20000,
+  "inside": 0.8,
+  "dilation_voxels": 2,
+  "tets": 133505,
+  "tets_in_hull": 0.5756263810344182,
+  "mean_edge_in_hull": 0.05167722291514575,
+  "mean_edge_uniform_in_hull": 0.11887205829352598,
+  "candidate_pairs": 33556133,
+  "hit_segments": 15459465,
+  "hit_segments_in_hull": 0.1359089075850943
+ }
+}

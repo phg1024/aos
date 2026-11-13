@@ -18,8 +18,10 @@ fixes the layout). The loop owns everything else, so a candidate cannot change t
   and at the end model.npz in the fixed format (save_model). --resume continues from a checkpoint
   whose recipe and mesh match.
 The iteration count and the learning rates are recipe fields, set at the freeze by the sizing run.
-It prints one JSON line: iterations, the last loss, the files written, the setup and loop seconds
-and, on the card, PyTorch's peak allocation. The parent times the whole process.
+It prints one JSON line: iterations, the last loss, the files written, the setup and loop seconds,
+on the card PyTorch's peaks, and PYTORCH_CUDA_ALLOC_CONF as given at the start and as found at the
+end (the parent sets it to ALLOC_CONF and refuses a run where either differs). The parent times the
+whole process.
 Exit status: 0 fitted, 1 failed, 2 usage.
 """
 
@@ -28,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -58,6 +61,11 @@ RECIPE = {
 # What the sizing run may set before the freeze; everything else is fixed.
 SETTABLE = ("iterations", "lr_density", "lr_sh0", "lr_sh1")
 MODEL_FORMAT = "aos-ch13-tet-1"
+# PyTorch's allocator for every fit. The trusted parent (bench, gatefit, sizing) sets it in the child's
+# environment; it is read when CUDA starts, after the candidate is imported, so the loop does not set
+# it itself but records what it was given and what it found at the end. g1: 20k points, NVML 7106 MiB
+# with the default allocator, 3446 with this, at the same step time.
+ALLOC_CONF = "expandable_segments:True"
 
 
 def save_model(path: Path, density: np.ndarray, sh: np.ndarray, meta: dict) -> None:
@@ -244,6 +252,7 @@ def main(argv=None) -> int:
     if args.resume is None and (out / "model.npz").exists():
         print(f"tetloop: {out / 'model.npz'} exists", file=sys.stderr)
         return 2
+    alloc_at_start = os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
     try:
         renderer = load_renderer(args.renderer)
         summary = fit(renderer, Path(args.scene_dir), Path(args.mesh), out, recipe, args.device,
@@ -251,6 +260,7 @@ def main(argv=None) -> int:
     except Exception as e:  # noqa: BLE001 - reported, then the run fails
         print(f"tetloop: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
+    summary.update(alloc_conf_at_start=alloc_at_start, alloc_conf_at_end=os.environ.get("PYTORCH_CUDA_ALLOC_CONF"))
     print(json.dumps(summary))
     return 0
 
