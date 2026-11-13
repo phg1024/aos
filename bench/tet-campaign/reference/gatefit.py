@@ -222,11 +222,18 @@ def thresholds(records: list) -> dict:
 
 
 def freeze(scene: str, mesh: Path, train: Path, test: Path, out: Path, seeds: list, short: list, device: str = "cuda",
-           confine=landlock.confine, python: str = sys.executable, nvml=None, health=node_healthy) -> dict:
+           confine=landlock.confine, python: str = sys.executable, nvml=None, health=node_healthy,
+           check_mesh: bool = True) -> dict:
+    sha = tetmesh.load(mesh).meta["sha256"]
+    want = json.loads((HERE / "freeze-size.json").read_text())["scenes"][scene]["mesh_sha256"]
+    if check_mesh and sha != want:
+        raise ValueError(f"{mesh} is mesh {sha[:12]}, not the frozen {scene} mesh {want[:12]}")
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"{scene}.json"
     record = json.loads(path.read_text()) if path.exists() else {"scene": scene, "fits": [], "short": []}
-    record["mesh_sha256"] = tetmesh.load(mesh).meta["sha256"]
+    if record.get("mesh_sha256", sha) != sha:
+        raise ValueError(f"{path} was measured on mesh {record['mesh_sha256'][:12]}, not {sha[:12]}")
+    record["mesh_sha256"] = sha
     gpu = os.environ.get("CUDA_VISIBLE_DEVICES") if device == "cuda" else None
     if nvml is None and device == "cuda":
         import memcap

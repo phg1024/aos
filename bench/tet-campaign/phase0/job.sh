@@ -14,6 +14,13 @@
 #                                                          plus 900 s a seed); writes
 #                                                          <run>/calibration/ and <run>/renderdiff/, each with
 #                                                          its calibration.json; nothing frozen
+#   job.sh <run name> freeze-fits <set> lego|ficus <seeds> [<short seeds>]
+#                                                          Phase 1: the scene's frozen mesh (hull.py), then the
+#                                                          reference's fits (gatefit.py --freeze), one at a
+#                                                          time, each window-checked, into
+#                                                          <scratch>/phase1/freeze/<set>/<scene>.json; seeds are
+#                                                          comma lists (0,1,2); work a window would cut is
+#                                                          left in remaining.txt, as for the baseline
 # options, passed to train_blender.py as given (its defaults otherwise): --size 400|800,
 # --opacity-reset 3dgs|none, --opacities-lr 0.NNN, --ssim-padding valid|same, --init-colors uniform|3dgs,
 # --init-quats random|identity. At --size 800 a fit's limit defaults to 7200 s, at 400 to 3600.
@@ -32,7 +39,7 @@
 # 6 a toolchain check failed, 7 a fit (or the mesh or the calibration) failed, 8 stopped before a quiet
 # window, 143 stopped.
 set -u
-name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing or calibrate}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate or freeze-fits}; shift 2
 : "${AOS_CH13_SCRATCH:?}" "${AOS_GPU_NAME:?}" "${AOS_EXPECT_DRIVER:?}"
 root=$AOS_CH13_SCRATCH
 code=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,7 +48,14 @@ kill_after=60
 margin=120
 toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
-case $mode in toolchain|baseline|visuals|sizing|calibrate) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing or calibrate" >&2; exit 2 ;; esac
+case $mode in toolchain|baseline|visuals|sizing|calibrate|freeze-fits) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing, calibrate or freeze-fits" >&2; exit 2 ;; esac
+# A reference fit and its scoring (gatefit's FIT_LIMIT and SCORE_LIMIT, a resume inside them), and a short fit.
+freeze_fit_limit=2400 freeze_short_limit=900
+if [[ $mode == freeze-fits ]]; then
+  [[ ($# == 3 || $# == 4) && $1 =~ ^[a-z0-9][a-z0-9-]{0,30}$ && $2 =~ ^(lego|ficus)$ && $3 =~ ^[0-9]+(,[0-9]+)*$ &&
+     ${4:-0} =~ ^[0-9]+(,[0-9]+)*$ ]] ||
+    { echo "job: freeze-fits takes a set name, lego or ficus, seeds (0,1,...) and optionally short-fit seeds" >&2; exit 2; }
+fi
 sizing_limit=${AOS_P1_SIZING_SECONDS:-3600}
 # The lego mesh's build: about 10 s on the node. A seed costs about 720 s (cal-2: gradcheck 190 s, renderdiff
 # 530 s); the default limit allows 900 s a seed. The calibrations share what the mesh leaves: gradcheck gets
@@ -219,6 +233,53 @@ if [[ $mode == calibrate ]]; then
   status=$?
   echo "job: renderdiff calibration: exit $status"
   (( status == 0 )) || exit 7
+  exit 0
+fi
+
+if [[ $mode == freeze-fits ]]; then
+  set_name=$1 scene=$2
+  IFS=, read -r -a seeds <<< "$3"
+  shorts=()
+  [[ -n ${4:-} ]] && IFS=, read -r -a shorts <<< "$4"
+  data=$root/data/nerf_synthetic/$scene
+  [[ -r $data/transforms_train.json && -r $data/transforms_test.json ]] || { echo "job: no data for $scene" >&2; exit 2; }
+  out=$root/phase1/freeze/$set_name
+  mkdir -p "$out"
+  health
+  py=$root/envs/tet/bin/python
+  run_in_group "$mesh_limit" "$run_dir/mesh.log" "$run_dir/mesh.err" "$py" -I "$code/reference/hull.py" \
+    "$run_dir/$scene.npz" --scene-dir "$data"
+  status=$?
+  echo "job: $scene mesh: exit $status"
+  (( status == 0 )) || exit 7
+  # One fit at a time, so a quiet window costs at most the fit it would cut; gatefit appends each to the set's
+  # record and skips seeds already there.
+  done_seeds=() done_shorts=() stopped=0
+  for kind in fit short; do
+    if [[ $kind == fit ]]; then list=(${seeds[@]+"${seeds[@]}"}) limit=$freeze_fit_limit
+    else list=(${shorts[@]+"${shorts[@]}"}) limit=$freeze_short_limit; fi
+    for seed in ${list[@]+"${list[@]}"}; do
+      if ! window_clear $((limit + kill_after + margin)); then
+        stopped=1
+        break 2
+      fi
+      # --short= and --seeds=: no empty argument, which bash 3.2 can turn into a stray byte inside "${a[@]}".
+      if [[ $kind == fit ]]; then which=(--seeds "$seed" --short=); else which=(--seeds= --short "$seed"); fi
+      run_in_group "$limit" "$run_dir/$kind-$seed.log" "$run_dir/$kind-$seed.err" "$py" -I "$code/reference/gatefit.py" \
+        --freeze --scene "$scene" --mesh "$run_dir/$scene.npz" --train "$data" --test "$data" --out "$out" "${which[@]}"
+      status=$?
+      echo "job: $scene $kind seed $seed: exit $status"
+      (( status == 0 )) || exit 7
+      if [[ $kind == fit ]]; then done_seeds+=("$seed"); else done_shorts+=("$seed"); fi
+    done
+  done
+  if (( stopped )); then
+    left_seeds=$(python3 -I -c 'import sys; a, d = sys.argv[1].split(","), set(sys.argv[2].split(",")); print(",".join(x for x in a if x not in d))' "$3" "$(IFS=,; echo "${done_seeds[*]-}")")
+    left_shorts=$(python3 -I -c 'import sys; a, d = [x for x in sys.argv[1].split(",") if x], set(sys.argv[2].split(",")); print(",".join(x for x in a if x not in d))' "${4:-}" "$(IFS=,; echo "${done_shorts[*]-}")")
+    echo "freeze-fits $set_name $scene ${left_seeds:-} ${left_shorts:-}" > "$run_dir/remaining.txt"
+    echo "job: a quiet window: the fits left are in remaining.txt" >&2
+    exit 8
+  fi
   exit 0
 fi
 

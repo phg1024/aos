@@ -351,7 +351,7 @@ class FreezeTest(Tmp):
         test.mkdir()
         with mock.patch.object(fitrun, "POLL_SECONDS", 0.05):
             record = gatefit.freeze("lego", mesh, train, test, out, [0, 1, 2], [0, 1], "cpu", no_confinement([]),
-                                    str(self.stub), health=lambda: True)
+                                    str(self.stub), health=lambda: True, check_mesh=False)
         self.assertEqual([r["seed"] for r in record["fits"]], [0, 1, 2])
         self.assertEqual(len(record["short"]), 2)
         self.assertAlmostEqual(record["quality"]["psnr_min"], 30.0 - 0.2)  # sd 0: the 0.2 dB floor
@@ -363,9 +363,16 @@ class FreezeTest(Tmp):
         # A continuation skips the seeds already there.
         with mock.patch.object(fitrun, "POLL_SECONDS", 0.05), mock.patch.object(gatefit, "fit") as fit:
             again = gatefit.freeze("lego", mesh, train, test, out, [0, 1, 2], [0, 1], "cpu", no_confinement([]),
-                                   str(self.stub), health=lambda: True)
+                                   str(self.stub), health=lambda: True, check_mesh=False)
         fit.assert_not_called()
         self.assertEqual(again["quality"], record["quality"])
+
+    def test_the_frozen_mesh_only(self):
+        mesh = self.base / "lego.npz"
+        tetmesh.save(tetmesh.build(40, seed=4), mesh)
+        with self.assertRaisesRegex(ValueError, "not the frozen lego mesh"):
+            gatefit.freeze("lego", mesh, self.base, self.base, self.base / "f", [0], [], "cpu", no_confinement([]),
+                           str(self.stub))
 
     def test_threshold_rule(self):
         t = gatefit.thresholds([{"psnr": p, "ssim": 0.9} for p in (30.0, 30.6, 29.4)])

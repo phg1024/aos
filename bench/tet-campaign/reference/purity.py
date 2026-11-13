@@ -65,7 +65,8 @@ import refcommon  # noqa: E402
 PY_SUFFIXES = {".py"}
 CPP_SUFFIXES = {".cpp", ".cc", ".cu", ".cuh", ".h", ".hpp"}
 TEXT_SUFFIXES = {".md", ".txt"}
-IMPORTS = {"torch", "numpy", "math", "typing", "dataclasses", "functools", "itertools", "collections", "enum",
+# enum is not here: a renderer has no use for it, and Python 3.11's enum holds builtins as `bltns`.
+IMPORTS = {"torch", "numpy", "math", "typing", "dataclasses", "functools", "itertools", "collections",
            "abc", "__future__", "operator", "warnings"}
 BANNED_PREFIXES = ("torch.optim", "torch.utils.cpp_extension", "torch.jit", "torch.compile", "torch._dynamo",
                    "torch._inductor", "torch.library", "torch.ops.load_library", "torch.hub", "torch.random",
@@ -81,7 +82,7 @@ BANNED_LEAVES = {"optim", "cpp_extension", "jit", "compile", "_dynamo", "_induct
 # collections._sys), so banning their imports is not enough.
 REACH = {
     # the interpreter and its modules (sys.modules leads to tetloop)
-    "sys", "_sys", "modules", "builtins", "importlib", "ctypes", "ctypeslib", "gc", "inspect", "os", "_os", "posix",
+    "sys", "_sys", "modules", "builtins", "bltns", "importlib", "ctypes", "ctypeslib", "gc", "inspect", "os", "_os", "posix",
     "signal", "subprocess", "threading", "_thread", "pickle", "marshal", "shutil", "socket", "runpy", "site",
     "atexit", "weakref", "traceback", "linecache", "faulthandler", "tracemalloc", "sysconfig", "types",
     # frames and code: from a generator or a traceback to the loop's globals

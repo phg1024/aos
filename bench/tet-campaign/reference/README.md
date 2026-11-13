@@ -54,11 +54,12 @@ anything that depends only on the mesh.
 
 ## Early termination
 
-The reference composites every segment of every ray. Stopping a ray once its transmittance is
-small (as 3DGS does) changes the image by about that transmittance and zeroes the gradients of the
-tets behind; whether a candidate may do it, and below what transmittance, is decided from
-gradcheck's calibration, which measures it against the frozen tolerances. Until that decision the
-tolerances alone decide.
+Not allowed (the user's decision, 2026-11-13). The reference composites every segment of every ray,
+and a candidate must match it within the frozen tolerances. Stopping a ray once its transmittance
+is small, as 3DGS does, zeroes the gradients of the tets behind; gradcheck refuses it at 1e-4 and
+1e-3 in every class, and its calibration keeps both thresholds as probes, never as tolerances.
+Skipping work that contributes nothing, such as segments after the transmittance is exactly 0 in
+float32, is a candidate's own business: the tolerances decide.
 
 ## Known limits
 

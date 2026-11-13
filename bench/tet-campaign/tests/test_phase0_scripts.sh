@@ -40,6 +40,7 @@ touch "$S/torch-home/hub/checkpoints/vgg16-397923af.pth"
 for scene in lego ficus ship drums; do
   mkdir -p "$S/data/nerf_synthetic/$scene"
   echo '{}' > "$S/data/nerf_synthetic/$scene/transforms_train.json"
+  echo '{}' > "$S/data/nerf_synthetic/$scene/transforms_test.json"
 done
 cat > "$T/bin/nvidia-smi" <<'STUB'
 #!/bin/bash
@@ -97,6 +98,9 @@ case \$script in
     exit 0 ;;
   renderdiff.py)
     [[ \${STUB_RENDERDIFF_FAIL:-} == 1 ]] && exit 1
+    exit 0 ;;
+  gatefit.py)
+    [[ \${STUB_GATEFIT_FAIL:-} == 1 ]] && exit 1
     exit 0 ;;
   toolchain_check.py)
     echo '{"passed": true}'
@@ -236,6 +240,26 @@ expect_job "a failed renderdiff calibration" 7 gc8 STUB_RENDERDIFF_FAIL=1 -- cal
 expect_job "eleven seeds" 2 gc5 -- calibrate 11
 expect_job "two seed counts" 2 gc6 -- calibrate 2 3
 NOW=2026-11-11T05:30:00-08:00 expect_job "a calibration at 05:30 is not started" 8 gc7 -- calibrate
+expect_job "freeze fits" 0 ff1 -- freeze-fits f1 lego 0,1 0
+bad=
+grep -q "^tet hull.py .*RUN=$S/phase0/runs/ff1 ARCH=7.5 $S/phase0/runs/ff1/lego.npz --scene-dir $S/data/nerf_synthetic/lego\$" "$STUB_LOG/calls" || bad="no mesh build"
+calls=$("$REAL_PY" -I -c '
+import re, sys
+for line in open(sys.argv[1]):
+    m = re.search(r"gatefit\.py .*--seeds[ =](\d*) +--short[ =](\d*)\s*$", line)
+    if m:
+        print(f"{m.group(1)}:{m.group(2)}", end=" ")' "$STUB_LOG/calls")
+[[ $calls == "0: 1: :0 " ]] || bad="$bad; the fits were $calls"
+grep -qF -- "--freeze --scene lego --mesh $S/phase0/runs/ff1/lego.npz --train $S/data/nerf_synthetic/lego --test $S/data/nerf_synthetic/lego --out $S/phase1/freeze/f1 --seeds 0 --short=" "$STUB_LOG/calls" || bad="$bad; the first fit's arguments"
+outcome "job.sh: freeze-fits builds the mesh, then one gatefit --freeze per fit, then per short fit, into the set" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
+expect_job "a failed freeze fit" 7 ff2 STUB_GATEFIT_FAIL=1 -- freeze-fits f2 lego 0
+expect_job "freeze-fits with bad seeds" 2 ff3 -- freeze-fits f3 lego 0,x
+expect_job "freeze-fits on ship" 2 ff4 -- freeze-fits f4 ship 0
+# 05:20 leaves 40 min before 06:00, less than one fit's 2,580 s (the stub's clock does not move, so every
+# fit sees 05:20: the first is not started, and all of the work is left).
+NOW=2026-11-11T05:20:00-08:00 expect_job "freeze fits stopped by a window" 8 ff5 -- freeze-fits f5 lego 0,1,2 0
+[[ $(cat "$S/phase0/runs/ff5/remaining.txt" 2>/dev/null) == "freeze-fits f5 lego 0,1,2 0" ]]
+outcome "job.sh: a window leaves the fits not run in remaining.txt" "$([[ $? == 0 ]] || cat "$S/phase0/runs/ff5/remaining.txt" "$T/out")"
 expect_job "a scene with no data" 2 b5 -- baseline lego:0 lego
 mv "$S/torch-home/hub/checkpoints/vgg16-397923af.pth" "$T/vgg"
 expect_job "no LPIPS backbone" 2 b6 -- baseline lego:0
@@ -519,6 +543,14 @@ bad= args=$(ray_args)
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
 outcome "submit.sh calibrate: the card, one limit for both (300 + 900 s a seed), the seeds passed through, no key" "${bad:+$bad: $args}"
 refuse_submit "calibration with eleven seeds" 2 zsh "$campaign/phase0/submit.sh" c2 calibrate 11
+submit zsh "$campaign/phase0/submit.sh" fz1 freeze-fits f1 lego 0,1,2,3,4,5,6,7,8,9 0,1,2,3,4,5,6,7,8,9
+bad= args=$(ray_args)
+[[ $args == *"--submission-id ch13-p0-freeze-fits-fz1 "* ]] || bad="submission id"
+[[ $args == *"--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources {\"host_x\":0.001,\"vram_mib\":8500} --entrypoint-memory 17179869184 "* ]] || bad="$bad; resources"
+[[ $args == *"$S/code/phase0/job.sh fz1 freeze-fits f1 lego 0,1,2,3,4,5,6,7,8,9 0,1,2,3,4,5,6,7,8,9 "* ]] || bad="$bad; entrypoint"
+[[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
+outcome "submit.sh freeze-fits: the card, the set, scene and seeds passed through, no key" "${bad:+$bad: $args}"
+refuse_submit "freeze-fits on ship" 2 zsh "$campaign/phase0/submit.sh" fz2 freeze-fits f1 ship 0
 NOW=2026-11-11T05:30:00-08:00 submit zsh "$campaign/phase0/submit.sh" c3 calibrate
 outcome "submit.sh calibrate: refused at 05:30, the 2-seed limit's 39 min do not fit before 06:00" "$([[ $? == 3 ]] || echo "exit $?: $(cat "$T/out")")"
 submit zsh "$campaign/phase0/submit.sh" c4 calibrate 10

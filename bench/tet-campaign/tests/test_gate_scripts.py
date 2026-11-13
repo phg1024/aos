@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import warnings
 import unittest
 from pathlib import Path
 
@@ -281,6 +282,8 @@ class PurityTest(Tmp):
             # Reach-through: allowed modules that hold the interpreter's modules as attributes.
             "import typing\nm = typing.sys.modules": "attribute sys",
             "import dataclasses\nb = dataclasses.builtins": "attribute builtins",
+            "import typing\nb = typing.stdlib_re.enum.bltns": "attribute bltns",  # Python 3.11's enum
+            "import enum": "import enum",
             "import collections\ns = collections._sys": "private attribute _sys",
             "import numpy as np\nc = np.ctypeslib": "attribute ctypeslib",
             "from typing import sys": "from typing import sys",
@@ -398,10 +401,12 @@ class PurityTest(Tmp):
 
         def walk(mod, path, seen, depth):
             for a in dir(mod):
-                if a.startswith("__"):
+                if a.startswith("__") or purity.module_banned(f"{path}.{a}"):
                     continue
                 try:
-                    v = getattr(mod, a)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        v = getattr(mod, a)
                 except Exception:  # noqa: BLE001 - a lazy attribute that fails to load is not a route
                     continue
                 here = f"{path}.{a}"

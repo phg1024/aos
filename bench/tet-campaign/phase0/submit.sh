@@ -4,6 +4,9 @@
 #   submit.sh <run name> baseline [options] [scene:seed ...]
 #   submit.sh <run name> visuals [options] [scene:seed ...]   baseline fits with --visuals, by default lego:0 ficus:0
 #   submit.sh <run name> sizing smoke|grid-1|grid-2|hull-a|hull-b|color-a|equal-tet|equal-corner         Phase 1's sizing on lego (AOS_P1_SIZING_SECONDS, 3600)
+#   submit.sh <run name> freeze-fits <set> lego|ficus <seeds> [<short seeds>]   the reference's freeze fits; the job
+#                                            checks each fit against the windows, so the span checked here is the
+#                                            mesh and the first fit
 #   submit.sh <run name> calibrate [seeds]   gradcheck's and renderdiff's calibrations on lego, one job
 #                                            (AOS_P1_CALIBRATE_SECONDS for both, by default 300 + 900 s a seed)
 # options are job.sh's (--size 400|800, --opacity-reset, and the recipe's choices), passed through.
@@ -22,7 +25,7 @@
 # nothing passed to the job is a key, and Phase 0 calls no model. Every value passed is one shell word
 # (spaces in the card's name as underscores), because Ray runs the entrypoint as one command line.
 set -e
-name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, build or data}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, freeze-fits, build or data}; shift 2
 : ${AOS_RAY:?the ray command}; : ${AOS_RAY_ADDRESS:?}; : ${AOS_RAY_RESOURCES:?entrypoint resources are required}
 : ${AOS_CH13_SCRATCH:?}
 memory=${AOS_RAY_MEMORY:-17179869184}
@@ -40,7 +43,7 @@ for value in $memory $fit_limit $build_limit; do
   [[ $value =~ '^[1-9][0-9]*$' ]] || { echo "submit: not a whole number: $value" >&2; exit 2; }
 done
 for value in $AOS_CH13_SCRATCH $@; do
-  [[ $value =~ '^[A-Za-z0-9._/:-]+$' ]] || { echo "submit: not one plain word: $value" >&2; exit 2; }
+  [[ $value =~ '^[A-Za-z0-9._/:,-]+$' ]] || { echo "submit: not one plain word: $value" >&2; exit 2; }
 done
 # vram_mib 8500 and one host_* of 0.001; prints that host resource alone for a build.
 host_only=$(python3 -I -c '
@@ -53,7 +56,7 @@ print(json.dumps({hosts[0]: 0.001}, separators=(",", ":")))' $AOS_RAY_RESOURCES 
   { echo "submit: AOS_RAY_RESOURCES must be vram_mib 8500 and one host_* of 0.001: $AOS_RAY_RESOURCES" >&2; exit 2; }
 
 case $mode in
-  toolchain|baseline|visuals|sizing|calibrate)
+  toolchain|baseline|visuals|sizing|calibrate|freeze-fits)
     : ${AOS_GPU_NAME:?}; : ${AOS_EXPECT_DRIVER:?}
     for value in $AOS_GPU_NAME $AOS_EXPECT_DRIVER; do
       [[ $value =~ '^[A-Za-z0-9._/:-]+$' ]] || { echo "submit: not one plain word: $value" >&2; exit 2; }
@@ -66,6 +69,12 @@ case $mode in
       sizing_limit=${AOS_P1_SIZING_SECONDS:-3600}
       [[ $sizing_limit =~ '^[1-9][0-9]*$' ]] || { echo "submit: AOS_P1_SIZING_SECONDS must be whole seconds" >&2; exit 2; }
       span=$(( sizing_limit + kill_after + margin ))
+    elif [[ $mode == freeze-fits ]]; then
+      [[ ($# == 3 || $# == 4) && $1 =~ '^[a-z0-9][a-z0-9-]{0,30}$' && $2 == (lego|ficus) && $3 =~ '^[0-9]+(,[0-9]+)*$' &&
+         ${4:-0} =~ '^[0-9]+(,[0-9]+)*$' ]] ||
+        { echo "submit: freeze-fits takes a set name, lego or ficus, seeds (0,1,...) and optionally short-fit seeds" >&2; exit 2; }
+      # Must match job.sh: the mesh's 300 s and one reference fit's 2,400 s.
+      span=$(( 300 + 2400 + 2 * kill_after + margin ))
     elif [[ $mode == calibrate ]]; then
       [[ $# -le 1 && ${1:-2} =~ '^([1-9]|10)$' ]] || { echo "submit: calibrate takes a seed count, 1 to 10" >&2; exit 2; }
       # Must match job.sh: the mesh's 300 s and 900 s a seed.
@@ -114,7 +123,7 @@ case $mode in
     resources=(--entrypoint-num-cpus 2 --entrypoint-resources $host_only)
     entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_DATASTORE=$AOS_DATASTORE
       $AOS_CH13_SCRATCH/code/phase0/data/data_job.sh $name $@) ;;
-  *) echo "submit: mode must be toolchain, baseline, visuals, sizing, calibrate, build or data" >&2; exit 2 ;;
+  *) echo "submit: mode must be toolchain, baseline, visuals, sizing, calibrate, freeze-fits, build or data" >&2; exit 2 ;;
 esac
 # windows.py prints the planned start on stderr and the seconds to wait, last, on stdout.
 planned=$(python3 -I $campaign/node/windows.py --seconds $span ${AOS_P0_NOW:+--now} ${AOS_P0_NOW:-} 2>&1) ||
