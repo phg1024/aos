@@ -57,7 +57,10 @@ A ray that lies exactly in a face's plane is on the boundary between the face's 
 of them owns it is decided by rounding. In float32 the reference may split such a segment between
 the two tets, give all of it to one, count it in both, or drop it. Such rays have measure zero in
 real renders. gradcheck judges its vertex and face cases in a degenerate tolerance class of their
-own, which absorbs this, and a candidate may use any consistent rule for these ties.
+own, which absorbs this, and a candidate may use any consistent rule for these ties. On a tie the
+per-tet split of the gradients is ill-posed even where the image is well-posed (the two tets of
+gradcheck's face case have equal parameters), which is why that class judges gradients by
+bad_fraction alone.
 
 ## How it is judged
 

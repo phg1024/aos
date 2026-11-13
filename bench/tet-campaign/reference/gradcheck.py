@@ -30,7 +30,8 @@ fitted model plus noise. Densities come from a target optical depth per tet, log
 Each job's gradients are of a random linear functional, sum(cotangent * image), cotangent ~ N(0, 1).
 
 Per job and quantity (image; density and sh, the linear functional's gradients; density_train and
-sh_train, the training loss's), against the truth, with its class's tolerances (CLASSES): rel_l2 = |a - b| / |b|; max_abs (the image only);
+sh_train, the training loss's), against the truth, with its class's tolerances (CLASSES), on the
+metrics its class is judged on (JUDGED; every metric is reported): rel_l2 = |a - b| / |b|; max_abs (the image only);
 bad_fraction, the share of elements with |a - b| > RTOL |b| + ATOL rms(b). Each must be at most its
 frozen tolerance (<frozen>/freeze.json, "gradcheck"). Also: every output present, of the right shape,
 float32 and finite, and the inputs unchanged by the call.
@@ -105,6 +106,22 @@ def metrics_for(quantity: str) -> tuple:
     return METRICS.get(quantity, GRADIENT_METRICS)
 
 
+# What each class is judged on; every metric is measured and reported. On a tie the image is well-posed
+# (the face case's two tets are made equal) but the per-tet split of the gradients is not: gc-cal-1's
+# seed-1 face job moved one in-plane segment, and so its SH gradient (sh rel_l2 2e-2), from one tet of
+# the pair to the other. So the degenerate class judges its gradients by bad_fraction alone.
+JUDGED = {"degenerate": {"density": ("bad_fraction",), "sh": ("bad_fraction",)}}
+
+
+def judged(quantity: str, cls: str) -> tuple:
+    return JUDGED.get(cls, {}).get(quantity, metrics_for(quantity))
+
+
+def judged_table(classes) -> dict:
+    """{class: {quantity: [judged metrics]}}, for the report."""
+    return {c: {q: list(judged(q, c)) for q in QUANTITIES} for c in classes}
+
+
 def ceiling(quantity: str) -> dict:
     return CEILINGS["image" if quantity == "image" else "gradient"]
 
@@ -143,9 +160,9 @@ def case_class(case: str) -> str:
     return CASE_CLASS.get(case, "regular")
 
 
-def judge(job_metrics: dict, tolerances: dict, want_dtype: str | None = "float32") -> list:
-    """The failures of one job against its class's tolerances: [(quantity, metric, value, tolerance) or
-    (quantity, error)]."""
+def judge(job_metrics: dict, tolerances: dict, want_dtype: str | None = "float32", cls: str = "regular") -> list:
+    """The failures of one job against its class's tolerances, on the metrics its class is judged on
+    (JUDGED): [(quantity, metric, value, tolerance) or (quantity, error)]."""
     failures = []
     for q, m in job_metrics.items():
         if "error" in m:
@@ -153,7 +170,7 @@ def judge(job_metrics: dict, tolerances: dict, want_dtype: str | None = "float32
             continue
         if want_dtype and m.get("dtype") != want_dtype:
             failures.append((q, f"dtype {m.get('dtype')}, want {want_dtype}"))
-        for name in metrics_for(q):
+        for name in judged(q, cls):
             if m[name] > tolerances[q][name]:
                 failures.append((q, name, m[name], tolerances[q][name]))
     return failures
@@ -441,7 +458,7 @@ def check(candidate: Path, build_dir: Path, frozen: Path, train: Path, quick: bo
                 with np.load(work / "truth" / "truth" / f"{jid}.npz") as z:
                     want = {k: z[k] for k in z.files}
                 m = compare_job(got, want)
-                found = judge(m, tolerances[job["class"]])
+                found = judge(m, tolerances[job["class"]], cls=job["class"])
                 jobs[jid] = {q: {k: v for k, v in qm.items() if k != "dtype"} for q, qm in m.items()}
             failures += [[jid, *f] for f in found]
         report.update(jobs=jobs, failures=failures[:50], failure_count=len(failures))
@@ -566,35 +583,41 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
         maxima[cls] = mx
         tolerances[cls], found = tolerances_from(mx, cls)
         findings += found
+    def ratios_of(name: str, cls: str, metrics, classes) -> tuple:
+        """({judged quantity.metric: worst value / tolerance}, {the reported-only ones: the same})."""
+        both = ({}, {})
+        for q, ms in worst(metrics[name], tolerances[cls], classes, cls).items():
+            for k, v in ms.items():
+                both[0 if k in judged(q, cls) else 1][f"{q}.{k}"] = v
+        return both
+
     for name, kind in kinds.items():
         if kind == "probe":
             probes[name] = {}
             for cls in present:
-                ratios = {}
+                worst_judged, worst_reported = {}, {}
                 for metrics, classes in per_seed:
-                    for q, ms in worst(metrics[name], tolerances[cls], classes, cls).items():
-                        for k, v in ms.items():
-                            ratios[f"{q}.{k}"] = max(ratios.get(f"{q}.{k}", 0.0), v)
-                probes[name][cls] = {"worst_ratio": ratios, "passes": all(v <= 1.0 for v in ratios.values())}
+                    for into, got in zip((worst_judged, worst_reported), ratios_of(name, cls, metrics, classes)):
+                        for key, v in got.items():
+                            into[key] = max(into.get(key, 0.0), v)
+                probes[name][cls] = {"worst_ratio": worst_judged, "reported_ratio": worst_reported,
+                                     "passes": all(v <= 1.0 for v in worst_judged.values())}
         elif kind == "fault":
-            # Per class, the best catching metric in each seed; the separation is the smallest of those.
+            # Per class, the best catching judged metric in each seed; the separation is the smallest of
+            # those. Every metric's separation too (its smallest over the seeds), for the chapter's table.
             faults[name] = {}
             for cls in present:
-                best = []
+                best, table, reported = [], {}, {}
                 for metrics, classes in per_seed:
-                    ratios = {f"{q}.{k}": v for q, ms in worst(metrics[name], tolerances[cls], classes, cls).items()
-                              for k, v in ms.items()}
-                    key = max(ratios, key=ratios.get)
-                    best.append((ratios[key], key))
+                    got, other = ratios_of(name, cls, metrics, classes)
+                    key = max(got, key=got.get)
+                    best.append((got[key], key))
+                    for into, src in ((table, got), (reported, other)):
+                        for k, v in src.items():
+                            into[k] = min(into.get(k, math.inf), v)
                 low = min(best)
-                # Every metric's separation too (its smallest over the seeds), for the chapter's table.
-                table = {}
-                for metrics, classes in per_seed:
-                    for q, ms in worst(metrics[name], tolerances[cls], classes, cls).items():
-                        for k, v in ms.items():
-                            table[f"{q}.{k}"] = min(table.get(f"{q}.{k}", math.inf), v)
                 faults[name][cls] = {"separation": low[0], "by": low[1], "enough": low[0] >= FAULT_SEPARATION,
-                                     "per_metric": table}
+                                     "per_metric": table, "reported_metric": reported}
     # The unceiled classes job by job (the largest over the variants), so their ceilings can be set from it.
     per_job = {}
     for s_, (metrics, classes) in enumerate(per_seed):
@@ -610,9 +633,10 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
                         row[f"{q}.{k}"] = max(row.get(f"{q}.{k}", 0.0), v)
     unceiled = [c for c in present if c not in CEILED]
     report.update(maxima=maxima, tolerances=tolerances, findings=findings, probes=probes, faults=faults,
-                  unceiled_jobs=per_job,
+                  unceiled_jobs=per_job, judged=judged_table(present),
                   review=[f"{c}: no fixed ceiling; its tolerances are MARGIN x the measured maximum" for c in unceiled],
-                  proposed={"gradcheck": {"tolerances": tolerances, "rtol": RTOL, "atol": ATOL}})
+                  proposed={"gradcheck": {"tolerances": tolerances, "judged": judged_table(present), "rtol": RTOL,
+                                          "atol": ATOL}})
     (out / "calibration.json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
     return report
 

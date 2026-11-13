@@ -161,6 +161,24 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual([f[:2] for f in found], [("sh", "rel_l2"), ("sh", "bad_fraction")])
         wide = {k: v.astype(np.float64) for k, v in b.items()}
         self.assertTrue(all("dtype float64" in f[1] for f in gradcheck.judge(gradcheck.compare_job(wide, b), LOOSE)))
+        # The degenerate class judges gradients by bad_fraction alone, the image by all three.
+        swap = dict(good, sh=good["sh"].copy())
+        swap["sh"][0] *= 1.5  # one tet's terms, as a tie swap moves them: 12 of 60 elements
+        m = gradcheck.compare_job(swap, b)
+        self.assertEqual([f[:2] for f in gradcheck.judge(m, LOOSE, cls="regular")], [("sh", "rel_l2"), ("sh", "bad_fraction")])
+        wide = dict(LOOSE, sh={"rel_l2": 1e-5, "bad_fraction": 0.25})
+        self.assertEqual(gradcheck.judge(m, wide, cls="degenerate"), [])
+        self.assertEqual([f[:2] for f in gradcheck.judge(m, wide, cls="regular")], [("sh", "rel_l2")])
+        img = gradcheck.compare_job(dict(good, image=good["image"] * 1.01), b)
+        self.assertEqual({f[:2] for f in gradcheck.judge(img, LOOSE, cls="degenerate")},
+                         {("image", "rel_l2"), ("image", "max_abs"), ("image", "bad_fraction")})
+        self.assertEqual(gradcheck.judged_table(["degenerate", "lego"]),
+                         {"degenerate": {"image": ["rel_l2", "max_abs", "bad_fraction"], "density": ["bad_fraction"],
+                                         "sh": ["bad_fraction"], "density_train": ["rel_l2", "bad_fraction"],
+                                         "sh_train": ["rel_l2", "bad_fraction"]},
+                          "lego": {"image": ["rel_l2", "max_abs", "bad_fraction"], "density": ["rel_l2", "bad_fraction"],
+                                   "sh": ["rel_l2", "bad_fraction"], "density_train": ["rel_l2", "bad_fraction"],
+                                   "sh_train": ["rel_l2", "bad_fraction"]}})
         missing = gradcheck.compare_job({"image": good["image"]}, b)
         self.assertEqual(sorted(f[0] for f in gradcheck.judge(missing, LOOSE)), ["density", "sh"])
 
@@ -330,8 +348,19 @@ class CalibrationTest(Tmp):
             self.assertTrue(report["probes"]["stop-1e-4"][cls]["passes"])
             self.assertFalse(report["probes"]["stop-1e-3"][cls]["passes"])
             self.assertTrue(all(f[cls]["enough"] for f in report["faults"].values()))
-            self.assertAlmostEqual(report["faults"]["fault-sign_flip"][cls]["per_metric"]["sh.rel_l2"], 0.3 / 1.2e-5)
+            where = "per_metric" if cls == "regular" else "reported_metric"
+            self.assertAlmostEqual(report["faults"]["fault-sign_flip"][cls][where]["sh.rel_l2"], 0.3 / 1.2e-5)
         self.assertEqual(report["findings"], [])
+        # The degenerate class's gradient rel_l2 is reported, not judged, in the probes and the faults.
+        self.assertNotIn("sh.rel_l2", report["probes"]["stop-1e-3"]["degenerate"]["worst_ratio"])
+        self.assertIn("sh.rel_l2", report["probes"]["stop-1e-3"]["degenerate"]["reported_ratio"])
+        self.assertIn("sh.rel_l2", report["probes"]["stop-1e-3"]["regular"]["worst_ratio"])
+        deg = report["faults"]["fault-sign_flip"]["degenerate"]
+        self.assertNotIn("sh.rel_l2", deg["per_metric"])
+        self.assertIn("sh.rel_l2", deg["reported_metric"])
+        self.assertNotIn(".rel_l2", deg["by"].replace("image.rel_l2", ""))
+        self.assertEqual(report["judged"]["degenerate"]["sh"], ["bad_fraction"])
+        self.assertEqual(report["proposed"]["gradcheck"]["judged"], report["judged"])
         self.assertEqual(len(report["review"]), 1)
         self.assertIn("degenerate: no fixed ceiling", report["review"][0])
         # The degenerate jobs one by one: vertex-400 and face-400, two param sets each, per seed.
