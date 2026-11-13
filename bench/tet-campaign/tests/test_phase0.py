@@ -30,6 +30,7 @@ for p in (CAMPAIGN / "reference", CAMPAIGN / "node", CAMPAIGN / "phase0" / "data
     sys.path.insert(0, str(p))
 
 import blender  # noqa: E402
+import coverage  # noqa: E402
 import quality  # noqa: E402
 import summarize  # noqa: E402
 import toolchain_check  # noqa: E402
@@ -135,6 +136,67 @@ class BlenderTest(unittest.TestCase):
         c2w = np.stack([np.eye(4)] * 3)
         c2w[0, :3, 3], c2w[1, :3, 3], c2w[2, :3, 3] = (1, 0, 0), (-1, 0, 0), (0, 3, 0)
         self.assertAlmostEqual(blender.scene_scale(c2w), 2.0)  # the mean is (0, 1, 0)
+
+
+def look_at_frame(name: str, elevation: float, azimuth: float, radius: float = 4.0311) -> dict:
+    """A Blender frame (OpenGL camera axes) at elevation/azimuth degrees, looking at the origin."""
+    e, a = math.radians(elevation), math.radians(azimuth)
+    pos = radius * np.array([math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)])
+    back = pos / np.linalg.norm(pos)
+    right = np.cross([0.0, 0.0, 1.0], back)
+    right /= np.linalg.norm(right)
+    up = np.cross(back, right)
+    m = np.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2], m[:3, 3] = right, up, back, pos
+    return {"file_path": f"./{name}", "transform_matrix": m.tolist()}
+
+
+class CoverageTest(unittest.TestCase):
+    # Train: a ring at 30 degrees elevation every 10 degrees of azimuth, missing 100..170: a 90 degree gap.
+    TRAIN = [look_at_frame(f"train/r_{i}", 30.0, a) for i, a in enumerate(a for a in range(0, 360, 10)
+                                                                        if not 90 < a < 180)]
+    # Test: in the gap's middle, on a train camera, and below the ring.
+    TEST = [look_at_frame("test/r_0", 30.0, 135.0), look_at_frame("test/r_1", 30.0, 20.0),
+            look_at_frame("test/r_2", 5.0, 20.0)]
+
+    def test_known_gap_and_nearest_angles(self):
+        r = coverage.coverage(self.TRAIN, self.TEST)
+        self.assertAlmostEqual(r["train"]["largest_azimuth_gap"], 90.0, places=6)
+        self.assertEqual(r["train"]["cameras"], 28)  # 36 azimuths less the 8 from 100 to 170
+        gap, on, below = r["views"]
+        # Two directions at elevation e, 45 degrees of azimuth apart: cos = sin^2 e + cos^2 e cos 45.
+        e = math.radians(30.0)
+        want = math.degrees(math.acos(math.sin(e) ** 2 + math.cos(e) ** 2 * math.cos(math.radians(45.0))))
+        self.assertAlmostEqual(gap["nearest_train_angle"], want, places=6)
+        self.assertIn(gap["nearest_train_name"], ("r_9", "r_10"))  # azimuth 90 or 180
+        self.assertEqual(gap["train_within"], 0)
+        self.assertAlmostEqual(on["nearest_train_angle"], 0.0, places=5)
+        self.assertEqual(on["nearest_train_name"], "r_2")
+        self.assertEqual(on["train_within"], 3)  # azimuth 10, 20 and 30
+        self.assertAlmostEqual(below["nearest_train_angle"], 25.0, places=6)
+        self.assertAlmostEqual(below["elevation"], 5.0, places=6)
+        self.assertAlmostEqual(below["azimuth"], 20.0, places=6)
+        self.assertAlmostEqual(below["distance"], 4.0311, places=6)
+        self.assertEqual([v["index"] for v in r["views"]], [0, 1, 2])
+        self.assertAlmostEqual(r["nearest_train_angle"]["max"], want, places=6)
+        self.assertLess(r["test"]["off_axis_max"], 1e-6)
+
+    def test_percentile_matches_numpy(self):
+        values = list(np.random.default_rng(0).uniform(size=37))
+        for q in (0, 50, 90, 100):
+            self.assertAlmostEqual(coverage.percentile(values, q), float(np.percentile(values, q)), places=12)
+
+    def test_cli_prints_json_per_view(self):
+        with tempfile.TemporaryDirectory() as d:
+            for split, frames in (("train", self.TRAIN), ("test", self.TEST)):
+                (Path(d) / f"transforms_{split}.json").write_text(json.dumps({"frames": frames}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(coverage.main([d]), 0)
+            r = json.loads(out.getvalue())
+            self.assertEqual([v["name"] for v in r["views"]], ["r_0", "r_1", "r_2"])
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(coverage.main([str(Path(d) / "nothing")]), 2)
 
 
 class QualityTest(unittest.TestCase):

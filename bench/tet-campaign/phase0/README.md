@@ -133,6 +133,13 @@ work leans on it.
    `summarize.py`; a report from before a field existed reads as what it ran
    with.
 
+**Camera coverage.** `python3 -I reference/coverage.py <scene dir>` prints,
+as JSON, each test view's elevation, azimuth, nearest train camera and the
+angle to it, in the order of a fit report's `psnr_per_view`. A residual run of
+test views that no train camera comes within 15 degrees of is the dataset's
+layout, and the paper had it too: ship 92-101 is one (7 degrees up, nearest
+train 16-20 degrees away). lego 2-12 is not.
+
 **800 px estimates**, from p0 at 400 px (about 8 min a fit, peak 1.29 GB) and
 not measured:
 - **Time:** 15 to 30 min a fit. A fit's limit defaults to 7,200 s at
