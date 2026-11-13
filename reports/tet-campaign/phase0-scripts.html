@@ -117,6 +117,14 @@
   <p><code>submit.sh v1 visuals</code> runs lego:0 and ficus:0 by default, with the baseline's resources and run-name rules. Its window span covers two fits, not six.</p>
   <p>Tests: 132 unit tests on the Mac. Phase 0's scripts: 102 on the Mac and 69 on Linux. The GPU paths (the trainer's write_visuals and render_gaussians' rendering) have not run yet; v1 is their first run.</p>
 
+  <h2>v1: the trainer could not import visuals.py (2026-11-12)</h2>
+  <p>v1 failed at import on all three fits within a second, before any GPU work, with <code>ModuleNotFoundError: No module named 'visuals'</code>. The jobs run every script as <code>python -I</code>, and under <code>-I</code> <code>sys.path</code> holds neither the script's directory nor the current one. The trainer put only <code>reference/</code> on the path, and the import was unconditional, so a plain baseline at ef10478 would have failed the same way. The unit tests missed it because they import the modules with every directory already on the path. Fixes:</p>
+  <ul>
+    <li><code>visuals.py</code> moved to <code>reference/</code>, beside the other shared modules, and the trainer finds it there. <code>render_gaussians.py</code> imports it the same way. It also puts its own directory on the path explicitly, for <code>train_blender</code>.</li>
+    <li><code>tests/test_entrypoints.py</code> copies <code>phase0</code>, <code>node</code>, <code>reference</code> and <code>campaign</code> as <code>sync.sh</code> lays them out. It loads every script that runs as <code>__main__</code> under <code>-I</code>, from another directory: all of its module-level imports run, but not its <code>main()</code>. It also runs the 14 scripts with an argparse <code>--help</code> as <code>python3 -I &lt;script&gt; --help</code>. Against ef10478 the test fails on <code>train_blender.py</code> with v1's error. A third case confirms it catches a script that imports a neighbour it never put on the path.</li>
+  </ul>
+  <p>Tests: 136 unit tests and 102 script tests, on the Mac. The Linux container could not be run this time because Docker was not answering.</p>
+
   <h2>How to run the tests</h2>
   <pre>python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_*.py'
 bash bench/tet-campaign/tests/test_phase0_scripts.sh</pre>

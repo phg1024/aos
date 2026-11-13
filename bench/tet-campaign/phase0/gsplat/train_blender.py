@@ -29,7 +29,7 @@ opacity above 0.05), the evidence for the tet mesh's +-1.5 cube. The report is w
 7,000 steps keeps its 7,000-step numbers; "complete" says whether it finished.
 The LPIPS backbone must already be in TORCH_HOME: nothing is downloaded here.
 With --visuals (off by default), each evaluation also writes the model and
-pictures to OUT's stem + "-visuals" (visuals.py says what): after the
+pictures to OUT's stem + "-visuals" (reference/visuals.py says what): after the
 evaluation's numbers are taken and outside the training time, and the report
 gains a "visuals" entry. Without it, nothing of this runs.
 Exit status: 0 fitted and scored, 1 failed, 2 usage.
@@ -257,7 +257,7 @@ def lpips_weights_present() -> Path:
 
 def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save, visuals: Path | None = None) -> None:
     """Fits the scene, filling in report and calling save() after each evaluation. With visuals, a
-    directory, also writes the model and the pictures there at each evaluation (visuals.py), after the
+    directory, also writes the model and the pictures there at each evaluation (reference/visuals.py), after the
     evaluation's numbers are taken and outside the training time."""
     import random
 

@@ -8,7 +8,7 @@ For each view, the same comparison PNG as the trainer's (ground truth | render
 rasterize() and raster_options() at the model's recorded size, SH degree and
 recipe. The scene's cameras and images come from --scene-dir; the intrinsics
 must match the model's. OUT must not exist. shN is stored as float16, so a
-render is close to the trainer's, not bit-equal (visuals.py).
+render is close to the trainer's, not bit-equal (reference/visuals.py).
 Exit status: 0 rendered, 1 failed, 2 usage.
 """
 
@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "reference"))
+# Under python -I the script's own directory is not on sys.path: train_blender is beside it.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np  # noqa: E402
