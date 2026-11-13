@@ -57,6 +57,15 @@ class FreezeTest(unittest.TestCase):
         r = FREEZE["renderer"]
         self.assertEqual((c["CHUNK_ROWS"], c["SORT"], c["SCAN"]), (r["chunk_rows"], r["sort"], r["scan"]))
 
+    def test_ficus_is_estimated_from_the_hit_ratio(self):
+        lego, ficus = FREEZE["scenes"]["lego"], FREEZE["scenes"]["ficus"]
+        ratio = ficus["hit_segments_mean"] / lego["hit_segments_mean"]
+        want = 0.091 + (lego["measured"]["seconds_per_iteration"] - 0.091) * ratio
+        self.assertAlmostEqual(ficus["estimated"]["seconds_per_iteration"], want, places=4)
+        self.assertEqual(ficus["estimated"]["loop_seconds"],
+                         round(ficus["estimated"]["seconds_per_iteration"] * tetloop.RECIPE["iterations"]))
+        self.assertEqual(len(ficus["mesh_sha256"]), 64)
+
     @unittest.skipUnless(HAVE_REPORTS, "the sizing reports are in the repository, not on the node")
     def test_the_evidence_is_unchanged(self):
         for rel, digest in FREEZE["evidence"].items():

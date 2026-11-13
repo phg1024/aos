@@ -56,13 +56,17 @@
     "nvml_limit_mib": 8000,
     "torch_peak_reserved_mib": 4832.0,
     "render_ms_per_frame": 243.9
-   }
+   },
+   "hit_segments_mean": 26488844.3
   },
   "ficus": {
+   "mesh_sha256": "2898a344948f35e3ebeef423148ac8e181775d91418cdb6978ed5b03963216f2",
+   "tets": 1338748,
+   "hit_segments_mean": 23649920.7,
    "estimated": {
-    "seconds_per_iteration": 0.369,
-    "loop_seconds": 922,
-    "basis": "lego's measured per-hit time (less the 0.091 s fixed part) times ficus's hit ratio at 100k points, shell 0.8 (22.74M / 24.90M); hits.py at the frozen size replaces it"
+    "seconds_per_iteration": 0.363,
+    "loop_seconds": 908,
+    "basis": "hits.py at the frozen size on the node, 10 train views each: lego's measured time per iteration, less the 0.091 s fixed part, scaled by ficus's mean hit segments over lego's"
    }
   }
  },
