@@ -63,6 +63,36 @@ class RuleTest(unittest.TestCase):
             with self.assertRaisesRegex(landlock.Unavailable, "needs 5"):
                 landlock.rules([], "/out", UUID, version=4, info_root=root)
 
+    def test_the_interpreter_is_always_granted(self):
+        # The env's python lives in scratch, outside SYSTEM_READ: without this no child could exec it.
+        granted = dict(landlock.rules([], "/out"))
+        self.assertEqual(granted[sys.prefix], landlock.READ)
+        self.assertTrue(granted[sys.prefix] & landlock.EXECUTE)
+
+    def test_no_grant_reaches_mnt(self):
+        with tempfile.TemporaryDirectory() as d:
+            link = Path(d) / "data"
+            os.symlink("/mnt/disk1/strata", link)
+            for read, out in ((["/mnt"], "/out"), (["/mnt/disk1/x"], "/out"), (["/"], "/out"), ([str(link)], "/out"),
+                              ([], "/mnt/out"), ([], "/")):
+                with self.subTest(read=read, out=out):
+                    with self.assertRaisesRegex(landlock.Unavailable, "reaches /mnt"):
+                        landlock.rules(read, out)
+            landlock.rules(["/mnt2", "/home/mnt"], "/out")  # names that only look alike
+
+    def test_the_builds_grants_stay_clear_of_mnt(self):
+        import build
+        seen = []
+        with tempfile.TemporaryDirectory() as d:
+            root = fake_cards(Path(d) / "cards")
+            build.confinement(Path(d) / "b", confine=lambda read, out, gpu=None: seen.append((read, out)))
+            (read, out), = seen
+            for gpu in (None, UUID):
+                granted = landlock.rules(read, out, gpu, version=6, info_root=root)
+                for path, _ in granted:
+                    for p in (os.path.normpath(path), os.path.realpath(path)):
+                        self.assertFalse(p == "/" or p == "/mnt" or p.startswith("/mnt/"), path)
+
     def test_confine_refuses_a_kernel_without_the_network_rule(self):
         with mock.patch.object(landlock, "abi", return_value=3), tempfile.TemporaryDirectory() as d:
             with self.assertRaisesRegex(landlock.Unavailable, "needs 4 or later"):

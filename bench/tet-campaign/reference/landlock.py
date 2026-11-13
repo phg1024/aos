@@ -8,7 +8,8 @@ script already (AOS's sandbox in a round, nothing in the post-hoc grade):
                                out=outdir, gpu=os.environ["CUDA_VISIBLE_DEVICES"])
     subprocess.Popen(argv, preexec_fn=preexec, ...)
 
-The child may read and execute the system directories and /proc and /sys, read
+The child may read and execute the system directories, /proc and /sys and the
+running Python's prefixes (the env lives in scratch, outside them), read
 and write the character devices in SYSTEM_DEVICES (nothing else under /dev: not
 /dev/shm, which holds other processes' shared memory), and read what `read`
 names. /proc does not reach other processes' environ, mem, root, cwd or fd:
@@ -26,6 +27,9 @@ processes outside its domain, the parent included.
 `python3 -I landlock.py` prints what this kernel can enforce (coverage); UDP and connect() to
 pathname Unix sockets are covered at no ABI, which the plan's Limits state.
 
+No grant may reach NEVER_GRANTED (/mnt, the node's data disks): rules() refuses
+a path that is one, lies beneath one or contains one, as given or resolved.
+
 confine() raises Unavailable when the kernel's Landlock is older than MIN_ABI
 (4: the network rule is not optional), or than ABI 5 with a card (ioctl on a device cannot be granted otherwise),
 and when the card is not on this machine: the scripts then fail rather than
@@ -39,6 +43,7 @@ import glob
 import os
 import platform
 import struct
+import sys
 
 SYS_CREATE_RULESET, SYS_ADD_RULE, SYS_RESTRICT_SELF = 444, 445, 446
 CREATE_RULESET_VERSION = 1
@@ -73,6 +78,10 @@ SYSTEM_DEVICES = ("/dev/null", "/dev/zero", "/dev/full", "/dev/urandom", "/dev/r
 GPU_SHARED = ("/dev/nvidiactl", "/dev/nvidia-uvm")
 GPU_INFO = "/proc/driver/nvidia/gpus"
 MIN_ABI = 4
+# Never granted, nor anything beneath or above them, by any path that resolves there. /mnt holds the
+# node's data disks, where a service's config with its key lives (home lab, 2026-11-13); our uid can
+# read it, so only this confinement keeps it from candidate code.
+NEVER_GRANTED = ("/mnt",)
 
 
 class Unavailable(RuntimeError):
@@ -126,9 +135,25 @@ def gpu_devices(uuid: str, info_root: str = GPU_INFO) -> list:
     raise Unavailable(f"no NVIDIA card with UUID {uuid!r} on this machine")
 
 
+def interpreter() -> list:
+    """The running Python's prefixes: every child execs it, and the env sits outside SYSTEM_READ."""
+    return sorted({sys.prefix, sys.base_prefix})
+
+
+def check_grants(granted: list) -> None:
+    """Unavailable if a grant is, contains or lies beneath a NEVER_GRANTED path, as given or resolved."""
+    for path, _ in granted:
+        for p in {os.path.normpath(path), os.path.realpath(path)}:
+            for never in NEVER_GRANTED:
+                if p == never or p.startswith(never + "/") or never.startswith(p.rstrip("/") + "/"):
+                    raise Unavailable(f"the grant {path} reaches {never}")
+
+
 def rules(read: list, out: str, gpu: str | None = None, version: int = 6, info_root: str = GPU_INFO) -> list:
-    """(path, access) pairs the child is granted, before masking by what the kernel handles."""
-    granted = [(p, READ) for p in (*SYSTEM_READ, *[str(p) for p in read])]
+    """(path, access) pairs the child is granted, before masking by what the kernel handles: the
+    interpreter's prefixes and SYSTEM_READ besides what read names. Unavailable if any reaches
+    NEVER_GRANTED."""
+    granted = [(p, READ) for p in (*SYSTEM_READ, *interpreter(), *[str(p) for p in read])]
     granted += [(p, READ_FILE | WRITE_FILE | TRUNCATE) for p in SYSTEM_DEVICES]
     if gpu:
         if version < 5:
@@ -136,6 +161,7 @@ def rules(read: list, out: str, gpu: str | None = None, version: int = 6, info_r
         granted += [(p, DEVICE) for p in gpu_devices(gpu, info_root)]
         granted.append(("/proc", READ | WRITE_FILE | TRUNCATE))
     granted.append((str(out), OUTPUT))
+    check_grants(granted)
     return granted
 
 
