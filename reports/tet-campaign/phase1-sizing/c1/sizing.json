@@ -1,0 +1,406 @@
+{
+ "plan": "color-a",
+ "settings": {
+  "meshes": [
+   {
+    "name": "shell-0.9-50k-corner",
+    "points": 50000,
+    "builder": "hull",
+    "placement": {
+     "mode": "shell",
+     "inside": 0.9
+    },
+    "color": "corner"
+   },
+   {
+    "name": "shell-0.9-50k-vertex",
+    "points": 50000,
+    "builder": "hull",
+    "placement": {
+     "mode": "shell",
+     "inside": 0.9
+    },
+    "color": "vertex"
+   }
+  ],
+  "iterations": 1500,
+  "levels": [
+   500,
+   1000,
+   1500
+  ],
+  "profile_mesh": "shell-0.9-50k-vertex",
+  "chunk_rows": [
+   32,
+   64
+  ],
+  "render_views": 24,
+  "profile_views": 5,
+  "train_views": 25,
+  "alloc_ab": null,
+  "variants": false
+ },
+ "recipe": {
+  "iterations": 3000,
+  "size": 400,
+  "lr_density": 0.05,
+  "lr_sh0": 0.01,
+  "lr_sh1": 0.005,
+  "adam_eps": 1e-15,
+  "init_density": 0.05,
+  "init_color": 0.5,
+  "ssim_lambda": 0.2,
+  "background": 1.0,
+  "seed": 0,
+  "checkpoint_every": 500,
+  "color": "tet"
+ },
+ "scene": "lego",
+ "alloc_conf": "expandable_segments:True",
+ "cuda_visible_devices": "GPU-82b7e24a-57a5-339e-18d3-eaf5b019d27a",
+ "cells": [
+  {
+   "mesh": "shell-0.9-50k-corner",
+   "points": 50000,
+   "builder": "hull",
+   "color": "corner",
+   "placement": {
+    "mode": "shell",
+    "inside": 0.9
+   },
+   "tets": 333511,
+   "iterations": 500,
+   "train": {
+    "psnr": 23.798345417096158,
+    "ssim": 0.894906737774263,
+    "views": 25
+   },
+   "test": {
+    "psnr": 22.847990598708144,
+    "ssim": 0.8687364028017897,
+    "views": 200
+   },
+   "fit_wall_seconds": 238.87624242866872,
+   "fit_wall_derived": true,
+   "seconds_per_iteration": 0.468289699545363,
+   "torch_peak_allocated_mib": 4603.5908203125,
+   "torch_peak_reserved_mib": 5112.0,
+   "nvml_peak_mib": 5344.0
+  },
+  {
+   "mesh": "shell-0.9-50k-corner",
+   "points": 50000,
+   "builder": "hull",
+   "color": "corner",
+   "placement": {
+    "mode": "shell",
+    "inside": 0.9
+   },
+   "tets": 333511,
+   "iterations": 1000,
+   "train": {
+    "psnr": 25.85483516974836,
+    "ssim": 0.9246077398418592,
+    "views": 25
+   },
+   "test": {
+    "psnr": 24.58408278232612,
+    "ssim": 0.895009935648934,
+    "views": 200
+   },
+   "fit_wall_seconds": 473.02109220135026,
+   "fit_wall_derived": true,
+   "seconds_per_iteration": 0.468289699545363,
+   "torch_peak_allocated_mib": 4603.5908203125,
+   "torch_peak_reserved_mib": 5112.0,
+   "nvml_peak_mib": 5344.0
+  },
+  {
+   "mesh": "shell-0.9-50k-corner",
+   "points": 50000,
+   "builder": "hull",
+   "color": "corner",
+   "placement": {
+    "mode": "shell",
+    "inside": 0.9
+   },
+   "tets": 333511,
+   "iterations": 1500,
+   "train": {
+    "psnr": 26.75857070522975,
+    "ssim": 0.9354970036577457,
+    "views": 25
+   },
+   "test": {
+    "psnr": 25.322963897052702,
+    "ssim": 0.904373471601521,
+    "views": 200
+   },
+   "fit_wall_seconds": 707.1659419740317,
+   "fit_wall_derived": false,
+   "seconds_per_iteration": 0.468289699545363,
+   "torch_peak_allocated_mib": 4603.5908203125,
+   "torch_peak_reserved_mib": 5112.0,
+   "nvml_peak_mib": 5344.0
+  },
+  {
+   "mesh": "shell-0.9-50k-vertex",
+   "points": 50000,
+   "builder": "hull",
+   "color": "vertex",
+   "placement": {
+    "mode": "shell",
+    "inside": 0.9
+   },
+   "tets": 333511,
+   "iterations": 500,
+   "train": {
+    "psnr": 22.739811138050857,
+    "ssim": 0.852776080995524,
+    "views": 25
+   },
+   "test": {
+    "psnr": 22.042851033122634,
+    "ssim": 0.8348291098552998,
+    "views": 200
+   },
+   "fit_wall_seconds": 235.59664196571487,
+   "fit_wall_derived": true,
+   "seconds_per_iteration": 0.4618590489673273,
+   "torch_peak_allocated_mib": 4280.3115234375,
+   "torch_peak_reserved_mib": 4776.0,
+   "nvml_peak_mib": 5008.0
+  },
+  {
+   "mesh": "shell-0.9-50k-vertex",
+   "points": 50000,
+   "builder": "hull",
+   "color": "vertex",
+   "placement": {
+    "mode": "shell",
+    "inside": 0.9
+   },
+   "tets": 333511,
+   "iterations": 1000,
+   "train": {
+    "psnr": 24.363473578272828,
+    "ssim": 0.8781656019485949,
+    "views": 25
+   },
+   "test": {
+    "psnr": 23.531226331084543,
+    "ssim": 0.858295842690659,
+    "views": 200
+   },
+   "fit_wall_seconds": 466.52616644937854,
+   "fit_wall_derived": true,
+   "seconds_per_iteration": 0.4618590489673273,
+   "torch_peak_allocated_mib": 4280.3115234375,
+   "torch_peak_reserved_mib": 4776.0,
+   "nvml_peak_mib": 5008.0
+  },
+  {
+   "mesh": "shell-0.9-50k-vertex",
+   "points": 50000,
+   "builder": "hull",
+   "color": "vertex",
+   "placement": {
+    "mode": "shell",
+    "inside": 0.9
+   },
+   "tets": 333511,
+   "iterations": 1500,
+   "train": {
+    "psnr": 25.04088862171934,
+    "ssim": 0.8881574948574961,
+    "views": 25
+   },
+   "test": {
+    "psnr": 24.18040598165021,
+    "ssim": 0.867786335582903,
+    "views": 200
+   },
+   "fit_wall_seconds": 697.4556909330422,
+   "fit_wall_derived": false,
+   "seconds_per_iteration": 0.4618590489673273,
+   "torch_peak_allocated_mib": 4280.3115234375,
+   "torch_peak_reserved_mib": 4776.0,
+   "nvml_peak_mib": 5008.0
+  }
+ ],
+ "skipped": [],
+ "meshes": {
+  "shell-0.9-50k-corner": {
+   "tets": 333511,
+   "build_seconds": 5.4848706419579685,
+   "tets_in_hull": 0.6498016557175026,
+   "sha256": "101272100341d7cd830087fb15677e0d118c66bc6aa9aadf3071cd0f3690e0bf",
+   "builder": "hull",
+   "points": 50000,
+   "placement": {
+    "mode": "shell",
+    "inside": 0.9,
+    "shell_voxels": 4.0
+   },
+   "hull": {
+    "grid": 128,
+    "alpha": 127,
+    "dilation_px": 2,
+    "margin_voxels": 2,
+    "split": "train",
+    "sha256": "303d39b46f3e3950bf50b488c3a3d70f2ea98059e30e2071e800a3a59dbe979c",
+    "fraction_of_cube": 0.0460820198059082
+   }
+  },
+  "shell-0.9-50k-vertex": {
+   "tets": 333511,
+   "build_seconds": 1.462290705065243,
+   "tets_in_hull": 0.6498016557175026,
+   "sha256": "101272100341d7cd830087fb15677e0d118c66bc6aa9aadf3071cd0f3690e0bf",
+   "builder": "hull",
+   "points": 50000,
+   "placement": {
+    "mode": "shell",
+    "inside": 0.9,
+    "shell_voxels": 4.0
+   },
+   "hull": {
+    "grid": 128,
+    "alpha": 127,
+    "dilation_px": 2,
+    "margin_voxels": 2,
+    "split": "train",
+    "sha256": "303d39b46f3e3950bf50b488c3a3d70f2ea98059e30e2071e800a3a59dbe979c",
+    "fraction_of_cube": 0.0460820198059082
+   }
+  }
+ },
+ "fits": {
+  "shell-0.9-50k-corner": {
+   "exit": 0,
+   "timed_out": false,
+   "wall_seconds": 707.1659419740317,
+   "nvml": {
+    "peak_mib": 5344.0,
+    "limit_mib": 8000,
+    "over_limit": false,
+    "unmeasured": false,
+    "foreign": [],
+    "samples": 13156,
+    "errors": []
+   },
+   "stderr_tail": "",
+   "summary": {
+    "iterations": 1500,
+    "resumed_from": 0,
+    "last_loss": 0.02699737250804901,
+    "written": [
+     "checkpoint-000500.pt",
+     "checkpoint-001000.pt",
+     "model.npz"
+    ],
+    "tets": 333511,
+    "setup_seconds": 3.6874035380315036,
+    "loop_seconds": 702.4345493180444,
+    "seconds_per_iteration": 0.468289699545363,
+    "torch_peak_allocated_mib": 4603.5908203125,
+    "torch_peak_reserved_mib": 5112.0,
+    "alloc_conf_at_start": "expandable_segments:True",
+    "alloc_conf_at_end": "expandable_segments:True"
+   }
+  },
+  "shell-0.9-50k-vertex": {
+   "exit": 0,
+   "timed_out": false,
+   "wall_seconds": 697.4556909330422,
+   "nvml": {
+    "peak_mib": 5008.0,
+    "limit_mib": 8000,
+    "over_limit": false,
+    "unmeasured": false,
+    "foreign": [],
+    "samples": 12971,
+    "errors": []
+   },
+   "stderr_tail": "",
+   "summary": {
+    "iterations": 1500,
+    "resumed_from": 0,
+    "last_loss": 0.03952764347195625,
+    "written": [
+     "checkpoint-000500.pt",
+     "checkpoint-001000.pt",
+     "model.npz"
+    ],
+    "tets": 333511,
+    "setup_seconds": 3.653188624070026,
+    "loop_seconds": 692.788573450991,
+    "seconds_per_iteration": 0.4618590489673273,
+    "torch_peak_allocated_mib": 4280.3115234375,
+    "torch_peak_reserved_mib": 4776.0,
+    "alloc_conf_at_start": "expandable_segments:True",
+    "alloc_conf_at_end": "expandable_segments:True"
+   }
+  }
+ },
+ "render_ms_per_frame": {
+  "shell-0.9-50k-corner": 278.62355549586937,
+  "shell-0.9-50k-vertex": 277.64770801877603
+ },
+ "figures": {
+  "shell-0.9-50k-corner": {
+   "view": "r_0",
+   "file": "view-shell-0.9-50k-corner-r_0.png",
+   "psnr": 26.477878537101162
+  },
+  "shell-0.9-50k-vertex": {
+   "view": "r_0",
+   "file": "view-shell-0.9-50k-vertex-r_0.png",
+   "psnr": 24.99640619091855
+  }
+ },
+ "profile": {
+  "points": "shell-0.9-50k-vertex",
+  "views": 5,
+  "stages_ms": {
+   "rays": 2.1471059881150723,
+   "candidates": 22.9045880259946,
+   "segments": 160.60581896454096,
+   "sort": 23.036977974697948,
+   "composite": 72.11064791772515,
+   "render": 280.8815810130909,
+   "loss": 1.0158279910683632,
+   "backward": 189.34854993131012,
+   "adam": 0.3481730818748474,
+   "step": 470.3311020275578
+  },
+  "memory": {
+   "candidate_pairs": 38661224.0,
+   "hit_segments": 17493857.0,
+   "torch_peak_allocated_mib": 4061.57763671875,
+   "torch_peak_reserved_mib": 4512.0
+  },
+  "allocator": "expandable_segments:True"
+ },
+ "chunk_sweep": [
+  {
+   "chunk_rows": 32,
+   "step_ms": 480.31476500909775,
+   "render_ms": 289.36468402389437,
+   "backward_ms": 191.0180120030418,
+   "hit_segments": 17493857.0,
+   "torch_peak_allocated_mib": 3783.14208984375,
+   "torch_peak_reserved_mib": 4018.0
+  },
+  {
+   "chunk_rows": 64,
+   "step_ms": 471.2848790222779,
+   "render_ms": 280.95632209442556,
+   "backward_ms": 189.87953301984817,
+   "hit_segments": 17493857.0,
+   "torch_peak_allocated_mib": 4061.57763671875,
+   "torch_peak_reserved_mib": 4492.0
+  }
+ ],
+ "complete": true
+}

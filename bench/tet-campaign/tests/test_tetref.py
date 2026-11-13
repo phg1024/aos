@@ -137,10 +137,11 @@ class SpecTest(unittest.TestCase):
 
     def test_linear_segment_against_quadrature(self):
         s_ = np.linspace(0.0, 1.0, 400_001)
+        trapezoid = getattr(np, "trapezoid", None) or np.trapz  # trapz is deprecated in NumPy 2
         for x in (1e-4, 5e-3, 0.0099, 0.0101, 0.3, 2.0, 8.0):
             f = x * np.exp(-x * s_)
-            A_num = np.trapz(f, s_)
-            B_num = np.trapz(f * s_, s_)  # c(s) = s / l with l = 1: c_in 0, c_out 1
+            A_num = trapezoid(f, s_)
+            B_num = trapezoid(f * s_, s_)  # c(s) = s / l with l = 1: c_in 0, c_out 1
             A, B = spec.linear_segment(x)
             self.assertAlmostEqual(float(A), A_num, delta=1e-9 * max(1.0, A_num))
             self.assertAlmostEqual(float(B), B_num, delta=1e-9 * max(1.0, B_num), msg=f"x {x}")
@@ -349,6 +350,32 @@ class VectorizedTest(unittest.TestCase):
         sh = rng.normal(0.0, 0.3, size=shape)
         sh[..., 0, :] += 0.2
         return sh
+
+    def test_plane_barycentrics_match_the_oracles(self):
+        torch = self.torch
+        from tetref import vectorized as v
+        mesh, _, _, cam = random_case(8, points=30, size=9)
+        m = self.tetref.prepare(mesh.vertices, mesh.tets, dtype=torch.float64)
+        W, H = cam["width"], cam["height"]
+        origin, dirs, w2c, K = v.camera_rays(cam, torch.float64, None)
+        c0, c1, r0, r1 = v.screen_boxes(m, w2c, K, W, H)
+        pix, tet = v.band_pairs(c0, c1, r0, r1, 0, H, W)
+        t_in, length, hit, nd, room = v.segments(m, origin, dirs, pix, tet, planes=True)
+        pix, tet, t_in, length = pix[hit], tet[hit], t_in[hit], length[hit]
+        lam_in, lam_out = v.plane_barycentrics(m, tet, t_in, length, nd[hit], room[hit])
+        self.assertGreater(len(tet), 50)
+        np.testing.assert_allclose(lam_in.sum(1).numpy(), 1.0, atol=1e-12)
+        np.testing.assert_allclose(lam_out.sum(1).numpy(), 1.0, atol=1e-12)
+        self.assertGreater(lam_in.min().item(), -1e-9)
+        self.assertGreater(lam_out.min().item(), -1e-9)
+        o, d = origin.numpy(), dirs.numpy()
+        verts = mesh.vertices.astype(np.float64)
+        for k in range(0, len(tet), max(1, len(tet) // 60)):
+            t, px = int(tet[k]), int(pix[k])
+            seg = spec.segment_barycentric(verts[mesh.tets[t]], o, d[px], full=True)
+            self.assertIsNotNone(seg)
+            np.testing.assert_allclose(lam_in[k].numpy(), seg[2], atol=1e-12)
+            np.testing.assert_allclose(lam_out[k].numpy(), seg[3], atol=1e-12)
 
     def test_linear_color_on_the_axis(self):
         vertex_sh, want = linear_case()

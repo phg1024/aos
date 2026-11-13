@@ -47,7 +47,7 @@ class SizingTest(unittest.TestCase):
         self.assertEqual((smoke["points"], smoke["iterations"]), ([20_000], 100))
 
     def test_the_grid_brackets_smoke(self):
-        self.assertEqual(sorted(sizing.PLANS), ["color-a", "grid-1", "grid-2", "hull-a", "hull-b", "smoke"])
+        self.assertEqual(sorted(sizing.PLANS), ["color-a", "equal-corner", "equal-tet", "grid-1", "grid-2", "hull-a", "hull-b", "smoke"])
         self.assertEqual(sizing.PLANS["grid-1"]["points"] + sizing.PLANS["grid-2"]["points"],
                          [10_000, 20_000, 30_000, 40_000])
         for name in ("grid-1", "grid-2"):
@@ -85,6 +85,18 @@ class SizingTest(unittest.TestCase):
                          {(50_000, "hull", "shell", 0.9)})
         self.assertEqual(sizing.schedule(plan, plan["meshes"][0]), (1500, [500, 1000, 1500]))
         self.assertEqual(sizing.profile_mesh(plan), "shell-0.9-50k-vertex")
+
+    def test_equal_time_plans(self):
+        tet, corner = sizing.PLANS["equal-tet"], sizing.PLANS["equal-corner"]
+        self.assertEqual([(m["points"], m["color"], sizing.schedule(tet, m)[0]) for m in tet["meshes"]],
+                         [(200_000, "tet", 2500), (400_000, "tet", 2000)])
+        self.assertEqual([(m["points"], m["color"], sizing.schedule(corner, m)[0]) for m in corner["meshes"]],
+                         [(80_000, "corner", 2000), (100_000, "corner", 2000)])
+        for plan in (tet, corner):
+            for m in plan["meshes"]:
+                self.assertEqual(m["placement"], {"mode": "shell", "inside": 0.9})
+                levels = sizing.schedule(plan, m)[1]
+                self.assertEqual(levels, list(range(500, levels[-1] + 1, 500)))  # every 500
 
     def test_child_env_sets_or_clears_the_allocator(self):
         import os

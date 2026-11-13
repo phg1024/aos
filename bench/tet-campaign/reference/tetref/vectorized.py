@@ -41,8 +41,8 @@ SCAN = "float64"
 
 def prepare(vertices, tets, dtype=torch.float32, device=None, neighbors=None) -> dict:
     """The mesh as the renderer uses it: vertices, tets, unit outward face normals [T, 4, 3] and
-    offsets [T, 4] (face i is opposite vertex i), centroids [T, 3], and for barycentric coordinates each
-    tet's inverse edge matrix [T, 3, 3] and first vertex [T, 3]. neighbors is accepted for the renderer
+    offsets [T, 4] (face i is opposite vertex i), centroids [T, 3], and the faces' heights over their
+    opposite vertices [T, 4], for barycentric coordinates. neighbors is accepted for the renderer
     interface (tetloop passes it) and not used."""
     v = torch.as_tensor(vertices, dtype=torch.float64, device=device)
     t = torch.as_tensor(tets, dtype=torch.long, device=device)
@@ -56,11 +56,11 @@ def prepare(vertices, tets, dtype=torch.float32, device=None, neighbors=None) ->
         n = torch.where(((p[:, i] - a) * n).sum(-1, keepdim=True) > 0, -n, n)
         normals.append(n)
         offsets.append((n * a).sum(-1))
-    # Barycentric coordinates 1..3 of a point x are bary[t] @ (x - p[:, 0]); the first is 1 minus their sum.
-    bary = torch.linalg.inv(torch.stack([p[:, 1] - p[:, 0], p[:, 2] - p[:, 0], p[:, 3] - p[:, 0]], 2))
-    return {"vertices": v.to(dtype), "tets": t, "normals": torch.stack(normals, 1).to(dtype),
-            "offsets": torch.stack(offsets, 1).to(dtype), "centroids": p.mean(1).to(dtype),
-            "bary": bary.to(dtype), "first": p[:, 0].to(dtype)}
+    normals, offsets = torch.stack(normals, 1), torch.stack(offsets, 1)
+    # Each face's height over its opposite vertex: barycentric coordinate i of x is (b_i - n_i . x) / h_i.
+    heights = offsets - (normals * p).sum(-1)
+    return {"vertices": v.to(dtype), "tets": t, "normals": normals.to(dtype), "offsets": offsets.to(dtype),
+            "centroids": p.mean(1).to(dtype), "heights": heights.to(dtype)}
 
 
 def camera_rays(camera: dict, dtype, device):
@@ -113,8 +113,9 @@ def band_pairs(c0, c1, r0, r1, row0: int, row1: int, W: int):
     return row * W + col, tet
 
 
-def segments(mesh: dict, origin, dirs, pix, tet):
-    """Entry and length along each pair's ray, and which pairs meet: from the face planes."""
+def segments(mesh: dict, origin, dirs, pix, tet, planes: bool = False):
+    """Entry and length along each pair's ray, and which pairs meet: from the face planes. With planes,
+    also each face's n . d and b - n . o [M, 4], for plane_barycentrics."""
     n = mesh["normals"][tet]  # [M, 4, 3]
     nd = (n * dirs[pix][:, None, :]).sum(-1)  # n . d
     room = mesh["offsets"][tet] - (n * origin).sum(-1)  # b - n . o
@@ -124,6 +125,8 @@ def segments(mesh: dict, origin, dirs, pix, tet):
     t_out = torch.where(nd > 0, ratio, inf).min(1).values
     parallel_outside = ((nd == 0) & (room < 0)).any(1)
     hit = (t_out > t_in) & ~parallel_outside
+    if planes:
+        return t_in, t_out - t_in, hit, nd, room
     return t_in, t_out - t_in, hit
 
 
@@ -150,17 +153,11 @@ def corner_colors(mesh: dict, params: dict, kind: str, origin):
     return sh_rgb(params["vertex_sh"], view)[mesh["tets"]]
 
 
-def barycentrics(mesh: dict, origin, dirs, pix, tet, t_in, length):
-    """[M, 4] barycentric coordinates at each segment's entry and exit (affine along the ray)."""
-    rel = mesh["first"][tet]
-    B = mesh["bary"][tet]  # [M, 3, 3]
-    a = (B @ (origin - rel)[:, :, None]).squeeze(-1)
-    b = (B @ dirs[pix][:, :, None]).squeeze(-1)
-
-    def full(l3):
-        return torch.cat([1.0 - l3.sum(-1, keepdim=True), l3], -1)
-
-    return full(a + t_in[:, None] * b), full(a + (t_in + length)[:, None] * b)
+def plane_barycentrics(mesh: dict, tet, t_in, length, nd, room):
+    """[M, 4] barycentric coordinates at each segment's entry and exit, from its faces: coordinate i of
+    o + t d is (b_i - n_i . o - t n_i . d) / h_i, with segments()'s room = b - n . o and nd = n . d."""
+    h = mesh["heights"][tet]
+    return (room - t_in[:, None] * nd) / h, (room - (t_in + length)[:, None] * nd) / h
 
 
 def linear_segment(tau):
@@ -291,12 +288,13 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
         with torch.no_grad():
             pix, tet = band_pairs(c0, c1, r0, r1, row0, row1, W)
             _tick(profile, "candidates")
-            t_in, length, hit = segments(mesh, origin, dirs, pix, tet)
+            linear = kind != "tet"
+            t_in, length, hit, *planes = segments(mesh, origin, dirs, pix, tet, planes=linear)
             if profile is not None:
                 profile["candidate_pairs"] = profile.get("candidate_pairs", 0) + len(pix)
                 profile["hit_segments"] = profile.get("hit_segments", 0) + int(hit.sum())
             pix, tet, t_in, length = pix[hit], tet[hit], t_in[hit], length[hit]
-            lam = None if kind == "tet" else barycentrics(mesh, origin, dirs, pix, tet, t_in, length)
+            lam = plane_barycentrics(mesh, tet, t_in, length, planes[0][hit], planes[1][hit]) if linear else None
             _tick(profile, "segments")
         bands.append(composite(pix - row0 * W, t_in, length, tet, sigma, rgb, (row1 - row0) * W, background,
                                sort, scan, profile, lam))

@@ -1,7 +1,7 @@
 """Phase 1 sizing on the card: how the reference fit's time and quality grow with the tet count and
 the iteration count, on lego, before the freeze picks them.
 
-    <tet env>/bin/python -I sizing.py --scene-dir DIR --out DIR --plan smoke|grid-1|grid-2|hull-a|hull-b|color-a
+    <tet env>/bin/python -I sizing.py --scene-dir DIR --out DIR --plan smoke|grid-1|grid-2|hull-a|hull-b|color-a|equal-tet|equal-corner
         [--seconds 3300]
 
 For each mesh of the plan (a uniform one by its point count, about 6.5 tets a point, or a hull one by
@@ -105,6 +105,25 @@ PLANS = {
                 "iterations": 1500, "levels": [500, 1000, 1500], "profile_mesh": "shell-0.9-50k-vertex",
                 "chunk_rows": [32, 64], "render_views": 24, "profile_views": 5, "train_views": 25,
                 "alloc_ab": None, "variants": False},
+    # Equal time, about 15 minutes of fit on lego, shell 0.9 (hull.PLACEMENT), levels every 500 so that
+    # near-equal-time cells can be read off the curves. Sized by the speed model, 0.091 s + 1.055e-8 s a hit
+    # segment (tet) or about 1.9e-8 (corner with plane barycentrics; c1 measured 2.15e-8 before), with
+    # hits 17.5M at 50k points growing as the cube root of the points: tet 200k 0.38 s an iteration, 400k
+    # 0.46; corner 80k about 0.48, 100k about 0.51. The corner job profiles its 100k fit, for its step and
+    # memory with plane barycentrics.
+    "equal-tet": {"meshes": [{"name": "shell-0.9-200k-tet", "points": 200_000, "builder": "hull",
+                              "placement": {"mode": "shell", "inside": 0.9}, "color": "tet",
+                              "iterations": 2500, "levels": [500, 1000, 1500, 2000, 2500]},
+                             {"name": "shell-0.9-400k-tet", "points": 400_000, "builder": "hull",
+                              "placement": {"mode": "shell", "inside": 0.9}, "color": "tet",
+                              "iterations": 2000, "levels": [500, 1000, 1500, 2000]}],
+                  "profile_mesh": None, "chunk_rows": [], "render_views": 24, "profile_views": 5, "train_views": 25,
+                  "alloc_ab": None, "variants": False},
+    "equal-corner": {"meshes": [{"name": f"shell-0.9-{k}k-corner", "points": k * 1000, "builder": "hull",
+                                 "placement": {"mode": "shell", "inside": 0.9}, "color": "corner",
+                                 "iterations": 2000, "levels": [500, 1000, 1500, 2000]} for k in (80, 100)],
+                     "profile_mesh": "shell-0.9-100k-corner", "chunk_rows": [32, 64], "render_views": 24,
+                     "profile_views": 5, "train_views": 25, "alloc_ab": None, "variants": False},
 }
 
 
