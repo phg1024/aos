@@ -80,7 +80,7 @@ class SizingTest(unittest.TestCase):
 
     def test_color_plan(self):
         plan = sizing.PLANS["color-a"]
-        self.assertEqual([m["color"] for m in plan["meshes"]], ["tet", "corner", "vertex"])
+        self.assertEqual([m["color"] for m in plan["meshes"]], ["corner", "vertex"])  # the control is h1's
         self.assertEqual({(m["points"], m["builder"], m["placement"]["mode"], m["placement"]["inside"]) for m in plan["meshes"]},
                          {(100_000, "hull", "shell", 0.8)})
         self.assertEqual(sizing.schedule(plan, plan["meshes"][0]), (1500, [500, 1000, 1500]))
