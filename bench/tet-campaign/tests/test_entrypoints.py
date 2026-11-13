@@ -52,7 +52,9 @@ class EntrypointTest(unittest.TestCase):
         for d in SYNCED:
             shutil.copytree(CAMPAIGN / d, cls.code / d, ignore=shutil.ignore_patterns("__pycache__"))
         (cls.code / "workflows").mkdir()
-        shutil.copy(CAMPAIGN.parents[1] / "workflows" / "tet-round.json", cls.code / "workflows")
+        # In the repository workflows/ is two levels up; on the node, sync.sh puts it in code/.
+        workflows = CAMPAIGN / "workflows" if (CAMPAIGN / "workflows").is_dir() else CAMPAIGN.parents[1] / "workflows"
+        shutil.copy(workflows / "tet-round.json", cls.code / "workflows")
         cls.cwd = Path(cls.tmp.name) / "elsewhere"
         cls.cwd.mkdir()
 

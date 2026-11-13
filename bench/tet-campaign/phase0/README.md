@@ -23,7 +23,11 @@ dataset, each env, and the LPIPS weights.
 
 ## Order
 
-1. `sync.sh` copies `phase0`, `node` and `reference` to `<scratch>/code`.
+1. `sync.sh` copies `phase0`, `node`, `reference`, `campaign` and `tests` to
+   `<scratch>/code`. The gsplat-env checks run there with
+   `../envs/gsplat/bin/python -I -m unittest discover -s tests -p test_phase0.py`
+   (CPU only). The other test files need the repository: Go, and
+   `workflows/` where the repository keeps it.
 2. The envs, each a Ray job with no GPU (4 CPUs, 16 GiB, the host resource):
    `CONDA=<conda on the node> submit.sh e-tet build tet`, then the same with
    `e-gsplat build gsplat`, then `submit.sh e-lpips build lpips-weights`, which
@@ -85,6 +89,53 @@ the job's trap kills its group within 2 s. Then check:
 - for a build: `systemctl --user status <unit>` (the unit is in
   `build.started`) reports it gone. A build's scope leaves Ray's cgroup, so
   Ray's own stop does not reach it; the job's trap stops that unit by name.
+
+## The quality bar (set 2026-11-12)
+
+Phase 0's baseline is debugged until it is right before any freeze or tet
+work leans on it.
+
+1. **The published protocol.** The acceptance check runs as the 3DGS paper's
+   Blender table does: 800 x 800, a white background, all 200 test views, 30k
+   steps, PSNR, SSIM and LPIPS-VGG. Our 400 px numbers are not comparable to
+   it. At 800 px the ground truth is the composite on white alone, with no box
+   average, rounded to 8 bits.
+   `submit.sh a1 baseline --size 800 lego:0 ficus:0 ship:0 drums:0`.
+2. **Acceptance.** Each scene's test PSNR at 800 px must come within 0.5 dB of
+   the paper: lego 35.78, ficus 34.87, ship 30.80, drums 26.15. Any residual
+   over 0.5 dB gets a named cause, with a test, never a shrug.
+3. **Then** the 400 px campaign baseline runs again with the final recipe:
+   lego with 3 seeds, the others with 1.
+4. **Measuring the recipe's differences from 3DGS, one at a time.** These are
+   recipe fields and job options. Their defaults stay gsplat's until a
+   measurement says otherwise:
+
+   | field (job option) | default (gsplat 1.5.3's example) | 3DGS, from memory: check against its repo |
+   | --- | --- | --- |
+   | `opacity_reset` (`--opacity-reset`) | `3dgs` (restored; `none` is 1.5.3 as released) | resets at 3k, 6k, 9k, 12k |
+   | `opacities_lr` (`--opacities-lr`) | 0.05 | 0.025 in its current code; possibly 0.05 when the paper's numbers were made |
+   | `loss_ssim_padding` (`--ssim-padding`) | `valid` | `same` (zero padding) |
+   | `init_colors` (`--init-colors`) | `uniform` RGB in [0, 1] | `3dgs`: every point 127/255 (its random SH DC, through points3d.ply as uint8) |
+   | `init_quats` (`--init-quats`) | `random` | `identity` |
+
+   A run whose fits disagree on the size or on any of these fails
+   `summarize.py`; a report from before a field existed reads as what it ran
+   with.
+
+**800 px estimates**, from p0 at 400 px (about 8 min a fit, peak 1.29 GB) and
+not measured:
+- **Time:** 15 to 30 min a fit. A fit's limit defaults to 7,200 s at
+  `--size 800`, so four fits span 8.2 h of the quiet-window check; they fit
+  after 09:10.
+- **VRAM:** about 2.5 to 3.5 GB peak, well under the 8,500 MiB reservation. The
+  training images on the card grow from 192 MB to 768 MB, the Gaussians grow
+  in number, and LPIPS-VGG activations at 800 px add about 1 GB during
+  evaluation.
+- **CPU:** the evaluation's SSIM and PSNR cost 87 ms a view on the Mac, about
+  35 s a fit.
+- **Visuals:** about 4 MB a comparison PNG and 146 bytes a Gaussian a step for
+  the models. That is over the 90 MB budget at 800 px, so the acceptance runs
+  are baselines, without `--visuals`.
 
 ## Recipe and scoring (decided 2026-11-11)
 

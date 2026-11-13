@@ -1,8 +1,9 @@
 #!/bin/zsh
 # Submits one Phase 0 job to Ray. Usage:
 #   submit.sh <run name> toolchain
-#   submit.sh <run name> baseline [scene:seed ...]
-#   submit.sh <run name> visuals [scene:seed ...]     baseline fits with --visuals, by default lego:0 ficus:0
+#   submit.sh <run name> baseline [options] [scene:seed ...]
+#   submit.sh <run name> visuals [options] [scene:seed ...]   baseline fits with --visuals, by default lego:0 ficus:0
+# options are job.sh's (--size 400|800, --opacity-reset, and the recipe's choices), passed through.
 #   submit.sh <run name> build <tet|gsplat|lpips-weights> [--from-lock DIR]
 #   submit.sh <run name> data <Drive file id> [--license-id <Drive file id>]
 # The submission id is ch13-p0-<mode>-<name>. toolchain, baseline and visuals take the whole 2080 Ti: one GPU,
@@ -22,13 +23,16 @@ name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, build or data}; shi
 : ${AOS_RAY:?the ray command}; : ${AOS_RAY_ADDRESS:?}; : ${AOS_RAY_RESOURCES:?entrypoint resources are required}
 : ${AOS_CH13_SCRATCH:?}
 memory=${AOS_RAY_MEMORY:-17179869184}
-fit_limit=${AOS_P0_FIT_SECONDS:-3600}
 build_limit=${AOS_BUILD_SECONDS:-7200}
 campaign=${0:A:h:h}
 # Must match job.sh and build_job.sh: timeout's kill-after and the margin beyond each limit.
 kill_after=60 margin=120 toolchain_limit=600
 [[ $name =~ '^[a-z0-9][a-z0-9-]{0,40}$' ]] || { echo "submit: bad run name: $name" >&2; exit 2; }
 [[ $AOS_CH13_SCRATCH == /* ]] || { echo "submit: AOS_CH13_SCRATCH must be absolute" >&2; exit 2; }
+# A fit's limit: AOS_P0_FIT_SECONDS, or 3600 s at 400 px and 7200 s at --size 800.
+size=400
+for (( i = 1; i < $#; i++ )); do [[ ${@[i]} == --size ]] && size=${@[i+1]}; done
+fit_limit=${AOS_P0_FIT_SECONDS:-$([[ $size == 800 ]] && echo 7200 || echo 3600)}
 for value in $memory $fit_limit $build_limit; do
   [[ $value =~ '^[1-9][0-9]*$' ]] || { echo "submit: not a whole number: $value" >&2; exit 2; }
 done
@@ -55,7 +59,13 @@ case $mode in
       (( $# == 0 )) || { echo "submit: toolchain takes no arguments" >&2; exit 2; }
       span=$(( 2 * (toolchain_limit + kill_after) + margin ))
     else
-      fits=$#
+      # The fits named, not counting the options and their values.
+      fits=0
+      for (( i = 1; i <= $#; i++ )); do
+        # Not (( x++ )): from 0 its status is 1, which set -e takes for a failure.
+        if [[ ${@[i]} == --* ]]; then i=$((i + 1)); else fits=$((fits + 1)); fi
+      done
+      [[ $size == (400|800) ]] || { echo "submit: --size is 400 or 800" >&2; exit 2; }
       (( fits )) || fits=$([[ $mode == visuals ]] && echo 2 || echo 6)
       span=$(( fits * (fit_limit + kill_after + margin) ))
     fi

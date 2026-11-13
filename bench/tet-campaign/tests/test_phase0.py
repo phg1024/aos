@@ -742,6 +742,78 @@ class InstalledGsplatTest(unittest.TestCase):
         self.assertEqual(cls(verbose=False).reset_every, 3000)
 
 
+class RecipeChoicesTest(unittest.TestCase):
+    def test_defaults_stay_gsplats(self):
+        r = train_blender.RECIPE
+        self.assertEqual((r["opacities_lr"], r["loss_ssim_padding"], r["init_colors"], r["init_quats"]),
+                         (0.05, "valid", "uniform", "random"))
+        for k, allowed in train_blender.CHOICES.items():
+            self.assertIn(r[k], allowed)
+        # summarize reads a report from before a field with the value the field now defaults to (but resets).
+        for k, before in summarize.RECIPE_BEFORE_FIELDS.items():
+            self.assertEqual(before, "none" if k == "opacity_reset" else r[k], k)
+
+    def test_3dgs_colors_are_127_over_255_at_the_same_points(self):
+        recipe = dict(train_blender.RECIPE, init_num_pts=500)
+        p_u, rgb_u, s_u = train_blender.initial_points(3, recipe)
+        p_g, rgb_g, s_g = train_blender.initial_points(3, dict(recipe, init_colors="3dgs"))
+        np.testing.assert_array_equal(p_u, p_g)
+        np.testing.assert_array_equal(s_u, s_g)
+        np.testing.assert_array_equal(rgb_g, np.full((500, 3), 127 / 255))
+        self.assertAlmostEqual(float((rgb_g[0, 0] - 0.5) / train_blender.SH_C0), -0.006953, places=5)
+
+    def test_identity_quats(self):
+        q = train_blender.identity_quats(3)
+        np.testing.assert_array_equal(q, [[1, 0, 0, 0]] * 3)
+
+    def recipe_from(self, *extra):
+        got = []
+
+        def fake_fit(scene_dir, seed, recipe, size, report, save, visuals=None):
+            got.append((recipe, size))
+
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(train_blender, "fit", fake_fit), \
+                contextlib.redirect_stderr(io.StringIO()):
+            status = train_blender.main(["--scene-dir", d, "--seed", "0", "--out", str(Path(d) / "x.json"), *extra])
+        return status, got
+
+    def test_cli_sets_each_choice_and_nothing_else(self):
+        status, [(recipe, size)] = self.recipe_from()
+        self.assertEqual((status, size), (0, 400))
+        self.assertEqual({k: v for k, v in recipe.items() if k not in ("max_steps", "eval_steps")},
+                         {k: v for k, v in train_blender.RECIPE.items() if k not in ("max_steps", "eval_steps")})
+        status, [(recipe, size)] = self.recipe_from("--size", "800", "--opacities-lr", "0.025", "--ssim-padding", "same",
+                                                    "--init-colors", "3dgs", "--init-quats", "identity",
+                                                    "--opacity-reset", "none")
+        self.assertEqual(size, 800)
+        changed = {k: v for k, v in recipe.items() if train_blender.RECIPE.get(k) != v}
+        self.assertEqual(changed, {"opacities_lr": 0.025, "loss_ssim_padding": "same", "init_colors": "3dgs",
+                                   "init_quats": "identity", "opacity_reset": "none"})
+
+    def test_cli_refuses(self):
+        self.assertEqual(self.recipe_from("--size", "600")[0], 2)
+        self.assertEqual(self.recipe_from("--opacities-lr", "0")[0], 2)
+        with self.assertRaises(SystemExit):
+            self.recipe_from("--ssim-padding", "reflect")
+
+    def test_ground_truth_at_800_is_the_composite_alone(self):
+        rng = np.random.default_rng(1)
+        rgba = rng.integers(0, 256, size=(800, 800, 4), dtype=np.uint8)
+        x = rgba.astype(np.float64) / 255.0
+        want = np.clip(np.rint((x[..., :3] * x[..., 3:] + 1.0 - x[..., 3:]) * 255.0), 0, 255).astype(np.uint8)
+        np.testing.assert_array_equal(blender.composite_and_downsample(rgba, 800), want)
+
+    def test_summarize_fails_a_run_mixing_sizes_or_choices(self):
+        base = {"scene": "lego", "seed": 0, "complete": True, "evals": [], "versions": {}, "size": 400,
+                "recipe": dict(train_blender.RECIPE)}
+        same = summarize.summarize([dict(base, _file="a"), dict(base, _file="b", seed=1)])
+        self.assertEqual(same["versions_disagree"], {})
+        mixed = summarize.summarize([dict(base, _file="a"), dict(base, _file="b", seed=1, size=800,
+                                                              recipe=dict(base["recipe"], loss_ssim_padding="same"))])
+        self.assertEqual(sorted(mixed["versions_disagree"]), ["loss_ssim_padding", "size"])
+
+
 class TrainerVisualsOffTest(unittest.TestCase):
     """Without --visuals, fit() and main() must do exactly what they did before visuals existed."""
 

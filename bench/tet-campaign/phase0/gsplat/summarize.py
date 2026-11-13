@@ -9,8 +9,9 @@ render time per frame, Gaussian count and peak VRAM. A failed fit is listed
 with its error; the evaluations it saved before failing still count, so a
 fit killed after 7,000 steps adds to the 7,000-step row only. Every expected
 fit with no report is listed as failed. Standard library only. Exit status:
-0, or 1 when any fit failed or is missing, or the fits disagree on versions or on the
-recipe's opacity_reset (a report without it is "none").
+0, or 1 when any fit failed or is missing, or the fits disagree on versions, on the
+size or on the recipe's choices (RECIPE_BEFORE_FIELDS: what a report from before a field
+existed ran with).
 """
 
 from __future__ import annotations
@@ -38,6 +39,10 @@ def load_fits(run_dir: Path) -> list[dict]:
     return fits
 
 
+RECIPE_BEFORE_FIELDS = {"opacity_reset": "none", "opacities_lr": 0.05, "loss_ssim_padding": "valid",
+                        "init_colors": "uniform", "init_quats": "random"}
+
+
 def aggregate(values: list[float]) -> dict:
     out = {"n": len(values), "mean": statistics.fmean(values)}
     if len(values) > 1:
@@ -57,8 +62,11 @@ def summarize(fits: list[dict], expect: list[str] | None = None) -> dict:
             continue
         for k in VERSION_KEYS:
             versions.setdefault(k, set()).add(str(f["versions"].get(k, "")))
-        # A recipe without the field ran before it existed: gsplat 1.5.3 as released, no resets.
-        versions.setdefault("opacity_reset", set()).add(str(f.get("recipe", {}).get("opacity_reset", "none")))
+        # The size and the recipe's choices must agree too. A recipe without a field ran before it existed,
+        # with the value it had then: gsplat 1.5.3 as released (no resets) and gsplat's example's defaults.
+        versions.setdefault("size", set()).add(str(f.get("size", "")))
+        for k, before in RECIPE_BEFORE_FIELDS.items():
+            versions.setdefault(k, set()).add(str(f.get("recipe", {}).get(k, before)))
     disagree = {k: sorted(v) for k, v in versions.items() if len(v) > 1}
     rows = {}
     for f in fits:

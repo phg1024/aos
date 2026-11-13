@@ -184,6 +184,16 @@ expect_job "visuals with named fits" 0 v2 -- visuals ship:1
 grep -q -- "ship --seed 1 --out $S/phase0/runs/v2/ship-s1.json --visuals\$" "$STUB_LOG/calls"
 outcome "job.sh: visuals runs only the named fit, with --visuals" "$([[ $? == 0 ]] || echo "calls: $(cat "$STUB_LOG/calls")")"
 expect_job "a fit that is not scene:seed" 2 b4 -- baseline chair:0
+expect_job "an 800 px fit with the recipe's choices" 0 sz1 -- baseline --size 800 --opacity-reset none --opacities-lr 0.025 --ssim-padding same --init-colors 3dgs --init-quats identity ficus:0
+grep -q -- "ficus --seed 0 --out $S/phase0/runs/sz1/ficus-s0.json --size 800 --opacity-reset none --opacities-lr 0.025 --ssim-padding same --init-colors 3dgs --init-quats identity\$" "$STUB_LOG/calls"
+outcome "job.sh: the options go to the trainer as given, before the fits" "$([[ $? == 0 ]] || echo "calls: $(cat "$STUB_LOG/calls")")"
+# 04:00 leaves 2 h before 06:00: a 400 px fit (3,780 s) fits, an 800 px one (7,380 s) does not.
+NOW=2026-11-11T04:00:00-08:00 expect_job "400 px at 04:00" 0 sz2 -- baseline lego:0
+NOW=2026-11-11T04:00:00-08:00 expect_job "800 px at 04:00 is not started: its limit is 7200 s" 8 sz3 -- baseline --size 800 lego:0
+expect_job "an unknown size" 2 sz4 -- baseline --size 600 lego:0
+expect_job "an option it does not take" 2 sz5 -- baseline --frobnicate x lego:0
+expect_job "an opacities lr of 2" 2 sz6 -- baseline --opacities-lr 2 lego:0
+expect_job "an option with no value" 2 sz7 -- baseline --size
 expect_job "a scene with no data" 2 b5 -- baseline lego:0 lego
 mv "$S/torch-home/hub/checkpoints/vgg16-397923af.pth" "$T/vgg"
 expect_job "no LPIPS backbone" 2 b6 -- baseline lego:0
@@ -431,6 +441,16 @@ NOW=2026-11-11T03:00:00-08:00 submit zsh "$campaign/phase0/submit.sh" v3 visuals
 outcome "submit.sh visuals: two fits' span, so it starts at 03:00" "$([[ $? == 0 ]] || cat "$T/out")"
 NOW=2026-11-11T03:00:00-08:00 submit zsh "$campaign/phase0/submit.sh" p3 baseline
 outcome "submit.sh baseline: six fits' span, refused at 03:00" "$([[ $? == 3 ]] || echo "it was not")"
+submit zsh "$campaign/phase0/submit.sh" a1 baseline --size 800 --opacity-reset 3dgs lego:0 ficus:0 ship:0 drums:0
+bad= args=$(ray_args)
+[[ $args == *"AOS_P0_FIT_SECONDS=7200 $S/code/phase0/job.sh a1 baseline --size 800 --opacity-reset 3dgs lego:0 ficus:0 ship:0 drums:0 " ]] || bad="entrypoint"
+outcome "submit.sh: --size 800 passes through, with a 7200 s limit a fit" "${bad:+$bad: $args}"
+# 4 fits x 7,380 s = 8.2 h: from 22:00 that crosses 06:00; from 10:00 it does not.
+NOW=2026-11-11T22:00:00-08:00 submit zsh "$campaign/phase0/submit.sh" a2 baseline --size 800 lego:0 ficus:0 ship:0 drums:0
+outcome "submit.sh: four 800 px fits at 22:00 are refused (options are not counted as fits)" "$([[ $? == 3 ]] || echo "exit $?: $(cat "$T/out")")"
+NOW=2026-11-11T22:00:00-08:00 submit zsh "$campaign/phase0/submit.sh" a3 baseline --size 800 --opacity-reset 3dgs lego:0
+outcome "submit.sh: one 800 px fit at 22:00 is accepted" "$([[ $? == 0 ]] || cat "$T/out")"
+refuse_submit "an unknown size" 2 zsh "$campaign/phase0/submit.sh" a4 baseline --size 600 lego:0
 submit zsh "$campaign/phase0/submit.sh" e1 build gsplat
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-build-e1 "* ]] || bad="submission id"

@@ -1,7 +1,9 @@
 """Phase 0: fits one NeRF synthetic scene with gsplat and scores it on the test views.
 
     <gsplat env>/bin/python -I train_blender.py --scene-dir DIR --seed N --out OUT.json
-        [--max-steps 30000] [--eval-steps 7000 30000] [--size 400] [--visuals]
+        [--max-steps 30000] [--eval-steps 7000 30000] [--size 400|800] [--visuals]
+        [--opacity-reset 3dgs|none] [--opacities-lr 0.05] [--ssim-padding valid|same]
+        [--init-colors uniform|3dgs] [--init-quats random|identity]
 
 gsplat's example trainer reads COLMAP scenes only, so this is a small trainer
 against gsplat's rasterization API that follows the example's default recipe
@@ -91,8 +93,18 @@ RECIPE = {
     # "3dgs": opacities reset as 3DGS does (see strategy_class); "none": gsplat 1.5.3 as released, which
     # never resets them. p0 ran before this field existed: a report without it means "none".
     "opacity_reset": "3dgs",
+    # Where gsplat's example differs from 3DGS, selectable to measure one at a time (CHOICES); the defaults
+    # stay gsplat's until a measurement says otherwise. 3DGS: opacities_lr 0.025 in its current code,
+    # loss SSIM with "same" (zero) padding, every initial color 127/255 (its random SH DC, written to
+    # points3d.ply as uint8 and read back), and identity rotations.
+    "init_colors": "uniform",
+    "init_quats": "random",
 }
 OPACITY_RESETS = ("3dgs", "none")
+# The recipe fields a run may set (job.sh passes them through), with the values allowed.
+CHOICES = {"opacity_reset": OPACITY_RESETS, "loss_ssim_padding": ("valid", "same"),
+           "init_colors": ("uniform", "3dgs"), "init_quats": ("random", "identity")}
+SIZES = (400, 800)
 SH_C0 = 0.28209479177387814
 VGG16_FILE = "vgg16-397923af.pth"
 RENDER_WARMUP = 10
@@ -177,10 +189,20 @@ def initial_points(seed: int, recipe: dict = RECIPE) -> tuple[np.ndarray, np.nda
     n, extent = recipe["init_num_pts"], recipe["init_extent"]
     points = rng.uniform(-extent, extent, size=(n, 3))
     rgb = rng.uniform(0.0, 1.0, size=(n, 3))
+    if recipe.get("init_colors", "uniform") == "3dgs":
+        # 3DGS: SH DC uniform in [0, 1/255], to RGB (x C0 + 0.5), to points3d.ply as uint8 (truncated),
+        # read back over 255. Every point lands on 127/255. The draw above is kept so that the points
+        # are the same in both modes.
+        rgb = np.floor((rgb / 255.0 * SH_C0 + 0.5) * 255.0) / 255.0
     dists, _ = cKDTree(points).query(points, k=4)
     dist_avg = np.sqrt((dists[:, 1:] ** 2).mean(axis=1))
     log_scales = np.log(np.maximum(dist_avg, 1e-7) * recipe["init_scale"])
     return points, rgb, np.repeat(log_scales[:, None], 3, axis=1)
+
+
+def identity_quats(n: int) -> np.ndarray:
+    """3DGS's initial rotations: (w, x, y, z) = (1, 0, 0, 0), gsplat's quaternion order."""
+    return np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (n, 1))
 
 
 def means_extent(means: np.ndarray, opacities: np.ndarray, min_opacity: float = EXTENT_MIN_OPACITY) -> dict:
@@ -339,7 +361,8 @@ def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save,
     params = torch.nn.ParameterDict({
         "means": torch.nn.Parameter(torch.as_tensor(points, **f32)),
         "scales": torch.nn.Parameter(torch.as_tensor(log_scales, **f32)),
-        "quats": torch.nn.Parameter(torch.rand((n, 4), **f32)),
+        "quats": torch.nn.Parameter(torch.rand((n, 4), **f32) if recipe.get("init_quats", "random") == "random"
+                                    else torch.as_tensor(identity_quats(n), **f32)),
         "opacities": torch.nn.Parameter(torch.logit(torch.full((n,), recipe["init_opa"], **f32))),
         "sh0": torch.nn.Parameter(sh0),
         "shN": torch.nn.Parameter(shn),
@@ -475,11 +498,22 @@ def main(argv=None) -> int:
     ap.add_argument("--max-steps", type=int, default=RECIPE["max_steps"])
     ap.add_argument("--eval-steps", type=int, nargs="+", default=RECIPE["eval_steps"])
     ap.add_argument("--size", type=int, default=blender.SIZE)
+    ap.add_argument("--opacities-lr", type=float, default=RECIPE["opacities_lr"], help="3DGS: 0.025")
+    ap.add_argument("--ssim-padding", choices=CHOICES["loss_ssim_padding"], default=RECIPE["loss_ssim_padding"],
+                    help='the loss SSIM; 3DGS: "same"')
+    ap.add_argument("--init-colors", choices=CHOICES["init_colors"], default=RECIPE["init_colors"])
+    ap.add_argument("--init-quats", choices=CHOICES["init_quats"], default=RECIPE["init_quats"])
     ap.add_argument("--opacity-reset", choices=OPACITY_RESETS, default=RECIPE["opacity_reset"],
                     help='"none" reproduces gsplat 1.5.3 as released, as p0 ran')
     ap.add_argument("--visuals", action="store_true",
                     help="also save the model and pictures at each evaluation, in <out stem>-visuals/")
     args = ap.parse_args(argv)
+    if args.size not in SIZES:
+        print(f"train_blender: size must be one of {SIZES}", file=sys.stderr)
+        return 2
+    if not 0 < args.opacities_lr < 1:
+        print("train_blender: opacities lr must lie in (0, 1)", file=sys.stderr)
+        return 2
     if any(s < 1 or s > args.max_steps for s in args.eval_steps):
         print("train_blender: eval steps must lie in 1..max-steps", file=sys.stderr)
         return 2
@@ -490,7 +524,8 @@ def main(argv=None) -> int:
             print(f"train_blender: {path} exists", file=sys.stderr)
             return 2
     recipe = dict(RECIPE, max_steps=args.max_steps, eval_steps=sorted(set(args.eval_steps)),
-                  opacity_reset=args.opacity_reset)
+                  opacity_reset=args.opacity_reset, opacities_lr=args.opacities_lr,
+                  loss_ssim_padding=args.ssim_padding, init_colors=args.init_colors, init_quats=args.init_quats)
     report = {"scene": Path(args.scene_dir).name, "seed": args.seed, "complete": False, "evals": []}
     with VramPoller() as poller:
         def save():

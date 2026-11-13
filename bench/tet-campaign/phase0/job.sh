@@ -1,9 +1,13 @@
 #!/bin/bash
 # One Phase 0 job on the 2080 Ti; Ray runs it as the entrypoint. Usage:
 #   job.sh <run name> toolchain                 both envs proved on the card (toolchain_check.py)
-#   job.sh <run name> baseline [scene:seed ...]  gsplat fits, by default lego:0 lego:1 lego:2 ficus:0 ship:0 drums:0
-#   job.sh <run name> visuals [scene:seed ...]   the same fits with --visuals (model and pictures), by default
-#                                                lego:0 ficus:0
+#   job.sh <run name> baseline [options] [scene:seed ...]  gsplat fits, by default lego:0 lego:1 lego:2 ficus:0
+#                                                          ship:0 drums:0
+#   job.sh <run name> visuals [options] [scene:seed ...]   the same fits with --visuals (model and pictures), by
+#                                                          default lego:0 ficus:0
+# options, passed to train_blender.py as given (its defaults otherwise): --size 400|800,
+# --opacity-reset 3dgs|none, --opacities-lr 0.NNN, --ssim-padding valid|same, --init-colors uniform|3dgs,
+# --init-quats random|identity. At --size 800 a fit's limit defaults to 7200 s, at 400 to 3600.
 # Needs AOS_CH13_SCRATCH (code in <scratch>/code, envs in <scratch>/envs, data in <scratch>/data,
 # LPIPS weights in <scratch>/torch-home), AOS_GPU_NAME (spaces as underscores) and AOS_EXPECT_DRIVER.
 # Writes everything to <scratch>/phase0/runs/<name> as it happens; a used name is refused untouched.
@@ -22,14 +26,28 @@ name=${1:?run name}; mode=${2:?toolchain, baseline or visuals}; shift 2
 : "${AOS_CH13_SCRATCH:?}" "${AOS_GPU_NAME:?}" "${AOS_EXPECT_DRIVER:?}"
 root=$AOS_CH13_SCRATCH
 code=$(cd "$(dirname "$0")/.." && pwd)
-fit_limit=${AOS_P0_FIT_SECONDS:-3600}
 kill_after=60
 # What the windows must leave room for beyond a limit: timeout's kill-after, and setup or a slow exit.
 margin=120
 toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
-[[ $fit_limit =~ ^[1-9][0-9]*$ ]] || { echo "job: AOS_P0_FIT_SECONDS must be whole seconds" >&2; exit 2; }
 case $mode in toolchain|baseline|visuals) ;; *) echo "job: mode must be toolchain, baseline or visuals" >&2; exit 2 ;; esac
+# The trainer's options, before the fits.
+size=400 opts=()
+while [[ $mode != toolchain && ${1:-} == --* ]]; do
+  (( $# >= 2 )) || { echo "job: $1 needs a value" >&2; exit 2; }
+  case "$1 $2" in
+    "--size 400"|"--size 800") size=$2 ;;
+    "--opacity-reset 3dgs"|"--opacity-reset none"|"--ssim-padding valid"|"--ssim-padding same") ;;
+    "--init-colors uniform"|"--init-colors 3dgs"|"--init-quats random"|"--init-quats identity") ;;
+    --opacities-lr\ *) [[ $2 =~ ^0?\.[0-9]+$ ]] || { echo "job: --opacities-lr wants a number below 1: $2" >&2; exit 2; } ;;
+    *) echo "job: not an option this job takes: $1 $2" >&2; exit 2 ;;
+  esac
+  opts+=("$1" "$2")
+  shift 2
+done
+fit_limit=${AOS_P0_FIT_SECONDS:-$([[ $size == 800 ]] && echo 7200 || echo 3600)}
+[[ $fit_limit =~ ^[1-9][0-9]*$ ]] || { echo "job: AOS_P0_FIT_SECONDS must be whole seconds" >&2; exit 2; }
 
 runs=$root/phase0/runs
 run_dir=$runs/$name
@@ -151,7 +169,7 @@ for fit in "${fits[@]}"; do
   out=$run_dir/$scene-s$seed.json
   run_in_group "$fit_limit" "$run_dir/$scene-s$seed.log" "$run_dir/$scene-s$seed.err" \
     "$py" -I "$code/phase0/gsplat/train_blender.py" --scene-dir "$root/data/nerf_synthetic/$scene" \
-    --seed "$seed" --out "$out" ${visual_flag[@]+"${visual_flag[@]}"}
+    --seed "$seed" --out "$out" ${opts[@]+"${opts[@]}"} ${visual_flag[@]+"${visual_flag[@]}"}
   status=$?
   echo "job: $scene seed $seed: exit $status"
   done_fits+=("$fit")
