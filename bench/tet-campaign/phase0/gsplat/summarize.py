@@ -9,7 +9,8 @@ render time per frame, Gaussian count and peak VRAM. A failed fit is listed
 with its error; the evaluations it saved before failing still count, so a
 fit killed after 7,000 steps adds to the 7,000-step row only. Every expected
 fit with no report is listed as failed. Standard library only. Exit status:
-0, or 1 when any fit failed or is missing, or the fits disagree on versions.
+0, or 1 when any fit failed or is missing, or the fits disagree on versions or on the
+recipe's opacity_reset (a report without it is "none").
 """
 
 from __future__ import annotations
@@ -56,6 +57,8 @@ def summarize(fits: list[dict], expect: list[str] | None = None) -> dict:
             continue
         for k in VERSION_KEYS:
             versions.setdefault(k, set()).add(str(f["versions"].get(k, "")))
+        # A recipe without the field ran before it existed: gsplat 1.5.3 as released, no resets.
+        versions.setdefault("opacity_reset", set()).add(str(f.get("recipe", {}).get("opacity_reset", "none")))
     disagree = {k: sorted(v) for k, v in versions.items() if len(v) > 1}
     rows = {}
     for f in fits:

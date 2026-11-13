@@ -8,7 +8,8 @@ against gsplat's rasterization API that follows the example's default recipe
 (gsplat 1.5, examples/simple_trainer.py): Adam with its learning rates, the
 means' rate times the scene scale and decayed to 1 percent, SH degree 3
 raised one degree per 1,000 steps, loss 0.8 L1 + 0.2 (1 - SSIM), and
-gsplat's DefaultStrategy for densification. Two choices the example cannot
+gsplat's DefaultStrategy for densification, with 3DGS's opacity resets restored
+(gsplat 1.5.3 never makes them; strategy_class, --opacity-reset). Two choices the example cannot
 make for Blender scenes: 100,000 random initial points in the cube
 [-1.3, 1.3]^3, as 3DGS does for these scenes, and a white background.
 As in the example, one 30,000-step run is scored at 7,000 and 30,000 steps:
@@ -87,11 +88,46 @@ RECIPE = {
     "loss_ssim_padding": "valid",
     "background": [1.0, 1.0, 1.0],
     "strategy": "DefaultStrategy (gsplat defaults)",
+    # "3dgs": opacities reset as 3DGS does (see strategy_class); "none": gsplat 1.5.3 as released, which
+    # never resets them. p0 ran before this field existed: a report without it means "none".
+    "opacity_reset": "3dgs",
 }
+OPACITY_RESETS = ("3dgs", "none")
 SH_C0 = 0.28209479177387814
 VGG16_FILE = "vgg16-397923af.pth"
 RENDER_WARMUP = 10
 EXTENT_MIN_OPACITY = 0.05
+
+
+def opacity_reset_due(step: int, reset_every: int, refine_stop_iter: int) -> bool:
+    """3DGS's schedule (gsplat after #776): every reset_every steps while refining, never at step 0."""
+    return 0 < step < refine_stop_iter and step % reset_every == 0
+
+
+def strategy_class(default_strategy, reset_opa, opacity_reset: str):
+    """The densification strategy for the recipe's opacity_reset, given gsplat's DefaultStrategy and
+    gsplat.strategy.ops.reset_opa.
+
+    gsplat 1.5.3 never resets opacities. Its DefaultStrategy.step_post_backward (gsplat/strategy/
+    default.py:195 at the v1.5.3 tag) reads `if step % self.reset_every == 0 & step > 0:`. `&` binds
+    tighter than the comparisons, so this is the chained comparison step % reset_every == (0 & step) > 0,
+    and (0 & step) > 0 is never true. #735 (2025-06-24, in 1.5.3) added "& step > 0" so that step 0
+    would not reset; #776 (2025-08-22, in no release) made it `and`. "none" keeps 1.5.3 as released.
+    "3dgs" adds, after the unchanged step_post_backward, the reset that #776's code makes: on
+    opacity_reset_due steps, reset_opa to prune_opa * 2 (0.01 by default), the same call and value,
+    after that step's growing and pruning, as 3DGS does at 3000, 6000, 9000 and 12000."""
+    if opacity_reset == "none":
+        return default_strategy
+    if opacity_reset != "3dgs":
+        raise ValueError(f"opacity_reset must be one of {OPACITY_RESETS}, not {opacity_reset!r}")
+
+    class Reset3DGS(default_strategy):
+        def step_post_backward(self, params, optimizers, state, step, info, packed=False):
+            super().step_post_backward(params, optimizers, state, step, info, packed=packed)
+            if opacity_reset_due(step, self.reset_every, self.refine_stop_iter):
+                reset_opa(params=params, optimizers=optimizers, state=state, value=self.prune_opa * 2.0)
+
+    return Reset3DGS
 
 
 def sh_degree_at(step: int, recipe: dict = RECIPE) -> int:
@@ -267,6 +303,7 @@ def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save,
     from gsplat import csrc  # noqa: F401 - the extension built at install; never the JIT fallback
     from gsplat import rasterization
     from gsplat.strategy import DefaultStrategy
+    from gsplat.strategy.ops import reset_opa
 
     random.seed(seed)
     np.random.seed(seed)
@@ -312,7 +349,7 @@ def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save,
     optimizers = {k: torch.optim.Adam([{"params": params[k], "lr": lr, "name": k}], eps=recipe["adam_eps"])
                   for k, lr in lrs.items()}
     scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizers["means"], gamma=means_lr_gamma(recipe["max_steps"], recipe))
-    strategy = DefaultStrategy(verbose=False)
+    strategy = strategy_class(DefaultStrategy, reset_opa, recipe["opacity_reset"])(verbose=False)
     strategy.check_sanity(params, optimizers)
     state = strategy.initialize_state(scene_scale=scale)
 
@@ -438,6 +475,8 @@ def main(argv=None) -> int:
     ap.add_argument("--max-steps", type=int, default=RECIPE["max_steps"])
     ap.add_argument("--eval-steps", type=int, nargs="+", default=RECIPE["eval_steps"])
     ap.add_argument("--size", type=int, default=blender.SIZE)
+    ap.add_argument("--opacity-reset", choices=OPACITY_RESETS, default=RECIPE["opacity_reset"],
+                    help='"none" reproduces gsplat 1.5.3 as released, as p0 ran')
     ap.add_argument("--visuals", action="store_true",
                     help="also save the model and pictures at each evaluation, in <out stem>-visuals/")
     args = ap.parse_args(argv)
@@ -450,7 +489,8 @@ def main(argv=None) -> int:
         if path is not None and path.exists():
             print(f"train_blender: {path} exists", file=sys.stderr)
             return 2
-    recipe = dict(RECIPE, max_steps=args.max_steps, eval_steps=sorted(set(args.eval_steps)))
+    recipe = dict(RECIPE, max_steps=args.max_steps, eval_steps=sorted(set(args.eval_steps)),
+                  opacity_reset=args.opacity_reset)
     report = {"scene": Path(args.scene_dir).name, "seed": args.seed, "complete": False, "evals": []}
     with VramPoller() as poller:
         def save():

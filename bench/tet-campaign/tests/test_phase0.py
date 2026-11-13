@@ -412,7 +412,9 @@ class TrainRecipeTest(unittest.TestCase):
         for source in (trainer, check):
             self.assertIn("raster_options(", source)
             self.assertNotIn("backgrounds=", source)
-            self.assertNotIn("packed=", source.replace("packed=recipe[\"packed\"])", ""))
+            # The strategy's step_post_backward takes packed too; only rasterization's calls matter here.
+            raster_lines = [l for l in source.splitlines() if "step_post_backward" not in l and "packed=packed" not in l]
+            self.assertNotIn("packed=", "\n".join(raster_lines))
         self.assertIn("**options", trainer)
         self.assertIn("**options)", check)
 
@@ -612,6 +614,132 @@ class VisualsTest(unittest.TestCase):
             np.savez(self.dir / "bad.npz", meta=np.array(json.dumps({"format": "x"})))
             self.assertEqual(render_gaussians.main([str(self.dir / "bad.npz"), "--scene-dir", ".",
                                                     "--out", str(self.dir / "new")]), 1)
+
+
+class Gsplat153Stand:
+    """gsplat 1.5.3's DefaultStrategy.step_post_backward control flow, with its defaults; growing and
+    pruning recorded instead of done. Line 195's condition is copied as released."""
+    prune_opa, reset_every, refine_stop_iter = 0.005, 3000, 15_000
+    refine_start_iter, refine_every, pause_refine_after_reset = 500, 100, 0
+
+    def __init__(self, verbose=False):
+        self.calls = []
+
+    def step_post_backward(self, params, optimizers, state, step, info, packed=False):
+        if step >= self.refine_stop_iter:
+            return
+        if (step > self.refine_start_iter and step % self.refine_every == 0
+                and step % self.reset_every >= self.pause_refine_after_reset):
+            self.calls.append(("refine", step))
+        if step % self.reset_every == 0 & step > 0:  # noqa: E225 - 1.5.3's default.py:195, as released
+            self.calls.append(("gsplat reset", step))
+
+
+class OpacityResetTest(unittest.TestCase):
+    def run_steps(self, mode, steps=30_000):
+        resets = []
+
+        def reset_opa(**kwargs):
+            resets.append(kwargs)
+            strategy.calls.append(("reset", kwargs["value"]))
+
+        strategy = train_blender.strategy_class(Gsplat153Stand, reset_opa, mode)(verbose=False)
+        params, optimizers, state = object(), object(), object()
+        for step in range(steps):
+            strategy.step_post_backward(params, optimizers, state, step, {}, packed=False)
+        return strategy, resets, (params, optimizers, state)
+
+    def test_schedule(self):
+        due = [s for s in range(30_000) if train_blender.opacity_reset_due(s, 3000, 15_000)]
+        self.assertEqual(due, [3000, 6000, 9000, 12_000])
+        self.assertFalse(train_blender.opacity_reset_due(0, 3000, 15_000))
+        self.assertFalse(train_blender.opacity_reset_due(12_000, 3000, 12_000))
+
+    def test_gsplat_153_as_released_never_resets(self):
+        strategy, resets, _ = self.run_steps("none")
+        self.assertEqual(resets, [])
+        self.assertNotIn("gsplat reset", [c[0] for c in strategy.calls])
+        self.assertIs(train_blender.strategy_class(Gsplat153Stand, None, "none"), Gsplat153Stand)
+
+    def test_3dgs_resets_at_3000_to_12000_after_that_steps_refinement(self):
+        strategy, resets, objects = self.run_steps("3dgs")
+        self.assertEqual(len(resets), 4)
+        for r in resets:
+            self.assertEqual((r["params"], r["optimizers"], r["state"]), objects)
+            self.assertEqual(r["value"], 0.01)
+        at = [strategy.calls[i - 1] for i, c in enumerate(strategy.calls) if c[0] == "reset"]
+        self.assertEqual(at, [("refine", 3000), ("refine", 6000), ("refine", 9000), ("refine", 12_000)])
+        refines = [c[1] for c in strategy.calls if c[0] == "refine"]
+        self.assertEqual(refines, list(range(600, 15_000, 100)))  # pause_refine_after_reset 0: no pause
+
+    def test_recipe_and_cli(self):
+        self.assertEqual(train_blender.RECIPE["opacity_reset"], "3dgs")
+        with self.assertRaises(ValueError):
+            train_blender.strategy_class(Gsplat153Stand, None, "sometimes")
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                train_blender.main(["--scene-dir", d, "--seed", "0", "--out", str(Path(d) / "x.json"),
+                                    "--opacity-reset", "sometimes"])
+
+    def test_summarize_reads_a_report_without_the_field_as_none(self):
+        base = {"scene": "lego", "seed": 0, "complete": True, "evals": [], "versions": {}}
+        old = dict(base, _file="a", recipe={"packed": False})
+        new = dict(base, _file="b", seed=1, recipe={"opacity_reset": "3dgs"})
+        self.assertEqual(summarize.summarize([old])["versions"]["opacity_reset"], "none")
+        self.assertEqual(summarize.summarize([old, new])["versions_disagree"]["opacity_reset"], ["3dgs", "none"])
+
+
+def gsplat_installed() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("gsplat") is not None and importlib.util.find_spec("torch") is not None
+
+
+@unittest.skipUnless(gsplat_installed(), "needs gsplat and torch (the gsplat env); CPU only")
+class InstalledGsplatTest(unittest.TestCase):
+    def test_the_installed_strategy_has_153s_line_and_defaults(self):
+        import inspect
+
+        from gsplat.strategy import DefaultStrategy
+        source = inspect.getsource(DefaultStrategy.step_post_backward)
+        self.assertIn("if step % self.reset_every == 0 & step > 0:", source,
+                      "the installed gsplat is not 1.5.3 as released: opacity_reset 'none' no longer reproduces p0")
+        s = DefaultStrategy(verbose=False)
+        self.assertEqual((s.prune_opa, s.reset_every, s.refine_stop_iter, s.pause_refine_after_reset),
+                         (0.005, 3000, 15_000, 0))
+
+    def test_reset_opa_touches_only_opacities_and_their_optimizer_state(self):
+        import torch
+        from gsplat.strategy.ops import reset_opa
+        torch.manual_seed(0)
+        n = 50
+        params = torch.nn.ParameterDict({
+            "means": torch.nn.Parameter(torch.randn(n, 3)), "scales": torch.nn.Parameter(torch.randn(n, 3)),
+            "opacities": torch.nn.Parameter(torch.randn(n) * 3)})
+        optimizers = {k: torch.optim.Adam([{"params": params[k], "lr": 0.01, "name": k}]) for k in params}
+        sum(p.square().sum() for p in params.values()).backward()
+        for o in optimizers.values():
+            o.step()
+        before = {k: params[k].detach().clone() for k in params}
+        moments = {k: {s: v.clone() for s, v in optimizers[k].state[params[k]].items()} for k in ("means", "scales")}
+        reset_opa(params=params, optimizers=optimizers, state={}, value=0.01)
+        cap = torch.logit(torch.tensor(0.01)).item()
+        opa = params["opacities"].detach()
+        self.assertTrue(torch.equal(opa, torch.clamp(before["opacities"], max=cap)))
+        for k in ("means", "scales"):
+            self.assertTrue(torch.equal(params[k].detach(), before[k]))
+            for name, v in optimizers[k].state[params[k]].items():
+                self.assertTrue(torch.equal(v, moments[k][name]), (k, name))
+        opa_state = optimizers["opacities"].state[params["opacities"]]
+        self.assertTrue(all(not v.any() for name, v in opa_state.items() if name in ("exp_avg", "exp_avg_sq")))
+        self.assertIs(optimizers["opacities"].param_groups[0]["params"][0], params["opacities"])
+
+    def test_the_subclass_on_the_real_strategy(self):
+        from gsplat.strategy import DefaultStrategy
+        from gsplat.strategy.ops import reset_opa
+        self.assertIs(train_blender.strategy_class(DefaultStrategy, reset_opa, "none"), DefaultStrategy)
+        cls = train_blender.strategy_class(DefaultStrategy, reset_opa, "3dgs")
+        self.assertTrue(issubclass(cls, DefaultStrategy))
+        self.assertEqual(cls(verbose=False).reset_every, 3000)
 
 
 class TrainerVisualsOffTest(unittest.TestCase):

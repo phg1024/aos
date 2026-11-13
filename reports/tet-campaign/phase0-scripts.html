@@ -125,6 +125,15 @@
   </ul>
   <p>Tests: 136 unit tests and 102 script tests, on the Mac. The Linux container could not be run this time because Docker was not answering.</p>
 
+  <h2>Opacity resets restored (2026-11-12)</h2>
+  <p>p0 matched published 3DGS within about 1 dB on lego and drums, but fell 7.5 dB short on ficus and 5.5 dB on ship. Reading gsplat 1.5.3's source found why the opacity reset never happens. <code>gsplat/strategy/default.py:195</code> at the v1.5.3 tag reads <code>if step % self.reset_every == 0 &amp; step &gt; 0:</code>. <code>&amp;</code> binds tighter than the comparisons, so Python reads it as the chained comparison <code>step % reset_every == (0 &amp; step) &gt; 0</code>. Its second part, <code>0 &gt; 0</code>, is never true: across steps 0 to 29,999 it fires 0 times. gsplat #735 (2025-06-24, in 1.5.3) added <code>&amp; step &gt; 0</code>, and #776 (2025-08-22, in no release) fixed it. So p0, like gsplat's own 1.5.3 trainer, ran without the resets 3DGS uses to clear floaters. Book confirmed this independently.</p>
+  <ul>
+    <li><b>A recipe field, <code>opacity_reset</code>.</b> The default for new fits is <code>"3dgs"</code>. After each unchanged <code>step_post_backward</code>, a subclass calls gsplat's own <code>reset_opa</code> with <code>prune_opa &times; 2</code> (0.01) at 3000, 6000, 9000 and 12000: never at 0, never at or after <code>refine_stop_iter</code>, and after that step's growing and pruning. That is #776's behaviour. <code>"none"</code> (<code>--opacity-reset none</code>) returns DefaultStrategy itself, so it runs 1.5.3 as released, as p0 ran. A report without the field reads as <code>"none"</code>, and <code>summarize.py</code> fails a run whose fits disagree on it.</li>
+    <li><b>Tests, CPU only.</b> They run against a stand-in that copies 1.5.3's control flow and its line 195 verbatim. They check the schedule, that <code>"none"</code> never resets, and that <code>"3dgs"</code> resets four times with value 0.01, the same parameter, optimizer and state objects, each right after that step's refinement. Three more tests run only where gsplat and torch are installed (the gsplat env, CPU only). They check that the installed DefaultStrategy still has line 195 as released, so <code>"none"</code> still reproduces p0. They check that <code>reset_opa</code> clamps only the opacities, zeroes only their Adam moments, and leaves the other parameters and optimizer states bit-equal. And they check that the subclass works on the real class.</li>
+    <li><code>pause_refine_after_reset</code> was not dead code. It compares the step count with <code>reset_every</code>, whether or not a reset happened. Its default is 0, so refinement never pauses, which is also 3DGS's behaviour.</li>
+  </ul>
+  <p>Tests: 144 unit tests on the Mac (8 skipped, including the 3 that need gsplat) and 102 script tests. Linux was not run: Docker is still down. The fit with resets, ficus seed 0, is Book's to release.</p>
+
   <h2>How to run the tests</h2>
   <pre>python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_*.py'
 bash bench/tet-campaign/tests/test_phase0_scripts.sh</pre>

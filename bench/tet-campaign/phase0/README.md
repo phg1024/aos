@@ -93,6 +93,19 @@ the job's trap kills its group within 2 s. Then check:
   [−1.3, 1.3]³ as 3DGS does (there is no SfM), a white background, and the
   loss's SSIM as its own PyTorch convolution (valid padding) instead of the
   `fused_ssim` package, checked at startup against `quality.ssim` to 1e-9.
+- **Opacity resets (added 2026-11-12, after p0):** gsplat 1.5.3 never resets
+  opacities. `gsplat/strategy/default.py:195` at the v1.5.3 tag reads
+  `if step % self.reset_every == 0 & step > 0:`; `&` binds tighter than the
+  comparisons, so it is `step % reset_every == (0 & step) > 0`, never true.
+  gsplat #735 (2025-06-24, in 1.5.3) added `& step > 0`; #776 (2025-08-22,
+  in no release) made it `and`. The recipe's `opacity_reset` is `"3dgs"` by
+  default: after each unchanged `step_post_backward`, the trainer calls
+  gsplat's own `reset_opa` with `prune_opa * 2` (0.01) at 3000, 6000, 9000
+  and 12000, as 3DGS and #776 do. `"none"` (`--opacity-reset none`) is 1.5.3
+  as released, as p0 ran; a report without the field is `"none"`, and
+  `summarize.py` fails a run whose fits disagree on it. Refinement's
+  `pause_refine_after_reset` was never dead: it follows the step count, not
+  the reset, and is 0 by default, so nothing pauses (3DGS does not either).
 - **Ground truth:** composited on white at 800 px, box-averaged to 400 px,
   rounded to 8 bits.
 - **7k:** a checkpoint of the 30k run, whose learning rate is still
