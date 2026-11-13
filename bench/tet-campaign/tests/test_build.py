@@ -106,6 +106,7 @@ class LayoutTest(Tmp):
             "does not match": {"csrc/torch/k.cu": ""},
             "does not match ": {"csrc/tetcand_A/k.cu": ""},
             "a header outside csrc/": {"tetcand/k.h": ""},
+            "Python outside tetcand/": {"tetloop.py": ""},
             "at most 4": {f"csrc/tetcand_{i}/k.cu": "" for i in range(5)},
         }
         for i, (want, files) in enumerate(cases.items()):

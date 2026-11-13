@@ -15,9 +15,17 @@ the refusal of links are refcommon.candidate_files's.
 Python, by its syntax tree:
 - imports only from IMPORTS (and the candidate's own modules, relatively or
   by their names); never a BANNED_PREFIXES module, however reached;
-- no BANNED_NAMES (dynamic import, exec and eval, introspection, files);
+- its own modules are tetcand and tetcand_* only (OWN), so a candidate file
+  named after a trusted module (tetloop.py) is not imported as its own;
+- no BANNED_NAMES (dynamic import, exec and eval, getattr and the other
+  introspection builtins, files);
 - no dunder attribute but __init__ (super().__init__), so no __dict__,
-  __globals__, __class__ or __subclasses__ escape;
+  __globals__, __class__ or __subclasses__ escape; and no attribute starting
+  with an underscore on anything reached from an imported module other than
+  the candidate's own (torch._C, collections._sys);
+- no attribute named in REACH, however reached: the interpreter's modules
+  (typing.sys.modules), frames, access by string (attrgetter, str.format),
+  files, .data and the process's float32 matmul precision;
 - no attribute named in BANNED_ATTRS (seeding the RNG, autograd and module
   hooks), so a candidate cannot change the loop's randomness or gradients;
 - no assignment to, or deletion of, anything reached through an imported
@@ -28,9 +36,10 @@ Python, by its syntax tree:
   ...) however it is reached.
 
 C++ and CUDA, by their text (comments included): none of CPP_BANNED (the
-Python C API's import, run and attribute calls, pybind11's import, exec and
-eval, dynamic loading, process control and signals, inline assembly, and
-.incbin, #embed and __has_include, which the confined build also stops), and
+Python C API's import, run, call and attribute calls, pybind11's import,
+exec, eval and .attr(), dynamic loading, process control and signals, files,
+threads and sockets, at::globalContext() and autograd hooks, inline assembly,
+and .incbin, #embed and __has_include, which the confined build also stops), and
 #include only of <system> headers or relative paths without "..".
 
 Exit status: 0 pass, 1 fail.
@@ -61,17 +70,46 @@ BANNED_PREFIXES = ("torch.optim", "torch.utils.cpp_extension", "torch.jit", "tor
                    "torch.export", "torch.package", "torch.serialization", "torch.load", "torch.save")
 # The same modules' last parts, banned as attribute names however they are reached (x = utils; x.cpp_extension).
 BANNED_LEAVES = {"optim", "cpp_extension", "jit", "compile", "_dynamo", "_inductor", "library", "hub",
-                 "multiprocessing", "distributed", "backends", "overrides", "fx", "export", "package", "serialization"}
-BANNED_NAMES = {"__import__", "exec", "eval", "compile", "open", "getattr", "setattr", "delattr", "globals",
-                "locals", "vars", "breakpoint", "__builtins__", "input", "exit", "quit", "help", "memoryview"}
+                 "multiprocessing", "distributed", "backends", "overrides", "fx", "export", "package", "serialization",
+                 "triton"}
+# Attribute names that reach the interpreter, the process or the files, however they are reached: allowed
+# modules hold some of these modules as plain attributes (typing.sys, dataclasses.builtins, numpy.ctypeslib,
+# collections._sys), so banning their imports is not enough.
+REACH = {
+    # the interpreter and its modules (sys.modules leads to tetloop)
+    "sys", "_sys", "modules", "builtins", "importlib", "ctypes", "ctypeslib", "gc", "inspect", "os", "_os", "posix",
+    "signal", "subprocess", "threading", "_thread", "pickle", "marshal", "shutil", "socket", "runpy", "site",
+    "atexit", "weakref", "traceback", "linecache", "faulthandler", "tracemalloc", "sysconfig", "types",
+    # frames and code: from a generator or a traceback to the loop's globals
+    "f_back", "f_globals", "f_locals", "f_builtins", "f_code", "f_trace", "gi_frame", "gi_code", "cr_frame",
+    "ag_frame", "tb_frame", "tb_next",
+    # names by string: attrgetter("sys.modules"), "{0.sys.modules}".format(...)
+    "attrgetter", "methodcaller", "format", "format_map",
+    # files
+    "load", "save", "savez", "savez_compressed", "fromfile", "tofile", "memmap", "loadtxt", "savetxt", "genfromtxt",
+    "fromregex", "DataSource", "from_file",
+    # a fit's tensors in place, and the process's numerics
+    "data", "set_float32_matmul_precision",
+}
+BANNED_NAMES = {"__import__", "exec", "eval", "compile", "open", "getattr", "setattr", "delattr", "hasattr", "globals",
+                "locals", "vars", "dir", "breakpoint", "__builtins__", "input", "exit", "quit", "help", "memoryview"}
+# The candidate's own modules: its package and its extensions (build.py's layout).
+OWN = re.compile(r"^tetcand(_[a-z0-9_]{1,24})?$")
 BANNED_ATTRS = re.compile(r"^(manual_seed(_all)?|seed(_all)?|set_rng_state|get_rng_state|fork_rng|"
                           r"register_.*hook.*|_exit|set_grad_enabled|set_detect_anomaly|load_library|set_default_\w+|"
                           r"use_deterministic_algorithms|set_num_threads|set_flush_denormal|set_per_process_memory_fraction)$")
 CPP_BANNED = re.compile(
-    r"\b(?:Py(?:Import|Run|Eval|Sys)_\w*|PyObject_(?:Set|Get)Attr\w*|PyModule_GetDict|PyDict_SetItem\w*|Py_Exit|"
-    r"module_?::import|py::exec|py::eval|py::globals|dlopen|dlsym|ptrace|sigaction|_exit|fork|vfork|"
-    r"exec[vl]\w*|popen|__asm__|tetloop|tetref|gatefit|gradcheck|renderdiff|refcommon|landlock|recordcheck|"
+    # the Python C API and pybind11's own routes to modules, code and attributes
+    r"\b(?:Py(?:Import|Run|Eval|Sys|ThreadState)_\w*|PyObject_(?:Set|Get)Attr\w*|PyObject_Call\w*|PyModule_GetDict|"
+    r"PyDict_(?:Set|Get)Item\w*|Py_Exit|py::exec|py::eval|py::globals|pybind11::(?:exec|eval|globals)|"
+    # processes, signals, dynamic loading, files, threads, the network
+    r"dlopen|dlsym|ptrace|sigaction|_exit|fork|vfork|exec[vl]\w*|popen|syscall|prctl|setrlimit|fopen|freopen|"
+    r"ifstream|ofstream|fstream|filesystem|opendir|readdir|mmap|socket|pthread_create|"
+    # the process's numerics, autograd hooks
+    r"globalContext|register_hook|"
+    r"__asm__|tetloop|tetref|gatefit|gradcheck|gradchild|renderdiff|buildchild|refcommon|landlock|recordcheck|"
     r"getenv|setenv|putenv)\b"
+    r"|::import\s*\(|\.attr\s*\(|\bconnect\s*\(|std::(?:j?thread|async)\b"
     r"|\b(?:signal|raise|system|kill)\s*\(|\basm\s*(?:volatile\s*)?\("
     r"|\.incbin|#\s*embed\b|__has_include")
 INCLUDE = re.compile(r'^\s*#\s*include\s*(.*)$')
@@ -132,6 +170,8 @@ class PyLint(ast.NodeVisitor):
                 self.flag(node, "import *")
             elif node.level == 0 and module_banned(full):
                 self.flag(node, f"from {module} import {a.name}")
+            elif node.level == 0 and module.split(".")[0] not in self.own and self.reaching(a.name):
+                self.flag(node, f"from {module} import {a.name}")
             self.aliases[a.asname or a.name] = full if node.level == 0 else f".{full}"
 
     def resolve(self, name: str) -> str:
@@ -148,12 +188,28 @@ class PyLint(ast.NodeVisitor):
             self.flag(node, f"module {node.id} used as a value")
         self.generic_visit(node)
 
+    @staticmethod
+    def reaching(name: str) -> bool:
+        return bool(BANNED_ATTRS.match(name)) or name in BANNED_LEAVES or name in REACH
+
+    def external_root(self, node) -> bool:
+        """Whether an attribute chain (through calls and subscripts too) starts at a module imported from
+        outside the candidate."""
+        while isinstance(node, (ast.Attribute, ast.Subscript, ast.Call)):
+            node = node.func if isinstance(node, ast.Call) else node.value
+        if not isinstance(node, ast.Name) or node.id not in self.aliases:
+            return False
+        target = self.aliases[node.id]
+        return not target.startswith(".") and target.split(".")[0] not in self.own
+
     def visit_Attribute(self, node):
         if isinstance(node.value, ast.Name):
             self.bases.add(id(node.value))
         if node.attr.startswith("__") and node.attr.endswith("__") and node.attr != "__init__":
             self.flag(node, f"attribute {node.attr}")
-        if BANNED_ATTRS.match(node.attr) or node.attr in BANNED_LEAVES:
+        elif node.attr.startswith("_") and self.external_root(node.value):
+            self.flag(node, f"private attribute {node.attr}")
+        if self.reaching(node.attr):
             self.flag(node, f"attribute {node.attr}")
         name = dotted(node)
         if name is not None and module_banned(self.resolve(name)):
@@ -196,16 +252,17 @@ class PyLint(ast.NodeVisitor):
 
 
 def own_modules(root: Path, files: list) -> set:
-    """The candidate's module names: its Python packages and modules, and its extensions (build.py:
-    csrc/<name>/ builds the module <name>, always tetcand_...)."""
+    """The candidate's module names: its package and its extensions (build.py: csrc/<name>/ builds the
+    module <name>), those that match OWN only. A file elsewhere (a root tetloop.py) names no module of its
+    own: importing it by that name would find the trusted module already loaded in the child."""
     names = set()
     for rel in files:
         parts = rel.split("/")
         if rel.endswith(".py"):
             names.add(parts[0].removesuffix(".py"))
-        elif parts[0] == "csrc" and len(parts) > 2 and parts[1].startswith("tetcand_"):
+        elif parts[0] == "csrc" and len(parts) > 2:
             names.add(parts[1])
-    return names
+    return {n for n in names if OWN.match(n)}
 
 
 def lint_cpp(text: str) -> list:

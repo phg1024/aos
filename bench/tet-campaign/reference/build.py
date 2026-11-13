@@ -8,8 +8,8 @@ The candidate's layout (README.md says what each part is for):
   extension module, importable as <name>; <name> matches NAME (tetcand_...), so no extension can
   shadow torch, numpy or a trusted module;
 - headers (.h, .cuh, .hpp) anywhere under csrc/, which is on the include path;
-- anything else purity allows (Python under tetcand/, .md and .txt), but no source or header
-  outside csrc/.
+- anything else purity allows (.md and .txt), but no Python outside tetcand/ (a root tetloop.py
+  would shadow the trusted module's name) and no source or header outside csrc/.
 There is no setup.py and no flag of the candidate's own: the flags are CXX_FLAGS and CUDA_FLAGS, for
 TORCH_CUDA_ARCH_LIST (sm_75) only.
 
@@ -82,6 +82,8 @@ def layout(candidate: Path) -> dict:
         parts, suffix = rel.split("/"), Path(rel).suffix
         if suffix in HEADERS and parts[0] != "csrc":
             raise Refused(f"a header outside csrc/: {rel}")
+        if suffix == ".py" and parts[0] != "tetcand":
+            raise Refused(f"Python outside tetcand/: {rel}")
         if suffix not in SOURCES:
             continue
         if parts[0] != "csrc" or len(parts) < 3:

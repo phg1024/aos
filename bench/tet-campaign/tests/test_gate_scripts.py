@@ -222,9 +222,23 @@ class PurityTest(Tmp):
         return [f["rule"] for f in purity.check(root)["findings"]]
 
     def test_a_plain_renderer_passes(self):
-        self.assertEqual(self.lint({"renderer/__init__.py": GOOD_RENDERER, "renderer/util.py": "def chunks(): pass\n",
-                                    "csrc/kernels.cu": GOOD_CUDA, "csrc/kernels.cuh": "#pragma once\n",
-                                    "README.md": "notes"}), [])
+        self.assertEqual(self.lint({"tetcand/__init__.py": GOOD_RENDERER, "tetcand/util.py": "def chunks(): pass\n",
+                                    "tetcand/_kernels.py": "", "csrc/tetcand_k/kernels.cu": GOOD_CUDA,
+                                    "csrc/kernels.cuh": "#pragma once\n", "README.md": "notes"}), [])
+
+    def test_own_modules_are_tetcand_only(self):
+        # A root tetloop.py would make `import tetloop` look like the candidate's own; in the child it is the
+        # trusted module, already loaded.
+        rules = self.lint({"tetcand/__init__.py": "import tetloop\n", "tetloop.py": "x = 1\n"})
+        self.assertTrue(any("import tetloop" in r for r in rules), rules)
+        self.assertEqual(self.lint({"tetcand/__init__.py": "from tetcand import util\nfrom . import _impl\n"
+                                                            "import tetcand.util\n",
+                                    "tetcand/util.py": "", "tetcand/_impl.py": ""}), [])
+
+    def test_own_private_attributes_are_fine(self):
+        self.assertEqual(self.lint({"tetcand/__init__.py": "from . import _impl\nclass R:\n    def __init__(self):\n"
+                                                            "        self._cache = {}\n        _impl._helper()\n",
+                                    "tetcand/_impl.py": "def _helper(): pass\n"}), [])
 
     def test_the_candidates_own_extensions_import(self):
         # build.py builds csrc/<name>/ into the module <name>.
@@ -258,6 +272,31 @@ class PurityTest(Tmp):
             "import torch\ntorch.set_default_dtype(None)": "attribute set_default_dtype",
             "import torch\ndel torch.zeros": "deletion through module torch",
             "import tetloop": "import tetloop",
+            # Reach-through: allowed modules that hold the interpreter's modules as attributes.
+            "import typing\nm = typing.sys.modules": "attribute sys",
+            "import dataclasses\nb = dataclasses.builtins": "attribute builtins",
+            "import collections\ns = collections._sys": "private attribute _sys",
+            "import numpy as np\nc = np.ctypeslib": "attribute ctypeslib",
+            "from typing import sys": "from typing import sys",
+            # Names by string.
+            "import operator, typing\nm = operator.attrgetter('sys.modules')(typing)": "attribute attrgetter",
+            "from operator import attrgetter": "from operator import attrgetter",
+            "import operator\nf = operator.methodcaller('x')": "attribute methodcaller",
+            "import typing\ns = '{0.sys}'.format(typing)": "attribute format",
+            "s = '{x}'.format_map({})": "attribute format_map",
+            "h = hasattr(object, 'x')": "name hasattr",
+            "d = dir(object)": "name dir",
+            # Frames, files, private torch, JIT, in-place writes, global numerics.
+            "def g():\n    yield 1\nf = g().gi_frame.f_back.f_globals": "attribute gi_frame",
+            "import numpy as np\na = np.load('x.npy')": "attribute load",
+            "import numpy as np\nm = np.memmap('x')": "attribute memmap",
+            "import torch\nc = torch._C": "private attribute _C",
+            "import torch\nn = torch.zeros(1)._version": "private attribute _version",
+            "import torch\nf = torch.compile": "attribute compile",
+            "import torch\nt = torch.utils.triton": "attribute triton",
+            "import triton": "import triton",
+            "def r(params):\n    params['density'].data.mul_(0)": "attribute data",
+            "import torch\ntorch.set_float32_matmul_precision('high')": "attribute set_float32_matmul_precision",
         }
         for code, want in cases.items():
             with self.subTest(code=code):
@@ -269,7 +308,7 @@ class PurityTest(Tmp):
         self.assertIn("file type .npz is not source", self.lint({"data/table.npz": "x"}))
         cpp = {
             'PyImport_ImportModule("tetloop");': "PyImport_ImportModule",
-            'auto m = py::module_::import("sys");': "module_::import",
+            'auto m = py::module_::import("sys");': "::import(",
             "void* h = dlopen(0, 0);": "dlopen",
             'asm volatile("nop");': "asm volatile(",
             '__asm__("nop");': "__asm__",
@@ -280,11 +319,60 @@ class PurityTest(Tmp):
             '#include "/abs/x.h"': "include",
             "std::system(\"ls\");": "system",
             'char* k = getenv("AOS_LLM_API_KEY");': "getenv",
+            'auto s = pybind11::module_::import("sys");': "::import(",
+            'py::object m = obj.attr("modules");': ".attr(",
+            "PyObject* r = PyObject_CallObject(f, a);": "PyObject_CallObject",
+            "PyObject* v = PyDict_GetItemString(d, k);": "PyDict_GetItemString",
+            "PyThreadState* t = PyThreadState_Get();": "PyThreadState_Get",
+            'FILE* f = fopen("/x", "r");': "fopen",
+            'std::ifstream in("/x");': "ifstream",
+            "std::thread t(work);": "std::thread",
+            "auto f = std::async(work);": "std::async",
+            "int s = socket(2, 1, 0);": "socket",
+            "at::globalContext().setAllowTF32CuBLAS(true);": "globalContext",
+            "x.register_hook(h);": "register_hook",
         }
         for line, want in cpp.items():
             with self.subTest(line=line):
                 rules = self.lint({"csrc/k.cu": line + "\n"})
                 self.assertTrue(any(want in r for r in rules), rules)
+
+    def test_cpp_comments_about_threads_pass(self):
+        self.assertEqual(self.lint({"csrc/tetcand_k/k.cu": "// one thread per pixel; __syncthreads() below\n"
+                                    "__global__ void k(float* x) { x[threadIdx.x] = 0; __syncthreads(); }\n"
+                                    "void launch() { cudaMemcpyAsync(0, 0, 0, cudaMemcpyDeviceToDevice); }\n"}), [])
+
+    def test_every_route_to_the_interpreter_from_an_allowed_module_is_refused(self):
+        # Depth 2 from each allowed module importable here (torch on the node): every attribute path whose
+        # value is one of these modules must be refused, so the coverage is shown, not assumed.
+        import builtins, ctypes, gc, importlib, inspect, signal, types
+        targets = {id(m): m.__name__ for m in (sys, os, builtins, importlib, ctypes, gc, inspect, signal)}
+        found = []
+        for root in sorted(purity.IMPORTS - {"__future__"}):
+            try:
+                mod = importlib.import_module(root)
+            except ImportError:
+                continue
+            paths = []
+            for a in dir(mod):
+                try:
+                    v = getattr(mod, a)
+                except Exception:  # noqa: BLE001 - lazy attributes that fail to load are not routes
+                    continue
+                if id(v) in targets:
+                    paths.append(a)
+                elif isinstance(v, types.ModuleType):
+                    for b in dir(v):
+                        try:
+                            if id(getattr(v, b)) in targets:
+                                paths.append(f"{a}.{b}")
+                        except Exception:  # noqa: BLE001
+                            continue
+            for path in paths:
+                rules = self.lint({"tetcand/__init__.py": f"import {root}\nx = {root}.{path}\n"})
+                found.append((f"{root}.{path}", bool(rules)))
+        self.assertTrue(found)  # typing.sys at least
+        self.assertEqual([p for p, refused in found if not refused], [])
 
     def test_cli(self):
         root = write_tree(self.base / "cli", {"r.py": "import sys\n"})
