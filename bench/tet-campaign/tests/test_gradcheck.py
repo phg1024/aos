@@ -190,9 +190,16 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(tol["sh"], {"rel_l2": 1e-2, "bad_fraction": 4e-3})
         self.assertEqual(len(findings), 1)
         self.assertIn("regular: the reference's own float32 sh.rel_l2 reaches 0.02, above the ceiling 0.01", findings[0])
-        # The degenerate class has no ceiling until reviewed: 4x its own maximum.
+        # The degenerate class's own ceilings: its image's are tighter, and its gradients' rel_l2 (reported,
+        # not judged) has none.
         tol, findings = gradcheck.tolerances_from(maxima, "degenerate")
-        self.assertEqual((tol["image"]["max_abs"], tol["sh"]["rel_l2"], findings), (2e-2, 8e-2, []))
+        self.assertEqual((tol["image"]["max_abs"], tol["image"]["rel_l2"], tol["sh"]["rel_l2"], tol["sh"]["bad_fraction"]),
+                         (1e-3, 4e-5, 8e-2, 4e-3))
+        self.assertEqual(findings, ["degenerate: the reference's own float32 image.max_abs reaches 0.005, "
+                                    "above the ceiling 0.001"])
+        self.assertEqual(gradcheck.CLASS_CEILINGS, {"degenerate": {
+            "image": {"rel_l2": 1e-4, "max_abs": 1e-3, "bad_fraction": 1e-3}, "gradient": {"bad_fraction": 1e-2}}})
+        self.assertEqual(gradcheck.CEILED, gradcheck.CLASSES)
         self.assertEqual(gradcheck.CEILINGS, {"image": {"rel_l2": 1e-3, "max_abs": 1e-2, "bad_fraction": 1e-2},
                                               "gradient": {"rel_l2": 1e-2, "bad_fraction": 1e-2}})
 
@@ -361,12 +368,11 @@ class CalibrationTest(Tmp):
         self.assertNotIn(".rel_l2", deg["by"].replace("image.rel_l2", ""))
         self.assertEqual(report["judged"]["degenerate"]["sh"], ["bad_fraction"])
         self.assertEqual(report["proposed"]["gradcheck"]["judged"], report["judged"])
-        self.assertEqual(len(report["review"]), 1)
-        self.assertIn("degenerate: no fixed ceiling", report["review"][0])
+        self.assertEqual(report["review"], [])  # every class has its ceilings now
         # The degenerate jobs one by one: vertex-400 and face-400, two param sets each, per seed.
-        self.assertEqual(sorted(report["unceiled_jobs"]), sorted(f"seed-{s}/{c}-0-{x}" for s in range(2)
-                                                                  for c in ("face-400", "vertex-400") for x in "ab"))
-        self.assertAlmostEqual(report["unceiled_jobs"]["seed-0/face-400-0-a"]["image.rel_l2"], 3e-6)
+        self.assertEqual(sorted(report["per_job"]), sorted(f"seed-{s}/{c}-0-{x}" for s in range(2)
+                                                            for c in ("face-400", "vertex-400") for x in "ab"))
+        self.assertAlmostEqual(report["per_job"]["seed-0/face-400-0-a"]["image.rel_l2"], 3e-6)
         saved = json.loads((self.base / "cal" / "calibration.json").read_text())
         self.assertEqual(saved["proposed"]["gradcheck"]["tolerances"], report["tolerances"])
         self.assertEqual(sorted(p.name for p in (self.base / "cal").iterdir()), ["calibration.json"])

@@ -39,7 +39,7 @@ float32 and finite, and the inputs unchanged by the call.
 --calibrate measures the tolerances from the reference alone, never from a candidate: per seed, the
 truth, then the reference in float32 for every VARIANTS combination, REPEATS times, and two probes and
 four faults that do not enter the tolerances. A tolerance is min(MARGIN x the largest value seen,
-CEILINGS); bad_fraction has a floor. It writes <out>/calibration.json for review: the maxima, the
+CEILINGS, or a class's own in CLASS_CEILINGS); bad_fraction has a floor. It writes <out>/calibration.json for review: the maxima, the
 proposed tolerances, whether each early-termination probe passes them, each fault's separation (the
 best metric's value over its tolerance, at least FAULT_SEPARATION), and findings (a reference
 maximum above a ceiling), each per tolerance class (CLASSES: the regular small cases, the degenerate
@@ -83,11 +83,17 @@ BAD_FRACTION_FLOOR = 1e-4
 # two tets), and one pooled maximum would let those cases loosen the rest.
 CLASSES = ("regular", "degenerate", "lego")
 CASE_CLASS = {"vertex-400": "degenerate", "face-400": "degenerate", "lego": "lego"}
-# Fixed beside the measured tolerances (Book, 2026-11-13): a tolerance never exceeds these. The
-# degenerate class has none until its calibration has been reviewed.
+# Fixed beside the measured tolerances (Book, 2026-11-13): a tolerance never exceeds these, and a
+# reference maximum above one is a finding. The degenerate class has its own (Book, from gc-cal-1's
+# per-job maxima, about an order above them), and none on the gradients' rel_l2, which it reports
+# but does not judge (JUDGED).
 CEILINGS = {"image": {"rel_l2": 1e-3, "max_abs": 1e-2, "bad_fraction": 1e-2},
             "gradient": {"rel_l2": 1e-2, "bad_fraction": 1e-2}}
-CEILED = ("regular", "lego")
+CLASS_CEILINGS = {"degenerate": {"image": {"rel_l2": 1e-4, "max_abs": 1e-3, "bad_fraction": 1e-3},
+                                 "gradient": {"bad_fraction": 1e-2}}}
+CEILED = ("regular", "degenerate", "lego")
+# Reported job by job in the calibration, beside the class maxima.
+PER_JOB_CLASSES = ("degenerate",)
 FAULT_SEPARATION = 10.0
 VARIANTS = {"sort": ("key", "two"), "scan": ("float64", "float32"), "chunk_rows": (32, 64)}
 REPEATS = 3
@@ -122,8 +128,9 @@ def judged_table(classes) -> dict:
     return {c: {q: list(judged(q, c)) for q in QUANTITIES} for c in classes}
 
 
-def ceiling(quantity: str) -> dict:
-    return CEILINGS["image" if quantity == "image" else "gradient"]
+def ceiling(quantity: str, cls: str = "regular") -> dict:
+    """{metric: ceiling} for a quantity in a class; a metric without one is uncapped."""
+    return CLASS_CEILINGS.get(cls, CEILINGS)["image" if quantity == "image" else "gradient"]
 
 
 # --- comparison --------------------------------------------------------------------------------------
@@ -496,8 +503,8 @@ def tolerances_from(maxima: dict, cls: str = "regular") -> tuple:
             t = MARGIN * value
             if name == "bad_fraction":
                 t = max(t, BAD_FRACTION_FLOOR)
-            if cls in CEILED:
-                cap = ceiling(q)[name]
+            cap = ceiling(q, cls).get(name) if cls in CEILED else None
+            if cap is not None:
                 if value > cap:
                     findings.append(f"{cls}: the reference's own float32 {q}.{name} reaches {value:.3g}, "
                                     f"above the ceiling {cap:g}")
@@ -526,7 +533,8 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
               device: str = "cuda", confine=landlock.confine, python: str = sys.executable, nvml=None,
               small_only: bool = False) -> dict:
     report = {"check": "gradcheck-calibration", "seeds": [], "rtol": RTOL, "atol": ATOL, "margin": MARGIN,
-              "ceilings": CEILINGS, "ceiled_classes": list(CEILED), "fault_separation": FAULT_SEPARATION,
+              "ceilings": CEILINGS, "class_ceilings": CLASS_CEILINGS, "ceiled_classes": list(CEILED),
+              "fault_separation": FAULT_SEPARATION,
               "truth_chunk_rows": TRUTH_CHUNK_ROWS}
     if out.exists():
         raise ValueError(f"{out} exists")
@@ -618,14 +626,14 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
                 low = min(best)
                 faults[name][cls] = {"separation": low[0], "by": low[1], "enough": low[0] >= FAULT_SEPARATION,
                                      "per_metric": table, "reported_metric": reported}
-    # The unceiled classes job by job (the largest over the variants), so their ceilings can be set from it.
+    # PER_JOB_CLASSES job by job (the largest over the variants), beside their class maxima.
     per_job = {}
     for s_, (metrics, classes) in enumerate(per_seed):
         for name, jobs in metrics.items():
             if kinds[name] != "variant":
                 continue
             for jid, m in jobs.items():
-                if classes[jid] in CEILED:
+                if classes[jid] not in PER_JOB_CLASSES:
                     continue
                 row = per_job.setdefault(f"seed-{s_}/{jid}", {})
                 for q, ms in worst({jid: m}).items():
@@ -633,7 +641,7 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
                         row[f"{q}.{k}"] = max(row.get(f"{q}.{k}", 0.0), v)
     unceiled = [c for c in present if c not in CEILED]
     report.update(maxima=maxima, tolerances=tolerances, findings=findings, probes=probes, faults=faults,
-                  unceiled_jobs=per_job, judged=judged_table(present),
+                  per_job=per_job, judged=judged_table(present),
                   review=[f"{c}: no fixed ceiling; its tolerances are MARGIN x the measured maximum" for c in unceiled],
                   proposed={"gradcheck": {"tolerances": tolerances, "judged": judged_table(present), "rtol": RTOL,
                                           "atol": ATOL}})
