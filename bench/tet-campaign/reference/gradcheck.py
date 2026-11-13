@@ -30,7 +30,7 @@ fitted model plus noise. Densities come from a target optical depth per tet, log
 Each job's gradients are of a random linear functional, sum(cotangent * image), cotangent ~ N(0, 1).
 
 Per job and quantity (image; density and sh, the linear functional's gradients; density_train and
-sh_train, the training loss's), against the truth: rel_l2 = |a - b| / |b|; max_abs (the image only);
+sh_train, the training loss's), against the truth, with its class's tolerances (CLASSES): rel_l2 = |a - b| / |b|; max_abs (the image only);
 bad_fraction, the share of elements with |a - b| > RTOL |b| + ATOL rms(b). Each must be at most its
 frozen tolerance (<frozen>/freeze.json, "gradcheck"). Also: every output present, of the right shape,
 float32 and finite, and the inputs unchanged by the call.
@@ -41,7 +41,8 @@ four faults that do not enter the tolerances. A tolerance is min(MARGIN x the la
 CEILINGS); bad_fraction has a floor. It writes <out>/calibration.json for review: the maxima, the
 proposed tolerances, whether each early-termination probe passes them, each fault's separation (the
 best metric's value over its tolerance, at least FAULT_SEPARATION), and findings (a reference
-maximum above a ceiling). Nothing is frozen by this script.
+maximum above a ceiling), each per tolerance class (CLASSES: the regular small cases, the degenerate
+ones, lego). Nothing is frozen by this script.
 
 Exit status: 0 pass, 1 fail.
 """
@@ -76,9 +77,16 @@ METRICS = {"image": ("rel_l2", "max_abs", "bad_fraction")}
 GRADIENT_METRICS = ("rel_l2", "bad_fraction")
 MARGIN = 4.0
 BAD_FRACTION_FLOOR = 1e-4
-# Fixed beside the measured tolerances (Book, 2026-11-13): a tolerance never exceeds these.
+# Tolerance classes, calibrated apart: a ray along a face or through a vertex is a tie that float32 and
+# float64 may break differently (h3 diagnosis: a face-plane ray moved 0.027 of length between the face's
+# two tets), and one pooled maximum would let those cases loosen the rest.
+CLASSES = ("regular", "degenerate", "lego")
+CASE_CLASS = {"vertex-400": "degenerate", "face-400": "degenerate", "lego": "lego"}
+# Fixed beside the measured tolerances (Book, 2026-11-13): a tolerance never exceeds these. The
+# degenerate class has none until its calibration has been reviewed.
 CEILINGS = {"image": {"rel_l2": 1e-3, "max_abs": 1e-2, "bad_fraction": 1e-2},
             "gradient": {"rel_l2": 1e-2, "bad_fraction": 1e-2}}
+CEILED = ("regular", "lego")
 FAULT_SEPARATION = 10.0
 VARIANTS = {"sort": ("key", "two"), "scan": ("float64", "float32"), "chunk_rows": (32, 64)}
 REPEATS = 3
@@ -131,8 +139,13 @@ def compare_job(got: dict, want: dict) -> dict:
     return out
 
 
+def case_class(case: str) -> str:
+    return CASE_CLASS.get(case, "regular")
+
+
 def judge(job_metrics: dict, tolerances: dict, want_dtype: str | None = "float32") -> list:
-    """The failures of one job: [(quantity, metric, value, tolerance) or (quantity, error)]."""
+    """The failures of one job against its class's tolerances: [(quantity, metric, value, tolerance) or
+    (quantity, error)]."""
     failures = []
     for q, m in job_metrics.items():
         if "error" in m:
@@ -181,28 +194,44 @@ def sphere_pose(rng, radius: float, elevation=(-0.4, 1.2)) -> np.ndarray:
 
 
 def small_cases(rng) -> list:
-    """[(name, mesh, [(camera, depth range)])] of the small meshes."""
+    """[(name, mesh, [(camera, depth range)], tie)] of the small meshes. tie, for the face case, is the
+    two tets that share the face: their params are made equal and their colour view-independent, so
+    that however a renderer breaks the tie along the face, the image is the same, while counting the
+    face twice or not at all is not."""
     meshes = {n: tetmesh.build(n, seed=int(rng.integers(2 ** 31))) for n in (40, 400, 4000)}
     m = meshes[400]
     inner = np.nonzero(np.abs(m.vertices).max(1) < 1.0)[0]
     v = m.vertices[rng.choice(inner)].astype(np.float64)
-    a, b, c = m.vertices[m.tets[rng.integers(len(m.tets))][:3]].astype(np.float64)
+    t = int(rng.choice(np.nonzero(m.neighbors[:, 3] >= 0)[0]))  # face 3 (vertices 0-2) is shared
+    a, b, c = m.vertices[m.tets[t][:3]].astype(np.float64)
     u = (b - a) / np.linalg.norm(b - a)
     g = (a + b + c) / 3
     axis = np.eye(3)[rng.integers(3)] * rng.choice([-1.0, 1.0])
     close = 1.8 * axis + 0.05 * rng.normal(size=3) * (1 - np.abs(axis))
     wide = (1e-3, 10.0)
     return [
-        ("ring-40", meshes[40], [(look_at(sphere_pose(rng, 4.0), [0, 0, 0], 16, 16), wide) for _ in range(2)]),
-        ("ring-400", m, [(look_at(sphere_pose(rng, 4.0), [0, 0, 0], 32, 32), wide) for _ in range(2)]),
-        ("close-400", m, [(look_at(close, [0, 0, 0], 32, 32), wide)]),
-        ("ring-4000", meshes[4000], [(look_at(sphere_pose(rng, 4.0), [0, 0, 0], 64, 64), wide) for _ in range(2)]),
+        ("ring-40", meshes[40], [(look_at(sphere_pose(rng, 4.0), [0, 0, 0], 16, 16), wide) for _ in range(2)], None),
+        ("ring-400", m, [(look_at(sphere_pose(rng, 4.0), [0, 0, 0], 32, 32), wide) for _ in range(2)], None),
+        ("close-400", m, [(look_at(close, [0, 0, 0], 32, 32), wide)], None),
+        ("ring-4000", meshes[4000], [(look_at(sphere_pose(rng, 4.0), [0, 0, 0], 64, 64), wide) for _ in range(2)],
+         None),
         # Odd sizes: the centre pixel's ray is the optical axis, through the vertex / in the face's plane.
-        ("vertex-400", m, [(look_at(v + 4.0 * sphere_pose(rng, 1.0), v, 33, 33), wide)]),
-        ("face-400", m, [(look_at(g + 6.0 * u, g, 33, 33), wide)]),
-        ("thin-400", m, [(look_at(sphere_pose(rng, 4.0), [0, 0, 0], 32, 32), (1e-5, 2e-3))]),
-        ("opaque-400", m, [(look_at(sphere_pose(rng, 4.0), [0, 0, 0], 32, 32), (30.0, 60.0))]),
+        ("vertex-400", m, [(look_at(v + 4.0 * sphere_pose(rng, 1.0), v, 33, 33), wide)], None),
+        ("face-400", m, [(look_at(g + 6.0 * u, g, 33, 33), wide)], (t, int(m.neighbors[t, 3]))),
+        ("thin-400", m, [(look_at(sphere_pose(rng, 4.0), [0, 0, 0], 32, 32), (1e-5, 2e-3))], None),
+        ("opaque-400", m, [(look_at(sphere_pose(rng, 4.0), [0, 0, 0], 32, 32), (30.0, 60.0))], None),
     ]
+
+
+def tie_params(params: dict, tie) -> dict:
+    """params with the tie's two tets given the first one's density and DC colour, and no linear SH."""
+    if tie is None:
+        return params
+    a, b = tie
+    params["density"][b] = params["density"][a]
+    params["sh"][[a, b], 1:] = 0.0
+    params["sh"][b, 0] = params["sh"][a, 0]
+    return params
 
 
 def lego_cameras(rng, train: Path, quick: bool) -> list:
@@ -226,8 +255,8 @@ def write_cases(inputs: Path, seed: int, lego_mesh: Path, train: Path, quick: bo
     cases = {"seed": seed, "meshes": {}, "jobs": [], "cases": []}
 
     def add(case: str, mesh_name: str, mesh, cams: list, param_sets) -> None:
-        cases["cases"].append({"name": case, "mesh": mesh_name, "tets": int(len(mesh.tets)), "views": len(cams),
-                               "size": [cams[0][0]["width"], cams[0][0]["height"]]})
+        cases["cases"].append({"name": case, "class": case_class(case), "mesh": mesh_name, "tets": int(len(mesh.tets)),
+                               "views": len(cams), "size": [cams[0][0]["width"], cams[0][0]["height"]]})
         for k, (camera, target, depth) in enumerate(cams):
             sets = param_sets(depth)
             cot = rng.normal(size=(camera["height"], camera["width"], 3)).astype(np.float32)
@@ -235,20 +264,21 @@ def write_cases(inputs: Path, seed: int, lego_mesh: Path, train: Path, quick: bo
                 jid = f"{case}-{k}-{'abc'[j]}"
                 np.savez(inputs / "params" / f"{jid}.npz", density=params["density"], sh=params["sh"])
                 np.save(inputs / "cotangents" / f"{jid}.npy", cot)
-                job = {"id": jid, "case": case, "mesh": mesh_name, "camera": camera,
+                job = {"id": jid, "case": case, "class": case_class(case), "mesh": mesh_name, "camera": camera,
                        "params": f"params/{jid}.npz", "cotangent": f"cotangents/{jid}.npy", "target": None}
                 if target is not None:
                     np.save(inputs / "targets" / f"{jid}.npy", target)
                     job["target"] = f"targets/{jid}.npy"
                 cases["jobs"].append(job)
 
-    for case, mesh, cams in small_cases(rng):
+    for case, mesh, cams, tie in small_cases(rng):
         name = f"m{len(mesh.tets)}-{mesh.meta['sha256'][:8]}"
         if name not in cases["meshes"]:
             tetmesh.save(mesh, inputs / "meshes" / f"{name}.npz")
             cases["meshes"][name] = f"meshes/{name}.npz"
         add(case, name, mesh, [(c, None, d) for c, d in cams],
-            lambda d, mesh=mesh: [sample_params(rng, mesh.vertices, mesh.tets, d) for _ in range(2)])
+            lambda d, mesh=mesh, tie=tie: [tie_params(sample_params(rng, mesh.vertices, mesh.tets, d), tie)
+                                           for _ in range(2)])
     if not small_only:
         shutil.copyfile(lego_mesh, inputs / "meshes" / "lego.npz")
         cases["meshes"]["lego"] = "meshes/lego.npz"
@@ -411,7 +441,7 @@ def check(candidate: Path, build_dir: Path, frozen: Path, train: Path, quick: bo
                 with np.load(work / "truth" / "truth" / f"{jid}.npz") as z:
                     want = {k: z[k] for k in z.files}
                 m = compare_job(got, want)
-                found = judge(m, tolerances)
+                found = judge(m, tolerances[job["class"]])
                 jobs[jid] = {q: {k: v for k, v in qm.items() if k != "dtype"} for q, qm in m.items()}
             failures += [[jid, *f] for f in found]
         report.update(jobs=jobs, failures=failures[:50], failure_count=len(failures))
@@ -439,26 +469,33 @@ def calibration_variants() -> list:
     return out
 
 
-def tolerances_from(maxima: dict) -> tuple:
-    """(tolerances, findings) from the reference's maxima {quantity: {metric: value}}."""
+def tolerances_from(maxima: dict, cls: str = "regular") -> tuple:
+    """(tolerances, findings) of one class from the reference's maxima {quantity: {metric: value}}:
+    MARGIN x the maximum (bad_fraction at least its floor), capped by CEILINGS in the CEILED classes."""
     tol, findings = {}, []
     for q, ms in maxima.items():
         tol[q] = {}
         for name, value in ms.items():
-            cap = ceiling(q)[name]
             t = MARGIN * value
             if name == "bad_fraction":
                 t = max(t, BAD_FRACTION_FLOOR)
-            if value > cap:
-                findings.append(f"the reference's own float32 {q}.{name} reaches {value:.3g}, above the ceiling {cap:g}")
-            tol[q][name] = min(t, cap)
+            if cls in CEILED:
+                cap = ceiling(q)[name]
+                if value > cap:
+                    findings.append(f"{cls}: the reference's own float32 {q}.{name} reaches {value:.3g}, "
+                                    f"above the ceiling {cap:g}")
+                t = min(t, cap)
+            tol[q][name] = t
     return tol, findings
 
 
-def worst(per_job: dict, tolerances: dict | None = None) -> dict:
-    """{quantity: {metric: the largest value (or value / tolerance) over the jobs}}."""
+def worst(per_job: dict, tolerances: dict | None = None, classes: dict | None = None, cls: str | None = None) -> dict:
+    """{quantity: {metric: the largest value (or value / tolerance) over the jobs}}; with classes (job id
+    -> class) and cls, over that class's jobs only."""
     out = {}
-    for m in per_job.values():
+    for jid, m in per_job.items():
+        if cls is not None and classes[jid] != cls:
+            continue
         for q, qm in m.items():
             if "error" in qm:
                 continue
@@ -472,7 +509,8 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
               device: str = "cuda", confine=landlock.confine, python: str = sys.executable, nvml=None,
               small_only: bool = False) -> dict:
     report = {"check": "gradcheck-calibration", "seeds": [], "rtol": RTOL, "atol": ATOL, "margin": MARGIN,
-              "ceilings": CEILINGS, "fault_separation": FAULT_SEPARATION, "truth_chunk_rows": TRUTH_CHUNK_ROWS}
+              "ceilings": CEILINGS, "ceiled_classes": list(CEILED), "fault_separation": FAULT_SEPARATION,
+              "truth_chunk_rows": TRUTH_CHUNK_ROWS}
     if out.exists():
         raise ValueError(f"{out} exists")
     if not small_only:
@@ -488,7 +526,7 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
         work = out / f"seed-{s}"
         try:
             work.mkdir()
-            write_cases(work / "inputs", seed, mesh, train, False, fitted, small_only)
+            cases = write_cases(work / "inputs", seed, mesh, train, False, fitted, small_only)
             truth = run_child({"inputs": str(work / "inputs"), "out": str(work / "truth"), "renderer": "tetref",
                                "dtype": "float64", "device": device,
                                "variants": [{"name": "truth", "chunk_rows": TRUTH_CHUNK_ROWS}]},
@@ -510,38 +548,49 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
             errors = [(v, j, r["error"]) for v, jobs in results.items() for j, r in jobs.items() if r["error"]]
             if errors:
                 raise RuntimeError(f"the reference failed: {errors[:3]}")
-            per_seed.append(metrics)
+            per_seed.append((metrics, {j["id"]: j["class"] for j in cases["jobs"]}))
             report["seeds"].append({"seed": seed, "truth": truth, "variants": ref})
         finally:
             shutil.rmtree(work, ignore_errors=True)
     kinds = {v["name"]: v["kind"] for v in variants}
-    maxima = {}
-    for metrics in per_seed:
-        for name, jobs in metrics.items():
-            if kinds[name] == "variant":
-                for q, ms in worst(jobs).items():
-                    for k, v in ms.items():
-                        maxima.setdefault(q, {})[k] = max(maxima.get(q, {}).get(k, 0.0), v)
-    tolerances, findings = tolerances_from(maxima)
-    probes, faults = {}, {}
+    present = sorted({c for _, classes in per_seed for c in classes.values()}, key=CLASSES.index)
+    maxima, tolerances, findings, probes, faults = {}, {}, [], {}, {}
+    for cls in present:
+        mx = {}
+        for metrics, classes in per_seed:
+            for name, jobs in metrics.items():
+                if kinds[name] == "variant":
+                    for q, ms in worst(jobs, classes=classes, cls=cls).items():
+                        for k, v in ms.items():
+                            mx.setdefault(q, {})[k] = max(mx.get(q, {}).get(k, 0.0), v)
+        maxima[cls] = mx
+        tolerances[cls], found = tolerances_from(mx, cls)
+        findings += found
     for name, kind in kinds.items():
         if kind == "probe":
-            ratios = {}
-            for metrics in per_seed:
-                for q, ms in worst(metrics[name], tolerances).items():
-                    for k, v in ms.items():
-                        ratios[f"{q}.{k}"] = max(ratios.get(f"{q}.{k}", 0.0), v)
-            probes[name] = {"worst_ratio": ratios, "passes": all(v <= 1.0 for v in ratios.values())}
+            probes[name] = {}
+            for cls in present:
+                ratios = {}
+                for metrics, classes in per_seed:
+                    for q, ms in worst(metrics[name], tolerances[cls], classes, cls).items():
+                        for k, v in ms.items():
+                            ratios[f"{q}.{k}"] = max(ratios.get(f"{q}.{k}", 0.0), v)
+                probes[name][cls] = {"worst_ratio": ratios, "passes": all(v <= 1.0 for v in ratios.values())}
         elif kind == "fault":
-            # The best catching metric in each seed; the fault's separation is the smallest of those.
-            best = []
-            for metrics in per_seed:
-                ratios = {f"{q}.{k}": v for q, ms in worst(metrics[name], tolerances).items() for k, v in ms.items()}
-                key = max(ratios, key=ratios.get)
-                best.append((ratios[key], key))
-            low = min(best)
-            faults[name] = {"separation": low[0], "by": low[1], "enough": low[0] >= FAULT_SEPARATION}
+            # Per class, the best catching metric in each seed; the separation is the smallest of those.
+            faults[name] = {}
+            for cls in present:
+                best = []
+                for metrics, classes in per_seed:
+                    ratios = {f"{q}.{k}": v for q, ms in worst(metrics[name], tolerances[cls], classes, cls).items()
+                              for k, v in ms.items()}
+                    key = max(ratios, key=ratios.get)
+                    best.append((ratios[key], key))
+                low = min(best)
+                faults[name][cls] = {"separation": low[0], "by": low[1], "enough": low[0] >= FAULT_SEPARATION}
+    unceiled = [c for c in present if c not in CEILED]
     report.update(maxima=maxima, tolerances=tolerances, findings=findings, probes=probes, faults=faults,
+                  review=[f"{c}: no fixed ceiling; its tolerances are MARGIN x the measured maximum" for c in unceiled],
                   proposed={"gradcheck": {"tolerances": tolerances, "rtol": RTOL, "atol": ATOL}})
     (out / "calibration.json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
     return report
