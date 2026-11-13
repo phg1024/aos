@@ -176,7 +176,7 @@ The hypothesis predicts far more pruning at steps 600–1,500 under uniform
 colours, concentrated on the points far from grey.
 
 **The ±1.5 cube holds.** With a4's recipe the largest extent of the fitted
-Gaussians (opacity above 0.05) is ship's 1.369. Drums, the one scene past 1.5
+Gaussians (opacity above 0.05) is ship's: max |coordinate| 1.369 (max |p99.9| 1.363), at 30k. Drums, the one scene past 1.5
 under a1's recipe (p99.9 1.715, max |coordinate| 1.862), falls to 1.122. So
 the tet mesh's ±1.5 cube contains every scene's content, and the from-npz
 check of what lay past 1.5 is no longer needed. What lay past 1.5 under
