@@ -5,7 +5,7 @@
 #                                                          ship:0 drums:0
 #   job.sh <run name> visuals [options] [scene:seed ...]   the same fits with --visuals (model and pictures), by
 #                                                          default lego:0 ficus:0
-#   job.sh <run name> sizing smoke|grid-a|grid-b                   Phase 1: phase1/sizing.py on lego in the tet env,
+#   job.sh <run name> sizing smoke|grid-1|grid-2                   Phase 1: phase1/sizing.py on lego in the tet env,
 #                                                          under AOS_P1_SIZING_SECONDS (default 3600)
 # options, passed to train_blender.py as given (its defaults otherwise): --size 400|800,
 # --opacity-reset 3dgs|none, --opacities-lr 0.NNN, --ssim-padding valid|same, --init-colors uniform|3dgs,
@@ -36,7 +36,7 @@ toolchain_limit=600
 case $mode in toolchain|baseline|visuals|sizing) ;; *) echo "job: mode must be toolchain, baseline, visuals or sizing" >&2; exit 2 ;; esac
 sizing_limit=${AOS_P1_SIZING_SECONDS:-3600}
 if [[ $mode == sizing ]]; then
-  [[ ${1:-} =~ ^(smoke|grid-a|grid-b)$ && $# == 1 ]] || { echo "job: sizing takes one plan: smoke, grid-a or grid-b" >&2; exit 2; }
+  [[ ${1:-} =~ ^(smoke|grid-1|grid-2)$ && $# == 1 ]] || { echo "job: sizing takes one plan: smoke, grid-1 or grid-2" >&2; exit 2; }
   [[ $sizing_limit =~ ^[1-9][0-9]*$ ]] || { echo "job: AOS_P1_SIZING_SECONDS must be whole seconds" >&2; exit 2; }
 fi
 # The trainer's options, before the fits.

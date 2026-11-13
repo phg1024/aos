@@ -1,7 +1,7 @@
 """Phase 1 sizing on the card: how the reference fit's time and quality grow with the tet count and
 the iteration count, on lego, before the freeze picks them.
 
-    <tet env>/bin/python -I sizing.py --scene-dir DIR --out DIR --plan smoke|grid-a|grid-b [--seconds 3300]
+    <tet env>/bin/python -I sizing.py --scene-dir DIR --out DIR --plan smoke|grid-1|grid-2 [--seconds 3300]
 
 For each point count of the plan (the tets are about 6.5 per point):
 1. the mesh, tetmesh.build_for_scene (the scene's own seed), with its build time;
@@ -9,13 +9,17 @@ For each point count of the plan (the tets are about 6.5 per point):
    count, timed by this process, with memcap.Watch polling NVML for the child's peak (limit 8000
    MiB). The recipe has no learning-rate schedule, so a fit of N iterations is the first N
    iterations of a longer one (same seed, same view order): its checkpoints are the shorter fits.
+   The child runs with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (ALLOC_CONF).
    A shorter fit's wall time is derived (the whole fit's, less the loop seconds not spent) and
    marked derived;
 3. train and test PSNR and SSIM at each iteration level, with the reference renderer;
 4. the render time per frame over test poses, one at a time, each synchronized.
+Before the fits, a plan with alloc_ab runs two short fits at one size, PyTorch's default allocator
+against ALLOC_CONF, for the NVML peak, PyTorch's reserved peak and the step time.
 Then, at the plan's profile size, on the fitted model:
 5. a profile of one training step by stage: rays, candidates, segments, sort and composite (render's
-   own profile, which synchronizes between stages), the loss, the backward and Adam;
+   own profile, which synchronizes between stages), the loss, the backward and Adam; with the frame's
+   candidate pairs and hit segments, and PyTorch's allocated and reserved peaks (for bytes per segment);
 6. the variants of the reference (sort two or key, scan float64 or float32): forward and backward
    time, and the largest image difference from the current reference;
 7. the chunk_rows sweep: forward and backward time and PyTorch's peak, each value in turn.
@@ -47,17 +51,26 @@ import tetmesh  # noqa: E402
 
 SCENE = "lego"
 LIMIT_MIB = 8000
+# The fit's allocator. s1 held 7.1 GB on the card for 2.8 GB allocated: the candidate tensors change size
+# from band to band and fragment the default pool. Expandable segments let it grow and reuse in place.
+ALLOC_CONF = "expandable_segments:True"
 VARIANTS = [("two", "float64"), ("key", "float64"), ("two", "float32"), ("key", "float32")]
+# Retuned after smoke (s1: 0.32 s an iteration at 20k points, 134k tets, so 3000 iterations take
+# about 16 minutes, the freeze's target). The grid brackets it: 10k to 40k points, each to 3000
+# iterations, two sizes a job. Candidate pairs grow about as the cube root of the tet count: about
+# 0.25, 0.32, 0.37 and 0.40 s an iteration expected at 10k, 20k, 30k and 40k. Train PSNR on the first
+# train_views views at each level, test PSNR on all 200. alloc_ab: before the fits, two short fits at
+# that size, the default allocator against ALLOC_CONF, for NVML peak and step time.
 PLANS = {
-    # A tiny cell: the GPU path end to end, and the first per-iteration times.
     "smoke": {"points": [20_000], "iterations": 100, "levels": [100], "profile_points": 20_000,
-              "chunk_rows": [32, 64, 128], "render_views": 8, "profile_views": 3},
-    "grid-a": {"points": [50_000, 100_000], "iterations": 3000, "levels": [500, 1000, 2000, 3000],
-               "profile_points": 100_000, "chunk_rows": [16, 32, 64, 128, 200, 400], "render_views": 24,
-               "profile_views": 5},
-    "grid-b": {"points": [200_000, 400_000], "iterations": 3000, "levels": [500, 1000, 2000, 3000],
-               "profile_points": 200_000, "chunk_rows": [16, 32, 64, 128, 200, 400], "render_views": 24,
-               "profile_views": 5},
+              "chunk_rows": [32, 64, 128], "render_views": 8, "profile_views": 3, "train_views": None,
+              "alloc_ab": None},
+    "grid-1": {"points": [10_000, 20_000], "iterations": 3000, "levels": [500, 1000, 2000, 3000],
+               "profile_points": 20_000, "chunk_rows": [32, 64, 128], "render_views": 24, "profile_views": 5,
+               "train_views": 25, "alloc_ab": {"points": 20_000, "iterations": 100}},
+    "grid-2": {"points": [30_000, 40_000], "iterations": 3000, "levels": [500, 1000, 2000, 3000],
+               "profile_points": 40_000, "chunk_rows": [32, 64, 128], "render_views": 24, "profile_views": 5,
+               "train_views": 25, "alloc_ab": None},
 }
 
 
@@ -94,15 +107,18 @@ def write(out: Path, report: dict) -> None:
     os.replace(tmp, out / "sizing.json")
 
 
-def run_fit(scene_dir: Path, mesh_path: Path, cell: Path, iterations: int, seconds: float) -> dict:
-    """tetloop.py in a child process group, timed here, its NVML peak watched; stopped at seconds."""
+def run_fit(scene_dir: Path, mesh_path: Path, cell: Path, iterations: int, seconds: float,
+            alloc_conf: str | None = ALLOC_CONF) -> dict:
+    """tetloop.py in a child process group, timed here, its NVML peak watched; stopped at seconds.
+    alloc_conf is the child's PYTORCH_CUDA_ALLOC_CONF (None: PyTorch's default allocator)."""
     card = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     nvml = memcap.Nvml()
     handle = nvml.card(card)
     cmd = [sys.executable, "-I", str(CODE / "reference" / "tetloop.py"), "--scene-dir", str(scene_dir),
            "--mesh", str(mesh_path), "--out", str(cell), "--iterations", str(iterations), "--device", "cuda"]
     t0 = time.perf_counter()
-    child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                             env=child_env(alloc_conf))
 
     def kill():
         try:
@@ -126,6 +142,13 @@ def run_fit(scene_dir: Path, mesh_path: Path, cell: Path, iterations: int, secon
     except (IndexError, ValueError):
         result["summary"] = None
     return result
+
+
+def child_env(alloc_conf: str | None) -> dict:
+    env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+    if alloc_conf:
+        env["PYTORCH_CUDA_ALLOC_CONF"] = alloc_conf
+    return env
 
 
 def model_at(cell: Path, level: int, iterations: int) -> Path:
@@ -184,6 +207,7 @@ def train_step_times(prepared, params, train, views: int, warmup: int = 1, **kw)
     opt = torch.optim.Adam([density, sh], lr=1e-3, eps=1e-15)
     images = torch.as_tensor(train.images[:max(views, 1)], device="cuda").float() / 255.0
     stages: dict = {}
+    torch.cuda.reset_peak_memory_stats()
     for k in range(warmup + views):
         profile = {}
         torch.cuda.synchronize()
@@ -205,9 +229,17 @@ def train_step_times(prepared, params, train, views: int, warmup: int = 1, **kw)
         t4 = time.perf_counter()
         if k < warmup:
             continue
+        counts = {k: profile.pop(k) for k in ("candidate_pairs", "hit_segments")}
         for name, v in dict(profile, render=t1 - t0, loss=t2 - t1, backward=t3 - t2, adam=t4 - t3, step=t4 - t0).items():
             stages.setdefault(name, []).append(v)
-    return {name: median_ms(v) for name, v in stages.items()}
+        for name, v in counts.items():
+            stages.setdefault(name, []).append(v)
+    out = {name: median_ms(v) for name, v in stages.items() if name not in ("candidate_pairs", "hit_segments")}
+    out.update(candidate_pairs=float(np.median(stages["candidate_pairs"])),
+               hit_segments=float(np.median(stages["hit_segments"])),
+               torch_peak_allocated_mib=torch.cuda.max_memory_allocated() / 2 ** 20,
+               torch_peak_reserved_mib=torch.cuda.max_memory_reserved() / 2 ** 20)
+    return out
 
 
 def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
@@ -215,7 +247,7 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
     check_plan(plan, tetloop.RECIPE["checkpoint_every"])
     clock = Clock(seconds)
     out.mkdir(parents=True)
-    report = {"plan": plan_name, "settings": plan, "recipe": tetloop.RECIPE, "scene": SCENE,
+    report = {"plan": plan_name, "settings": plan, "recipe": tetloop.RECIPE, "scene": SCENE, "alloc_conf": ALLOC_CONF,
               "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""), "cells": [], "skipped": []}
     failed = False
     meshes = {}
@@ -228,6 +260,18 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
         report.setdefault("meshes", {})[str(points)] = {"tets": mesh.meta["tets"], "build_seconds": time.perf_counter() - t0,
                                                          "sha256": mesh.meta["sha256"]}
     write(out, report)
+    ab = plan["alloc_ab"]
+    if ab and clock.left() > 600:
+        mesh_path = meshes[ab["points"]]
+        for name, conf in (("default", None), ("expandable", ALLOC_CONF)):
+            run = run_fit(scene_dir, mesh_path, out / f"alloc-{name}", ab["iterations"], clock.left() - 30, conf)
+            s_ = run["summary"] or {}
+            report.setdefault("alloc_ab", {})[name] = {
+                "alloc_conf": conf, "exit": run["exit"], "nvml_peak_mib": run["nvml"]["peak_mib"],
+                "seconds_per_iteration": s_.get("seconds_per_iteration"),
+                "torch_peak_allocated_mib": s_.get("torch_peak_allocated_mib"),
+                "torch_peak_reserved_mib": s_.get("torch_peak_reserved_mib")}
+            write(out, report)
     fits = {}
     for points in plan["points"]:
         if clock.left() < 60:
@@ -254,7 +298,8 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
                 try:
                     model = model_at(cell, level, plan["iterations"])
                     for split in ("train", "test"):
-                        ev = tetloop.evaluate(tetref, scene_dir, meshes[points], model, split, "cuda")
+                        ev = tetloop.evaluate(tetref, scene_dir, meshes[points], model, split, "cuda",
+                                              plan["train_views"] if split == "train" else None)
                         entry[split] = {"psnr": ev["psnr"], "ssim": ev["ssim"], "views": ev["views"]}
                     if summary:
                         entry["fit_wall_seconds"] = (fit["wall_seconds"] if level == plan["iterations"] else
@@ -263,6 +308,7 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
                         entry["fit_wall_derived"] = level != plan["iterations"]
                         entry["seconds_per_iteration"] = summary["seconds_per_iteration"]
                         entry["torch_peak_allocated_mib"] = summary["torch_peak_allocated_mib"]
+                        entry["torch_peak_reserved_mib"] = summary.get("torch_peak_reserved_mib")
                     entry["nvml_peak_mib"] = fit["nvml"]["peak_mib"]
                 except Exception as e:  # noqa: BLE001 - recorded
                     entry["error"] = f"{type(e).__name__}: {e}"
@@ -286,7 +332,11 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
         prepared, params, _ = gpu_model(meshes[points], model)
         views = plan["profile_views"]
         if clock.left() > 120:
-            report["profile"] = {"points": points, "views": views, "stages_ms": train_step_times(prepared, params, train, views)}
+            stages = train_step_times(prepared, params, train, views)
+            mem = {k: stages.pop(k) for k in ("candidate_pairs", "hit_segments", "torch_peak_allocated_mib",
+                                              "torch_peak_reserved_mib")}
+            report["profile"] = {"points": points, "views": views, "stages_ms": stages, "memory": mem,
+                                 "allocator": "PyTorch's default (this process)"}
             write(out, report)
         with torch.no_grad():
             base = tetref.render(prepared, params, tetloop.camera(train, 0)).cpu().numpy()
@@ -298,6 +348,7 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
                 img = tetref.render(prepared, params, tetloop.camera(train, 0), sort=sort, scan=scan).cpu().numpy()
             stages = train_step_times(prepared, params, train, views, sort=sort, scan=scan)
             report.setdefault("variants", []).append({"sort": sort, "scan": scan, "step_ms": stages["step"],
+                                                      "torch_peak_reserved_mib": stages["torch_peak_reserved_mib"],
                                                       "render_ms": stages["render"], "backward_ms": stages["backward"],
                                                       "max_abs_diff": float(np.abs(img - base).max())})
             write(out, report)
@@ -311,7 +362,9 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
             try:
                 stages = train_step_times(prepared, params, train, views, chunk_rows=rows)
                 entry.update(step_ms=stages["step"], render_ms=stages["render"], backward_ms=stages["backward"],
-                             torch_peak_allocated_mib=torch.cuda.max_memory_allocated() / 2 ** 20)
+                             hit_segments=stages["hit_segments"],
+                             torch_peak_allocated_mib=stages["torch_peak_allocated_mib"],
+                             torch_peak_reserved_mib=stages["torch_peak_reserved_mib"])
             except torch.cuda.OutOfMemoryError as e:
                 entry["error"] = f"out of memory: {e}"[:300]
             report.setdefault("chunk_sweep", []).append(entry)

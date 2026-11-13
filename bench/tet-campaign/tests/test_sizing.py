@@ -42,6 +42,23 @@ class SizingTest(unittest.TestCase):
         smoke = sizing.PLANS["smoke"]
         self.assertEqual((smoke["points"], smoke["iterations"]), ([20_000], 100))
 
+    def test_the_grid_brackets_smoke(self):
+        self.assertEqual(sorted(sizing.PLANS), ["grid-1", "grid-2", "smoke"])
+        self.assertEqual(sizing.PLANS["grid-1"]["points"] + sizing.PLANS["grid-2"]["points"],
+                         [10_000, 20_000, 30_000, 40_000])
+        for name in ("grid-1", "grid-2"):
+            self.assertEqual((sizing.PLANS[name]["iterations"], sizing.PLANS[name]["train_views"]), (3000, 25))
+        self.assertEqual(sizing.PLANS["grid-1"]["alloc_ab"], {"points": 20_000, "iterations": 100})
+        self.assertEqual(sizing.ALLOC_CONF, "expandable_segments:True")
+
+    def test_child_env_sets_or_clears_the_allocator(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"PYTORCH_CUDA_ALLOC_CONF": "x", "KEEP": "1"}):
+            self.assertNotIn("PYTORCH_CUDA_ALLOC_CONF", sizing.child_env(None))
+            self.assertEqual(sizing.child_env(sizing.ALLOC_CONF)["PYTORCH_CUDA_ALLOC_CONF"], sizing.ALLOC_CONF)
+            self.assertEqual(sizing.child_env(None)["KEEP"], "1")
+
     def test_refuses_an_existing_out(self):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(sizing.main(["--scene-dir", d, "--out", d, "--plan", "smoke"]), 2)

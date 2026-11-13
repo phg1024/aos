@@ -203,7 +203,7 @@ outcome "job.sh: sizing runs phase1/sizing.py in the tet env on lego, marked, 12
 expect_job "a failed sizing run" 7 si2 STUB_SIZING_FAIL=1 -- sizing smoke
 expect_job "sizing with no plan" 2 si3 -- sizing
 expect_job "sizing with an unknown plan" 2 si4 -- sizing everything
-NOW=2026-11-11T05:30:00-08:00 expect_job "sizing at 05:30 is not started" 8 si5 -- sizing grid-a
+NOW=2026-11-11T05:30:00-08:00 expect_job "sizing at 05:30 is not started" 8 si5 -- sizing grid-1
 AOS_P1_SIZING_SECONDS=600 NOW=2026-11-11T05:30:00-08:00 expect_job "a 10 min sizing run at 05:30" 0 si6 -- sizing smoke
 expect_job "a scene with no data" 2 b5 -- baseline lego:0 lego
 mv "$S/torch-home/hub/checkpoints/vgg16-397923af.pth" "$T/vgg"
@@ -469,7 +469,7 @@ bad= args=$(ray_args)
 [[ $args == *"AOS_P0_FIT_SECONDS=3600 AOS_P1_SIZING_SECONDS=3600 $S/code/phase0/job.sh s1 sizing smoke " ]] || bad="$bad; entrypoint"
 outcome "submit.sh sizing: the card, its own limit, the plan passed through" "${bad:+$bad: $args}"
 refuse_submit "sizing with an unknown plan" 2 zsh "$campaign/phase0/submit.sh" s2 sizing everything
-refuse_submit "sizing with two plans" 2 zsh "$campaign/phase0/submit.sh" s3 sizing smoke grid-a
+refuse_submit "sizing with two plans" 2 zsh "$campaign/phase0/submit.sh" s3 sizing smoke grid-1
 submit zsh "$campaign/phase0/submit.sh" e1 build gsplat
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-build-e1 "* ]] || bad="submission id"

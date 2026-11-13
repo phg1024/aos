@@ -191,12 +191,14 @@ def fit(renderer, scene_dir: Path, mesh_path: Path, out: Path, recipe: dict, dev
     return {"iterations": recipe["iterations"], "resumed_from": start, "last_loss": loss_value, "written": written,
             "tets": int(len(mesh.tets)), "setup_seconds": t_loop - t_start, "loop_seconds": loop_seconds,
             "seconds_per_iteration": loop_seconds / max(1, recipe["iterations"] - start),
-            "torch_peak_allocated_mib": torch.cuda.max_memory_allocated() / 2 ** 20 if cuda else None}
+            "torch_peak_allocated_mib": torch.cuda.max_memory_allocated() / 2 ** 20 if cuda else None,
+            "torch_peak_reserved_mib": torch.cuda.max_memory_reserved() / 2 ** 20 if cuda else None}
 
 
 def evaluate(renderer, scene_dir: Path, mesh_path: Path, model_path: Path, split: str = "test",
-             device: str = "cuda") -> dict:
-    """PSNR and SSIM of a model on a split's views (quality.py, float64), with renderer."""
+             device: str = "cuda", views: int | None = None) -> dict:
+    """PSNR and SSIM of a model on a split's views (quality.py, float64), with renderer; with views,
+    the first that many only."""
     import torch
 
     density, sh, meta = load_model(model_path)
@@ -211,7 +213,7 @@ def evaluate(renderer, scene_dir: Path, mesh_path: Path, model_path: Path, split
     params = {"density": torch.as_tensor(density, device=device), "sh": torch.as_tensor(sh, device=device)}
     psnrs, ssims = [], []
     with torch.no_grad():
-        for i in range(len(data.names)):
+        for i in range(min(len(data.names), views or len(data.names))):
             img = renderer.render(prepared, params, camera(data, i)).clamp(0.0, 1.0).double().cpu().numpy()
             gt = data.images[i].astype(np.float64) / 255.0
             psnrs.append(quality.psnr(img, gt))

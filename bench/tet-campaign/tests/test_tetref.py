@@ -263,8 +263,15 @@ class VectorizedTest(unittest.TestCase):
         mesh, raw, sh, cam = random_case(3)
         profile = {}
         self.render(mesh.vertices, mesh.tets, raw, sh, cam, chunk_rows=3, profile=profile)
-        self.assertEqual(sorted(profile), ["candidates", "composite", "rays", "segments", "sort"])
+        self.assertEqual(sorted(profile), ["candidate_pairs", "candidates", "composite", "hit_segments", "rays",
+                                           "segments", "sort"])
         self.assertTrue(all(v >= 0 for v in profile.values()))
+        self.assertGreater(profile["hit_segments"], 0)
+        self.assertGreaterEqual(profile["candidate_pairs"], profile["hit_segments"])
+
+    def test_the_default_is_the_key_sort_and_the_float64_scan(self):
+        from tetref import vectorized
+        self.assertEqual((vectorized.SORT, vectorized.SCAN), ("key", "float64"))
 
     def test_a_camera_inside_the_mesh_is_refused(self):
         mesh, raw, sh, _ = random_case(2)

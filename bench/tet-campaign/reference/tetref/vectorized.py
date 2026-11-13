@@ -33,7 +33,9 @@ from . import spec
 CHUNK_ROWS = 64
 # The variants the sizing job times (order(), log_transmittance_*); the freeze keeps the fastest
 # whose images match.
-SORT = "two"
+# s1 (20k points, 400 px): the key sort saved about 2% of a step (317 against 325 ms); the float32 scan
+# saved nothing in all (its backward was slower), so the float64 scan stays: as fast, more accurate.
+SORT = "key"
 SCAN = "float64"
 
 
@@ -217,7 +219,8 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
            chunk_rows: int = CHUNK_ROWS, sort: str = SORT, scan: str = SCAN, profile: dict | None = None):
     """[H, W, 3] in params' dtype and device. sort and scan pick the variants (order(), the two
     log_transmittance functions); profile, a dict, collects seconds per stage (rays, candidates,
-    segments, sort, composite), synchronizing the card between stages, so only for measuring."""
+    segments, sort, composite), synchronizing the card between stages, so only for measuring, and the
+    frame's candidate_pairs and hit_segments."""
     density, sh = params["density"], params["sh"]
     dtype, device = density.dtype, density.device
     W, H = int(camera["width"]), int(camera["height"])
@@ -234,6 +237,9 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
             pix, tet = band_pairs(c0, c1, r0, r1, row0, row1, W)
             _tick(profile, "candidates")
             t_in, length, hit = segments(mesh, origin, dirs, pix, tet)
+            if profile is not None:
+                profile["candidate_pairs"] = profile.get("candidate_pairs", 0) + len(pix)
+                profile["hit_segments"] = profile.get("hit_segments", 0) + int(hit.sum())
             pix, tet, t_in, length = pix[hit], tet[hit], t_in[hit], length[hit]
             _tick(profile, "segments")
         bands.append(composite(pix - row0 * W, t_in, length, tet, sigma, rgb, (row1 - row0) * W, background,
