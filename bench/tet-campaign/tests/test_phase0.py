@@ -805,15 +805,28 @@ class InstalledGsplatTest(unittest.TestCase):
 
 
 class RecipeChoicesTest(unittest.TestCase):
-    def test_defaults_stay_gsplats(self):
+    def test_defaults_are_3dgs_since_a4(self):
         r = train_blender.RECIPE
-        self.assertEqual((r["opacities_lr"], r["loss_ssim_padding"], r["init_colors"], r["init_quats"]),
-                         (0.05, "valid", "uniform", "random"))
+        self.assertEqual((r["opacity_reset"], r["opacities_lr"], r["loss_ssim_padding"], r["init_colors"],
+                          r["init_quats"]), ("3dgs", 0.05, "same", "3dgs", "identity"))
         for k, allowed in train_blender.CHOICES.items():
             self.assertIn(r[k], allowed)
-        # summarize reads a report from before a field with the value the field now defaults to (but resets).
-        for k, before in summarize.RECIPE_BEFORE_FIELDS.items():
-            self.assertEqual(before, "none" if k == "opacity_reset" else r[k], k)
+
+    def test_old_reports_read_as_what_they_ran_with(self):
+        # p0 (no opacity_reset, init_colors or init_quats fields) ran 1.5.3 as released with gsplat's example
+        # recipe; a report that has a field is read as it says.
+        self.assertEqual(summarize.RECIPE_BEFORE_FIELDS, {"opacity_reset": "none", "opacities_lr": 0.05,
+                                                          "loss_ssim_padding": "valid", "init_colors": "uniform",
+                                                          "init_quats": "random"})
+        base = {"scene": "ficus", "seed": 0, "complete": True, "evals": [], "versions": {}, "size": 400}
+        p0 = dict(base, _file="a", recipe={"packed": False, "loss_ssim_padding": "valid"})
+        read = summarize.summarize([p0])["versions"]
+        self.assertEqual({k: read[k] for k in summarize.RECIPE_BEFORE_FIELDS},
+                         {"opacity_reset": "none", "opacities_lr": "0.05", "loss_ssim_padding": "valid",
+                          "init_colors": "uniform", "init_quats": "random"})
+        now = dict(base, _file="b", seed=1, recipe=dict(train_blender.RECIPE))
+        self.assertEqual(sorted(summarize.summarize([p0, now])["versions_disagree"]),
+                         ["init_colors", "init_quats", "loss_ssim_padding", "opacity_reset"])
 
     def test_3dgs_colors_are_127_over_255_at_the_same_points(self):
         recipe = dict(train_blender.RECIPE, init_num_pts=500)
@@ -845,13 +858,14 @@ class RecipeChoicesTest(unittest.TestCase):
         self.assertEqual((status, size), (0, 400))
         self.assertEqual({k: v for k, v in recipe.items() if k not in ("max_steps", "eval_steps")},
                          {k: v for k, v in train_blender.RECIPE.items() if k not in ("max_steps", "eval_steps")})
-        status, [(recipe, size)] = self.recipe_from("--size", "800", "--opacities-lr", "0.025", "--ssim-padding", "same",
-                                                    "--init-colors", "3dgs", "--init-quats", "identity",
+        # gsplat's example's recipe, as a1 ran it, is still one command line away.
+        status, [(recipe, size)] = self.recipe_from("--size", "800", "--opacities-lr", "0.025", "--ssim-padding", "valid",
+                                                    "--init-colors", "uniform", "--init-quats", "random",
                                                     "--opacity-reset", "none")
         self.assertEqual(size, 800)
         changed = {k: v for k, v in recipe.items() if train_blender.RECIPE.get(k) != v}
-        self.assertEqual(changed, {"opacities_lr": 0.025, "loss_ssim_padding": "same", "init_colors": "3dgs",
-                                   "init_quats": "identity", "opacity_reset": "none"})
+        self.assertEqual(changed, {"opacities_lr": 0.025, "loss_ssim_padding": "valid", "init_colors": "uniform",
+                                   "init_quats": "random", "opacity_reset": "none"})
 
     def test_cli_refuses(self):
         self.assertEqual(self.recipe_from("--size", "600")[0], 2)
@@ -872,7 +886,7 @@ class RecipeChoicesTest(unittest.TestCase):
         same = summarize.summarize([dict(base, _file="a"), dict(base, _file="b", seed=1)])
         self.assertEqual(same["versions_disagree"], {})
         mixed = summarize.summarize([dict(base, _file="a"), dict(base, _file="b", seed=1, size=800,
-                                                              recipe=dict(base["recipe"], loss_ssim_padding="same"))])
+                                                              recipe=dict(base["recipe"], loss_ssim_padding="valid"))])
         self.assertEqual(sorted(mixed["versions_disagree"]), ["loss_ssim_padding", "size"])
 
 

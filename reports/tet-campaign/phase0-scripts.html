@@ -144,6 +144,21 @@
   </ul>
   <p>Tests: 151 unit tests on the Mac (8 skipped) and 113 script tests. Linux was not run: Docker is down.</p>
 
+  <h2>The bar is met: a1 to a5 (2026-11-12)</h2>
+  <p>All runs are at 800 px, PSNR at 30k, against the 3DGS paper (lego 35.78, ficus 34.87, ship 30.80, drums 26.15).</p>
+  <div class="wrap"><table>
+    <tr><th>run</th><th>recipe</th><th>lego</th><th>ficus</th><th>ship</th><th>drums</th></tr>
+    <tr><td>a1</td><td>gsplat's example + 3DGS resets, s0: the first acceptance run</td><td>35.43 (&minus;0.35)</td><td>34.35 (&minus;0.52)</td><td>31.11 (+0.31)</td><td>26.00 (&minus;0.15)</td></tr>
+    <tr><td>a1 + a2</td><td>the same, ficus s0, s1, s2</td><td></td><td>34.11 &plusmn; 0.21 (&minus;0.76)</td><td></td><td></td></tr>
+    <tr><td>a3</td><td>ficus s0, all three 3DGS choices</td><td></td><td>34.865 (&minus;0.005)</td><td></td><td></td></tr>
+    <tr><td>a4</td><td>all three 3DGS choices, now the defaults</td><td>35.764 (&minus;0.016)</td><td>34.851 &plusmn; 0.015, 3 seeds (&minus;0.019)</td><td>30.862 (+0.062)</td><td>26.143 (&minus;0.007)</td></tr>
+  </table></div>
+  <p>a1's fits took 10 to 13 minutes each, with peaks of about 2.9 to 3.0 GB, inside the estimates. <b>a4 meets the bar on every scene</b>, each well inside 0.5 dB. The trainer's defaults are now 3DGS's values: SSIM "same" padding, grey initial colours (127/255) and identity rotations, together with the 3DGS opacity resets. A report from before a field existed still reads as what it ran with, and a test checks that.</p>
+  <p><b>Which choice does the work (a5, ficus s0, one change from a1 each).</b> SSIM "same" alone gave 34.200 (&minus;0.150), identity rotations alone 34.185 (&minus;0.165), and 3DGS colours alone 34.857 (+0.507). The colours alone also reproduce a3 and a4's 7k score (33.24 against 31.19), Gaussian count (294k against 224k) and count above opacity 0.05 (138k against 98k). Only the colours were measured to matter, on ficus with one seed per choice. The other two moved PSNR by less than the old recipe's seed spread. All three stay at 3DGS's values because a4's acceptance ran with all three.</p>
+  <p><b>Why the colours matter: a hypothesis, not tested.</b> Adam moves each parameter by about its learning rate per step. Opacity's rate is 20 times the colour's, so a badly coloured Gaussian is cheaper to make transparent than to recolour. In about 60 steps its opacity can fall below the prune threshold, while its colour moves about 0.04. Uniform-random starting colours make many of the initial points outliers, and those are pruned from step 600, before densification can use them as seeds. A uniform grey start makes no Gaussian an outlier. Thin, sparse ficus would feel this most, which fits its 2 dB gap at 7k and its 70k fewer Gaussians. To settle it, a minute per run at 400 px: ficus for 3,000 steps under both starts, with the strategy's verbose counts, and the survivors at step 600 binned by how far their starting colour is from grey.</p>
+  <p><b>The &plusmn;1.5 cube holds.</b> With a4's recipe the largest extent of the fitted Gaussians is ship's 1.369. Drums, the only scene past 1.5 under a1's recipe (p99.9 1.715, max 1.862), falls to 1.122. So the tet mesh's &plusmn;1.5 cube contains every scene, and the drums check from the saved model is no longer needed.</p>
+  <p>Next: the 400 px campaign baseline runs again with these defaults (lego with 3 seeds, the others with 1). Tests: 155 unit tests (8 skipped) and 113 script tests on the Mac.</p>
+
   <h2>How to run the tests</h2>
   <pre>python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_*.py'
 bash bench/tet-campaign/tests/test_phase0_scripts.sh</pre>

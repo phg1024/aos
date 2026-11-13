@@ -39,6 +39,8 @@ def load_fits(run_dir: Path) -> list[dict]:
     return fits
 
 
+# What a report from before a field existed ran with: gsplat 1.5.3 as released (no resets) and its
+# example's recipe. The trainer's defaults have since moved to 3DGS's; these stay.
 RECIPE_BEFORE_FIELDS = {"opacity_reset": "none", "opacities_lr": 0.05, "loss_ssim_padding": "valid",
                         "init_colors": "uniform", "init_quats": "random"}
 

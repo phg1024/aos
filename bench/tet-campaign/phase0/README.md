@@ -106,17 +106,17 @@ work leans on it.
    over 0.5 dB gets a named cause, with a test, never a shrug.
 3. **Then** the 400 px campaign baseline runs again with the final recipe:
    lego with 3 seeds, the others with 1.
-4. **Measuring the recipe's differences from 3DGS, one at a time.** These are
-   recipe fields and job options. Their defaults stay gsplat's until a
-   measurement says otherwise:
+4. **The recipe's differences from 3DGS** are recipe fields and job options,
+   so each can be measured on its own. Since a4 the defaults are 3DGS's
+   values; gsplat 1.5.3's example (p0, a1) is one command line away:
 
-   | field (job option) | default (gsplat 1.5.3's example) | 3DGS (graphdeco-inria/gaussian-splatting, read 2026-11-12) |
-   | --- | --- | --- |
-   | `opacity_reset` (`--opacity-reset`) | `3dgs` (restored; `none` is 1.5.3 as released) | resets at 3k, 6k, 9k, 12k |
-   | `opacities_lr` (`--opacities-lr`) | 0.05 | 0.05 in `arguments/__init__.py` at f11001b (2023-10-23) and in the initial 2023-07 release, which made the paper's numbers; 0.025 on main since the 2024-08/10 releases. **Same as ours.** |
-   | `loss_ssim_padding` (`--ssim-padding`) | `valid` | `same`: `utils/loss_utils.py`, `F.conv2d(..., padding=window_size // 2)`. **Differs.** |
-   | `init_colors` (`--init-colors`) | `uniform` RGB in [0, 1] | `3dgs`: `scene/dataset_readers.py` draws SH DC uniform in [0, 1/255]; `storePly` writes `SH2RGB(shs) * 255` as `u1`, and `fetchPly` reads it back over 255, so every point is 127/255. **Differs.** |
-   | `init_quats` (`--init-quats`) | `random` | `identity`: `scene/gaussian_model.py` `create_from_pcd`, `rots[:, 0] = 1`. **Differs.** |
+   | field (job option) | default (3DGS's, since a4) | gsplat 1.5.3's example | 3DGS (graphdeco-inria/gaussian-splatting, read 2026-11-12) |
+   | --- | --- | --- | --- |
+   | `opacity_reset` (`--opacity-reset`) | `3dgs` | `none` (never resets, as released) | resets at 3k, 6k, 9k, 12k |
+   | `opacities_lr` (`--opacities-lr`) | 0.05 | 0.05 | 0.05 in `arguments/__init__.py` at f11001b (2023-10-23) and in the initial 2023-07 release, which made the paper's numbers; 0.025 on main since the 2024-08/10 releases. **Same as ours.** |
+   | `loss_ssim_padding` (`--ssim-padding`) | `same` | `valid` | `same`: `utils/loss_utils.py`, `F.conv2d(..., padding=window_size // 2)`. **Differs.** |
+   | `init_colors` (`--init-colors`) | `3dgs` | `uniform` RGB in [0, 1] | `3dgs`: `scene/dataset_readers.py` draws SH DC uniform in [0, 1/255]; `storePly` writes `SH2RGB(shs) * 255` as `u1`, and `fetchPly` reads it back over 255, so every point is 127/255. **Differs.** |
+   | `init_quats` (`--init-quats`) | `identity` | `random` | `identity`: `scene/gaussian_model.py` `create_from_pcd`, `rots[:, 0] = 1`. **Differs.** |
 
    The initial points, scales and opacities match 3DGS (`create_from_pcd`).
    The points are 100,000, uniform in [-1.3, 1.3]^3. The opacities are
@@ -130,8 +130,58 @@ work leans on it.
      checked.
 
    A run whose fits disagree on the size or on any of these fails
-   `summarize.py`; a report from before a field existed reads as what it ran
-   with.
+   `summarize.py`. A report from before a field existed reads as what it ran
+   with: gsplat's example, without resets.
+
+**How the bar was met (2026-11-12; 800 px, PSNR at 30k against the paper).**
+
+| run | recipe | lego 35.78 | ficus 34.87 | ship 30.80 | drums 26.15 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| a1 | gsplat's example + 3DGS resets, s0 | 35.43 (−0.35) | 34.35 (−0.52) | 31.11 (+0.31) | 26.00 (−0.15) |
+| a1 + a2 | the same, ficus s0, s1, s2 | | 34.11 ± 0.21 (−0.76) | | |
+| a3 | ficus s0, all three 3DGS choices | | 34.865 (−0.005) | | |
+| a4 | all three 3DGS choices (the defaults now) | 35.764 (−0.016) | 34.851 ± 0.015, 3 seeds (−0.019) | 30.862 (+0.062) | 26.143 (−0.007) |
+
+a4 meets the bar on every scene, well inside 0.5 dB. Ship's worst test views,
+92–101, are a camera coverage gap that the paper had too (above).
+
+**Which choice does the work (a5: ficus s0 at 800 px, one change from a1
+each).** SSIM "same" alone gave 34.200 (−0.150 against a1's 34.350), identity
+rotations alone 34.185 (−0.165), and 3DGS colours alone 34.857 (+0.507).
+3DGS colours alone also match a3 and a4 in the 7k score (33.24, against
+31.19), the Gaussian count (294k against 224k) and the count above opacity
+0.05 (138k against 98k). Only the colours were measured to matter, and only
+on ficus, one seed per choice. The other two moved PSNR by less than the old
+recipe's seed spread (0.21). All three stay at 3DGS's values anyway, because
+a4's acceptance ran with all three and the bar is "match 3DGS".
+
+**Why uniform-random colours cost ficus about 0.5–0.75 dB and 70k Gaussians:
+a hypothesis, not tested.** Adam moves every parameter by roughly its learning
+rate per step, whatever the gradient's size. Opacity's rate (0.05) is 20 times
+the colour's (sh0, 0.0025). So when a Gaussian's colour is wrong, the fastest
+fix the loss has is to make it transparent: in 60 steps opacity can fall from
+0.1 to below `prune_opa` (0.005), while the colour can move about 0.04 in RGB.
+With uniform-random colours, most of the 100,000 initial points are far from
+both the white background and the scene's colours, so many vanish in the first
+few hundred steps. They are pruned from step 600, before densification has
+seeds where they were. 3DGS's grey start (127/255) is equally wrong
+everywhere and no Gaussian is an outlier, so more survive to be cloned and
+split. A thin, sparse scene like ficus would feel this most, which fits the
+larger 7k gap (2 dB) than 30k gap (0.5 dB), and the 70k fewer Gaussians. What
+would settle it, on the card for about a minute each at 400 px: ficus s0 for
+3,000 steps under both colour starts, with gsplat's DefaultStrategy verbose,
+which prints duplicated, split and pruned counts every 100 steps. Add the
+survivors at step 600 binned by their initial colour's distance from grey.
+The hypothesis predicts far more pruning at steps 600–1,500 under uniform
+colours, concentrated on the points far from grey.
+
+**The ±1.5 cube holds.** With a4's recipe the largest extent of the fitted
+Gaussians (opacity above 0.05) is ship's 1.369. Drums, the one scene past 1.5
+under a1's recipe (p99.9 1.715, max |coordinate| 1.862), falls to 1.122. So
+the tet mesh's ±1.5 cube contains every scene's content, and the from-npz
+check of what lay past 1.5 is no longer needed. What lay past 1.5 under
+a1's recipe was presumably floaters, which the better start does not grow;
+that was not checked.
 
 **Camera coverage.** `python3 -I reference/coverage.py <scene dir>` prints,
 as JSON, each test view's elevation, azimuth, nearest train camera and the
@@ -157,11 +207,13 @@ not measured:
 
 ## Recipe and scoring (decided 2026-11-11)
 
-- **Recipe:** gsplat 1.5.3's `simple_trainer.py` defaults, with three
-  choices made for Blender scenes: 100,000 random initial points in
-  [−1.3, 1.3]³ as 3DGS does (there is no SfM), a white background, and the
-  loss's SSIM as its own PyTorch convolution (valid padding) instead of the
-  `fused_ssim` package, checked at startup against `quality.ssim` to 1e-9.
+- **Recipe:** gsplat 1.5.3's `simple_trainer.py` defaults, with choices
+  made for Blender scenes: 100,000 random initial points in [−1.3, 1.3]³ as
+  3DGS does (there is no SfM), a white background, and the loss's SSIM as its
+  own PyTorch convolution instead of the `fused_ssim` package, checked at
+  startup against `quality.ssim` to 1e-9. Since a4 (2026-11-12) it also matches
+  3DGS where gsplat's example differs: opacity resets, SSIM "same" padding,
+  grey initial colours and identity rotations (the quality bar, above).
 - **Opacity resets (added 2026-11-12, after p0):** gsplat 1.5.3 never resets
   opacities. `gsplat/strategy/default.py:195` at the v1.5.3 tag reads
   `if step % self.reset_every == 0 & step > 0:`; `&` binds tighter than the

@@ -87,18 +87,19 @@ RECIPE = {
     "adam_eps": 1e-15,
     "packed": False,
     "rasterize_mode": "classic",
-    "loss_ssim_padding": "valid",
+    "loss_ssim_padding": "same",
     "background": [1.0, 1.0, 1.0],
     "strategy": "DefaultStrategy (gsplat defaults)",
     # "3dgs": opacities reset as 3DGS does (see strategy_class); "none": gsplat 1.5.3 as released, which
     # never resets them. p0 ran before this field existed: a report without it means "none".
     "opacity_reset": "3dgs",
-    # Where gsplat's example differs from 3DGS, selectable to measure one at a time (CHOICES); the defaults
-    # stay gsplat's until a measurement says otherwise. 3DGS: opacities_lr 0.025 in its current code,
-    # loss SSIM with "same" (zero) padding, every initial color 127/255 (its random SH DC, written to
-    # points3d.ply as uint8 and read back), and identity rotations.
-    "init_colors": "uniform",
-    "init_quats": "random",
+    # Where gsplat's example differs from 3DGS, selectable to measure one at a time (CHOICES). The defaults
+    # are 3DGS's since a4 (2026-11-12), which met the 800 px bar with all three: loss SSIM with "same"
+    # (zero) padding, every initial color 127/255 (its random SH DC, written to points3d.ply as uint8 and
+    # read back), and identity rotations. Of the three only the colors were measured to matter (a5).
+    # gsplat's example: "valid", "uniform", "random". opacities_lr 0.05 is 3DGS's for the paper too.
+    "init_colors": "3dgs",
+    "init_quats": "identity",
 }
 OPACITY_RESETS = ("3dgs", "none")
 # The recipe fields a run may set (job.sh passes them through), with the values allowed.
