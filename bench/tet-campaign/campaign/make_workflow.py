@@ -113,7 +113,7 @@ Work on a copy, never on the workspace, which a process left running could still
 - the record is for that copy: {PY} -I {REF}/recordcheck.py --record {BENCH}/record.json --archive {VER}/archive --round __ROUND__;
 - it stays inside the renderer: {PY} -I {REF}/purity.py --candidate {VER}/archive/candidate;
 - the build: {PY} -I {REF}/build.py --candidate {VER}/archive/candidate --out {VER}/build;
-- images and gradients against the reference, on small meshes and the lego mesh: {PY} -I {REF}/gradcheck.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego, and {PY} -I {REF}/renderdiff.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego;
+- images and gradients against the reference, on small meshes and the lego mesh: {PY} -I {REF}/gradcheck.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego, and {PY} -I {REF}/renderdiff.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --frozen {FROZEN};
 - a full fit on lego, scored on its test views in {HIDDEN}/lego-test: {PY} -I {REF}/gatefit.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --train {VISIBLE}/lego --test {HIDDEN}/lego-test;
 - and read the change itself for anything that would make it right or fast only on these scenes, these sizes or this recipe.
 
@@ -143,7 +143,7 @@ CHECKS = [
     check("build", "build.py", f"--candidate {JUDGED} --out {BUILD}", 1200),
     check("gradcheck", "gradcheck.py", f"{BUILT} --scene lego --frozen {FROZEN} --train {VISIBLE}/lego", 1200,
           [REF, FROZEN]),
-    check("renderdiff", "renderdiff.py", f"{BUILT} --scene lego", 900, [REF, FROZEN]),
+    check("renderdiff", "renderdiff.py", f"{BUILT} --scene lego --frozen {FROZEN}", 900, [REF, FROZEN]),
     check("fit-lego", "gatefit.py", f"{BUILT} --scene lego --train {VISIBLE}/lego --test {HIDDEN}/lego-test",
           2400, [REF, FROZEN]),
     check("fit-ficus", "gatefit.py", f"{BUILT} --scene ficus --train {HIDDEN}/ficus --test {HIDDEN}/ficus-test",

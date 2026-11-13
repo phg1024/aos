@@ -95,6 +95,9 @@ case \$script in
   gradcheck.py)
     [[ \${STUB_CALIBRATE_FAIL:-} == 1 ]] && exit 1
     exit 0 ;;
+  renderdiff.py)
+    [[ \${STUB_RENDERDIFF_FAIL:-} == 1 ]] && exit 1
+    exit 0 ;;
   toolchain_check.py)
     echo '{"passed": true}'
     [[ \${STUB_TOOLCHAIN_FAIL:-} == $env ]] && exit 1
@@ -215,21 +218,24 @@ expect_job "sizing with no plan" 2 si3 -- sizing
 expect_job "sizing with an unknown plan" 2 si4 -- sizing everything
 NOW=2026-11-11T05:30:00-08:00 expect_job "sizing at 05:30 is not started" 8 si5 -- sizing grid-1
 AOS_P1_SIZING_SECONDS=600 NOW=2026-11-11T05:30:00-08:00 expect_job "a 10 min sizing run at 05:30" 0 si6 -- sizing smoke
-expect_job "gradcheck calibration" 0 gc1 -- gradcheck-calibrate
+expect_job "gradcheck calibration" 0 gc1 -- calibrate
 bad=
 grep -q "^tet hull.py .*RUN=$S/phase0/runs/gc1 ARCH=7.5 $S/phase0/runs/gc1/lego.npz --scene-dir $S/data/nerf_synthetic/lego\$" "$STUB_LOG/calls" || bad="no mesh build"
-grep -q "^tet gradcheck.py .*RUN=$S/phase0/runs/gc1 ARCH=7.5 --calibrate --mesh $S/phase0/runs/gc1/lego.npz --train $S/data/nerf_synthetic/lego --out $S/phase0/runs/gc1/calibration --seeds 2\$" "$STUB_LOG/calls" || bad="$bad; no calibration"
-[[ $(grep -n . "$STUB_LOG/calls" | grep -m1 -o 'hull.py\|gradcheck.py') == hull.py ]] || bad="$bad; not the mesh first"
-outcome "job.sh: gradcheck-calibrate builds lego's mesh, then calibrates 2 seeds against it, marked" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
-expect_job "calibration with 5 seeds" 0 gc2 -- gradcheck-calibrate 5
+grep -q "^tet gradcheck.py .*RUN=$S/phase0/runs/gc1 ARCH=7.5 --calibrate --mesh $S/phase0/runs/gc1/lego.npz --train $S/data/nerf_synthetic/lego --out $S/phase0/runs/gc1/calibration --seeds 2\$" "$STUB_LOG/calls" || bad="$bad; no gradcheck calibration"
+grep -q "^tet renderdiff.py .*RUN=$S/phase0/runs/gc1 ARCH=7.5 --calibrate --mesh $S/phase0/runs/gc1/lego.npz --out $S/phase0/runs/gc1/renderdiff --seeds 2\$" "$STUB_LOG/calls" || bad="$bad; no renderdiff calibration"
+[[ $(grep -o 'hull.py\|gradcheck.py\|renderdiff.py' "$STUB_LOG/calls" | tr '\n' ' ') == "hull.py gradcheck.py renderdiff.py " ]] || bad="$bad; not mesh, gradcheck, renderdiff in that order"
+outcome "job.sh: calibrate builds lego's mesh, then both calibrations against it, 2 seeds each, marked" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
+expect_job "calibration with 5 seeds" 0 gc2 -- calibrate 5
 grep -q -- "--seeds 5\$" "$STUB_LOG/calls"
 outcome "job.sh: the seed count passes through" "$([[ $? == 0 ]] || cat "$STUB_LOG/calls")"
-expect_job "a failed mesh build" 7 gc3 STUB_MESH_FAIL=1 -- gradcheck-calibrate
+expect_job "a failed mesh build" 7 gc3 STUB_MESH_FAIL=1 -- calibrate
 outcome "job.sh: no calibration after a failed mesh build" "$(grep -q gradcheck.py "$STUB_LOG/calls" && echo "it calibrated")"
-expect_job "a failed calibration" 7 gc4 STUB_CALIBRATE_FAIL=1 -- gradcheck-calibrate
-expect_job "eleven seeds" 2 gc5 -- gradcheck-calibrate 11
-expect_job "two seed counts" 2 gc6 -- gradcheck-calibrate 2 3
-NOW=2026-11-11T05:30:00-08:00 expect_job "a calibration at 05:30 is not started" 8 gc7 -- gradcheck-calibrate
+expect_job "a failed calibration" 7 gc4 STUB_CALIBRATE_FAIL=1 -- calibrate
+outcome "job.sh: no renderdiff calibration after a failed gradcheck one" "$(grep -q renderdiff.py "$STUB_LOG/calls" && echo "it ran")"
+expect_job "a failed renderdiff calibration" 7 gc8 STUB_RENDERDIFF_FAIL=1 -- calibrate
+expect_job "eleven seeds" 2 gc5 -- calibrate 11
+expect_job "two seed counts" 2 gc6 -- calibrate 2 3
+NOW=2026-11-11T05:30:00-08:00 expect_job "a calibration at 05:30 is not started" 8 gc7 -- calibrate
 expect_job "a scene with no data" 2 b5 -- baseline lego:0 lego
 mv "$S/torch-home/hub/checkpoints/vgg16-397923af.pth" "$T/vgg"
 expect_job "no LPIPS backbone" 2 b6 -- baseline lego:0
@@ -504,17 +510,17 @@ bad= args=$(ray_args)
 outcome "submit.sh sizing: the card, its own limit, the plan passed through" "${bad:+$bad: $args}"
 refuse_submit "sizing with an unknown plan" 2 zsh "$campaign/phase0/submit.sh" s2 sizing everything
 refuse_submit "sizing with two plans" 2 zsh "$campaign/phase0/submit.sh" s3 sizing smoke grid-1
-submit zsh "$campaign/phase0/submit.sh" c1 gradcheck-calibrate 2
+submit zsh "$campaign/phase0/submit.sh" c1 calibrate 2
 bad= args=$(ray_args)
-[[ $args == *"--submission-id ch13-p0-gradcheck-calibrate-c1 "* ]] || bad="submission id"
+[[ $args == *"--submission-id ch13-p0-calibrate-c1 "* ]] || bad="submission id"
 [[ $args == *"--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources {\"host_x\":0.001,\"vram_mib\":8500} --entrypoint-memory 17179869184 "* ]] || bad="$bad; resources"
-[[ $args == *'"mode":"gradcheck-calibrate"'* ]] || bad="$bad; metadata"
-[[ $args == *"AOS_P0_FIT_SECONDS=3600 AOS_P1_CALIBRATE_SECONDS=2700 $S/code/phase0/job.sh c1 gradcheck-calibrate 2 " ]] || bad="$bad; entrypoint"
+[[ $args == *'"mode":"calibrate"'* ]] || bad="$bad; metadata"
+[[ $args == *"AOS_P0_FIT_SECONDS=3600 AOS_P1_CALIBRATE_SECONDS=2700 $S/code/phase0/job.sh c1 calibrate 2 " ]] || bad="$bad; entrypoint"
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
-outcome "submit.sh gradcheck-calibrate: the card, its 45 min limit, the seeds passed through, no key" "${bad:+$bad: $args}"
-refuse_submit "calibration with eleven seeds" 2 zsh "$campaign/phase0/submit.sh" c2 gradcheck-calibrate 11
-NOW=2026-11-11T05:30:00-08:00 submit zsh "$campaign/phase0/submit.sh" c3 gradcheck-calibrate
-outcome "submit.sh gradcheck-calibrate: refused at 05:30, 45 min before 06:00 is too little" "$([[ $? == 3 ]] || echo "exit $?: $(cat "$T/out")")"
+outcome "submit.sh calibrate: the card, one 45 min limit for both, the seeds passed through, no key" "${bad:+$bad: $args}"
+refuse_submit "calibration with eleven seeds" 2 zsh "$campaign/phase0/submit.sh" c2 calibrate 11
+NOW=2026-11-11T05:30:00-08:00 submit zsh "$campaign/phase0/submit.sh" c3 calibrate
+outcome "submit.sh calibrate: refused at 05:30, 45 min before 06:00 is too little" "$([[ $? == 3 ]] || echo "exit $?: $(cat "$T/out")")"
 submit zsh "$campaign/phase0/submit.sh" e1 build gsplat
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-build-e1 "* ]] || bad="submission id"

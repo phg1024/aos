@@ -37,7 +37,12 @@ anything that depends only on the mesh.
   (sigma = softplus(density)) and degree-1 spherical harmonics per tet. Only this layout, "tet";
   the reference's "corner" and "vertex" layouts are not part of the interface.
 - `camera = {"w2c": [4, 4] OpenCV world-to-camera, "K": [3, 3], "width": W, "height": H}`
-  (numpy arrays and ints).
+  (numpy arrays and ints). render() must honour any width, height and K: the fits use 400 x 400
+  and a centred principal point, but renderdiff also renders non-square frames, an off-centre
+  principal point and other angles of view.
+- Every mesh vertex is in front of the camera: the reference refuses a camera with a vertex at
+  depth <= 0, so a candidate need not handle one and no check asks for one. Near-plane handling
+  means vertices at small positive depths, which renderdiff's near poses reach.
 - Returns `[H, W, 3]` float32 on the mesh's device, differentiable in `params`, as
   `tetref/spec.py` defines the image: rays through pixel centres, exact constant-density segments
   in each tet, front-to-back compositing, white background.
@@ -68,6 +73,8 @@ bad_fraction alone.
 meshes and on the real lego mesh, within the tolerances frozen in `freeze.json`. gradcheck draws its
 cases fresh each time (parameters, cameras, a random linear loss) and renders each camera twice with
 different parameters in one process, so nothing may be cached across a change of `params`.
+renderdiff judges `render` under `torch.no_grad`, the path the render-speed measurement times, from
+fresh poses near and far, with a model like a fit's.
 `gatefit.py` fits lego and a second scene with `tetloop.py` and scores the result with `tetref`.
 Speed is the wall time of a whole fit, timed by `bench.py` and the gate. Peak GPU memory must stay
 under 8,000 MiB. Every check runs the candidate in a confined child process (`landlock.py`).

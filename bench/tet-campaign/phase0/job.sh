@@ -7,10 +7,12 @@
 #                                                          default lego:0 ficus:0
 #   job.sh <run name> sizing smoke|grid-1|grid-2|hull-a|hull-b|color-a|equal-tet|equal-corner                   Phase 1: phase1/sizing.py on lego in the tet env,
 #                                                          under AOS_P1_SIZING_SECONDS (default 3600)
-#   job.sh <run name> gradcheck-calibrate [seeds]          Phase 1: lego's frozen mesh (hull.py), then
-#                                                          gradcheck.py --calibrate (default 2 seeds) under
+#   job.sh <run name> calibrate [seeds]                    Phase 1: lego's frozen mesh (hull.py), then
+#                                                          gradcheck.py --calibrate and renderdiff.py
+#                                                          --calibrate (default 2 seeds each), together under
 #                                                          AOS_P1_CALIBRATE_SECONDS (default 2700); writes
-#                                                          <run>/calibration/calibration.json, nothing frozen
+#                                                          <run>/calibration/ and <run>/renderdiff/, each with
+#                                                          its calibration.json; nothing frozen
 # options, passed to train_blender.py as given (its defaults otherwise): --size 400|800,
 # --opacity-reset 3dgs|none, --opacities-lr 0.NNN, --ssim-padding valid|same, --init-colors uniform|3dgs,
 # --init-quats random|identity. At --size 800 a fit's limit defaults to 7200 s, at 400 to 3600.
@@ -29,7 +31,7 @@
 # 6 a toolchain check failed, 7 a fit (or the mesh or the calibration) failed, 8 stopped before a quiet
 # window, 143 stopped.
 set -u
-name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing or gradcheck-calibrate}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing or calibrate}; shift 2
 : "${AOS_CH13_SCRATCH:?}" "${AOS_GPU_NAME:?}" "${AOS_EXPECT_DRIVER:?}"
 root=$AOS_CH13_SCRATCH
 code=$(cd "$(dirname "$0")/.." && pwd)
@@ -38,13 +40,14 @@ kill_after=60
 margin=120
 toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
-case $mode in toolchain|baseline|visuals|sizing|gradcheck-calibrate) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing or gradcheck-calibrate" >&2; exit 2 ;; esac
+case $mode in toolchain|baseline|visuals|sizing|calibrate) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing or calibrate" >&2; exit 2 ;; esac
 sizing_limit=${AOS_P1_SIZING_SECONDS:-3600}
 calibrate_limit=${AOS_P1_CALIBRATE_SECONDS:-2700}
-# The lego mesh's build: about 10 s on the node.
-mesh_limit=300
-if [[ $mode == gradcheck-calibrate ]]; then
-  [[ $# -le 1 && ${1:-2} =~ ^([1-9]|10)$ ]] || { echo "job: gradcheck-calibrate takes a seed count, 1 to 10" >&2; exit 2; }
+# The lego mesh's build: about 10 s on the node. The calibrations share what is left: gradcheck gets
+# gradcheck_share percent of it (gc-cal-1: 410 s for 2 seeds), renderdiff whatever gradcheck left.
+mesh_limit=300 gradcheck_share=40
+if [[ $mode == calibrate ]]; then
+  [[ $# -le 1 && ${1:-2} =~ ^([1-9]|10)$ ]] || { echo "job: calibrate takes a seed count, 1 to 10" >&2; exit 2; }
   [[ $calibrate_limit =~ ^[1-9][0-9]*$ ]] && (( calibrate_limit > mesh_limit )) ||
     { echo "job: AOS_P1_CALIBRATE_SECONDS must be whole seconds above $mesh_limit" >&2; exit 2; }
 fi
@@ -182,10 +185,10 @@ if [[ $mode == sizing ]]; then
   exit 0
 fi
 
-if [[ $mode == gradcheck-calibrate ]]; then
+if [[ $mode == calibrate ]]; then
   if ! window_clear $((calibrate_limit + 2 * kill_after + margin)); then
     echo "job: the calibration would cross a quiet window: nothing ran" >&2
-    echo "gradcheck-calibrate ${1:-2}" > "$run_dir/remaining.txt"
+    echo "calibrate ${1:-2}" > "$run_dir/remaining.txt"
     exit 8
   fi
   scene=$root/data/nerf_synthetic/lego
@@ -199,11 +202,20 @@ if [[ $mode == gradcheck-calibrate ]]; then
   status=$?
   echo "job: lego mesh: exit $status"
   (( status == 0 )) || exit 7
-  run_in_group $((calibrate_limit - mesh_limit)) "$run_dir/calibrate.log" "$run_dir/calibrate.err" \
-    "$py" -I "$code/reference/gradcheck.py" --calibrate --mesh "$run_dir/lego.npz" --train "$scene" \
-    --out "$run_dir/calibration" --seeds "${1:-2}"
+  started=$SECONDS
+  run_in_group $(((calibrate_limit - mesh_limit) * gradcheck_share / 100)) "$run_dir/calibrate.log" \
+    "$run_dir/calibrate.err" "$py" -I "$code/reference/gradcheck.py" --calibrate --mesh "$run_dir/lego.npz" \
+    --train "$scene" --out "$run_dir/calibration" --seeds "${1:-2}"
   status=$?
   echo "job: gradcheck calibration: exit $status"
+  (( status == 0 )) || exit 7
+  left=$((calibrate_limit - mesh_limit - (SECONDS - started) - kill_after))
+  (( left > 60 )) || { echo "job: no time left for renderdiff's calibration" >&2; exit 7; }
+  run_in_group "$left" "$run_dir/renderdiff.log" "$run_dir/renderdiff.err" \
+    "$py" -I "$code/reference/renderdiff.py" --calibrate --mesh "$run_dir/lego.npz" \
+    --out "$run_dir/renderdiff" --seeds "${1:-2}"
+  status=$?
+  echo "job: renderdiff calibration: exit $status"
   (( status == 0 )) || exit 7
   exit 0
 fi
