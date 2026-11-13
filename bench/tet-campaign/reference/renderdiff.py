@@ -83,13 +83,13 @@ POSES = {"ring": 8, "near": 6, "frame": 6}
 QUICK_POSES = {"ring": 2, "near": 1, "frame": 1}
 # A close camera's distance beyond the mesh box's face (not a vertex's depth: its tilt brings the box's far
 # corners closer, about 0.08 of this at the most). Half the close poses are drawn in the nearer range, so
-# vertices at small depths are always present (cal-2: near_clamp went unseen at 0.02-0.2).
+# vertices nearer than gradchild.Z_NEAR are always present (cal-2: a near-plane fault went unseen at 0.02-0.2).
 NEAR_DEPTH = (0.02, 0.2)
 NEAR_DEPTH_CLOSER = (0.005, 0.04)
 MIN_DEPTH = 1e-3
 PAIR_FACTOR = 4.0
 REDRAWS = 200
-FAULTS = {"sh_degree0": {"fault": "sh_degree0"}, "near_clamp": {"fault": "near_clamp"},
+FAULTS = {"sh_degree0": {"fault": "sh_degree0"}, "near_cull": {"fault": "near_cull"},
           "shift_cx": {"fault": "shift_cx"}, "drop_tau-1e-3": {"fault": "drop_tau", "threshold": 1e-3},
           "drop_tau-1e-4": {"fault": "drop_tau", "threshold": 1e-4}}
 SIZE = gradcheck.SIZE

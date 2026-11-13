@@ -34,6 +34,7 @@ sys.path.insert(0, str(CAMPAIGN / "reference"))
 
 import build  # noqa: E402
 import gradcheck  # noqa: E402
+import gradchild  # noqa: E402
 import refcommon  # noqa: E402
 import renderdiff  # noqa: E402
 import tetmesh  # noqa: E402
@@ -174,6 +175,10 @@ class PosesTest(Tmp):
         close = [renderdiff.min_depth(self.mesh.vertices, c) for cl, c, _ in poses if cl == "near"][:4]
         self.assertTrue(all(d < 0.25 for d in close), close)  # the box's face plus NEAR_DEPTH
         self.assertTrue(all(d < 0.045 for d in close[:2]), close)  # half of them in NEAR_DEPTH_CLOSER
+        # So near_cull's plane always has vertices in front of it in the near class, and none elsewhere.
+        self.assertTrue(all(d < gradchild.Z_NEAR for d in close[:2]), close)
+        far = [renderdiff.min_depth(self.mesh.vertices, c) for cl, c, _ in poses if cl != "near"]
+        self.assertGreater(min(far), 10 * gradchild.Z_NEAR)
         frames = [c for cl, c, _ in poses if cl == "frame"]
         self.assertEqual([(c["width"], c["height"]) for c in frames[:2]], [(400, 300), (320, 400)])
         self.assertEqual([c["K"][0][2] for c in frames[2:4]], [260.0, 140.0])
@@ -350,6 +355,12 @@ class ChildTest(Tmp):
         for fault, drop in (("sh_degree0", 10.0), ("shift_cx", 10.0), ("drop_tau-1e-3", 1.0)):
             if min(m["image"]["psnr"] for m in metrics[fault].values()) > worst_ref - drop:
                 problems.append(f"{fault} not seen")
+        # near_cull: only the near class, and there the near pose(s) below Z_NEAR must lose their nearest tets.
+        cull = {jid: m["image"]["psnr"] for jid, m in metrics["near_cull"].items()}
+        if [j for j in cull if classes[j] != "near" and cull[j] != ref[j]["psnr"]]:
+            problems.append(f"near_cull touched a far pose: {cull}")
+        if min(v for j, v in cull.items() if classes[j] == "near") > worst_ref - 10:
+            problems.append(f"near_cull not seen in the near class: {cull}")
         if [j for j, m in caching.items() if m["psnr"] < worst_ref - 10] != [j for j in classes if j.endswith("-b")]:
             problems.append(f"the caching candidate: {caching}")
         self.assertEqual(problems, [])

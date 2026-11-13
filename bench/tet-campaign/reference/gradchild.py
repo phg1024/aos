@@ -24,8 +24,8 @@ reused by its jobs in order, as a fit does; each camera has two jobs with differ
 A fault is a simulated bad candidate for the calibration's detection check: "sh_degree0" (the SH
 linear terms dropped), "skip_pixels" (every second pixel left out of the backward),
 "density_half" (the density gradient halved), "sign_flip" (one SH term's gradient negated); and for
-renderdiff's forward mode (and "drop_tau" for gradcheck too): "near_clamp" (screen boxes projected with every depth at least
-NEAR_CLAMP_FACTOR times the pose's nearest vertex's, so it bites whatever the pose),
+renderdiff's forward mode (and "drop_tau" for gradcheck too): "near_cull" (every tet with a vertex nearer
+than Z_NEAR culled, as a rasterizer's near plane would: only poses that reach so close are touched),
 "shift_cx" (the principal point moved one pixel), "drop_tau" (segments thinner than the variant's
 "threshold" in optical depth dropped). These replace a function of tetref's for one render.
 """
@@ -44,24 +44,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tetmesh  # noqa: E402
 
 TETREF_OPTIONS = ("chunk_rows", "sort", "scan", "stop_below")
-NEAR_CLAMP_FACTOR = 3.0
+# A candidate's near plane: an absolute depth, as a rasterizer has one. Ring and frame poses keep every vertex
+# at about 1.4 or more; the near class draws some below it (renderdiff.NEAR_DEPTH_CLOSER).
+Z_NEAR = 0.05
 
 
-def near_clamped_boxes(torch, vectorized):
-    """screen_boxes as a candidate with a near plane at NEAR_CLAMP_FACTOR times the pose's nearest vertex
-    depth would compute them: a fixed near plane would not bite on poses that keep their distance (cal-2)."""
+def near_culled_boxes(torch, screen_boxes):
+    """screen_boxes as a candidate that culls every tet with a vertex nearer than Z_NEAR would leave them:
+    those tets' boxes empty, the rest the reference's (cal-3: a clamp relative to each pose's nearest depth
+    wrecked the far poses and missed the near ones)."""
     def boxes(mesh, w2c, K, W, H):
+        c0, c1, r0, r1 = screen_boxes(mesh, w2c, K, W, H)
         v = mesh["vertices"].to(torch.float64)
-        cam = v @ w2c[:3, :3].T + w2c[:3, 3]
-        z = cam[:, 2].clamp(min=NEAR_CLAMP_FACTOR * float(cam[:, 2].min()))
-        u = cam[:, 0] / z * K[0, 0] + K[0, 2]
-        w = cam[:, 1] / z * K[1, 1] + K[1, 2]
-        tu, tw = u[mesh["tets"]], w[mesh["tets"]]
-        c0 = torch.ceil(tu.min(1).values - 0.5).clamp(min=0).long()
-        c1 = torch.floor(tu.max(1).values - 0.5).clamp(max=W - 1).long()
-        r0 = torch.ceil(tw.min(1).values - 0.5).clamp(min=0).long()
-        r1 = torch.floor(tw.max(1).values - 0.5).clamp(max=H - 1).long()
-        return c0, c1, r0, r1
+        z = v @ w2c[2, :3] + w2c[2, 3]
+        near = (z[mesh["tets"]] < Z_NEAR).any(1)
+        return c0, torch.where(near, c0 - 1, c1), r0, r1
     return boxes
 
 
@@ -77,8 +74,8 @@ def patched(torch, variant: dict):
     """[(module, name, replacement)] for a forward fault, applied around one render."""
     from tetref import vectorized
     fault = variant.get("fault")
-    if fault == "near_clamp":
-        return [(vectorized, "screen_boxes", near_clamped_boxes(torch, vectorized))]
+    if fault == "near_cull":
+        return [(vectorized, "screen_boxes", near_culled_boxes(torch, vectorized.screen_boxes))]
     if fault == "drop_tau":
         return [(vectorized, "composite", tau_dropping(torch, vectorized.composite, variant["threshold"]))]
     return []
