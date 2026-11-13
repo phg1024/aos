@@ -1,0 +1,170 @@
+"""Tests for reference/tetloop.py. The model format, the recipe and the CLI's refusals run anywhere; the
+fit, the resume, the SSIM and the scoring need torch (the tet env, CPU only).
+
+    python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_tetloop.py'
+
+The torch cases make a tiny scene: a known model on a small mesh, rendered with tetref into 16 x 16
+PNGs with transforms files in the Blender layout, so that tetloop reads it through blender.py as it
+reads the real scenes.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+CAMPAIGN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CAMPAIGN / "reference"))
+
+import blender  # noqa: E402
+import quality  # noqa: E402
+import tetloop  # noqa: E402
+import tetmesh  # noqa: E402
+from tetref import spec  # noqa: E402
+
+HAVE_TORCH = importlib.util.find_spec("torch") is not None
+SIZE = 16
+ANGLE = 0.6911112070083618  # NeRF synthetic's camera_angle_x
+
+
+class ModelFormatTest(unittest.TestCase):
+    def test_round_trip_and_refusals(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "model.npz"
+            rng = np.random.default_rng(0)
+            tetloop.save_model(path, rng.normal(size=7), rng.normal(size=(7, 4, 3)), {"iterations": 3})
+            density, sh, meta = tetloop.load_model(path)
+            self.assertEqual((density.dtype, sh.dtype, density.shape, sh.shape),
+                             (np.float32, np.float32, (7,), (7, 4, 3)))
+            self.assertEqual((meta["format"], meta["iterations"]), (tetloop.MODEL_FORMAT, 3))
+            with self.assertRaises(ValueError):
+                tetloop.save_model(Path(d) / "bad.npz", np.zeros(7), np.zeros((6, 4, 3)), {})
+            np.savez(Path(d) / "other.npz", density=density, sh=sh, meta=np.array(json.dumps({"format": "x"})))
+            with self.assertRaises(ValueError):
+                tetloop.load_model(Path(d) / "other.npz")
+
+    def test_initial_params(self):
+        d, s0, s1 = tetloop.initial_params(5, tetloop.RECIPE)
+        np.testing.assert_allclose(spec.softplus(d), tetloop.RECIPE["init_density"], rtol=1e-6)
+        np.testing.assert_allclose(spec.sh_color(np.concatenate([s0, s1], 1), np.array([0.0, 0.0, 1.0])), 0.5)
+
+    def test_recipe(self):
+        self.assertEqual(set(tetloop.SETTABLE), {"iterations", "lr_density", "lr_sh0", "lr_sh1"})
+        self.assertTrue(set(tetloop.SETTABLE) <= set(tetloop.RECIPE))
+        self.assertEqual(tetloop.RECIPE["size"], 400)
+
+    def test_cli_refusals(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()):
+            base = ["--scene-dir", d, "--mesh", str(Path(d) / "m.npz"), "--out", d]
+            self.assertEqual(tetloop.main(base + ["--iterations", "0"]), 2)
+            self.assertEqual(tetloop.main(base + ["--lr-density", "1.5"]), 2)
+            (Path(d) / "model.npz").write_bytes(b"")
+            self.assertEqual(tetloop.main(base), 2)
+
+
+def ring_camera_gl(angle: float, elevation: float = 0.45, radius: float = 4.0) -> np.ndarray:
+    """An OpenGL camera-to-world at the given azimuth, looking at the origin, z up."""
+    pos = radius * np.array([math.cos(elevation) * math.cos(angle), math.cos(elevation) * math.sin(angle),
+                             math.sin(elevation)])
+    back = pos / np.linalg.norm(pos)
+    right = np.cross([0.0, 0.0, 1.0], back)
+    right /= np.linalg.norm(right)
+    up = np.cross(back, right)
+    m = np.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2], m[:3, 3] = right, up, back, pos
+    return m
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+class FitTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        import tetref
+        from PIL import Image
+        cls.torch, cls.tetref = torch, tetref
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.scene, cls.mesh_path = root / "toy", root / "mesh.npz"
+        mesh = tetmesh.build(40, seed=0, extent=1.5)
+        tetmesh.save(mesh, cls.mesh_path)
+        rng = np.random.default_rng(0)
+        T = len(mesh.tets)
+        cls.true = {"density": torch.as_tensor(rng.normal(0.5, 1.0, T)),
+                    "sh": torch.as_tensor(rng.normal(0.0, 0.5, (T, 4, 3)))}
+        prepared = tetref.prepare(mesh.vertices, mesh.tets, dtype=torch.float64)
+        K = blender.intrinsics(ANGLE, SIZE, SIZE)
+        for split, n, offset in (("train", 12, 0.0), ("test", 4, 0.3)):
+            (cls.scene / split).mkdir(parents=True)
+            frames = []
+            for k in range(n):
+                c2w_gl = ring_camera_gl(2 * math.pi * k / n + offset)
+                w2c = np.linalg.inv(blender.opengl_to_opencv(c2w_gl))
+                img = tetref.render(prepared, cls.true, {"w2c": w2c, "K": K, "width": SIZE, "height": SIZE})
+                rgb = np.clip(np.rint(img.numpy() * 255), 0, 255).astype(np.uint8)
+                rgba = np.concatenate([rgb, np.full((SIZE, SIZE, 1), 255, np.uint8)], axis=2)
+                Image.fromarray(rgba, "RGBA").save(cls.scene / split / f"r_{k}.png")
+                frames.append({"file_path": f"./{split}/r_{k}", "transform_matrix": c2w_gl.tolist()})
+            (cls.scene / f"transforms_{split}.json").write_text(json.dumps({"camera_angle_x": ANGLE, "frames": frames}))
+        cls.recipe = dict(tetloop.RECIPE, size=SIZE, iterations=60, checkpoint_every=30, lr_density=0.1,
+                          lr_sh0=0.05, lr_sh1=0.05)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def fit(self, out, **kw):
+        return tetloop.fit(self.tetref, self.scene, self.mesh_path, out, kw.pop("recipe", self.recipe), "cpu", **kw)
+
+    def test_ssim_matches_quality(self):
+        torch = self.torch
+        rng = np.random.default_rng(0)
+        a, b = rng.uniform(size=(20, 24, 3)), rng.uniform(size=(20, 24, 3))
+        got = tetloop.ssim_torch(torch.as_tensor(a), torch.as_tensor(b)).item()
+        self.assertAlmostEqual(got, quality.ssim(a, b), places=10)
+
+    def test_fit_learns_and_writes_the_model(self):
+        out = Path(self.tmp.name) / "fit"
+        summary = self.fit(out)
+        self.assertEqual(summary["written"], ["checkpoint-000030.pt", "model.npz"])
+        density, sh, meta = tetloop.load_model(out / "model.npz")
+        self.assertEqual(meta["iterations"], 60)
+        self.assertEqual(meta["mesh_sha256"], tetmesh.load(self.mesh_path).meta["sha256"])
+        before = Path(self.tmp.name) / "init"
+        d0, s0, s1 = tetloop.initial_params(len(density), self.recipe)
+        before.mkdir()
+        tetloop.save_model(before / "model.npz", d0, np.concatenate([s0, s1], 1), dict(meta))
+        start = tetloop.evaluate(self.tetref, self.scene, self.mesh_path, before / "model.npz", "train", "cpu")
+        end = tetloop.evaluate(self.tetref, self.scene, self.mesh_path, out / "model.npz", "train", "cpu")
+        self.assertGreater(end["psnr"], start["psnr"] + 3.0, (start["psnr"], end["psnr"]))
+        test = tetloop.evaluate(self.tetref, self.scene, self.mesh_path, out / "model.npz", "test", "cpu")
+        self.assertEqual(test["views"], 4)
+
+    def test_resume_gives_the_same_model(self):
+        straight, first = Path(self.tmp.name) / "straight", Path(self.tmp.name) / "first"
+        self.fit(straight)
+        self.fit(first)
+        summary = self.fit(first, resume=first / "checkpoint-000030.pt")
+        self.assertEqual(summary["resumed_from"], 30)
+        a, b = tetloop.load_model(straight / "model.npz"), tetloop.load_model(first / "model.npz")
+        np.testing.assert_allclose(a[0], b[0], rtol=0, atol=1e-6)
+        np.testing.assert_allclose(a[1], b[1], rtol=0, atol=1e-6)
+
+    def test_resume_refuses_another_recipe(self):
+        out = Path(self.tmp.name) / "other"
+        self.fit(out)
+        with self.assertRaises(ValueError):
+            self.fit(out, recipe=dict(self.recipe, lr_sh1=0.01), resume=out / "checkpoint-000030.pt")
+
+
+if __name__ == "__main__":
+    unittest.main()

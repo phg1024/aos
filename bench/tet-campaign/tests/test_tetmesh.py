@@ -34,6 +34,29 @@ class TetMeshTest(unittest.TestCase):
         self.assertAlmostEqual(self.mesh.meta["total_volume"], 3.0 ** 3, places=6)
         self.assertLessEqual(np.abs(self.mesh.vertices).max(), 1.5)
 
+    def test_face_neighbors_match_qhulls(self):
+        self.assertEqual(self.mesh.meta["flat_dropped"], 0)
+        np.testing.assert_array_equal(tetmesh.face_neighbors(self.mesh.tets.astype(np.int64)), self.mesh.neighbors)
+
+    def test_flat_corner_tets_are_dropped(self):
+        # 12 points with seed 3: Qhull returns three flat tets, each four corners of a cube face.
+        m = tetmesh.build(12, seed=3, extent=1.5)
+        self.assertEqual(m.meta["flat_dropped"], 3)
+        vol = tetmesh.signed_volumes(m.vertices, m.tets)
+        self.assertTrue((vol > 1e-9).all())
+        self.assertAlmostEqual(float(vol.sum()), 27.0, places=6)
+        # Every hull face lies on one face of the cube.
+        for t, i in zip(*np.nonzero(m.neighbors == -1)):
+            face = m.vertices[np.delete(m.tets[t], i)]
+            self.assertTrue(any(np.allclose(face[:, a], s * 1.5) for a in range(3) for s in (-1, 1)))
+        for t in range(len(m.tets)):
+            for i in range(4):
+                n = m.neighbors[t, i]
+                if n >= 0:
+                    shared = set(m.tets[t].tolist()) - {int(m.tets[t, i])}
+                    self.assertEqual(len(shared & set(m.tets[n].tolist())), 3)
+                    self.assertIn(t, m.neighbors[n].tolist())
+
     def test_neighbors_share_the_opposite_face_both_ways(self):
         m = self.mesh
         tets, nb = m.tets, m.neighbors

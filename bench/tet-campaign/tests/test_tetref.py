@@ -1,0 +1,247 @@
+"""Tests for reference/tetref: the spec's oracle (numpy, everywhere) and the vectorized PyTorch renderer
+(where torch is installed: the tet env, CPU only).
+
+    python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_tetref.py'
+
+The analytic cases put a camera on the z axis looking down at tets whose crossing of the axis is
+known, so the center pixel's value is closed form: one tet, two tets in a row, a ray that misses,
+and a cube of one density (the lengths a ray spends in the tets sum to the cube's side, whatever the
+tessellation). The renderer is checked against the oracle on random meshes and cameras, against
+itself across chunk sizes, by autograd against finite differences in float64, and for the absence of
+a Python loop over tets.
+"""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import math
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+CAMPAIGN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CAMPAIGN / "reference"))
+
+import tetmesh  # noqa: E402
+from tetref import spec  # noqa: E402
+
+HAVE_TORCH = importlib.util.find_spec("torch") is not None
+
+# One tet whose crossing of the z axis runs from z = -0.5 to 0.7, and one below it sharing its base,
+# from z = -1.5 to -0.5.
+BASE = [[-1.0, -1.0, -0.5], [2.0, -1.0, -0.5], [-1.0, 2.0, -0.5]]
+TWO_TETS_VERTICES = np.array(BASE + [[0.0, 0.0, 0.7], [0.0, 0.0, -1.5]])
+UPPER, LOWER = [0, 1, 2, 3], [0, 2, 1, 4]
+
+
+def look_at(position, size: int, focal: float, up=(0.0, 0.0, 1.0)) -> dict:
+    """An OpenCV camera at position looking at the origin; size x size pixels."""
+    pos = np.asarray(position, np.float64)
+    z = -pos / np.linalg.norm(pos)
+    x = np.cross(z, up)
+    x /= np.linalg.norm(x)
+    y = np.cross(z, x)
+    R = np.stack([x, y, z], axis=1)  # camera axes in world columns
+    w2c = np.eye(4)
+    w2c[:3, :3], w2c[:3, 3] = R.T, -R.T @ pos
+    K = np.array([[focal, 0.0, size / 2.0], [0.0, focal, size / 2.0], [0.0, 0.0, 1.0]])
+    return {"w2c": w2c, "K": K, "width": size, "height": size}
+
+
+def top_camera(size: int = 5, focal: float = 2.0) -> dict:
+    """On the z axis at 4, looking down; with an odd size the center pixel's ray is the axis."""
+    return look_at([0.0, 0.0, 4.0], size, focal, up=(0.0, 1.0, 0.0))
+
+
+def oriented(vertices, tets):
+    tets = np.array(tets)
+    vol = tetmesh.signed_volumes(np.asarray(vertices, np.float32), tets)
+    tets[vol < 0, 2], tets[vol < 0, 3] = tets[vol < 0, 3].copy(), tets[vol < 0, 2].copy()
+    return tets
+
+
+def expected_two(sigmas, lengths, rgbs, background=1.0):
+    acc, T = np.zeros(3), 1.0
+    for s, l, c in zip(sigmas, lengths, rgbs):
+        a = math.exp(-s * l)
+        acc += T * (1 - a) * np.asarray(c)
+        T *= a
+    return acc + T * background
+
+
+def sh_for_gray(value: float) -> np.ndarray:
+    sh = np.zeros((4, 3))
+    sh[0] = (value - 0.5) / spec.SH_C0
+    return sh
+
+
+class SpecTest(unittest.TestCase):
+    def test_softplus_and_inverse(self):
+        for y in (1e-3, 0.2, 1.0, 30.0):
+            self.assertAlmostEqual(float(spec.softplus(spec.softplus_inverse(y))), y, places=9)
+
+    def test_rays_through_pixel_centers(self):
+        cam = top_camera(5, 2.0)
+        origin, dirs = spec.rays(cam)
+        np.testing.assert_allclose(origin, [0, 0, 4], atol=1e-12)
+        np.testing.assert_allclose(dirs[12], [0, 0, -1], atol=1e-12)  # row 2, column 2: the axis
+        # Row 0, column 4: (4.5 - 2.5, 0.5 - 2.5) / 2 = (1, -1) in the camera, x right and y down.
+        d = np.array([1.0, 1.0, -1.0]) / math.sqrt(3)  # camera y is world -y here
+        np.testing.assert_allclose(dirs[4], d, atol=1e-12)
+
+    def test_sh_color_is_dc_plus_linear(self):
+        sh = np.zeros((4, 3))
+        sh[0], sh[2] = 0.3, [1.0, 0.0, -1.0]
+        down = spec.sh_color(sh, np.array([0.0, 0.0, -1.0]))
+        np.testing.assert_allclose(down, spec.SH_C0 * 0.3 - spec.SH_C1 * np.array([1.0, 0.0, -1.0]) + 0.5)
+        self.assertTrue((spec.sh_color(np.full((4, 3), -9.0), np.array([1.0, 0, 0])) >= 0).all())
+
+    def test_barycentric_segment_matches_sampling(self):
+        rng = np.random.default_rng(0)
+        for _ in range(50):
+            tet = rng.normal(size=(4, 3))
+            o = rng.normal(size=3) * 3
+            d = rng.normal(size=3)
+            d /= np.linalg.norm(d)
+            seg = spec.segment_barycentric(tet, o, d)
+            ts = np.linspace(0, 8, 4001)
+            M = np.stack([tet[1] - tet[0], tet[2] - tet[0], tet[3] - tet[0]], 1)
+            lam3 = np.linalg.solve(M, (o + ts[:, None] * d - tet[0]).T).T
+            inside = (lam3 >= 0).all(1) & (lam3.sum(1) <= 1)
+            if seg is None or seg[1] > 8:
+                if seg is None:
+                    self.assertFalse(inside.any())
+                continue
+            self.assertTrue(inside[(ts > seg[0] + 0.003) & (ts < seg[1] - 0.003)].all())
+            self.assertFalse(inside[(ts < seg[0] - 0.003) | (ts > seg[1] + 0.003)].any())
+
+    def test_oracle_one_tet(self):
+        cam = top_camera()
+        tets = oriented(TWO_TETS_VERTICES, [UPPER])
+        sh = np.zeros((1, 4, 3))
+        sh[0, 0] = 0.4
+        sh[0, 2] = [0.2, 0.0, -0.1]
+        raw = np.array([spec.softplus_inverse(0.8)])
+        img = spec.oracle_render(TWO_TETS_VERTICES, tets, raw, sh, cam)
+        # The centroid is straight below the camera: direction (0, 0, -1), so z = -1.
+        c = spec.SH_C0 * 0.4 - spec.SH_C1 * np.array([0.2, 0.0, -0.1]) + 0.5
+        np.testing.assert_allclose(img[2, 2], expected_two([0.8], [1.2], [c]), atol=1e-12)
+        np.testing.assert_allclose(img[0, 4], [1.0, 1.0, 1.0])  # a ray that misses: the background
+
+    def test_oracle_two_tets_in_order(self):
+        tets = oriented(TWO_TETS_VERTICES, [LOWER, UPPER])  # listed back to front: the oracle sorts
+        raw = np.array([spec.softplus_inverse(2.0), spec.softplus_inverse(0.5)])
+        sh = np.stack([sh_for_gray(0.1), sh_for_gray(0.9)])
+        img = spec.oracle_render(TWO_TETS_VERTICES, tets, raw, sh, top_camera())
+        np.testing.assert_allclose(img[2, 2], expected_two([0.5, 2.0], [1.2, 1.0], [[0.9] * 3, [0.1] * 3]), atol=1e-12)
+
+    def test_oracle_cube_of_one_density(self):
+        mesh = tetmesh.build(12, seed=3, extent=1.5)
+        T = len(mesh.tets)
+        raw = np.full(T, spec.softplus_inverse(0.3))
+        sh = np.repeat(sh_for_gray(0.25)[None], T, axis=0)
+        img = spec.oracle_render(mesh.vertices, mesh.tets, raw, sh, top_camera(3, 2.0))
+        np.testing.assert_allclose(img[1, 1], expected_two([0.3], [3.0], [[0.25] * 3]), atol=1e-9)
+
+
+def random_case(seed: int, points: int = 8, size: int = 7):
+    rng = np.random.default_rng(seed)
+    mesh = tetmesh.build(points, seed=seed, extent=1.0)
+    T = len(mesh.tets)
+    raw = rng.normal(0.0, 1.0, size=T)
+    sh = rng.normal(0.0, 0.3, size=(T, 4, 3))
+    sh[:, 0] += 0.2
+    elev, azim = rng.uniform(0.2, 1.2), rng.uniform(0, 2 * math.pi)
+    pos = 4.0 * np.array([math.cos(elev) * math.cos(azim), math.cos(elev) * math.sin(azim), math.sin(elev)])
+    return mesh, raw, sh, look_at(pos, size, focal=size * 1.6)
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+class VectorizedTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        import tetref
+        cls.torch, cls.tetref = torch, tetref
+
+    def render(self, vertices, tets, raw, sh, camera, dtype=None, **kw):
+        torch = self.torch
+        dtype = dtype or torch.float64
+        mesh = self.tetref.prepare(vertices, tets, dtype=dtype)
+        params = {"density": torch.as_tensor(raw, dtype=dtype), "sh": torch.as_tensor(sh, dtype=dtype)}
+        return self.tetref.render(mesh, params, camera, **kw)
+
+    def test_analytic_cases(self):
+        cam = top_camera()
+        tets = oriented(TWO_TETS_VERTICES, [UPPER])
+        sh = np.zeros((1, 4, 3))
+        sh[0, 0], sh[0, 2] = 0.4, [0.2, 0.0, -0.1]
+        img = self.render(TWO_TETS_VERTICES, tets, [spec.softplus_inverse(0.8)], sh, cam).numpy()
+        c = spec.SH_C0 * 0.4 - spec.SH_C1 * np.array([0.2, 0.0, -0.1]) + 0.5
+        np.testing.assert_allclose(img[2, 2], expected_two([0.8], [1.2], [c]), atol=1e-12)
+        np.testing.assert_allclose(img[0, 4], [1.0, 1.0, 1.0])
+        two = oriented(TWO_TETS_VERTICES, [LOWER, UPPER])
+        img = self.render(TWO_TETS_VERTICES, two, [spec.softplus_inverse(2.0), spec.softplus_inverse(0.5)],
+                          np.stack([sh_for_gray(0.1), sh_for_gray(0.9)]), cam).numpy()
+        np.testing.assert_allclose(img[2, 2], expected_two([0.5, 2.0], [1.2, 1.0], [[0.9] * 3, [0.1] * 3]), atol=1e-12)
+
+    def test_cube_of_one_density(self):
+        mesh = tetmesh.build(200, seed=4, extent=1.5)
+        T = len(mesh.tets)
+        img = self.render(mesh.vertices, mesh.tets, np.full(T, spec.softplus_inverse(0.3)),
+                          np.repeat(sh_for_gray(0.25)[None], T, axis=0), top_camera(3, 2.0)).numpy()
+        np.testing.assert_allclose(img[1, 1], expected_two([0.3], [3.0], [[0.25] * 3]), atol=1e-6)
+
+    def test_matches_the_oracle(self):
+        for seed in range(6):
+            mesh, raw, sh, cam = random_case(seed)
+            want = spec.oracle_render(mesh.vertices, mesh.tets, raw, sh, cam)
+            got64 = self.render(mesh.vertices, mesh.tets, raw, sh, cam).numpy()
+            np.testing.assert_allclose(got64, want, atol=1e-9, err_msg=f"seed {seed}")
+            got32 = self.render(mesh.vertices, mesh.tets, raw, sh, cam, dtype=self.torch.float32).numpy()
+            np.testing.assert_allclose(got32, want, atol=2e-5, err_msg=f"seed {seed}, float32")
+            self.assertLess(np.abs(want - 1.0).max(), 1.0)  # something was drawn
+            self.assertGreater(np.abs(want - 1.0).max(), 1e-3)
+
+    def test_chunk_size_changes_nothing(self):
+        mesh, raw, sh, cam = random_case(11, points=30, size=9)
+        images = [self.render(mesh.vertices, mesh.tets, raw, sh, cam, chunk_rows=k).numpy() for k in (1, 2, 4, 9, 64)]
+        for img in images[1:]:
+            np.testing.assert_allclose(img, images[0], atol=1e-12)
+
+    def test_gradients_against_finite_differences(self):
+        torch = self.torch
+        mesh, raw, sh, cam = random_case(5, points=5, size=5)
+        prepared = self.tetref.prepare(mesh.vertices, mesh.tets, dtype=torch.float64)
+        weights = torch.as_tensor(np.random.default_rng(1).normal(size=(5, 5, 3)))
+
+        def loss(density, sh_):
+            return (self.tetref.render(prepared, {"density": density, "sh": sh_}, cam) * weights).sum()
+
+        d = torch.as_tensor(raw, dtype=torch.float64).requires_grad_()
+        s = torch.as_tensor(sh, dtype=torch.float64).requires_grad_()
+        self.assertTrue(torch.autograd.gradcheck(loss, (d, s), eps=1e-6, atol=1e-6, rtol=1e-4))
+        loss(d, s).backward()
+        self.assertGreater(d.grad.abs().max().item(), 0)
+        self.assertGreater(s.grad.abs().max().item(), 0)
+
+    def test_a_camera_inside_the_mesh_is_refused(self):
+        mesh, raw, sh, _ = random_case(2)
+        with self.assertRaises(ValueError):
+            self.render(mesh.vertices, mesh.tets, raw, sh, look_at([0.2, 0.1, 0.3], 5, 5.0))
+
+
+class NoTetLoopTest(unittest.TestCase):
+    def test_the_only_loops_are_over_faces_and_bands(self):
+        tree = ast.parse((CAMPAIGN / "reference" / "tetref" / "vectorized.py").read_text())
+        loops = [n for n in ast.walk(tree) if isinstance(n, (ast.For, ast.While, ast.comprehension))]
+        # prepare's loop and generator over a tet's 4 faces, and render's loop over the bands.
+        iters = sorted(ast.unparse(n.iter) for n in loops)
+        self.assertEqual(iters, ["range(0, H, chunk_rows)", "range(4)", "range(4)"])
+
+
+if __name__ == "__main__":
+    unittest.main()

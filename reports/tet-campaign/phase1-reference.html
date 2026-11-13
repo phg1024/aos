@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ch 13 Reference Renderer</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 40px auto; max-width: 980px; line-height: 1.5; color: #1f2937; padding: 0 16px; }
+    code, pre { background: #f3f4f6; border-radius: 4px; }
+    code { padding: 2px 5px; }
+    pre { padding: 10px 14px; overflow-x: auto; font-size: 13px; }
+    .hero { background: linear-gradient(135deg, #ecfdf5, #eff6ff); padding: 24px; border-radius: 16px; }
+    .note { background: #fefce8; border-left: 4px solid #ca8a04; padding: 10px 14px; }
+    ul { padding-left: 20px; }
+    table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 8px 0 12px; }
+    th, td { border: 1px solid #e5e7eb; padding: 6px 10px; text-align: left; vertical-align: top; }
+    th { background: #f9fafb; }
+    .pass { color: #047857; font-weight: 600; }
+    .wrap { overflow-x: auto; }
+    @media (max-width: 600px) { body { margin: 16px auto; } .hero { padding: 16px; } }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <h1>Chapter 13, Phase 1: the mesh, the reference renderer and the training loop</h1>
+    <p><b>Steps 1 to 3 of Phase 1 are written: the mesh build, <code>tetref</code> and <code>tetloop.py</code>.</b> Written 2026-11-12, against the plan's "The reference package" (draft 3), with Phase 0's settled inputs: the &plusmn;1.5 cube for every scene, and 400 px training and test views with blender.py's ground truth.</p>
+    <p><b>The PyTorch code has not run yet.</b> The Mac has no PyTorch and nothing was downloaded, so its tests (18 of them) are skipped here. The eval session runs them on the node in the tet env, CPU only. Everything that needs only numpy, including an independent oracle of the renderer, is tested on the Mac: <span class="pass">180 unit tests pass, 18 skipped</span>.</p>
+  </div>
+
+  <h2>1. The mesh: <code>reference/tetmesh.py</code></h2>
+  <p>It already existed: a seeded Delaunay mesh (scipy) of random points in the &plusmn;1.5 cube plus its 8 corners, so the hull is the cube; a seed per scene; positive orientation; neighbours; and the arrays' sha256 in the file's metadata, which <code>load</code> checks. One fix. Qhull can return a <b>flat tet made of four corners of one cube face</b> (coplanar and cocircular), on the hull, and the build used to refuse the mesh. That happened for 4 of 24 seed and extent pairs at 200 points, so a frozen scene mesh could have hit it. Such a tet has no volume and no ray spends any length in it, so it is now dropped, and the neighbours are rebuilt from the shared faces (<code>flat_dropped</code> in the metadata). A mesh with none is unchanged: a test checks that the rebuilt neighbours equal Qhull's. Another builds a mesh with three flat tets and checks the volume (27), the neighbour symmetry, and that every hull face lies on a cube face.</p>
+
+  <h2>2. The reference renderer: <code>reference/tetref/</code></h2>
+  <ul>
+    <li><b><code>spec.py</code>, numpy:</b> what a render is. Per tet, a raw density (softplus) and degree-1 SH, evaluated at the direction from the camera's centre to the tet's centroid, 3DGS-style (+0.5, clamped at 0). A ray's segment in a tet contributes exactly <code>T_in (1 &minus; e<sup>&minus;&sigma;&#8467;</sup>) c</code>, front to back, over a white background. The camera is blender.py's OpenCV <code>w2c</code> and <code>K</code>, with pixel centres at +0.5. <code>oracle_render</code> loops over pixels and tets. It finds each segment from <b>barycentric coordinates</b>, a different route from the renderer's face planes, so the two check each other.</li>
+    <li><b><code>vectorized.py</code>, PyTorch, no per-tet Python loop:</b>
+      <ul>
+        <li>projection, and each tet's screen bounding box;</li>
+        <li>for each band of <code>chunk_rows</code> pixel rows, the (pixel, tet) candidate pairs, built with <code>repeat_interleave</code>;</li>
+        <li>exact entry and exit from the four outward face planes;</li>
+        <li><code>torch.sort</code> by entry, then a stable sort by pixel;</li>
+        <li>segmented compositing: an exclusive cumulative sum of &sigma;&#8467; per pixel, in float64, because a float32 running sum over millions of pairs would lose the small differences;</li>
+        <li><code>index_add</code> into the band.</li>
+      </ul>
+      No gradient flows through the geometry, since the vertices are fixed. Only each band's hit segments stay in the autograd graph. <code>chunk_rows</code> (64 for now) is the one size knob; the freeze sets it to the fastest value that fits.</li>
+  </ul>
+  <div class="wrap"><table>
+    <tr><th>test</th><th>where</th><th>what it pins down</th></tr>
+    <tr><td>one tet on the axis</td><td>Mac (oracle), node (torch)</td><td>the centre pixel equals <code>(1 &minus; e<sup>&minus;0.8&middot;1.2</sup>) c + e<sup>&minus;0.96</sup></code>, with the SH's linear term at direction (0, 0, &minus;1)</td></tr>
+    <tr><td>two tets in a row</td><td>Mac, node</td><td>front-to-back order, with the tets listed back to front</td></tr>
+    <tr><td>a ray that misses</td><td>Mac, node</td><td>the background</td></tr>
+    <tr><td>a cube of one density</td><td>Mac, node</td><td>the lengths sum to the cube's side, 3, whatever the tessellation (200 points on the node)</td></tr>
+    <tr><td>barycentric segments</td><td>Mac</td><td>the oracle's segments against dense sampling along 50 random rays</td></tr>
+    <tr><td>renderer against oracle</td><td>node</td><td>6 random meshes and cameras: 1e-9 in float64, 2e-5 in float32</td></tr>
+    <tr><td>chunk size</td><td>node</td><td>chunk_rows 1, 2, 4, 9 and 64 give the same image</td></tr>
+    <tr><td>gradients</td><td>node</td><td><code>torch.autograd.gradcheck</code> in float64 on densities and SH; both gradients non-zero</td></tr>
+    <tr><td>no tet loop</td><td>Mac</td><td>vectorized.py's only loops are over a tet's 4 faces (2) and over the bands</td></tr>
+    <tr><td>camera inside the mesh</td><td>node</td><td>refused (the scenes' cameras are all outside the cube)</td></tr>
+  </table></div>
+
+  <h2>3. The training loop: <code>reference/tetloop.py</code></h2>
+  <p>The renderer interface: <code>prepare(vertices, tets, neighbors=, device=)</code> once, then <code>render(mesh, params, camera)</code>. The loop owns everything else:</p>
+  <ul>
+    <li>one view per iteration, in a seeded random order per pass;</li>
+    <li>the loss: 0.8 L1 + 0.2 (1 &minus; SSIM), with 3DGS's SSIM ("same" padding), checked against <code>quality.ssim</code>;</li>
+    <li>Adam on three tensors with their own rates: densities, the SH DC term and the linear terms;</li>
+    <li>checkpoints with the Adam state, the view order and the generator;</li>
+    <li><code>model.npz</code> in a fixed format with the mesh's sha256.</li>
+  </ul>
+  <p><b>Recipe fields the sizing run may set:</b> <code>iterations</code>, <code>lr_density</code>, <code>lr_sh0</code> and <code>lr_sh1</code>. The rest is fixed.</p>
+  <p><code>evaluate()</code> scores a model on a split's views with PSNR and SSIM, for the sizing run and later for <code>gatefit</code>. A candidate directory is imported as the package <code>tetcand</code>. That layout is provisional until <code>build.py</code> fixes it.</p>
+  <p><b>Tests on the Mac:</b> the model format round trip and its refusals, the initial parameters, the recipe fields, the CLI's refusals, and <code>--help</code> under <code>python -I</code>.</p>
+  <p><b>Tests on the node:</b> a toy scene, rendered from a known model with tetref into 16 &times; 16 PNGs and read back through blender.py as the real scenes are. The node checks:</p>
+  <ul>
+    <li>60 iterations raise the train PSNR by more than 3 dB;</li>
+    <li>the model and its checkpoint are written;</li>
+    <li>a resume from the checkpoint gives the same model as a straight run;</li>
+    <li>a resume under another recipe is refused;</li>
+    <li>the SSIM matches <code>quality.ssim</code> to 1e-10.</li>
+  </ul>
+
+  <h2>Initial values, for the sizing run to revisit</h2>
+  <p><code>iterations</code> 3000; learning rates 0.05 (density), 0.01 (SH DC) and 0.005 (SH linear); initial density 0.05 per unit length; initial colour grey 0.5. These are starting points with no measurement behind them. The sizing job, step 4, sets the iteration count and the tet count together, so that the reference's full fit on lego takes about 15 minutes (25 at most). It records quality, VRAM and the <code>chunk_rows</code> sweep.</p>
+
+  <div class="note"><b>Run on the node next (CPU, the tet env, no card):</b>
+    <pre>cd &lt;scratch&gt;/code
+../envs/tet/bin/python -I -m unittest discover -s tests -p 'test_tet*.py'</pre>
+    This needs a sync that copies <code>reference/tetref/</code> and <code>tests/</code>, which sync.sh does.</div>
+</body>
+</html>

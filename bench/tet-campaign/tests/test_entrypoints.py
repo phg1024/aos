@@ -33,7 +33,7 @@ WITH_HELP = ("phase0/gsplat/train_blender.py", "phase0/gsplat/render_gaussians.p
              "phase0/data/fetch_dataset.py", "phase0/data/unpack.py", "node/windows.py", "campaign/analyze.py",
              "campaign/identity.py", "campaign/outcome.py", "campaign/render.py", "reference/archive.py",
              "reference/purity.py", "reference/recordcheck.py", "reference/tetmesh.py",
-             "reference/coverage.py")
+             "reference/coverage.py", "reference/tetloop.py")
 # Packages the envs install; a Python without one (a bare container) skips the scripts that need it.
 THIRD_PARTY = {"numpy", "scipy", "PIL", "torch", "gsplat", "lpips"}
 LOAD = "import runpy, sys; runpy.run_path(sys.argv[1], run_name='entrypoint_check')"

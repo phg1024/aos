@@ -10,7 +10,10 @@ the scene's name (scene_seed), so each scene has its own mesh and nothing
 mesh-specific carries over from the development scene to the gate scene.
 The cube's 8 corners are added to the points, so that the mesh's hull is
 the cube itself and every ray through the cube is covered.
-scipy.spatial.Delaunay (Qhull) builds the tets. Every tet is stored with
+scipy.spatial.Delaunay (Qhull) builds the tets. Qhull can return a flat tet made of
+four corners of one cube face (coplanar and cocircular), on the hull; it has no volume, so no ray
+spends any length in it, and it is dropped, with the neighbors rebuilt from the shared faces (meta
+records how many: flat_dropped). Every tet is stored with
 positive orientation (det[v1 - v0, v2 - v0, v3 - v0] > 0); neighbors[t, i]
 is the tet across the face opposite vertex i, or -1 on the hull. Vertices
 and topology never change during a fit.
@@ -58,6 +61,21 @@ def arrays_sha256(vertices: np.ndarray, tets: np.ndarray, neighbors: np.ndarray)
     return h.hexdigest()
 
 
+def face_neighbors(tets: np.ndarray) -> np.ndarray:
+    """neighbors[t, i]: the tet sharing the face opposite vertex i, or -1, from the faces alone."""
+    T = len(tets)
+    faces = np.sort(np.stack([np.delete(tets, i, axis=1) for i in range(4)], axis=1).reshape(-1, 3), axis=1)
+    order = np.lexsort(faces.T[::-1])
+    f = faces[order]
+    same = (f[1:] == f[:-1]).all(1)
+    if (same[1:] & same[:-1]).any():
+        raise ValueError("a face is shared by more than two tets")
+    neighbors = np.full(T * 4, -1, np.int64)
+    a, b = order[:-1][same], order[1:][same]
+    neighbors[a], neighbors[b] = b // 4, a // 4
+    return neighbors.reshape(T, 4)
+
+
 def scene_seed(scene: str) -> int:
     """The mesh seed of a scene: the first 8 bytes of sha256("aos-ch13-tetmesh:<scene>")."""
     return int.from_bytes(hashlib.sha256(f"{SEED_DOMAIN}:{scene}".encode()).digest()[:8], "big")
@@ -83,6 +101,11 @@ def build(points: int, seed: int, extent: float = EXTENT) -> TetMesh:
     tri = Delaunay(vertices.astype(np.float64))
     tets = tri.simplices.astype(np.int64)
     neighbors = tri.neighbors.astype(np.int64)
+    volumes = np.abs(signed_volumes(vertices, tets))
+    flat = volumes <= 1e-12 * volumes.max()
+    if flat.any():
+        tets = tets[~flat]
+        neighbors = face_neighbors(tets)
     # Swap vertices 2 and 3 (and the faces opposite them) where the orientation is negative.
     flip = signed_volumes(vertices, tets) < 0
     tets[flip, 2], tets[flip, 3] = tets[flip, 3].copy(), tets[flip, 2].copy()
@@ -92,6 +115,7 @@ def build(points: int, seed: int, extent: float = EXTENT) -> TetMesh:
         raise ValueError("a degenerate tet survived orientation")
     tets32, neighbors32 = tets.astype(np.int32), neighbors.astype(np.int32)
     meta = {"seed": seed, "points": points, "extent": extent, "vertices": int(len(vertices)),
+            "flat_dropped": int(flat.sum()),
             "tets": int(len(tets)), "min_volume": float(volumes.min()), "total_volume": float(volumes.sum()),
             "scipy": scipy.__version__, "numpy": np.__version__,
             "sha256": arrays_sha256(vertices, tets32, neighbors32)}
