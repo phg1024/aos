@@ -480,6 +480,10 @@ class TrainRecipeTest(unittest.TestCase):
         self.assertIn("**options", trainer)
         self.assertIn("**options)", check)
 
+    def test_package_version_from_metadata(self):
+        self.assertEqual(train_blender.package_version("numpy"), np.__version__)
+        self.assertEqual(train_blender.package_version("no-such-package-aos"), "")
+
     def test_sh_degree_schedule(self):
         self.assertEqual([train_blender.sh_degree_at(s) for s in (0, 999, 1000, 2999, 3000, 29_999)], [0, 0, 1, 2, 3, 3])
 

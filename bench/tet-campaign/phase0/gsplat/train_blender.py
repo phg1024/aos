@@ -289,6 +289,16 @@ class VramPoller:
         self._thread.join(timeout=15)
 
 
+def package_version(name: str) -> str:
+    """An installed package's version from its metadata ("" if not installed): lpips 0.1.4 has no
+    __version__, so p0 to p1 recorded it as ""."""
+    from importlib import metadata
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return ""
+
+
 def card_id() -> list[str]:
     """nvidia-smi's selector for Ray's card, so that nothing about another card is read."""
     card = os.environ.get("CUDA_VISIBLE_DEVICES", "")
@@ -335,7 +345,7 @@ def fit(scene_dir: Path, seed: int, recipe: dict, size: int, report: dict, save,
     report.update({
         "size": size, "recipe": recipe,
         "versions": {"gsplat": gsplat.__version__, "torch": torch.__version__, "torch_cuda": torch.version.cuda,
-                     "lpips": getattr(lpips, "__version__", ""), "python": platform.python_version(),
+                     "lpips": package_version("lpips"), "python": platform.python_version(),
                      "driver": driver_version(), "gpu": torch.cuda.get_device_name(0),
                      "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", "")},
         "ssim_check_differences": check_ssim_matches(),
