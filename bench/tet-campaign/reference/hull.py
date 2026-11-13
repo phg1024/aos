@@ -1,6 +1,6 @@
 """The scene's tet mesh from its visual hull: points where the object is, from the train views alone.
 
-    python3 -I hull.py OUT.npz --scene-dir DIR --points N [--placement shell|fill] [--inside 0.9]
+    python3 -I hull.py OUT.npz --scene-dir DIR [--points 200000] [--placement shell|fill] [--inside 0.9]
         [--shell-voxels 4]
 
 The synthetic scenes have no SfM points, and points uniform in the +-1.5 cube put about 95 percent of
@@ -44,6 +44,9 @@ MARGIN_VOXELS = 2
 # h2 (lego, 50k points, 1500 iterations): shell 0.9 24.571 dB test at 0.275 s an iteration, shell 0.8
 # 24.473 at 0.307, fill 0.8 24.222 at 0.307. Shell 0.9 led on quality, speed and memory.
 PLACEMENT = {"mode": "shell", "inside": 0.9, "shell_voxels": 4.0}
+# Frozen 2026-11-13 (freeze-size.json): h3t and h3c compared tet 200k and 400k with corner 80k and 100k
+# at equal time; 200k ties 400k on quality with 1.4 GB less memory and 20 percent faster rendering.
+POINTS = 200_000
 MODES = ("shell", "fill")
 
 
@@ -173,7 +176,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("out")
     ap.add_argument("--scene-dir", required=True)
-    ap.add_argument("--points", type=int, required=True)
+    ap.add_argument("--points", type=int, default=POINTS)
     ap.add_argument("--placement", choices=MODES, default=PLACEMENT["mode"])
     ap.add_argument("--inside", type=float, default=PLACEMENT["inside"])
     ap.add_argument("--shell-voxels", type=float, default=PLACEMENT["shell_voxels"])

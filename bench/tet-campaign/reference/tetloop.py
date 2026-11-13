@@ -9,7 +9,9 @@ once, and render(mesh, params, camera) -> [H, W, 3], differentiable in params = 
 one color layout (spec.py): "sh" [T, 4, 3], "corner_sh" [T, 4, 4, 3] or "vertex_sh" [V, 4, 3], as the
 recipe's color says; camera = {"w2c", "K", "width", "height"} as tetref/spec.py says. "tetref" is the
 reference; a directory is a candidate, imported as the package tetcand inside it (provisional: build.py
-fixes the layout). The loop owns everything else, so a candidate cannot change the recipe:
+fixes the layout). A candidate runs only the frozen layout, "tet" ("sh"): "corner" and "vertex" are the
+reference's measured alternatives (sizing c1 and h3c), for reruns of the sizing only, and the loop
+refuses them with a candidate. The loop owns everything else, so a candidate cannot change the recipe:
 - views: one per iteration, in a random order per pass over the train views (torch.Generator seeded
   with the recipe's seed);
 - loss: (1 - ssim_lambda) L1 + ssim_lambda (1 - SSIM), SSIM as 3DGS computes it (11 x 11 Gaussian
@@ -20,7 +22,8 @@ fixes the layout). The loop owns everything else, so a candidate cannot change t
 - checkpoints every checkpoint_every iterations (params, Adam, the view order and the generator),
   and at the end model.npz in the fixed format (save_model). --resume continues from a checkpoint
   whose recipe and mesh match.
-The iteration count and the learning rates are recipe fields, set at the freeze by the sizing run.
+The iteration count and the learning rates are recipe fields, set at the freeze by the sizing run;
+freeze-size.json records the frozen size and the measurements behind it.
 It prints one JSON line: iterations, the last loss, the files written, the setup and loop seconds,
 on the card PyTorch's peaks, and PYTORCH_CUDA_ALLOC_CONF as given at the start and as found at the
 end (the parent sets it to ALLOC_CONF and refuses a run where either differs). The parent times the
@@ -48,7 +51,9 @@ import tetmesh  # noqa: E402
 from tetref import spec  # noqa: E402
 
 RECIPE = {
-    "iterations": 3000,
+    # Frozen 2026-11-13 (freeze-size.json): h3t, lego, 200k hull points, 26.31 dB test at 2500
+    # iterations, 0.396 s an iteration.
+    "iterations": 2500,
     "size": blender.SIZE,
     "lr_density": 0.05,
     "lr_sh0": 0.01,
@@ -271,6 +276,9 @@ def main(argv=None) -> int:
                   lr_sh1=args.lr_sh1, color=args.color)
     if recipe["iterations"] < 1 or not all(0 < recipe[k] < 1 for k in ("lr_density", "lr_sh0", "lr_sh1")):
         print("tetloop: iterations must be positive and learning rates in (0, 1)", file=sys.stderr)
+        return 2
+    if args.renderer != "tetref" and recipe["color"] != RECIPE["color"]:
+        print(f"tetloop: a candidate runs only the frozen color layout, {RECIPE['color']}", file=sys.stderr)
         return 2
     out = Path(args.out)
     if args.resume is None and (out / "model.npz").exists():

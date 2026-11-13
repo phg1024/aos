@@ -1,0 +1,101 @@
+{
+ "format": "aos-ch13-size-freeze-1",
+ "decided": "2026-11-13",
+ "decision": "tet layout, hull shell 0.9, 200k points, 2500 iterations, at 400 px",
+ "renderer": {
+  "module": "tetref.vectorized",
+  "color": "tet",
+  "chunk_rows": 64,
+  "sort": "key",
+  "scan": "float64",
+  "alloc_conf": "expandable_segments:True"
+ },
+ "recipe": {
+  "iterations": 2500,
+  "size": 400,
+  "lr_density": 0.05,
+  "lr_sh0": 0.01,
+  "lr_sh1": 0.005,
+  "adam_eps": 1e-15,
+  "init_density": 0.05,
+  "init_color": 0.5,
+  "ssim_lambda": 0.2,
+  "background": 1.0,
+  "seed": 0,
+  "checkpoint_every": 500,
+  "color": "tet"
+ },
+ "mesh": {
+  "builder": "hull",
+  "points": 200000,
+  "placement": {
+   "mode": "shell",
+   "inside": 0.9,
+   "shell_voxels": 4.0
+  },
+  "hull": {
+   "grid": 128,
+   "alpha": 127,
+   "dilation_px": 2,
+   "margin_voxels": 2,
+   "split": "train"
+  }
+ },
+ "scenes": {
+  "lego": {
+   "mesh_sha256": "48c06aa33d60975f8181fb6db5a6b8b8e2552126d1528285454f7e3cd5fdb8fc",
+   "tets": 1343382,
+   "hull_sha256": "303d39b46f3e3950bf50b488c3a3d70f2ea98059e30e2071e800a3a59dbe979c",
+   "measured": {
+    "run": "h3t",
+    "test_psnr": 26.308,
+    "test_ssim": 0.9143,
+    "seconds_per_iteration": 0.3956,
+    "loop_seconds": 989.1,
+    "nvml_peak_mib": 5064.0,
+    "nvml_limit_mib": 8000,
+    "torch_peak_reserved_mib": 4832.0,
+    "render_ms_per_frame": 243.9
+   }
+  },
+  "ficus": {
+   "estimated": {
+    "seconds_per_iteration": 0.369,
+    "loop_seconds": 922,
+    "basis": "lego's measured per-hit time (less the 0.091 s fixed part) times ficus's hit ratio at 100k points, shell 0.8 (22.74M / 24.90M); hits.py at the frozen size replaces it"
+   }
+  }
+ },
+ "alternatives": [
+  {
+   "run": "h3t",
+   "mesh": "shell-0.9-400k-tet",
+   "iterations": 2000,
+   "test_psnr": 26.32,
+   "seconds_per_iteration": 0.486,
+   "nvml_peak_mib": 6504.0
+  },
+  {
+   "run": "h3c",
+   "mesh": "shell-0.9-100k-corner",
+   "iterations": 2000,
+   "test_psnr": 26.274,
+   "seconds_per_iteration": 0.5198,
+   "nvml_peak_mib": 7204.0
+  },
+  {
+   "run": "h3c",
+   "mesh": "shell-0.9-80k-corner",
+   "iterations": 2000,
+   "test_psnr": 26.128,
+   "seconds_per_iteration": 0.4813,
+   "nvml_peak_mib": 6644.0
+  }
+ ],
+ "evidence": {
+  "reports/tet-campaign/phase1-sizing/h2/sizing.json": "b6c200cd20f24f272dafd5691b96adc4d567179f5808eeb2776b0798cc97d190",
+  "reports/tet-campaign/phase1-sizing/c1/sizing.json": "b27b0f9a4bc700337eae8e0e4d31382a61a279fef2169f96e20fc10b563f4d91",
+  "reports/tet-campaign/phase1-sizing/h3t/sizing.json": "747e4ad52eae130f5d16b6e3075c3a3fe4d2792cd02e600aff5a04e1eb428c68",
+  "reports/tet-campaign/phase1-sizing/h3c/sizing.json": "43a0e0d4e0db992dfbdcfd890351347ec658fd13b39f6df80136b510bd480cfd"
+ }
+}

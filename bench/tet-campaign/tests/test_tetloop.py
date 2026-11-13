@@ -73,7 +73,7 @@ class ModelFormatTest(unittest.TestCase):
 
     def test_recipe(self):
         self.assertEqual(set(tetloop.SETTABLE), {"iterations", "lr_density", "lr_sh0", "lr_sh1", "color"})
-        self.assertEqual(tetloop.RECIPE["color"], "tet")
+        self.assertEqual((tetloop.RECIPE["color"], tetloop.RECIPE["iterations"]), ("tet", 2500))
         self.assertTrue(set(tetloop.SETTABLE) <= set(tetloop.RECIPE))
         self.assertEqual(tetloop.RECIPE["size"], 400)
 
@@ -82,6 +82,9 @@ class ModelFormatTest(unittest.TestCase):
             base = ["--scene-dir", d, "--mesh", str(Path(d) / "m.npz"), "--out", d]
             self.assertEqual(tetloop.main(base + ["--iterations", "0"]), 2)
             self.assertEqual(tetloop.main(base + ["--lr-density", "1.5"]), 2)
+            # A candidate runs only the frozen layout; corner and vertex stay for the reference's sizing.
+            self.assertEqual(tetloop.main(base + ["--renderer", d, "--color", "corner"]), 2)
+            self.assertEqual(tetloop.main(base + ["--renderer", d, "--color", "vertex"]), 2)
             (Path(d) / "model.npz").write_bytes(b"")
             self.assertEqual(tetloop.main(base), 2)
 

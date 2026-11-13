@@ -184,6 +184,13 @@ class HullTest(unittest.TestCase):
     def test_the_default_placement_is_h2s_winner(self):
         self.assertEqual(hull.PLACEMENT, {"mode": "shell", "inside": 0.9, "shell_voxels": 4.0})
 
+    def test_the_cli_builds_the_frozen_size_by_default(self):
+        self.assertEqual(hull.POINTS, 200_000)
+        with mock.patch.object(hull, "build", side_effect=SystemExit(7)) as build, \
+                tempfile.TemporaryDirectory() as d, self.assertRaises(SystemExit):
+            hull.main([str(Path(d) / "m.npz"), "--scene-dir", str(self.scene)])
+        self.assertEqual(build.call_args[0][2], hull.POINTS)
+
     def test_refusals(self):
         region = hull.dilate(self.hull, self.n, 1)
         rng = np.random.default_rng(0)
