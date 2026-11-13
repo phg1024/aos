@@ -587,7 +587,14 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
                     key = max(ratios, key=ratios.get)
                     best.append((ratios[key], key))
                 low = min(best)
-                faults[name][cls] = {"separation": low[0], "by": low[1], "enough": low[0] >= FAULT_SEPARATION}
+                # Every metric's separation too (its smallest over the seeds), for the chapter's table.
+                table = {}
+                for metrics, classes in per_seed:
+                    for q, ms in worst(metrics[name], tolerances[cls], classes, cls).items():
+                        for k, v in ms.items():
+                            table[f"{q}.{k}"] = min(table.get(f"{q}.{k}", math.inf), v)
+                faults[name][cls] = {"separation": low[0], "by": low[1], "enough": low[0] >= FAULT_SEPARATION,
+                                     "per_metric": table}
     # The unceiled classes job by job (the largest over the variants), so their ceilings can be set from it.
     per_job = {}
     for s_, (metrics, classes) in enumerate(per_seed):

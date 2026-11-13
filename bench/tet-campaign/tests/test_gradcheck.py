@@ -330,6 +330,7 @@ class CalibrationTest(Tmp):
             self.assertTrue(report["probes"]["stop-1e-4"][cls]["passes"])
             self.assertFalse(report["probes"]["stop-1e-3"][cls]["passes"])
             self.assertTrue(all(f[cls]["enough"] for f in report["faults"].values()))
+            self.assertAlmostEqual(report["faults"]["fault-sign_flip"][cls]["per_metric"]["sh.rel_l2"], 0.3 / 1.2e-5)
         self.assertEqual(report["findings"], [])
         self.assertEqual(len(report["review"]), 1)
         self.assertIn("degenerate: no fixed ceiling", report["review"][0])
@@ -371,7 +372,7 @@ class ChildTest(Tmp):
         classes = {j["id"]: j["class"] for j in cases["jobs"]}
         truth = self.run_child(inputs, "truth", {"renderer": "tetref", "dtype": "float64", "device": "cpu",
                                                  "variants": [{"name": "truth"}]})
-        variants = [{"name": "ref32"}, {"name": "stop", "stop_below": 1e-3}] + \
+        variants = [{"name": "ref32"}] + [{"name": n, "stop_below": t} for n, t in gradcheck.PROBES.items()] + \
                    [{"name": f, "fault": f} for f in gradcheck.FAULTS]
         out = self.run_child(inputs, "variants", {"renderer": "tetref", "dtype": "float32", "device": "cpu",
                                                   "variants": variants, "compare_to": str(truth)})
@@ -406,7 +407,7 @@ class ChildTest(Tmp):
                 f"{m[q][k]:9.2e}" for q, ks in (("image", ("rel_l2", "max_abs", "bad_fraction")),
                                                ("density", ("rel_l2", "bad_fraction")), ("sh", ("rel_l2", "bad_fraction")))
                 for k in ks))
-        for name in ["stop", *gradcheck.FAULTS]:
+        for name in [*gradcheck.PROBES, *gradcheck.FAULTS]:
             for cls in ("regular", "degenerate"):
                 w = gradcheck.worst(metrics[name], classes=classes, cls=cls)
                 lines.append(f"{name:16s} {cls:10s} image rel {w['image']['rel_l2']:.2e} density rel "
