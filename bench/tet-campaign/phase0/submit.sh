@@ -3,6 +3,7 @@
 #   submit.sh <run name> toolchain
 #   submit.sh <run name> baseline [options] [scene:seed ...]
 #   submit.sh <run name> visuals [options] [scene:seed ...]   baseline fits with --visuals, by default lego:0 ficus:0
+#   submit.sh <run name> sizing smoke|grid-a|grid-b         Phase 1's sizing on lego (AOS_P1_SIZING_SECONDS, 3600)
 # options are job.sh's (--size 400|800, --opacity-reset, and the recipe's choices), passed through.
 #   submit.sh <run name> build <tet|gsplat|lpips-weights> [--from-lock DIR]
 #   submit.sh <run name> data <Drive file id> [--license-id <Drive file id>]
@@ -19,7 +20,7 @@
 # nothing passed to the job is a key, and Phase 0 calls no model. Every value passed is one shell word
 # (spaces in the card's name as underscores), because Ray runs the entrypoint as one command line.
 set -e
-name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, build or data}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, build or data}; shift 2
 : ${AOS_RAY:?the ray command}; : ${AOS_RAY_ADDRESS:?}; : ${AOS_RAY_RESOURCES:?entrypoint resources are required}
 : ${AOS_CH13_SCRATCH:?}
 memory=${AOS_RAY_MEMORY:-17179869184}
@@ -50,7 +51,7 @@ print(json.dumps({hosts[0]: 0.001}, separators=(",", ":")))' $AOS_RAY_RESOURCES 
   { echo "submit: AOS_RAY_RESOURCES must be vram_mib 8500 and one host_* of 0.001: $AOS_RAY_RESOURCES" >&2; exit 2; }
 
 case $mode in
-  toolchain|baseline|visuals)
+  toolchain|baseline|visuals|sizing)
     : ${AOS_GPU_NAME:?}; : ${AOS_EXPECT_DRIVER:?}
     for value in $AOS_GPU_NAME $AOS_EXPECT_DRIVER; do
       [[ $value =~ '^[A-Za-z0-9._/:-]+$' ]] || { echo "submit: not one plain word: $value" >&2; exit 2; }
@@ -58,6 +59,11 @@ case $mode in
     if [[ $mode == toolchain ]]; then
       (( $# == 0 )) || { echo "submit: toolchain takes no arguments" >&2; exit 2; }
       span=$(( 2 * (toolchain_limit + kill_after) + margin ))
+    elif [[ $mode == sizing ]]; then
+      [[ $# == 1 && $1 == (smoke|grid-a|grid-b) ]] || { echo "submit: sizing takes one plan: smoke, grid-a or grid-b" >&2; exit 2; }
+      sizing_limit=${AOS_P1_SIZING_SECONDS:-3600}
+      [[ $sizing_limit =~ '^[1-9][0-9]*$' ]] || { echo "submit: AOS_P1_SIZING_SECONDS must be whole seconds" >&2; exit 2; }
+      span=$(( sizing_limit + kill_after + margin ))
     else
       # The fits named, not counting the options and their values.
       fits=0
@@ -71,7 +77,8 @@ case $mode in
     fi
     resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES)
     entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_GPU_NAME=$AOS_GPU_NAME AOS_EXPECT_DRIVER=$AOS_EXPECT_DRIVER
-      AOS_P0_FIT_SECONDS=$fit_limit $AOS_CH13_SCRATCH/code/phase0/job.sh $name $mode $@) ;;
+      AOS_P0_FIT_SECONDS=$fit_limit ${sizing_limit:+AOS_P1_SIZING_SECONDS=$sizing_limit}
+      $AOS_CH13_SCRATCH/code/phase0/job.sh $name $mode $@) ;;
   build)
     [[ ${1:-} == (tet|gsplat|lpips-weights) ]] || { echo "submit: build tet, gsplat or lpips-weights" >&2; exit 2; }
     span=$(( build_limit + kill_after + margin ))
@@ -98,7 +105,7 @@ case $mode in
     resources=(--entrypoint-num-cpus 2 --entrypoint-resources $host_only)
     entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_DATASTORE=$AOS_DATASTORE
       $AOS_CH13_SCRATCH/code/phase0/data/data_job.sh $name $@) ;;
-  *) echo "submit: mode must be toolchain, baseline, visuals, build or data" >&2; exit 2 ;;
+  *) echo "submit: mode must be toolchain, baseline, visuals, sizing, build or data" >&2; exit 2 ;;
 esac
 # windows.py prints the planned start on stderr and the seconds to wait, last, on stdout.
 planned=$(python3 -I $campaign/node/windows.py --seconds $span ${AOS_P0_NOW:+--now} ${AOS_P0_NOW:-} 2>&1) ||

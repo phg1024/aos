@@ -5,6 +5,8 @@
 #                                                          ship:0 drums:0
 #   job.sh <run name> visuals [options] [scene:seed ...]   the same fits with --visuals (model and pictures), by
 #                                                          default lego:0 ficus:0
+#   job.sh <run name> sizing smoke|grid-a|grid-b                   Phase 1: phase1/sizing.py on lego in the tet env,
+#                                                          under AOS_P1_SIZING_SECONDS (default 3600)
 # options, passed to train_blender.py as given (its defaults otherwise): --size 400|800,
 # --opacity-reset 3dgs|none, --opacities-lr 0.NNN, --ssim-padding valid|same, --init-colors uniform|3dgs,
 # --init-quats random|identity. At --size 800 a fit's limit defaults to 7200 s, at 400 to 3600.
@@ -22,7 +24,7 @@
 # Exit status: 0 all passed, 2 usage, 3 the node check failed, 5 the run name was used,
 # 6 a toolchain check failed, 7 a fit failed, 8 stopped before a quiet window, 143 stopped.
 set -u
-name=${1:?run name}; mode=${2:?toolchain, baseline or visuals}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals or sizing}; shift 2
 : "${AOS_CH13_SCRATCH:?}" "${AOS_GPU_NAME:?}" "${AOS_EXPECT_DRIVER:?}"
 root=$AOS_CH13_SCRATCH
 code=$(cd "$(dirname "$0")/.." && pwd)
@@ -31,10 +33,15 @@ kill_after=60
 margin=120
 toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
-case $mode in toolchain|baseline|visuals) ;; *) echo "job: mode must be toolchain, baseline or visuals" >&2; exit 2 ;; esac
+case $mode in toolchain|baseline|visuals|sizing) ;; *) echo "job: mode must be toolchain, baseline, visuals or sizing" >&2; exit 2 ;; esac
+sizing_limit=${AOS_P1_SIZING_SECONDS:-3600}
+if [[ $mode == sizing ]]; then
+  [[ ${1:-} =~ ^(smoke|grid-a|grid-b)$ && $# == 1 ]] || { echo "job: sizing takes one plan: smoke, grid-a or grid-b" >&2; exit 2; }
+  [[ $sizing_limit =~ ^[1-9][0-9]*$ ]] || { echo "job: AOS_P1_SIZING_SECONDS must be whole seconds" >&2; exit 2; }
+fi
 # The trainer's options, before the fits.
 size=400 opts=()
-while [[ $mode != toolchain && ${1:-} == --* ]]; do
+while [[ $mode != toolchain && $mode != sizing && ${1:-} == --* ]]; do
   (( $# >= 2 )) || { echo "job: $1 needs a value" >&2; exit 2; }
   case "$1 $2" in
     "--size 400"|"--size 800") size=$2 ;;
@@ -141,6 +148,24 @@ if [[ $mode == toolchain ]]; then
     (( status == 0 )) || failed=1
   done
   (( failed == 0 )) || exit 6
+  exit 0
+fi
+
+if [[ $mode == sizing ]]; then
+  if ! window_clear $((sizing_limit + kill_after + margin)); then
+    echo "job: the sizing run would cross a quiet window: nothing ran" >&2
+    echo "sizing $1" > "$run_dir/remaining.txt"
+    exit 8
+  fi
+  [[ -r $root/data/nerf_synthetic/lego/transforms_train.json ]] || { echo "job: no data for lego" >&2; exit 2; }
+  health
+  # sizing.py stops starting work 120 s before the limit, so it writes its report before timeout's TERM.
+  run_in_group "$sizing_limit" "$run_dir/sizing.log" "$run_dir/sizing.err" \
+    "$root/envs/tet/bin/python" -I "$code/phase1/sizing.py" --scene-dir "$root/data/nerf_synthetic/lego" \
+    --out "$run_dir/sizing" --plan "$1" --seconds $((sizing_limit - 120))
+  status=$?
+  echo "job: sizing $1: exit $status"
+  (( status == 0 )) || exit 7
   exit 0
 fi
 

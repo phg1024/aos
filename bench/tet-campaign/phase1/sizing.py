@@ -1,0 +1,344 @@
+"""Phase 1 sizing on the card: how the reference fit's time and quality grow with the tet count and
+the iteration count, on lego, before the freeze picks them.
+
+    <tet env>/bin/python -I sizing.py --scene-dir DIR --out DIR --plan smoke|grid-a|grid-b [--seconds 3300]
+
+For each point count of the plan (the tets are about 6.5 per point):
+1. the mesh, tetmesh.build_for_scene (the scene's own seed), with its build time;
+2. one reference fit, `python -I tetloop.py`, in a child process at the plan's largest iteration
+   count, timed by this process, with memcap.Watch polling NVML for the child's peak (limit 8000
+   MiB). The recipe has no learning-rate schedule, so a fit of N iterations is the first N
+   iterations of a longer one (same seed, same view order): its checkpoints are the shorter fits.
+   A shorter fit's wall time is derived (the whole fit's, less the loop seconds not spent) and
+   marked derived;
+3. train and test PSNR and SSIM at each iteration level, with the reference renderer;
+4. the render time per frame over test poses, one at a time, each synchronized.
+Then, at the plan's profile size, on the fitted model:
+5. a profile of one training step by stage: rays, candidates, segments, sort and composite (render's
+   own profile, which synchronizes between stages), the loss, the backward and Adam;
+6. the variants of the reference (sort two or key, scan float64 or float32): forward and backward
+   time, and the largest image difference from the current reference;
+7. the chunk_rows sweep: forward and backward time and PyTorch's peak, each value in turn.
+Everything goes to OUT/sizing.json after each step, so a job cut short keeps what it measured. A
+step that would start after --seconds is skipped and marked so. CUDA_VISIBLE_DEVICES is Ray's card,
+by UUID; it is read, never set. All fits run before this process touches the card.
+Exit status: 0 measured (cells may be skipped for time), 1 a fit or a measurement failed, 2 usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CODE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CODE / "reference"))
+
+import numpy as np  # noqa: E402
+
+import memcap  # noqa: E402
+import tetloop  # noqa: E402
+import tetmesh  # noqa: E402
+
+SCENE = "lego"
+LIMIT_MIB = 8000
+VARIANTS = [("two", "float64"), ("key", "float64"), ("two", "float32"), ("key", "float32")]
+PLANS = {
+    # A tiny cell: the GPU path end to end, and the first per-iteration times.
+    "smoke": {"points": [20_000], "iterations": 100, "levels": [100], "profile_points": 20_000,
+              "chunk_rows": [32, 64, 128], "render_views": 8, "profile_views": 3},
+    "grid-a": {"points": [50_000, 100_000], "iterations": 3000, "levels": [500, 1000, 2000, 3000],
+               "profile_points": 100_000, "chunk_rows": [16, 32, 64, 128, 200, 400], "render_views": 24,
+               "profile_views": 5},
+    "grid-b": {"points": [200_000, 400_000], "iterations": 3000, "levels": [500, 1000, 2000, 3000],
+               "profile_points": 200_000, "chunk_rows": [16, 32, 64, 128, 200, 400], "render_views": 24,
+               "profile_views": 5},
+}
+
+
+def check_plan(plan: dict, checkpoint_every: int) -> None:
+    """Every level but the last must be a checkpoint of the longest fit."""
+    levels = plan["levels"]
+    if levels != sorted(set(levels)) or levels[-1] != plan["iterations"]:
+        raise ValueError(f"levels {levels} must rise to the iteration count {plan['iterations']}")
+    for level in levels[:-1]:
+        if level % checkpoint_every:
+            raise ValueError(f"level {level} is not a checkpoint (every {checkpoint_every})")
+
+
+def derived_wall(whole_wall: float, loop_seconds: float, iterations: int, level: int) -> float:
+    """The wall time of a fit of `level` iterations, from the whole fit of `iterations`."""
+    return whole_wall - loop_seconds * (1.0 - level / iterations)
+
+
+def median_ms(times: list) -> float:
+    return 1e3 * float(np.median(times)) if times else float("nan")
+
+
+class Clock:
+    def __init__(self, seconds: float):
+        self.deadline = time.monotonic() + seconds
+
+    def left(self) -> float:
+        return self.deadline - time.monotonic()
+
+
+def write(out: Path, report: dict) -> None:
+    tmp = out / "sizing.json.tmp"
+    tmp.write_text(json.dumps(report, indent=1) + "\n")
+    os.replace(tmp, out / "sizing.json")
+
+
+def run_fit(scene_dir: Path, mesh_path: Path, cell: Path, iterations: int, seconds: float) -> dict:
+    """tetloop.py in a child process group, timed here, its NVML peak watched; stopped at seconds."""
+    card = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    nvml = memcap.Nvml()
+    handle = nvml.card(card)
+    cmd = [sys.executable, "-I", str(CODE / "reference" / "tetloop.py"), "--scene-dir", str(scene_dir),
+           "--mesh", str(mesh_path), "--out", str(cell), "--iterations", str(iterations), "--device", "cuda"]
+    t0 = time.perf_counter()
+    child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+
+    def kill():
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    with memcap.Watch(lambda: nvml.processes(handle), root_pid=child.pid, limit_mib=LIMIT_MIB, on_over=kill) as watch:
+        try:
+            stdout, stderr = child.communicate(timeout=max(1.0, seconds))
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            kill()
+            stdout, stderr = child.communicate()
+            timed_out = True
+    wall = time.perf_counter() - t0
+    result = {"exit": child.returncode, "timed_out": timed_out, "wall_seconds": wall, "nvml": watch.result(),
+              "stderr_tail": stderr[-2000:]}
+    try:
+        result["summary"] = json.loads(stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        result["summary"] = None
+    return result
+
+
+def model_at(cell: Path, level: int, iterations: int) -> Path:
+    """The model of a fit of `level` iterations: the fit's own, or one written from its checkpoint."""
+    if level == iterations:
+        return cell / "model.npz"
+    import torch
+    state = torch.load(cell / f"checkpoint-{level:06d}.pt", map_location="cpu", weights_only=False)
+    p = state["params"]
+    path = cell / f"model-{level:06d}.npz"
+    tetloop.save_model(path, p["density"].numpy(), torch.cat([p["sh0"], p["sh1"]], 1).numpy(),
+                       {"recipe": dict(state["recipe"], iterations=level), "iterations": level,
+                        "mesh_sha256": state["mesh_sha256"], "scene": SCENE, "renderer": "tetref",
+                        "from_checkpoint_of": iterations})
+    return path
+
+
+def load_scene(scene_dir: Path, split: str, size: int):
+    import blender
+    return blender.load_split(scene_dir, split, size)
+
+
+def gpu_model(mesh_path: Path, model_path: Path):
+    import torch
+    import tetref
+    mesh = tetmesh.load(mesh_path)
+    density, sh, meta = tetloop.load_model(model_path)
+    prepared = tetref.prepare(torch.as_tensor(mesh.vertices, device="cuda"),
+                              torch.as_tensor(mesh.tets, dtype=torch.long, device="cuda"), device="cuda")
+    params = {"density": torch.as_tensor(density, device="cuda"), "sh": torch.as_tensor(sh, device="cuda")}
+    return prepared, params, meta
+
+
+def render_times(prepared, params, split, views: int, warmup: int = 3, **kw) -> list:
+    """Seconds per frame over the first `views` poses, one at a time, after warmup frames."""
+    import torch
+    import tetref
+    times = []
+    with torch.no_grad():
+        for k in range(warmup + views):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            tetref.render(prepared, params, tetloop.camera(split, k % len(split.names)), **kw)
+            torch.cuda.synchronize()
+            if k >= warmup:
+                times.append(time.perf_counter() - t0)
+    return times
+
+
+def train_step_times(prepared, params, train, views: int, warmup: int = 1, **kw) -> dict:
+    """Seconds per stage of a training step: render (by stage), loss, backward, Adam."""
+    import torch
+    import tetref
+    density = params["density"].clone().requires_grad_()
+    sh = params["sh"].clone().requires_grad_()
+    opt = torch.optim.Adam([density, sh], lr=1e-3, eps=1e-15)
+    images = torch.as_tensor(train.images[:max(views, 1)], device="cuda").float() / 255.0
+    stages: dict = {}
+    for k in range(warmup + views):
+        profile = {}
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        img = tetref.render(prepared, {"density": density, "sh": sh}, tetloop.camera(train, k % views),
+                            profile=profile, **kw)
+        torch.cuda.synchronize()
+        t1 = time.perf_counter()
+        gt = images[k % views]
+        loss = 0.8 * (img - gt).abs().mean() + 0.2 * (1.0 - tetloop.ssim_torch(img, gt))
+        torch.cuda.synchronize()
+        t2 = time.perf_counter()
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.cuda.synchronize()
+        t3 = time.perf_counter()
+        opt.step()
+        torch.cuda.synchronize()
+        t4 = time.perf_counter()
+        if k < warmup:
+            continue
+        for name, v in dict(profile, render=t1 - t0, loss=t2 - t1, backward=t3 - t2, adam=t4 - t3, step=t4 - t0).items():
+            stages.setdefault(name, []).append(v)
+    return {name: median_ms(v) for name, v in stages.items()}
+
+
+def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
+    plan = PLANS[plan_name]
+    check_plan(plan, tetloop.RECIPE["checkpoint_every"])
+    clock = Clock(seconds)
+    out.mkdir(parents=True)
+    report = {"plan": plan_name, "settings": plan, "recipe": tetloop.RECIPE, "scene": SCENE,
+              "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""), "cells": [], "skipped": []}
+    failed = False
+    meshes = {}
+    for points in plan["points"]:
+        t0 = time.perf_counter()
+        mesh = tetmesh.build_for_scene(SCENE, points)
+        path = out / f"mesh-{points}.npz"
+        tetmesh.save(mesh, path)
+        meshes[points] = path
+        report.setdefault("meshes", {})[str(points)] = {"tets": mesh.meta["tets"], "build_seconds": time.perf_counter() - t0,
+                                                         "sha256": mesh.meta["sha256"]}
+    write(out, report)
+    fits = {}
+    for points in plan["points"]:
+        if clock.left() < 60:
+            report["skipped"].append(f"fit at {points} points: out of time")
+            continue
+        cell = out / f"fit-{points}"
+        fits[points] = fit = run_fit(scene_dir, meshes[points], cell, plan["iterations"], clock.left() - 30)
+        report.setdefault("fits", {})[str(points)] = fit
+        failed |= fit["exit"] != 0 and not fit["timed_out"]
+        write(out, report)
+    import tetref
+    import torch  # the card, from here on in this process too
+    for points, fit in fits.items():
+        cell, summary = out / f"fit-{points}", fit["summary"]
+        for level in plan["levels"]:
+            entry = {"points": points, "tets": report["meshes"][str(points)]["tets"], "iterations": level}
+            have = (cell / "model.npz").exists() if level == plan["iterations"] else \
+                (cell / f"checkpoint-{level:06d}.pt").exists()
+            if not have:
+                entry["skipped"] = "the fit did not reach this level"
+            elif clock.left() < 120:
+                entry["skipped"] = "out of time"
+            else:
+                try:
+                    model = model_at(cell, level, plan["iterations"])
+                    for split in ("train", "test"):
+                        ev = tetloop.evaluate(tetref, scene_dir, meshes[points], model, split, "cuda")
+                        entry[split] = {"psnr": ev["psnr"], "ssim": ev["ssim"], "views": ev["views"]}
+                    if summary:
+                        entry["fit_wall_seconds"] = (fit["wall_seconds"] if level == plan["iterations"] else
+                                                     derived_wall(fit["wall_seconds"], summary["loop_seconds"],
+                                                                  plan["iterations"], level))
+                        entry["fit_wall_derived"] = level != plan["iterations"]
+                        entry["seconds_per_iteration"] = summary["seconds_per_iteration"]
+                        entry["torch_peak_allocated_mib"] = summary["torch_peak_allocated_mib"]
+                    entry["nvml_peak_mib"] = fit["nvml"]["peak_mib"]
+                except Exception as e:  # noqa: BLE001 - recorded
+                    entry["error"] = f"{type(e).__name__}: {e}"
+                    failed = True
+            report["cells"].append(entry)
+            write(out, report)
+        if (cell / "model.npz").exists() and clock.left() > 120:
+            test = load_scene(scene_dir, "test", tetloop.RECIPE["size"])
+            prepared, params, _ = gpu_model(meshes[points], cell / "model.npz")
+            report.setdefault("render_ms_per_frame", {})[str(points)] = median_ms(
+                render_times(prepared, params, test, plan["render_views"]))
+            del prepared, params
+            torch.cuda.empty_cache()
+            write(out, report)
+    points = plan["profile_points"]
+    model = out / f"fit-{points}" / "model.npz"
+    if not model.exists():
+        report["skipped"].append("profile, variants and chunk sweep: no model at the profile size")
+    else:
+        train = load_scene(scene_dir, "train", tetloop.RECIPE["size"])
+        prepared, params, _ = gpu_model(meshes[points], model)
+        views = plan["profile_views"]
+        if clock.left() > 120:
+            report["profile"] = {"points": points, "views": views, "stages_ms": train_step_times(prepared, params, train, views)}
+            write(out, report)
+        with torch.no_grad():
+            base = tetref.render(prepared, params, tetloop.camera(train, 0)).cpu().numpy()
+        for sort, scan in VARIANTS:
+            if clock.left() < 120:
+                report["skipped"].append(f"variant {sort}/{scan}: out of time")
+                continue
+            with torch.no_grad():
+                img = tetref.render(prepared, params, tetloop.camera(train, 0), sort=sort, scan=scan).cpu().numpy()
+            stages = train_step_times(prepared, params, train, views, sort=sort, scan=scan)
+            report.setdefault("variants", []).append({"sort": sort, "scan": scan, "step_ms": stages["step"],
+                                                      "render_ms": stages["render"], "backward_ms": stages["backward"],
+                                                      "max_abs_diff": float(np.abs(img - base).max())})
+            write(out, report)
+        for rows in plan["chunk_rows"]:
+            if clock.left() < 120:
+                report["skipped"].append(f"chunk_rows {rows}: out of time")
+                continue
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
+            entry = {"chunk_rows": rows}
+            try:
+                stages = train_step_times(prepared, params, train, views, chunk_rows=rows)
+                entry.update(step_ms=stages["step"], render_ms=stages["render"], backward_ms=stages["backward"],
+                             torch_peak_allocated_mib=torch.cuda.max_memory_allocated() / 2 ** 20)
+            except torch.cuda.OutOfMemoryError as e:
+                entry["error"] = f"out of memory: {e}"[:300]
+            report.setdefault("chunk_sweep", []).append(entry)
+            write(out, report)
+    report["complete"] = True
+    write(out, report)
+    print(json.dumps({"cells": report["cells"], "skipped": report["skipped"]}))
+    return 1 if failed else 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--scene-dir", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--plan", required=True, choices=sorted(PLANS))
+    ap.add_argument("--seconds", type=float, default=3300.0)
+    args = ap.parse_args(argv)
+    out = Path(args.out)
+    if out.exists():
+        print(f"sizing: {out} exists", file=sys.stderr)
+        return 2
+    try:
+        return run(Path(args.scene_dir), out, args.plan, args.seconds)
+    except Exception as e:  # noqa: BLE001 - reported, then the job fails
+        print(f"sizing: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

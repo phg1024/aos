@@ -228,6 +228,44 @@ class VectorizedTest(unittest.TestCase):
         self.assertGreater(d.grad.abs().max().item(), 0)
         self.assertGreater(s.grad.abs().max().item(), 0)
 
+    def test_variants_give_the_same_images(self):
+        torch = self.torch
+        mesh, raw, sh, cam = random_case(21, points=300, size=24)
+        base = self.render(mesh.vertices, mesh.tets, raw, sh, cam).numpy()  # float64, two sorts, float64 scan
+        for sort in ("two", "key"):
+            for scan in ("float64", "float32"):
+                with self.subTest(sort=sort, scan=scan):
+                    img64 = self.render(mesh.vertices, mesh.tets, raw, sh, cam, sort=sort, scan=scan).numpy()
+                    np.testing.assert_allclose(img64, base, atol=1e-12)
+                    img32 = self.render(mesh.vertices, mesh.tets, raw, sh, cam, dtype=torch.float32, sort=sort,
+                                        scan=scan).numpy()
+                    np.testing.assert_allclose(img32, base, atol=2e-5)
+        with self.assertRaises(ValueError):
+            self.render(mesh.vertices, mesh.tets, raw, sh, cam, sort="three")
+        with self.assertRaises(ValueError):
+            self.render(mesh.vertices, mesh.tets, raw, sh, cam, scan="float16")
+
+    def test_float32_scan_gradients(self):
+        torch = self.torch
+        mesh, raw, sh, cam = random_case(5, points=5, size=5)
+        prepared = self.tetref.prepare(mesh.vertices, mesh.tets, dtype=torch.float64)
+        weights = torch.as_tensor(np.random.default_rng(2).normal(size=(5, 5, 3)))
+
+        def loss(density, sh_):
+            return (self.tetref.render(prepared, {"density": density, "sh": sh_}, cam, sort="key",
+                                       scan="float32") * weights).sum()
+
+        d = torch.as_tensor(raw, dtype=torch.float64).requires_grad_()
+        s_ = torch.as_tensor(sh, dtype=torch.float64).requires_grad_()
+        self.assertTrue(torch.autograd.gradcheck(loss, (d, s_), eps=1e-6, atol=1e-6, rtol=1e-4))
+
+    def test_profile_names_the_stages(self):
+        mesh, raw, sh, cam = random_case(3)
+        profile = {}
+        self.render(mesh.vertices, mesh.tets, raw, sh, cam, chunk_rows=3, profile=profile)
+        self.assertEqual(sorted(profile), ["candidates", "composite", "rays", "segments", "sort"])
+        self.assertTrue(all(v >= 0 for v in profile.values()))
+
     def test_a_camera_inside_the_mesh_is_refused(self):
         mesh, raw, sh, _ = random_case(2)
         with self.assertRaises(ValueError):

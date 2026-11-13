@@ -18,7 +18,8 @@ fixes the layout). The loop owns everything else, so a candidate cannot change t
   and at the end model.npz in the fixed format (save_model). --resume continues from a checkpoint
   whose recipe and mesh match.
 The iteration count and the learning rates are recipe fields, set at the freeze by the sizing run.
-It prints one JSON line: iterations, the last loss, the files written. The parent times the process.
+It prints one JSON line: iterations, the last loss, the files written, the setup and loop seconds
+and, on the card, PyTorch's peak allocation. The parent times the whole process.
 Exit status: 0 fitted, 1 failed, 2 usage.
 """
 
@@ -28,6 +29,7 @@ import argparse
 import json
 import math
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -122,6 +124,7 @@ def fit(renderer, scene_dir: Path, mesh_path: Path, out: Path, recipe: dict, dev
     """Fits the scene and writes out/model.npz; returns the summary."""
     import torch
 
+    t_start = time.perf_counter()
     mesh = tetmesh.load(mesh_path)
     sha = mesh.meta["sha256"]
     train = blender.load_split(scene_dir, "train", recipe["size"])
@@ -152,6 +155,10 @@ def fit(renderer, scene_dir: Path, mesh_path: Path, out: Path, recipe: dict, dev
     out.mkdir(parents=True, exist_ok=True)
     written, loss_value = [], math.nan
     lam = recipe["ssim_lambda"]
+    cuda = str(device).startswith("cuda")
+    if cuda:
+        torch.cuda.synchronize()
+    t_loop = time.perf_counter()
     for it in range(start, recipe["iterations"]):
         if it % views == 0:
             order = torch.randperm(views, generator=gen).tolist()
@@ -173,12 +180,18 @@ def fit(renderer, scene_dir: Path, mesh_path: Path, out: Path, recipe: dict, dev
                         "optimizer": optimizer.state_dict(), "generator": gen.get_state(), "order": order,
                         "recipe": recipe, "mesh_sha256": sha}, path)
             written.append(path.name)
+    if cuda:
+        torch.cuda.synchronize()
+    loop_seconds = time.perf_counter() - t_loop
     sh = torch.cat([params["sh0"], params["sh1"]], 1).detach().cpu().numpy()
     save_model(out / "model.npz", params["density"].detach().cpu().numpy(), sh,
                {"recipe": recipe, "iterations": recipe["iterations"], "mesh_sha256": sha,
                 "scene": Path(scene_dir).name, "renderer": getattr(renderer, "__name__", "")})
     written.append("model.npz")
-    return {"iterations": recipe["iterations"], "resumed_from": start, "last_loss": loss_value, "written": written}
+    return {"iterations": recipe["iterations"], "resumed_from": start, "last_loss": loss_value, "written": written,
+            "tets": int(len(mesh.tets)), "setup_seconds": t_loop - t_start, "loop_seconds": loop_seconds,
+            "seconds_per_iteration": loop_seconds / max(1, recipe["iterations"] - start),
+            "torch_peak_allocated_mib": torch.cuda.max_memory_allocated() / 2 ** 20 if cuda else None}
 
 
 def evaluate(renderer, scene_dir: Path, mesh_path: Path, model_path: Path, split: str = "test",

@@ -85,6 +85,9 @@ for env in tet gsplat; do
 script=\$(basename "\$2")
 echo "$env \$script CUDA_HOME=\${CUDA_HOME-} CUDA_INC_PATH=\${CUDA_INC_PATH-} RUN=\${AOS_CH13_RUN-} ARCH=\${TORCH_CUDA_ARCH_LIST-} \${*:3}" >> "\$STUB_LOG/calls"
 case \$script in
+  sizing.py)
+    [[ \${STUB_SIZING_FAIL:-} == 1 ]] && exit 1
+    exit 0 ;;
   toolchain_check.py)
     echo '{"passed": true}'
     [[ \${STUB_TOOLCHAIN_FAIL:-} == $env ]] && exit 1
@@ -194,6 +197,14 @@ expect_job "an unknown size" 2 sz4 -- baseline --size 600 lego:0
 expect_job "an option it does not take" 2 sz5 -- baseline --frobnicate x lego:0
 expect_job "an opacities lr of 2" 2 sz6 -- baseline --opacities-lr 2 lego:0
 expect_job "an option with no value" 2 sz7 -- baseline --size
+expect_job "sizing smoke" 0 si1 -- sizing smoke
+grep -q "^tet sizing.py .*RUN=$S/phase0/runs/si1 ARCH=7.5 --scene-dir $S/data/nerf_synthetic/lego --out $S/phase0/runs/si1/sizing --plan smoke --seconds 3480\$" "$STUB_LOG/calls"
+outcome "job.sh: sizing runs phase1/sizing.py in the tet env on lego, marked, 120 s inside its limit" "$([[ $? == 0 ]] || echo "calls: $(cat "$STUB_LOG/calls" 2>/dev/null)")"
+expect_job "a failed sizing run" 7 si2 STUB_SIZING_FAIL=1 -- sizing smoke
+expect_job "sizing with no plan" 2 si3 -- sizing
+expect_job "sizing with an unknown plan" 2 si4 -- sizing everything
+NOW=2026-11-11T05:30:00-08:00 expect_job "sizing at 05:30 is not started" 8 si5 -- sizing grid-a
+AOS_P1_SIZING_SECONDS=600 NOW=2026-11-11T05:30:00-08:00 expect_job "a 10 min sizing run at 05:30" 0 si6 -- sizing smoke
 expect_job "a scene with no data" 2 b5 -- baseline lego:0 lego
 mv "$S/torch-home/hub/checkpoints/vgg16-397923af.pth" "$T/vgg"
 expect_job "no LPIPS backbone" 2 b6 -- baseline lego:0
@@ -451,6 +462,14 @@ outcome "submit.sh: four 800 px fits at 22:00 are refused (options are not count
 NOW=2026-11-11T22:00:00-08:00 submit zsh "$campaign/phase0/submit.sh" a3 baseline --size 800 --opacity-reset 3dgs lego:0
 outcome "submit.sh: one 800 px fit at 22:00 is accepted" "$([[ $? == 0 ]] || cat "$T/out")"
 refuse_submit "an unknown size" 2 zsh "$campaign/phase0/submit.sh" a4 baseline --size 600 lego:0
+submit zsh "$campaign/phase0/submit.sh" s1 sizing smoke
+bad= args=$(ray_args)
+[[ $args == *"--submission-id ch13-p0-sizing-s1 "* ]] || bad="submission id"
+[[ $args == *"--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 "* ]] || bad="$bad; resources"
+[[ $args == *"AOS_P0_FIT_SECONDS=3600 AOS_P1_SIZING_SECONDS=3600 $S/code/phase0/job.sh s1 sizing smoke " ]] || bad="$bad; entrypoint"
+outcome "submit.sh sizing: the card, its own limit, the plan passed through" "${bad:+$bad: $args}"
+refuse_submit "sizing with an unknown plan" 2 zsh "$campaign/phase0/submit.sh" s2 sizing everything
+refuse_submit "sizing with two plans" 2 zsh "$campaign/phase0/submit.sh" s3 sizing smoke grid-a
 submit zsh "$campaign/phase0/submit.sh" e1 build gsplat
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-build-e1 "* ]] || bad="submission id"

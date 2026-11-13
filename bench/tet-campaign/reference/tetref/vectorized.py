@@ -11,11 +11,14 @@ params: {"density": [T] raw densities, "sh": [T, 4, 3]}. The model is spec.py's.
 3. exact segments: entry and exit from the tet's four outward face planes, n . x <= b: a face with
    n . d < 0 bounds t from below, n . d > 0 from above (t <= (b - n . o) / (n . d)); pairs whose
    interval is empty are dropped. No gradient flows here: the vertices are fixed;
-4. order: torch.sort by entry, then a stable sort by pixel, so each pixel's segments are front to back;
+4. order: torch.sort by entry, then a stable sort by pixel, so each pixel's segments are front to back
+   (or, sort="key", one sort of a combined int64 key);
 5. compositing: tau = sigma * length; within each pixel's run, the exclusive cumulative sum of tau
-   (in float64: a float32 running sum over millions of pairs would lose the small differences) gives
-   T_in = exp(-sum before); weight = T_in (1 - exp(-tau)); index_add of weight * color into the band's
-   pixels, and the background times exp(-total tau).
+   gives T_in = exp(-sum before); weight = T_in (1 - exp(-tau)); index_add of weight * color into the
+   band's pixels, and the background times exp(-total tau). scan="float64" takes one global float64
+   running sum minus each run's start (a float32 running sum over millions of pairs would lose the
+   small differences); scan="float32" sums each pixel's run in its own row of a dense matrix, so
+   float32 stays accurate (the 2080 Ti runs float64 at 1/32 of float32).
 The bands are the chunks: a band's candidate pairs are built, intersected and composited, and only
 its surviving segments stay in the graph. chunk_rows is the reference's one size knob; the freeze
 sets it to the fastest value that fits, and records it.
@@ -28,6 +31,10 @@ import torch
 from . import spec
 
 CHUNK_ROWS = 64
+# The variants the sizing job times (order(), log_transmittance_*); the freeze keeps the fastest
+# whose images match.
+SORT = "two"
+SCAN = "float64"
 
 
 def prepare(vertices, tets, dtype=torch.float32, device=None, neighbors=None) -> dict:
@@ -123,42 +130,115 @@ def colors(mesh: dict, sh, origin):
     return (c + 0.5).clamp(min=0.0)
 
 
-def composite(pix, t_in, length, tet, sigma, rgb, n_pixels: int, background: float):
-    """Front-to-back compositing of segments into n_pixels pixels; pix is local to the band."""
-    order = torch.sort(t_in, stable=True).indices
-    order = order[torch.sort(pix[order], stable=True).indices]
-    pix, length, tet = pix[order], length[order], tet[order]
-    tau = sigma[tet] * length
-    tau64 = tau.to(torch.float64)
-    cum = torch.cumsum(tau64, 0)
+def order(pix, t_in, sort: str = "two"):
+    """The permutation that puts the segments in pixel order, front to back within a pixel.
+    "two": a stable sort by entry, then a stable sort by pixel. "key": one sort of an int64 key,
+    pixel * 2^31 + entry quantized to 2^31 steps of the band's largest entry (ties only where two
+    entries lie within about 1e-9 of each other)."""
+    if sort == "two":
+        o = torch.sort(t_in, stable=True).indices
+        return o[torch.sort(pix[o], stable=True).indices]
+    if sort == "key":
+        top = t_in.max().clamp(min=1e-30) if t_in.numel() else t_in.new_tensor(1.0)
+        q = (t_in.to(torch.float64) / top.to(torch.float64) * (2 ** 31 - 1)).long()
+        return torch.sort(pix * 2 ** 31 + q).indices
+    raise ValueError(f"sort is two or key, not {sort!r}")
+
+
+def runs(pix):
+    """For pixel-ordered segments: which are the first of their pixel, and each one's run number."""
     first = torch.ones_like(pix, dtype=torch.bool)
     first[1:] = pix[1:] != pix[:-1]
-    run = torch.cumsum(first.long(), 0) - 1
-    before_run = (cum - tau64)[first]  # the running sum just before each pixel's first segment
-    log_t_in = -(cum - tau64 - before_run[run])
-    weight = (torch.exp(log_t_in) * -torch.expm1(-tau64)).to(rgb.dtype)
+    return first, torch.cumsum(first.long(), 0) - 1
+
+
+def log_transmittance_float64(tau, first, run):
+    """-(sum of tau before each segment within its pixel) and each pixel run's total, in float64: a
+    global cumulative sum minus the sum just before each run's first segment."""
+    tau64 = tau.to(torch.float64)
+    cum = torch.cumsum(tau64, 0)
+    before_run = (cum - tau64)[first]
+    excl = cum - tau64 - before_run[run]
+    total = (cum[torch.cat([first[1:], first.new_ones(1)])] - before_run) if tau.numel() else tau64
+    return -excl, total
+
+
+def log_transmittance_float32(tau, first, run):
+    """The same in tau's dtype, accurately: each pixel's segments are scattered into one row of a dense
+    [runs, longest run] matrix and summed along the row, so no sum is larger than one pixel's total."""
+    if tau.numel() == 0:
+        return tau, tau
+    idx = torch.arange(len(tau), device=tau.device)
+    start = idx[first]
+    pos = idx - start[run]
+    dense = torch.zeros(len(start), int(pos.max()) + 1, dtype=tau.dtype, device=tau.device)
+    dense = dense.index_put((run, pos), tau)
+    cum = torch.cumsum(dense, 1)
+    excl = cum[run, pos] - tau
+    return -excl, cum[:, -1]
+
+
+def composite(pix, t_in, length, tet, sigma, rgb, n_pixels: int, background: float, sort: str = "two",
+              scan: str = "float64", profile: dict | None = None):
+    """Front-to-back compositing of segments into n_pixels pixels; pix is local to the band."""
+    o = order(pix, t_in, sort)
+    pix, length, tet = pix[o], length[o], tet[o]
+    _tick(profile, "sort")
+    first, run = runs(pix)
+    tau = sigma[tet] * length
+    if scan == "float64":
+        log_t, total = log_transmittance_float64(tau, first, run)
+    elif scan == "float32":
+        log_t, total = log_transmittance_float32(tau, first, run)
+    else:
+        raise ValueError(f"scan is float64 or float32, not {scan!r}")
+    weight = (torch.exp(log_t) * -torch.expm1(-tau.to(log_t.dtype))).to(rgb.dtype)
     image = torch.zeros(n_pixels, 3, dtype=rgb.dtype, device=rgb.device)
     image = image.index_add(0, pix, weight[:, None] * rgb[tet])
-    total = torch.zeros(n_pixels, dtype=torch.float64, device=rgb.device).index_add(0, pix, tau64)
-    return image + background * torch.exp(-total).to(rgb.dtype)[:, None]
+    left = torch.zeros(n_pixels, dtype=total.dtype, device=rgb.device).index_add(0, pix[first], total)
+    out = image + background * torch.exp(-left).to(rgb.dtype)[:, None]
+    _tick(profile, "composite")
+    return out
+
+
+def _tick(profile: dict | None, stage: str) -> None:
+    """With a profile dict, adds the seconds since the last tick to stage (after a CUDA sync)."""
+    if profile is None:
+        return
+    import time
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        torch.cuda.synchronize()
+    now = time.perf_counter()
+    profile[stage] = profile.get(stage, 0.0) + now - profile.get("_last", now)
+    profile["_last"] = now
 
 
 def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACKGROUND,
-           chunk_rows: int = CHUNK_ROWS):
-    """[H, W, 3] in params' dtype and device."""
+           chunk_rows: int = CHUNK_ROWS, sort: str = SORT, scan: str = SCAN, profile: dict | None = None):
+    """[H, W, 3] in params' dtype and device. sort and scan pick the variants (order(), the two
+    log_transmittance functions); profile, a dict, collects seconds per stage (rays, candidates,
+    segments, sort, composite), synchronizing the card between stages, so only for measuring."""
     density, sh = params["density"], params["sh"]
     dtype, device = density.dtype, density.device
     W, H = int(camera["width"]), int(camera["height"])
+    _tick(profile, "start")
     origin, dirs, w2c, K = camera_rays(camera, dtype, device)
     c0, c1, r0, r1 = screen_boxes(mesh, w2c, K, W, H)
     sigma = torch.nn.functional.softplus(density)
     rgb = colors(mesh, sh, origin)
+    _tick(profile, "rays")
     bands = []
     for row0 in range(0, H, chunk_rows):  # the chunks: bands of pixel rows
         row1 = min(row0 + chunk_rows, H)
         with torch.no_grad():
             pix, tet = band_pairs(c0, c1, r0, r1, row0, row1, W)
+            _tick(profile, "candidates")
             t_in, length, hit = segments(mesh, origin, dirs, pix, tet)
             pix, tet, t_in, length = pix[hit], tet[hit], t_in[hit], length[hit]
-        bands.append(composite(pix - row0 * W, t_in, length, tet, sigma, rgb, (row1 - row0) * W, background))
+            _tick(profile, "segments")
+        bands.append(composite(pix - row0 * W, t_in, length, tet, sigma, rgb, (row1 - row0) * W, background,
+                               sort, scan, profile))
+    if profile is not None:
+        profile.pop("start", None)
+        profile.pop("_last", None)
     return torch.cat(bands).reshape(H, W, 3)

@@ -81,6 +81,44 @@
   <h2>Initial values, for the sizing run to revisit</h2>
   <p><code>iterations</code> 3000; learning rates 0.05 (density), 0.01 (SH DC) and 0.005 (SH linear); initial density 0.05 per unit length; initial colour grey 0.5. These are starting points with no measurement behind them. The sizing job, step 4, sets the iteration count and the tet count together, so that the reference's full fit on lego takes about 15 minutes (25 at most). It records quality, VRAM and the <code>chunk_rows</code> sweep.</p>
 
+  <h2>Node tests: 32 of 32 pass (2026-11-12)</h2>
+  <p>Eval synced 24043b1 and ran <code>test_tet*.py</code> on the node's CPU in the tet env: 32 tests, 0 failures, 2.6 s, and PyTorch never initialised CUDA. That covers the renderer against the oracle, the analytic cases, chunk invariance, the float64 gradient check, the fit, the resume and the SSIM. Book reviewed <code>vectorized.py</code> and approved it for the sizing job.</p>
+
+  <h2>Two variants, and the sizing job (step 4)</h2>
+  <p>Book's review raised two speed points: the 2080 Ti runs float64 at 1/32 of float32, and the renderer sorts twice. Both are now options of <code>render</code>, and the sizing job times them. The defaults are unchanged. Whichever is fastest with the same images becomes the reference before the freeze.</p>
+  <ul>
+    <li><b><code>sort="key"</code></b>: one sort of an int64 key, pixel &times; 2<sup>31</sup> plus the entry quantised to 2<sup>31</sup> steps, in place of two stable sorts.</li>
+    <li><b><code>scan="float32"</code></b>: each pixel's segments are scattered into one row of a dense [runs, longest run] matrix and summed along the row. No sum is then larger than one pixel's total, so float32 stays accurate. A global float32 running sum minus per-run offsets would not: the running total over a band reaches the hundreds of thousands.</li>
+    <li><b><code>profile</code></b>: a dict that collects seconds per stage (rays, candidates, segments, sort and composite), synchronising the card between stages.</li>
+  </ul>
+  <p>Node tests added:</p>
+  <ul>
+    <li>all four sort and scan combinations match the current images, to 1e-12 in float64 and 2e-5 in float32;</li>
+    <li><code>gradcheck</code> passes for the float32 scan with the key sort;</li>
+    <li>the profile names its stages.</li>
+  </ul>
+  <p><b><code>phase1/sizing.py</code></b> runs on lego, as <code>submit.sh &lt;name&gt; sizing smoke|grid-a|grid-b</code>, under a 3,600 s limit (<code>AOS_P1_SIZING_SECONDS</code>). The fit-related steps run for each point count:</p>
+  <ul>
+    <li>the scene's mesh is built and timed;</li>
+    <li>one <code>tetloop.py</code> fit runs in a child process at the largest iteration count, timed by the parent, with memcap watching NVML (limit 8,000 MiB). With no learning-rate schedule, a shorter fit is the first part of a longer one, so the checkpoints are the shorter fits; their wall times are derived and marked derived;</li>
+    <li>train and test PSNR and SSIM are measured at each level;</li>
+    <li>render milliseconds per frame are timed over test poses.</li>
+  </ul>
+  <p>At the profile size it also runs:</p>
+  <ul>
+    <li>a per-stage profile of a training step: the render's stages, the loss, the backward and Adam;</li>
+    <li>the four variants, with step time and the image difference;</li>
+    <li>the <code>chunk_rows</code> sweep, with step time and PyTorch's peak.</li>
+  </ul>
+  <p>Results go to <code>sizing.json</code> after every step. A step that would start too close to the limit is skipped and listed.</p>
+  <div class="wrap"><table>
+    <tr><th>plan</th><th>points (about 6.5 tets each)</th><th>iterations (levels)</th><th>profile at</th><th>chunk_rows</th></tr>
+    <tr><td>smoke</td><td>20k</td><td>100</td><td>20k</td><td>32, 64, 128</td></tr>
+    <tr><td>grid-a</td><td>50k, 100k</td><td>3000 (500, 1000, 2000, 3000)</td><td>100k</td><td>16, 32, 64, 128, 200, 400</td></tr>
+    <tr><td>grid-b</td><td>200k, 400k</td><td>3000 (500, 1000, 2000, 3000)</td><td>200k</td><td>16, 32, 64, 128, 200, 400</td></tr>
+  </table></div>
+  <p><b>Time, a guess until smoke measures it:</b> roughly 0.1&ndash;0.5 s an iteration at 100k points, so a 3,000-iteration fit takes about 5&ndash;25 minutes. Scoring 300 views takes about a minute a level. grid-b's 400k fit may not fit in one hour; after smoke I'll retune the plans to measured times. Tests: 189 unit tests (21 skipped on the Mac) and 121 script tests.</p>
+
   <div class="note"><b>Run on the node next (CPU, the tet env, no card):</b>
     <pre>cd &lt;scratch&gt;/code
 ../envs/tet/bin/python -I -m unittest discover -s tests -p 'test_tet*.py'</pre>
