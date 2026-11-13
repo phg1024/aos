@@ -41,8 +41,9 @@ SCAN = "float64"
 
 def prepare(vertices, tets, dtype=torch.float32, device=None, neighbors=None) -> dict:
     """The mesh as the renderer uses it: vertices, tets, unit outward face normals [T, 4, 3] and
-    offsets [T, 4] (face i is opposite vertex i), and centroids [T, 3]. neighbors is accepted for the
-    renderer interface (tetloop passes it) and not used."""
+    offsets [T, 4] (face i is opposite vertex i), centroids [T, 3], and for barycentric coordinates each
+    tet's inverse edge matrix [T, 3, 3] and first vertex [T, 3]. neighbors is accepted for the renderer
+    interface (tetloop passes it) and not used."""
     v = torch.as_tensor(vertices, dtype=torch.float64, device=device)
     t = torch.as_tensor(tets, dtype=torch.long, device=device)
     p = v[t]  # [T, 4, 3]
@@ -55,8 +56,11 @@ def prepare(vertices, tets, dtype=torch.float32, device=None, neighbors=None) ->
         n = torch.where(((p[:, i] - a) * n).sum(-1, keepdim=True) > 0, -n, n)
         normals.append(n)
         offsets.append((n * a).sum(-1))
+    # Barycentric coordinates 1..3 of a point x are bary[t] @ (x - p[:, 0]); the first is 1 minus their sum.
+    bary = torch.linalg.inv(torch.stack([p[:, 1] - p[:, 0], p[:, 2] - p[:, 0], p[:, 3] - p[:, 0]], 2))
     return {"vertices": v.to(dtype), "tets": t, "normals": torch.stack(normals, 1).to(dtype),
-            "offsets": torch.stack(offsets, 1).to(dtype), "centroids": p.mean(1).to(dtype)}
+            "offsets": torch.stack(offsets, 1).to(dtype), "centroids": p.mean(1).to(dtype),
+            "bary": bary.to(dtype), "first": p[:, 0].to(dtype)}
 
 
 def camera_rays(camera: dict, dtype, device):
@@ -123,13 +127,51 @@ def segments(mesh: dict, origin, dirs, pix, tet):
     return t_in, t_out - t_in, hit
 
 
-def colors(mesh: dict, sh, origin):
-    """Each tet's RGB at its view direction (camera center to centroid), as spec.sh_color."""
-    view = mesh["centroids"] - origin
-    view = view / view.norm(dim=-1, keepdim=True)
-    x, y, z = view[:, 0:1], view[:, 1:2], view[:, 2:3]
-    c = spec.SH_C0 * sh[:, 0] - spec.SH_C1 * y * sh[:, 1] + spec.SH_C1 * z * sh[:, 2] - spec.SH_C1 * x * sh[:, 3]
+def sh_rgb(sh, view):
+    """RGB [..., 3] of degree-1 SH [..., 4, 3] at unit directions [..., 3], as spec.sh_color."""
+    x, y, z = view[..., 0:1], view[..., 1:2], view[..., 2:3]
+    c = (spec.SH_C0 * sh[..., 0, :] - spec.SH_C1 * y * sh[..., 1, :] + spec.SH_C1 * z * sh[..., 2, :]
+         - spec.SH_C1 * x * sh[..., 3, :])
     return (c + 0.5).clamp(min=0.0)
+
+
+def colors(mesh: dict, sh, origin):
+    """Each tet's RGB at its view direction (camera center to centroid): the "tet" layout."""
+    view = mesh["centroids"] - origin
+    return sh_rgb(sh, view / view.norm(dim=-1, keepdim=True))
+
+
+def corner_colors(mesh: dict, params: dict, kind: str, origin):
+    """[T, 4, 3]: each tet corner's RGB at the direction from the camera to its vertex."""
+    view = mesh["vertices"] - origin
+    view = view / view.norm(dim=-1, keepdim=True)
+    if kind == "corner":
+        return sh_rgb(params["corner_sh"], view[mesh["tets"]])
+    return sh_rgb(params["vertex_sh"], view)[mesh["tets"]]
+
+
+def barycentrics(mesh: dict, origin, dirs, pix, tet, t_in, length):
+    """[M, 4] barycentric coordinates at each segment's entry and exit (affine along the ray)."""
+    rel = mesh["first"][tet]
+    B = mesh["bary"][tet]  # [M, 3, 3]
+    a = (B @ (origin - rel)[:, :, None]).squeeze(-1)
+    b = (B @ dirs[pix][:, :, None]).squeeze(-1)
+
+    def full(l3):
+        return torch.cat([1.0 - l3.sum(-1, keepdim=True), l3], -1)
+
+    return full(a + t_in[:, None] * b), full(a + (t_in + length)[:, None] * b)
+
+
+def linear_segment(tau):
+    """(A, B) of segments of optical depth tau, as spec.linear_segment; B's series below
+    spec.SERIES_BELOW, with the closed form's x kept away from 0 so that no gradient is undefined."""
+    small = tau < spec.SERIES_BELOW
+    safe = torch.where(small, torch.ones_like(tau), tau)
+    A = -torch.expm1(-tau)
+    exact = -torch.expm1(-safe) / safe - torch.exp(-safe)
+    series = tau / 2 - tau ** 2 / 3 + tau ** 3 / 8 - tau ** 4 / 30 + tau ** 5 / 144
+    return A, torch.where(small, series, exact)
 
 
 def order(pix, t_in, sort: str = "two"):
@@ -181,10 +223,14 @@ def log_transmittance_float32(tau, first, run):
 
 
 def composite(pix, t_in, length, tet, sigma, rgb, n_pixels: int, background: float, sort: str = "two",
-              scan: str = "float64", profile: dict | None = None):
-    """Front-to-back compositing of segments into n_pixels pixels; pix is local to the band."""
+              scan: str = "float64", profile: dict | None = None, lam=None):
+    """Front-to-back compositing of segments into n_pixels pixels; pix is local to the band. rgb is
+    [T, 3] (a constant color per tet), or with lam = (entry, exit) barycentrics [M, 4] each, the
+    corners' [T, 4, 3], interpolated linearly along each segment (spec.linear_segment)."""
     o = order(pix, t_in, sort)
     pix, length, tet = pix[o], length[o], tet[o]
+    if lam is not None:
+        lam = (lam[0][o], lam[1][o])
     _tick(profile, "sort")
     first, run = runs(pix)
     tau = sigma[tet] * length
@@ -194,9 +240,16 @@ def composite(pix, t_in, length, tet, sigma, rgb, n_pixels: int, background: flo
         log_t, total = log_transmittance_float32(tau, first, run)
     else:
         raise ValueError(f"scan is float64 or float32, not {scan!r}")
-    weight = (torch.exp(log_t) * -torch.expm1(-tau.to(log_t.dtype))).to(rgb.dtype)
     image = torch.zeros(n_pixels, 3, dtype=rgb.dtype, device=rgb.device)
-    image = image.index_add(0, pix, weight[:, None] * rgb[tet])
+    if lam is None:
+        weight = (torch.exp(log_t) * -torch.expm1(-tau.to(log_t.dtype))).to(rgb.dtype)
+        image = image.index_add(0, pix, weight[:, None] * rgb[tet])
+    else:
+        A, B = linear_segment(tau.to(log_t.dtype))
+        trans = torch.exp(log_t)  # the transmittance at each segment's entry
+        # c_in A + (c_out - c_in) B = c_in (A - B) + c_out B, with c = lam @ corners.
+        w = ((trans * (A - B))[:, None] * lam[0] + (trans * B)[:, None] * lam[1]).to(rgb.dtype)  # [M, 4]
+        image = image.index_add(0, pix, (w[:, :, None] * rgb[tet]).sum(1))
     left = torch.zeros(n_pixels, dtype=total.dtype, device=rgb.device).index_add(0, pix[first], total)
     out = image + background * torch.exp(-left).to(rgb.dtype)[:, None]
     _tick(profile, "composite")
@@ -217,18 +270,20 @@ def _tick(profile: dict | None, stage: str) -> None:
 
 def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACKGROUND,
            chunk_rows: int = CHUNK_ROWS, sort: str = SORT, scan: str = SCAN, profile: dict | None = None):
-    """[H, W, 3] in params' dtype and device. sort and scan pick the variants (order(), the two
+    """[H, W, 3] in params' dtype and device. params: "density" [T] and one color layout (spec.py):
+    "sh" [T, 4, 3], "corner_sh" [T, 4, 4, 3] or "vertex_sh" [V, 4, 3]. sort and scan pick the variants (order(), the two
     log_transmittance functions); profile, a dict, collects seconds per stage (rays, candidates,
     segments, sort, composite), synchronizing the card between stages, so only for measuring, and the
     frame's candidate_pairs and hit_segments."""
-    density, sh = params["density"], params["sh"]
+    density = params["density"]
+    kind = spec.color_kind(params)
     dtype, device = density.dtype, density.device
     W, H = int(camera["width"]), int(camera["height"])
     _tick(profile, "start")
     origin, dirs, w2c, K = camera_rays(camera, dtype, device)
     c0, c1, r0, r1 = screen_boxes(mesh, w2c, K, W, H)
     sigma = torch.nn.functional.softplus(density)
-    rgb = colors(mesh, sh, origin)
+    rgb = colors(mesh, params["sh"], origin) if kind == "tet" else corner_colors(mesh, params, kind, origin)
     _tick(profile, "rays")
     bands = []
     for row0 in range(0, H, chunk_rows):  # the chunks: bands of pixel rows
@@ -241,9 +296,10 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
                 profile["candidate_pairs"] = profile.get("candidate_pairs", 0) + len(pix)
                 profile["hit_segments"] = profile.get("hit_segments", 0) + int(hit.sum())
             pix, tet, t_in, length = pix[hit], tet[hit], t_in[hit], length[hit]
+            lam = None if kind == "tet" else barycentrics(mesh, origin, dirs, pix, tet, t_in, length)
             _tick(profile, "segments")
         bands.append(composite(pix - row0 * W, t_in, length, tet, sigma, rgb, (row1 - row0) * W, background,
-                               sort, scan, profile))
+                               sort, scan, profile, lam))
     if profile is not None:
         profile.pop("start", None)
         profile.pop("_last", None)

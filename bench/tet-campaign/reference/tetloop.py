@@ -1,19 +1,22 @@
 """The trusted training loop and its fixed recipe: one scene's train views, one tet mesh, one renderer.
 
     python3 -I tetloop.py --scene-dir DIR --mesh MESH.npz --out DIR [--renderer tetref|DIR]
-        [--iterations N] [--lr-density X] [--lr-sh0 X] [--lr-sh1 X] [--resume CHECKPOINT] [--device cuda]
+        [--iterations N] [--lr-density X] [--lr-sh0 X] [--lr-sh1 X] [--color tet|corner|vertex]
+        [--resume CHECKPOINT] [--device cuda]
 
 The renderer is a module with prepare(vertices, tets, neighbors=..., device=...) -> mesh, called
-once, and render(mesh, params, camera) -> [H, W, 3], differentiable in params = {"density": [T],
-"sh": [T, 4, 3]}; camera = {"w2c", "K", "width", "height"} as tetref/spec.py says. "tetref" is the
+once, and render(mesh, params, camera) -> [H, W, 3], differentiable in params = {"density": [T]} and
+one color layout (spec.py): "sh" [T, 4, 3], "corner_sh" [T, 4, 4, 3] or "vertex_sh" [V, 4, 3], as the
+recipe's color says; camera = {"w2c", "K", "width", "height"} as tetref/spec.py says. "tetref" is the
 reference; a directory is a candidate, imported as the package tetcand inside it (provisional: build.py
 fixes the layout). The loop owns everything else, so a candidate cannot change the recipe:
 - views: one per iteration, in a random order per pass over the train views (torch.Generator seeded
   with the recipe's seed);
 - loss: (1 - ssim_lambda) L1 + ssim_lambda (1 - SSIM), SSIM as 3DGS computes it (11 x 11 Gaussian
   window, sigma 1.5, "same" zero padding), against blender.py's ground truth on white;
-- Adam (PyTorch's) on three tensors with their own rates: the raw densities, the SH DC term and the
-  three linear SH terms. Densities start at init_density (softplus), colors at init_color grey;
+- Adam (PyTorch's) on three tensors with their own rates: the raw densities, the SH DC terms and the
+  linear SH terms of the recipe's color layout. Densities start at init_density (softplus), colors at
+  init_color grey;
 - checkpoints every checkpoint_every iterations (params, Adam, the view order and the generator),
   and at the end model.npz in the fixed format (save_model). --resume continues from a checkpoint
   whose recipe and mesh match.
@@ -57,9 +60,11 @@ RECIPE = {
     "background": spec.BACKGROUND,
     "seed": 0,
     "checkpoint_every": 500,
+    # The color layout (spec.COLORS): one SH set per tet, per tet corner, or per mesh vertex.
+    "color": "tet",
 }
 # What the sizing run may set before the freeze; everything else is fixed.
-SETTABLE = ("iterations", "lr_density", "lr_sh0", "lr_sh1")
+SETTABLE = ("iterations", "lr_density", "lr_sh0", "lr_sh1", "color")
 MODEL_FORMAT = "aos-ch13-tet-1"
 # PyTorch's allocator for every fit. The trusted parent (bench, gatefit, sizing) sets it in the child's
 # environment; it is read when CUDA starts, after the candidate is imported, so the loop does not set
@@ -68,29 +73,49 @@ MODEL_FORMAT = "aos-ch13-tet-1"
 ALLOC_CONF = "expandable_segments:True"
 
 
-def save_model(path: Path, density: np.ndarray, sh: np.ndarray, meta: dict) -> None:
-    """model.npz: density (raw, float32 [T]), sh (float32 [T, 4, 3]) and meta (JSON)."""
-    density = np.asarray(density, np.float32)
-    sh = np.asarray(sh, np.float32)
-    if density.ndim != 1 or sh.shape != (len(density), 4, 3):
-        raise ValueError(f"shapes {density.shape} and {sh.shape}")
+def color_shape(color: str, tets: int, vertices: int) -> tuple:
+    """The SH array's shape of a color layout."""
+    return {"tet": (tets, 4, 3), "corner": (tets, 4, 4, 3), "vertex": (vertices, 4, 3)}[color]
+
+
+def save_model(path: Path, params: dict, meta: dict) -> None:
+    """model.npz: density (raw, float32 [T]), one color layout's SH (float32; spec.COLOR_KEYS) and meta (JSON)."""
+    density = np.asarray(params["density"], np.float32)
+    kind = spec.color_kind(params)
+    sh = np.asarray(params[spec.COLOR_KEYS[kind]], np.float32)
+    if density.ndim != 1 or sh.shape[-2:] != (4, 3) or (kind != "vertex" and sh.shape[0] != len(density)) \
+            or sh.ndim != (4 if kind == "corner" else 3):
+        raise ValueError(f"shapes {density.shape} and {sh.shape} for color {kind}")
     with open(path, "wb") as f:
-        np.savez(f, density=density, sh=sh, meta=np.array(json.dumps(dict(meta, format=MODEL_FORMAT), sort_keys=True)))
+        np.savez(f, density=density, **{spec.COLOR_KEYS[kind]: sh},
+                 meta=np.array(json.dumps(dict(meta, format=MODEL_FORMAT, color=kind), sort_keys=True)))
 
 
 def load_model(path: Path) -> tuple:
+    """(params {"density", one color layout's key: numpy}, meta)."""
     with np.load(path, allow_pickle=False) as z:
         meta = json.loads(str(z["meta"]))
         if meta.get("format") != MODEL_FORMAT:
             raise ValueError(f"{path}: format {meta.get('format')!r}, want {MODEL_FORMAT}")
-        return z["density"], z["sh"], meta
+        params = {k: z[k] for k in z.files if k != "meta"}
+    spec.color_kind(params)
+    return params, meta
 
 
-def initial_params(tets: int, recipe: dict) -> tuple:
-    """(raw densities [T], SH DC [T, 1, 3], SH linear [T, 3, 3]) as numpy float32."""
-    density = np.full(tets, spec.softplus_inverse(recipe["init_density"]), np.float32)
-    sh0 = np.full((tets, 1, 3), (recipe["init_color"] - 0.5) / spec.SH_C0, np.float32)
-    return density, sh0, np.zeros((tets, 3, 3), np.float32)
+def initial_params(tets: int, recipe: dict, vertices: int = 0) -> dict:
+    """{"density" [T], "sh0" (the DC terms), "sh1" (the linear terms)} as numpy float32, in the recipe's
+    color layout: sh0 is the layout's shape with 1 in place of 4, sh1 with 3."""
+    shape = color_shape(recipe.get("color", "tet"), tets, vertices)
+    lead = shape[:-2]
+    return {"density": np.full(tets, spec.softplus_inverse(recipe["init_density"]), np.float32),
+            "sh0": np.full(lead + (1, 3), (recipe["init_color"] - 0.5) / spec.SH_C0, np.float32),
+            "sh1": np.zeros(lead + (3, 3), np.float32)}
+
+
+def render_params(params: dict, color: str) -> dict:
+    """The renderer's params from the trained tensors: the SH terms joined along their second-last axis."""
+    import torch
+    return {"density": params["density"], spec.COLOR_KEYS[color]: torch.cat([params["sh0"], params["sh1"]], -2)}
 
 
 def camera(split, i: int) -> dict:
@@ -141,9 +166,9 @@ def fit(renderer, scene_dir: Path, mesh_path: Path, out: Path, recipe: dict, dev
                                 torch.as_tensor(mesh.tets, dtype=torch.long, device=device),
                                 neighbors=torch.as_tensor(mesh.neighbors, dtype=torch.long, device=device),
                                 device=device)
-    d0, s0, s1 = initial_params(len(mesh.tets), recipe)
+    color = recipe.get("color", "tet")
     params = {k: torch.tensor(v, device=device, requires_grad=True)
-              for k, v in (("density", d0), ("sh0", s0), ("sh1", s1))}
+              for k, v in initial_params(len(mesh.tets), recipe, len(mesh.vertices)).items()}
     optimizer = torch.optim.Adam([{"params": [params["density"]], "lr": recipe["lr_density"]},
                                   {"params": [params["sh0"]], "lr": recipe["lr_sh0"]},
                                   {"params": [params["sh1"]], "lr": recipe["lr_sh1"]}], eps=recipe["adam_eps"])
@@ -171,8 +196,7 @@ def fit(renderer, scene_dir: Path, mesh_path: Path, out: Path, recipe: dict, dev
         if it % views == 0:
             order = torch.randperm(views, generator=gen).tolist()
         i = order[it % views]
-        img = renderer.render(prepared, {"density": params["density"],
-                                         "sh": torch.cat([params["sh0"], params["sh1"]], 1)}, camera(train, i))
+        img = renderer.render(prepared, render_params(params, color), camera(train, i))
         gt = images[i]
         loss = (1.0 - lam) * (img - gt).abs().mean() + lam * (1.0 - ssim_torch(img, gt))
         optimizer.zero_grad(set_to_none=True)
@@ -191,8 +215,7 @@ def fit(renderer, scene_dir: Path, mesh_path: Path, out: Path, recipe: dict, dev
     if cuda:
         torch.cuda.synchronize()
     loop_seconds = time.perf_counter() - t_loop
-    sh = torch.cat([params["sh0"], params["sh1"]], 1).detach().cpu().numpy()
-    save_model(out / "model.npz", params["density"].detach().cpu().numpy(), sh,
+    save_model(out / "model.npz", {k: v.detach().cpu().numpy() for k, v in render_params(params, color).items()},
                {"recipe": recipe, "iterations": recipe["iterations"], "mesh_sha256": sha,
                 "scene": Path(scene_dir).name, "renderer": getattr(renderer, "__name__", "")})
     written.append("model.npz")
@@ -209,7 +232,7 @@ def evaluate(renderer, scene_dir: Path, mesh_path: Path, model_path: Path, split
     the first that many only."""
     import torch
 
-    density, sh, meta = load_model(model_path)
+    arrays, meta = load_model(model_path)
     mesh = tetmesh.load(mesh_path)
     if meta["mesh_sha256"] != mesh.meta["sha256"]:
         raise ValueError(f"{model_path} was fitted on another mesh")
@@ -218,7 +241,7 @@ def evaluate(renderer, scene_dir: Path, mesh_path: Path, model_path: Path, split
                                 torch.as_tensor(mesh.tets, dtype=torch.long, device=device),
                                 neighbors=torch.as_tensor(mesh.neighbors, dtype=torch.long, device=device),
                                 device=device)
-    params = {"density": torch.as_tensor(density, device=device), "sh": torch.as_tensor(sh, device=device)}
+    params = {k: torch.as_tensor(v, device=device) for k, v in arrays.items()}
     psnrs, ssims = [], []
     with torch.no_grad():
         for i in range(min(len(data.names), views or len(data.names))):
@@ -240,11 +263,12 @@ def main(argv=None) -> int:
     ap.add_argument("--lr-density", type=float, default=RECIPE["lr_density"])
     ap.add_argument("--lr-sh0", type=float, default=RECIPE["lr_sh0"])
     ap.add_argument("--lr-sh1", type=float, default=RECIPE["lr_sh1"])
+    ap.add_argument("--color", choices=spec.COLORS, default=RECIPE["color"])
     ap.add_argument("--resume")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args(argv)
     recipe = dict(RECIPE, iterations=args.iterations, lr_density=args.lr_density, lr_sh0=args.lr_sh0,
-                  lr_sh1=args.lr_sh1)
+                  lr_sh1=args.lr_sh1, color=args.color)
     if recipe["iterations"] < 1 or not all(0 < recipe[k] < 1 for k in ("lr_density", "lr_sh0", "lr_sh1")):
         print("tetloop: iterations must be positive and learning rates in (0, 1)", file=sys.stderr)
         return 2

@@ -86,7 +86,8 @@ def main(argv=None) -> int:
     hits, pairs = hit_tets(mesh, cam)
     report["mesh"].update(candidate_pairs=pairs, hit_segments=int(len(hits)),
                           hit_segments_in_hull=float(inside[hits].mean()))
-    density, sh, _ = tetloop.load_model(Path(args.model))
+    arrays, _ = tetloop.load_model(Path(args.model))
+    density = arrays["density"]
     sigma = np.log1p(np.exp(np.minimum(density.astype(np.float64), 30))) + np.maximum(density - 30, 0)
     alpha = 1 - np.exp(-sigma * np.cbrt(vol))
     edges = [0, 0.01, 0.05, 0.1, 0.3, 0.6, 0.9, 1.0001]
@@ -95,7 +96,7 @@ def main(argv=None) -> int:
                             for where, sel in (("in_hull", inside), ("out_of_hull", ~inside))}
     prepared = tetref.prepare(mesh.vertices, mesh.tets)
     with torch.no_grad():
-        img = tetref.render(prepared, {"density": torch.as_tensor(density), "sh": torch.as_tensor(sh)}, cam)
+        img = tetref.render(prepared, {k: torch.as_tensor(v) for k, v in arrays.items()}, cam)
     img = img.clamp(0, 1).double().numpy()
     visuals.write_png(out / "view.png", visuals.comparison(test.images[args.view], img))
     report["view"] = {"index": args.view, "psnr": float(-10 * np.log10(((img - test.images[args.view] / 255.0) ** 2).mean()))}

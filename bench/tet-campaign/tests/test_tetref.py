@@ -72,6 +72,23 @@ def expected_two(sigmas, lengths, rgbs, background=1.0):
     return acc + T * background
 
 
+def dc_sh(rgb) -> np.ndarray:
+    """Degree-1 SH with only the DC term, giving rgb from every direction."""
+    sh = np.zeros((4, 3))
+    sh[0] = (np.asarray(rgb, np.float64) - 0.5) / spec.SH_C0
+    return sh
+
+
+def linear_case():
+    """One tet on the axis (apex z = 0.7, base at z = -0.5) with a DC color per mesh vertex; the center
+    ray enters at the apex (vertex 3) and leaves through the base at barycentric (1/3, 1/3, 1/3)."""
+    rgb = np.array([[0.9, 0.1, 0.1], [0.1, 0.9, 0.1], [0.1, 0.1, 0.9], [0.95, 0.95, 0.2], [0.5, 0.5, 0.5]])
+    vertex_sh = np.stack([dc_sh(c) for c in rgb])
+    c_in, c_out = rgb[3], rgb[:3].mean(0)
+    A, B = spec.linear_segment(0.8 * 1.2)
+    return vertex_sh, c_in * A + (c_out - c_in) * B + math.exp(-0.96)
+
+
 def sh_for_gray(value: float) -> np.ndarray:
     sh = np.zeros((4, 3))
     sh[0] = (value - 0.5) / spec.SH_C0
@@ -117,6 +134,51 @@ class SpecTest(unittest.TestCase):
                 continue
             self.assertTrue(inside[(ts > seg[0] + 0.003) & (ts < seg[1] - 0.003)].all())
             self.assertFalse(inside[(ts < seg[0] - 0.003) | (ts > seg[1] + 0.003)].any())
+
+    def test_linear_segment_against_quadrature(self):
+        s_ = np.linspace(0.0, 1.0, 400_001)
+        for x in (1e-4, 5e-3, 0.0099, 0.0101, 0.3, 2.0, 8.0):
+            f = x * np.exp(-x * s_)
+            A_num = np.trapz(f, s_)
+            B_num = np.trapz(f * s_, s_)  # c(s) = s / l with l = 1: c_in 0, c_out 1
+            A, B = spec.linear_segment(x)
+            self.assertAlmostEqual(float(A), A_num, delta=1e-9 * max(1.0, A_num))
+            self.assertAlmostEqual(float(B), B_num, delta=1e-9 * max(1.0, B_num), msg=f"x {x}")
+
+    def test_series_meets_the_closed_form_at_the_switch(self):
+        x = spec.SERIES_BELOW
+        series = x / 2 - x ** 2 / 3 + x ** 3 / 8 - x ** 4 / 30 + x ** 5 / 144
+        exact = -math.expm1(-x) / x - math.exp(-x)
+        self.assertLess(abs(series - exact) / exact, 1e-10)
+        below, above = spec.linear_segment(np.nextafter(x, 0))[1], spec.linear_segment(x)[1]
+        self.assertLess(abs(below - above) / above, 1e-10)
+        self.assertEqual(float(spec.linear_segment(0.0)[1]), 0.0)
+
+    def test_color_kind(self):
+        self.assertEqual(spec.color_kind({"density": 0, "vertex_sh": 0}), "vertex")
+        with self.assertRaises(ValueError):
+            spec.color_kind({"density": 0, "sh": 0, "corner_sh": 0})
+        with self.assertRaises(ValueError):
+            spec.color_kind({"density": 0})
+
+    def test_oracle_linear_color_on_the_axis(self):
+        vertex_sh, want = linear_case()
+        tets = oriented(TWO_TETS_VERTICES, [UPPER])
+        raw = [spec.softplus_inverse(0.8)]
+        img = spec.oracle_render(TWO_TETS_VERTICES, tets, raw, vertex_sh, top_camera(), color="vertex")
+        np.testing.assert_allclose(img[2, 2], want, atol=1e-12)
+        corner = vertex_sh[tets]  # the same colors as per-corner SH
+        img_c = spec.oracle_render(TWO_TETS_VERTICES, tets, raw, corner, top_camera(), color="corner")
+        np.testing.assert_allclose(img_c, img, atol=1e-12)
+
+    def test_oracle_uniform_corners_are_the_constant_model(self):
+        mesh, raw, _, cam = random_case(4)
+        rgb = np.random.default_rng(3).uniform(0.1, 0.9, size=(len(mesh.tets), 3))
+        tet_sh = np.stack([dc_sh(c) for c in rgb])
+        constant = spec.oracle_render(mesh.vertices, mesh.tets, raw, tet_sh, cam)
+        corners = np.repeat(tet_sh[:, None], 4, axis=1)
+        np.testing.assert_allclose(spec.oracle_render(mesh.vertices, mesh.tets, raw, corners, cam, color="corner"),
+                                   constant, atol=1e-12)
 
     def test_oracle_one_tet(self):
         cam = top_camera()
@@ -272,6 +334,80 @@ class VectorizedTest(unittest.TestCase):
     def test_the_default_is_the_key_sort_and_the_float64_scan(self):
         from tetref import vectorized
         self.assertEqual((vectorized.SORT, vectorized.SCAN), ("key", "float64"))
+
+    def render_kind(self, mesh, raw, color_sh, cam, kind, dtype=None, **kw):
+        torch = self.torch
+        dtype = dtype or torch.float64
+        prepared = self.tetref.prepare(mesh.vertices, mesh.tets, dtype=dtype)
+        params = {"density": torch.as_tensor(raw, dtype=dtype), spec.COLOR_KEYS[kind]: torch.as_tensor(color_sh, dtype=dtype)}
+        return self.tetref.render(prepared, params, cam, **kw)
+
+    def linear_params(self, mesh, kind, seed=0):
+        rng = np.random.default_rng(seed)
+        n = len(mesh.vertices) if kind == "vertex" else len(mesh.tets)
+        shape = (n, 4, 3) if kind == "vertex" else (n, 4, 4, 3)
+        sh = rng.normal(0.0, 0.3, size=shape)
+        sh[..., 0, :] += 0.2
+        return sh
+
+    def test_linear_color_on_the_axis(self):
+        vertex_sh, want = linear_case()
+        tets = oriented(TWO_TETS_VERTICES, [UPPER])
+        mesh = tetmesh.TetMesh(TWO_TETS_VERTICES.astype(np.float32), tets, np.full((1, 4), -1), {})
+        img = self.render_kind(mesh, [spec.softplus_inverse(0.8)], vertex_sh, top_camera(), "vertex").numpy()
+        np.testing.assert_allclose(img[2, 2], want, atol=1e-12)
+
+    def test_linear_layouts_match_the_oracle(self):
+        for kind in ("corner", "vertex"):
+            for seed in range(3):
+                with self.subTest(kind=kind, seed=seed):
+                    mesh, raw, _, cam = random_case(seed)
+                    sh = self.linear_params(mesh, kind, seed)
+                    want = spec.oracle_render(mesh.vertices, mesh.tets, raw, sh, cam, color=kind)
+                    np.testing.assert_allclose(self.render_kind(mesh, raw, sh, cam, kind).numpy(), want, atol=1e-9)
+                    got32 = self.render_kind(mesh, raw, sh, cam, kind, dtype=self.torch.float32).numpy()
+                    np.testing.assert_allclose(got32, want, atol=3e-5)
+
+    def test_uniform_corners_are_the_constant_model(self):
+        mesh, raw, sh, cam = random_case(6)
+        constant = self.render(mesh.vertices, mesh.tets, raw, sh, cam).numpy()
+        # Per-corner SH equal to the tet's, evaluated at the vertex directions, differ through the linear terms;
+        # with DC only every direction gives the same color.
+        dc = np.zeros_like(sh)
+        dc[:, 0] = sh[:, 0]
+        constant = self.render(mesh.vertices, mesh.tets, raw, dc, cam).numpy()
+        corners = np.repeat(dc[:, None], 4, axis=1)
+        np.testing.assert_allclose(self.render_kind(mesh, raw, corners, cam, "corner").numpy(), constant, atol=1e-12)
+
+    def test_linear_gradients_against_finite_differences(self):
+        torch = self.torch
+        for kind in ("corner", "vertex"):
+            with self.subTest(kind=kind):
+                mesh, raw, _, cam = random_case(5, points=5, size=5)
+                sh = self.linear_params(mesh, kind, 1)
+                prepared = self.tetref.prepare(mesh.vertices, mesh.tets, dtype=torch.float64)
+                weights = torch.as_tensor(np.random.default_rng(2).normal(size=(5, 5, 3)))
+                key = spec.COLOR_KEYS[kind]
+
+                def loss(density, color):
+                    return (self.tetref.render(prepared, {"density": density, key: color}, cam) * weights).sum()
+
+                d = torch.as_tensor(raw, dtype=torch.float64).requires_grad_()
+                c = torch.as_tensor(sh, dtype=torch.float64).requires_grad_()
+                self.assertTrue(torch.autograd.gradcheck(loss, (d, c), eps=1e-6, atol=1e-6, rtol=1e-4))
+
+    def test_small_optical_depths_cross_the_series_switch_smoothly(self):
+        torch = self.torch
+        from tetref import vectorized
+        x = torch.tensor([spec.SERIES_BELOW * (1 - 1e-9), spec.SERIES_BELOW, 1e-6, 0.0, 3.0], dtype=torch.float64,
+                         requires_grad=True)
+        A, B = vectorized.linear_segment(x)
+        A_np, B_np = spec.linear_segment(x.detach().numpy())
+        np.testing.assert_allclose(B.detach().numpy(), B_np, rtol=1e-12, atol=1e-15)
+        B.sum().backward()
+        self.assertTrue(torch.isfinite(x.grad).all())
+        np.testing.assert_allclose(x.grad[0].item(), x.grad[1].item(), rtol=1e-6)  # dB/dx is continuous there
+        self.assertAlmostEqual(x.grad[3].item(), 0.5)  # dB/dx at 0 is 1/2
 
     def test_a_camera_inside_the_mesh_is_refused(self):
         mesh, raw, sh, _ = random_case(2)

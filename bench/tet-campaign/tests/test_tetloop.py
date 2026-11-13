@@ -41,24 +41,39 @@ class ModelFormatTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "model.npz"
             rng = np.random.default_rng(0)
-            tetloop.save_model(path, rng.normal(size=7), rng.normal(size=(7, 4, 3)), {"iterations": 3})
-            density, sh, meta = tetloop.load_model(path)
+            tetloop.save_model(path, {"density": rng.normal(size=7), "sh": rng.normal(size=(7, 4, 3))}, {"iterations": 3})
+            params, meta = tetloop.load_model(path)
+            density, sh = params["density"], params["sh"]
             self.assertEqual((density.dtype, sh.dtype, density.shape, sh.shape),
                              (np.float32, np.float32, (7,), (7, 4, 3)))
-            self.assertEqual((meta["format"], meta["iterations"]), (tetloop.MODEL_FORMAT, 3))
+            self.assertEqual((meta["format"], meta["iterations"], meta["color"]), (tetloop.MODEL_FORMAT, 3, "tet"))
+            for key, shape in (("corner_sh", (7, 4, 4, 3)), ("vertex_sh", (11, 4, 3))):
+                tetloop.save_model(Path(d) / f"{key}.npz", {"density": np.zeros(7), key: np.zeros(shape)}, {})
+                back, m = tetloop.load_model(Path(d) / f"{key}.npz")
+                self.assertEqual((sorted(back), back[key].shape), (sorted(["density", key]), shape))
             with self.assertRaises(ValueError):
-                tetloop.save_model(Path(d) / "bad.npz", np.zeros(7), np.zeros((6, 4, 3)), {})
+                tetloop.save_model(Path(d) / "bad.npz", {"density": np.zeros(7), "sh": np.zeros((6, 4, 3))}, {})
+            with self.assertRaises(ValueError):
+                tetloop.save_model(Path(d) / "bad.npz", {"density": np.zeros(7), "corner_sh": np.zeros((7, 4, 3))}, {})
+            with self.assertRaises(ValueError):
+                tetloop.save_model(Path(d) / "bad.npz", {"density": np.zeros(7), "sh": np.zeros((7, 4, 3)),
+                                                         "vertex_sh": np.zeros((9, 4, 3))}, {})
             np.savez(Path(d) / "other.npz", density=density, sh=sh, meta=np.array(json.dumps({"format": "x"})))
             with self.assertRaises(ValueError):
                 tetloop.load_model(Path(d) / "other.npz")
 
     def test_initial_params(self):
-        d, s0, s1 = tetloop.initial_params(5, tetloop.RECIPE)
-        np.testing.assert_allclose(spec.softplus(d), tetloop.RECIPE["init_density"], rtol=1e-6)
-        np.testing.assert_allclose(spec.sh_color(np.concatenate([s0, s1], 1), np.array([0.0, 0.0, 1.0])), 0.5)
+        p = tetloop.initial_params(5, tetloop.RECIPE)
+        np.testing.assert_allclose(spec.softplus(p["density"]), tetloop.RECIPE["init_density"], rtol=1e-6)
+        np.testing.assert_allclose(spec.sh_color(np.concatenate([p["sh0"], p["sh1"]], -2), np.array([0.0, 0.0, 1.0])), 0.5)
+        for color, shape in (("tet", (5, 4, 3)), ("corner", (5, 4, 4, 3)), ("vertex", (9, 4, 3))):
+            q = tetloop.initial_params(5, dict(tetloop.RECIPE, color=color), vertices=9)
+            self.assertEqual(np.concatenate([q["sh0"], q["sh1"]], -2).shape, shape)
+            self.assertEqual(q["density"].shape, (5,))
 
     def test_recipe(self):
-        self.assertEqual(set(tetloop.SETTABLE), {"iterations", "lr_density", "lr_sh0", "lr_sh1"})
+        self.assertEqual(set(tetloop.SETTABLE), {"iterations", "lr_density", "lr_sh0", "lr_sh1", "color"})
+        self.assertEqual(tetloop.RECIPE["color"], "tet")
         self.assertTrue(set(tetloop.SETTABLE) <= set(tetloop.RECIPE))
         self.assertEqual(tetloop.RECIPE["size"], 400)
 
@@ -136,13 +151,15 @@ class FitTest(unittest.TestCase):
         out = Path(self.tmp.name) / "fit"
         summary = self.fit(out)
         self.assertEqual(summary["written"], ["checkpoint-000030.pt", "model.npz"])
-        density, sh, meta = tetloop.load_model(out / "model.npz")
+        params, meta = tetloop.load_model(out / "model.npz")
+        density = params["density"]
         self.assertEqual(meta["iterations"], 60)
         self.assertEqual(meta["mesh_sha256"], tetmesh.load(self.mesh_path).meta["sha256"])
         before = Path(self.tmp.name) / "init"
-        d0, s0, s1 = tetloop.initial_params(len(density), self.recipe)
+        init = tetloop.initial_params(len(density), self.recipe)
         before.mkdir()
-        tetloop.save_model(before / "model.npz", d0, np.concatenate([s0, s1], 1), dict(meta))
+        tetloop.save_model(before / "model.npz", {"density": init["density"],
+                                                  "sh": np.concatenate([init["sh0"], init["sh1"]], -2)}, dict(meta))
         start = tetloop.evaluate(self.tetref, self.scene, self.mesh_path, before / "model.npz", "train", "cpu")
         end = tetloop.evaluate(self.tetref, self.scene, self.mesh_path, out / "model.npz", "train", "cpu")
         self.assertGreater(end["psnr"], start["psnr"] + 3.0, (start["psnr"], end["psnr"]))
@@ -155,9 +172,27 @@ class FitTest(unittest.TestCase):
         self.fit(first)
         summary = self.fit(first, resume=first / "checkpoint-000030.pt")
         self.assertEqual(summary["resumed_from"], 30)
-        a, b = tetloop.load_model(straight / "model.npz"), tetloop.load_model(first / "model.npz")
-        np.testing.assert_allclose(a[0], b[0], rtol=0, atol=1e-6)
-        np.testing.assert_allclose(a[1], b[1], rtol=0, atol=1e-6)
+        a, b = tetloop.load_model(straight / "model.npz")[0], tetloop.load_model(first / "model.npz")[0]
+        for k in a:
+            np.testing.assert_allclose(a[k], b[k], rtol=0, atol=1e-6)
+
+    def test_linear_color_layouts_learn(self):
+        for color in ("corner", "vertex"):
+            with self.subTest(color=color):
+                out = Path(self.tmp.name) / f"fit-{color}"
+                recipe = dict(self.recipe, color=color)
+                self.fit(out, recipe=recipe)
+                params, meta = tetloop.load_model(out / "model.npz")
+                self.assertEqual(meta["color"], color)
+                start = Path(self.tmp.name) / f"init-{color}"
+                start.mkdir()
+                init = tetloop.initial_params(len(params["density"]), recipe, len(tetmesh.load(self.mesh_path).vertices))
+                tetloop.save_model(start / "model.npz", {"density": init["density"],
+                                                         spec.COLOR_KEYS[color]: np.concatenate([init["sh0"], init["sh1"]], -2)},
+                                   dict(meta))
+                before = tetloop.evaluate(self.tetref, self.scene, self.mesh_path, start / "model.npz", "train", "cpu")
+                after = tetloop.evaluate(self.tetref, self.scene, self.mesh_path, out / "model.npz", "train", "cpu")
+                self.assertGreater(after["psnr"], before["psnr"] + 3.0, (color, before["psnr"], after["psnr"]))
 
     def test_resume_refuses_another_recipe(self):
         out = Path(self.tmp.name) / "other"

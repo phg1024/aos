@@ -1,7 +1,7 @@
 """Phase 1 sizing on the card: how the reference fit's time and quality grow with the tet count and
 the iteration count, on lego, before the freeze picks them.
 
-    <tet env>/bin/python -I sizing.py --scene-dir DIR --out DIR --plan smoke|grid-1|grid-2|hull-a|hull-b
+    <tet env>/bin/python -I sizing.py --scene-dir DIR --out DIR --plan smoke|grid-1|grid-2|hull-a|hull-b|color-a
         [--seconds 3300]
 
 For each mesh of the plan (a uniform one by its point count, about 6.5 tets a point, or a hull one by
@@ -95,6 +95,15 @@ PLANS = {
                           for mode, inside in (("shell", 0.8), ("fill", 0.8), ("shell", 0.9))],
                "iterations": 1500, "levels": [500, 1000, 1500], "profile_mesh": None, "chunk_rows": [],
                "render_views": 24, "profile_views": 5, "train_views": 25, "alloc_ab": None, "variants": False},
+    # The color layouts (spec.COLORS) on one hull mesh, 100k points, shell 0.8, 1500 iterations: per tet
+    # (the control, h1's shell-0.8-100k again), per tet corner and per mesh vertex, barycentrically
+    # interpolated. The profile and chunk sweep on the per-vertex fit, for its memory.
+    "color-a": {"meshes": [{"name": f"shell-0.8-100k-{color}", "points": 100_000, "builder": "hull",
+                            "placement": {"mode": "shell", "inside": 0.8}, "color": color}
+                           for color in ("tet", "corner", "vertex")],
+                "iterations": 1500, "levels": [500, 1000, 1500], "profile_mesh": "shell-0.8-100k-vertex",
+                "chunk_rows": [32, 64], "render_views": 24, "profile_views": 5, "train_views": 25,
+                "alloc_ab": None, "variants": False},
 }
 
 
@@ -122,14 +131,21 @@ def build_mesh(spec: dict, scene_dir: Path, carved: dict) -> tetmesh.TetMesh:
     raise ValueError(f"builder {spec['builder']!r}")
 
 
+def schedule(plan: dict, spec: dict | None = None) -> tuple:
+    """(iterations, levels) of a mesh's fit: its own, or the plan's."""
+    spec = spec or {}
+    return spec.get("iterations", plan.get("iterations")), spec.get("levels", plan.get("levels"))
+
+
 def check_plan(plan: dict, checkpoint_every: int) -> None:
-    """Every level but the last must be a checkpoint of the longest fit."""
-    levels = plan["levels"]
-    if levels != sorted(set(levels)) or levels[-1] != plan["iterations"]:
-        raise ValueError(f"levels {levels} must rise to the iteration count {plan['iterations']}")
-    for level in levels[:-1]:
-        if level % checkpoint_every:
-            raise ValueError(f"level {level} is not a checkpoint (every {checkpoint_every})")
+    """For every mesh, every level but the last must be a checkpoint of its fit, and the last its length."""
+    for spec in (mesh_specs(plan) if "meshes" in plan or "points" in plan else [None]):
+        iterations, levels = schedule(plan, spec)
+        if levels != sorted(set(levels)) or levels[-1] != iterations:
+            raise ValueError(f"levels {levels} must rise to the iteration count {iterations}")
+        for level in levels[:-1]:
+            if level % checkpoint_every:
+                raise ValueError(f"level {level} is not a checkpoint (every {checkpoint_every})")
 
 
 def derived_wall(whole_wall: float, loop_seconds: float, iterations: int, level: int) -> float:
@@ -156,14 +172,15 @@ def write(out: Path, report: dict) -> None:
 
 
 def run_fit(scene_dir: Path, mesh_path: Path, cell: Path, iterations: int, seconds: float,
-            alloc_conf: str | None = ALLOC_CONF) -> dict:
+            alloc_conf: str | None = ALLOC_CONF, color: str = "tet") -> dict:
     """tetloop.py in a child process group, timed here, its NVML peak watched; stopped at seconds.
     alloc_conf is the child's PYTORCH_CUDA_ALLOC_CONF (None: PyTorch's default allocator)."""
     card = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     nvml = memcap.Nvml()
     handle = nvml.card(card)
     cmd = [sys.executable, "-I", str(CODE / "reference" / "tetloop.py"), "--scene-dir", str(scene_dir),
-           "--mesh", str(mesh_path), "--out", str(cell), "--iterations", str(iterations), "--device", "cuda"]
+           "--mesh", str(mesh_path), "--out", str(cell), "--iterations", str(iterations), "--device", "cuda",
+           "--color", color]
     t0 = time.perf_counter()
     child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
                              env=child_env(alloc_conf))
@@ -205,9 +222,9 @@ def model_at(cell: Path, level: int, iterations: int) -> Path:
         return cell / "model.npz"
     import torch
     state = torch.load(cell / f"checkpoint-{level:06d}.pt", map_location="cpu", weights_only=False)
-    p = state["params"]
+    color = state["recipe"].get("color", "tet")
     path = cell / f"model-{level:06d}.npz"
-    tetloop.save_model(path, p["density"].numpy(), torch.cat([p["sh0"], p["sh1"]], 1).numpy(),
+    tetloop.save_model(path, {k: v.numpy() for k, v in tetloop.render_params(state["params"], color).items()},
                        {"recipe": dict(state["recipe"], iterations=level), "iterations": level,
                         "mesh_sha256": state["mesh_sha256"], "scene": SCENE, "renderer": "tetref",
                         "from_checkpoint_of": iterations})
@@ -223,10 +240,10 @@ def gpu_model(mesh_path: Path, model_path: Path):
     import torch
     import tetref
     mesh = tetmesh.load(mesh_path)
-    density, sh, meta = tetloop.load_model(model_path)
+    arrays, meta = tetloop.load_model(model_path)
     prepared = tetref.prepare(torch.as_tensor(mesh.vertices, device="cuda"),
                               torch.as_tensor(mesh.tets, dtype=torch.long, device="cuda"), device="cuda")
-    params = {"density": torch.as_tensor(density, device="cuda"), "sh": torch.as_tensor(sh, device="cuda")}
+    params = {k: torch.as_tensor(v, device="cuda") for k, v in arrays.items()}
     return prepared, params, meta
 
 
@@ -264,9 +281,8 @@ def train_step_times(prepared, params, train, views: int, warmup: int = 1, **kw)
     """Seconds per stage of a training step: render (by stage), loss, backward, Adam."""
     import torch
     import tetref
-    density = params["density"].clone().requires_grad_()
-    sh = params["sh"].clone().requires_grad_()
-    opt = torch.optim.Adam([density, sh], lr=1e-3, eps=1e-15)
+    trained = {k: v.clone().requires_grad_() for k, v in params.items()}
+    opt = torch.optim.Adam(list(trained.values()), lr=1e-3, eps=1e-15)
     images = torch.as_tensor(train.images[:max(views, 1)], device="cuda").float() / 255.0
     stages: dict = {}
     torch.cuda.reset_peak_memory_stats()
@@ -274,7 +290,7 @@ def train_step_times(prepared, params, train, views: int, warmup: int = 1, **kw)
         profile = {}
         torch.cuda.synchronize()
         t0 = time.perf_counter()
-        img = tetref.render(prepared, {"density": density, "sh": sh}, tetloop.camera(train, k % views),
+        img = tetref.render(prepared, trained, tetloop.camera(train, k % views),
                             profile=profile, **kw)
         torch.cuda.synchronize()
         t1 = time.perf_counter()
@@ -319,7 +335,12 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
         path = out / f"mesh-{name}.npz"
         tetmesh.save(mesh, path)
         meshes[name] = path
+        if "hull" in carved:
+            share = float(hull.lookup(carved["hull"], hull.GRID, mesh.vertices.astype(np.float64)[mesh.tets].mean(1)).mean())
+        else:
+            share = None
         report.setdefault("meshes", {})[name] = {"tets": mesh.meta["tets"], "build_seconds": time.perf_counter() - t0,
+                                                 "tets_in_hull": share,
                                                  "sha256": mesh.meta["sha256"], "builder": spec["builder"],
                                                  "points": spec["points"], "placement": mesh.meta.get("placement"),
                                                  "hull": mesh.meta.get("hull")}
@@ -342,7 +363,8 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
             report["skipped"].append(f"fit of mesh {name}: out of time")
             continue
         cell = out / f"fit-{name}"
-        fits[name] = fit = run_fit(scene_dir, meshes[name], cell, plan["iterations"], clock.left() - 30)
+        fits[name] = fit = run_fit(scene_dir, meshes[name], cell, schedule(plan, specs[name])[0], clock.left() - 30,
+                                   color=specs[name].get("color", "tet"))
         report.setdefault("fits", {})[name] = fit
         failed |= fit["exit"] != 0 and not fit["timed_out"]
         write(out, report)
@@ -350,11 +372,13 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
     import torch  # the card, from here on in this process too
     for name, fit in fits.items():
         cell, summary = out / f"fit-{name}", fit["summary"]
-        for level in plan["levels"]:
+        iterations, levels = schedule(plan, specs[name])
+        for level in levels:
             entry = {"mesh": name, "points": specs[name]["points"], "builder": specs[name]["builder"],
+                     "color": specs[name].get("color", "tet"),
                      "placement": specs[name].get("placement"), "tets": report["meshes"][name]["tets"],
                      "iterations": level}
-            have = (cell / "model.npz").exists() if level == plan["iterations"] else \
+            have = (cell / "model.npz").exists() if level == iterations else \
                 (cell / f"checkpoint-{level:06d}.pt").exists()
             if not have:
                 entry["skipped"] = "the fit did not reach this level"
@@ -362,16 +386,16 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
                 entry["skipped"] = "out of time"
             else:
                 try:
-                    model = model_at(cell, level, plan["iterations"])
+                    model = model_at(cell, level, iterations)
                     for split in ("train", "test"):
                         ev = tetloop.evaluate(tetref, scene_dir, meshes[name], model, split, "cuda",
                                               plan["train_views"] if split == "train" else None)
                         entry[split] = {"psnr": ev["psnr"], "ssim": ev["ssim"], "views": ev["views"]}
                     if summary:
-                        entry["fit_wall_seconds"] = (fit["wall_seconds"] if level == plan["iterations"] else
+                        entry["fit_wall_seconds"] = (fit["wall_seconds"] if level == iterations else
                                                      derived_wall(fit["wall_seconds"], summary["loop_seconds"],
-                                                                  plan["iterations"], level))
-                        entry["fit_wall_derived"] = level != plan["iterations"]
+                                                                  iterations, level))
+                        entry["fit_wall_derived"] = level != iterations
                         entry["seconds_per_iteration"] = summary["seconds_per_iteration"]
                         entry["torch_peak_allocated_mib"] = summary["torch_peak_allocated_mib"]
                         entry["torch_peak_reserved_mib"] = summary.get("torch_peak_reserved_mib")

@@ -47,7 +47,7 @@ class SizingTest(unittest.TestCase):
         self.assertEqual((smoke["points"], smoke["iterations"]), ([20_000], 100))
 
     def test_the_grid_brackets_smoke(self):
-        self.assertEqual(sorted(sizing.PLANS), ["grid-1", "grid-2", "hull-a", "hull-b", "smoke"])
+        self.assertEqual(sorted(sizing.PLANS), ["color-a", "grid-1", "grid-2", "hull-a", "hull-b", "smoke"])
         self.assertEqual(sizing.PLANS["grid-1"]["points"] + sizing.PLANS["grid-2"]["points"],
                          [10_000, 20_000, 30_000, 40_000])
         for name in ("grid-1", "grid-2"):
@@ -67,6 +67,24 @@ class SizingTest(unittest.TestCase):
         self.assertEqual(sizing.mesh_specs(sizing.PLANS["grid-1"]),
                          [{"name": "10000", "points": 10_000, "builder": "uniform"},
                           {"name": "20000", "points": 20_000, "builder": "uniform"}])
+
+    def test_a_mesh_may_carry_its_own_schedule(self):
+        plan = {"iterations": 1500, "levels": [500, 1000, 1500],
+                "meshes": [{"name": "a", "points": 1, "builder": "hull"},
+                           {"name": "b", "points": 1, "builder": "hull", "iterations": 2000, "levels": [1000, 2000]}]}
+        self.assertEqual([sizing.schedule(plan, m) for m in plan["meshes"]], [(1500, [500, 1000, 1500]), (2000, [1000, 2000])])
+        sizing.check_plan(plan, 500)
+        with self.assertRaises(ValueError):
+            sizing.check_plan(dict(plan, meshes=[{"name": "c", "points": 1, "builder": "hull", "iterations": 1000,
+                                                  "levels": [300, 1000]}]), 500)
+
+    def test_color_plan(self):
+        plan = sizing.PLANS["color-a"]
+        self.assertEqual([m["color"] for m in plan["meshes"]], ["tet", "corner", "vertex"])
+        self.assertEqual({(m["points"], m["builder"], m["placement"]["mode"], m["placement"]["inside"]) for m in plan["meshes"]},
+                         {(100_000, "hull", "shell", 0.8)})
+        self.assertEqual(sizing.schedule(plan, plan["meshes"][0]), (1500, [500, 1000, 1500]))
+        self.assertEqual(sizing.profile_mesh(plan), "shell-0.8-100k-vertex")
 
     def test_child_env_sets_or_clears_the_allocator(self):
         import os

@@ -133,6 +133,30 @@
   <p><b>Measuring the placement.</b> The sizing plans <code>hull-a</code> (shell, 80%, at 50k, 100k and 200k points) and <code>hull-b</code> (shell 80%, fill 80% and shell 90%, all at 50k) run to 1,500 iterations. <code>phase1/hits.py</code> counts any scene's hit segments over its train views on the CPU and predicts the step time, so ficus's fit time is known without a fit.</p>
   <p><b>Allocator.</b> <code>tetloop.ALLOC_CONF</code> is <code>expandable_segments:True</code>. The trusted parent sets it in the child's environment; tetloop records the value it was given and the value at the end; sizing sets it for itself. The bench's refusal of a run without it comes with <code>bench.py</code>.</p>
 
+  <h2>Colour per vertex, interpolated inside each tet (2026-11-13)</h2>
+  <p>The user's direction: a colour at each vertex of a tet, interpolated barycentrically inside it, in place of one colour per tet. The density stays constant per tet. Barycentric coordinates are affine along a ray, so the colour is linear along each segment, from <code>c_in</code> at the entry to <code>c_out</code> at the exit. With constant &sigma; the segment's term has a closed form:</p>
+  <pre>&int;&#8320;^&#8467; &sigma; e^(&minus;&sigma;s) c(s) ds = c_in A + (c_out &minus; c_in) B,   A = 1 &minus; e^(&minus;x),   B = A/x &minus; e^(&minus;x),   x = &sigma;&#8467;</pre>
+  <p>I derived it by integrating by parts, and checked it against numerical quadrature at seven optical depths from 1e-4 to 8. Below x = 0.01, B uses its series x/2 &minus; x&sup2;/3 + x&sup3;/8 &minus; x&#8308;/30 + x&#8309;/144. A test showed that without the x&#8309; term the two forms differ by 1.4e-10 relative at the switch. With it they meet to 1e-10, and the gradient is continuous across the switch and finite at 0, where it is 1/2.</p>
+  <ul>
+    <li><b>Three colour layouts</b> (<code>spec.COLORS</code>):
+      <ul>
+        <li><code>tet</code>, one SH set per tet: the control;</li>
+        <li><code>corner</code>, one per tet corner: discontinuous across faces, 4&times; the colour parameters;</li>
+        <li><code>vertex</code>, one per mesh vertex, shared by the tets around it: continuous across faces, about 6.5&times; fewer colour parameters than <code>tet</code>.</li>
+      </ul>
+      Corner colours are evaluated at the direction from the camera to their vertex, so a shared vertex colour really is continuous.</li>
+    <li><b>Renderer:</b> for the two linear layouts, the barycentrics at each hit's entry and exit come from each tet's inverse edge matrix, with no gradient (the geometry is fixed). The constant layout keeps its old path, so the control costs what it did.</li>
+    <li><b>Training loop:</b> the recipe gains <code>color</code>, settable before the freeze. The parameters are density, SH DC terms and SH linear terms in the layout's shape, each with its own learning rate. <code>model.npz</code> holds the layout's array, and old files still load.</li>
+    <li><b>Tests:</b>
+      <ul>
+        <li>on the Mac: an analytic linear segment on the axis (entry at the apex, exit at the base's centroid); corner colours equal to vertex colours giving the same image; uniform corners equal to the constant model; the quadrature and series checks;</li>
+        <li>on the node: torch against the oracle for both linear layouts (1e-9 in float64, 3e-5 in float32); <code>gradcheck</code> in float64 for both; the same analytic and uniform cases; the series switch, value and gradient;</li>
+        <li>fitting: both linear layouts must gain at least 3 dB in 60 iterations on the toy scene.</li>
+      </ul></li>
+    <li><b>The comparison:</b> sizing plan <code>color-a</code> runs the three layouts on the same hull mesh (100k points, shell 0.8) for 1,500 iterations. It records each one's seconds per iteration, memory, train and test PSNR, and r_0 figure. The profile and chunk sweep run on the vertex layout.</li>
+    <li><b>Held:</b> h3, the 15&ndash;20 minute sizing, waits for this comparison.</li>
+  </ul>
+
   <div class="note"><b>Run on the node next (CPU, the tet env, no card):</b>
     <pre>cd &lt;scratch&gt;/code
 ../envs/tet/bin/python -I -m unittest discover -s tests -p 'test_tet*.py'</pre>

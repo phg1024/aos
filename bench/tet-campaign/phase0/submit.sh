@@ -3,7 +3,7 @@
 #   submit.sh <run name> toolchain
 #   submit.sh <run name> baseline [options] [scene:seed ...]
 #   submit.sh <run name> visuals [options] [scene:seed ...]   baseline fits with --visuals, by default lego:0 ficus:0
-#   submit.sh <run name> sizing smoke|grid-1|grid-2|hull-a|hull-b         Phase 1's sizing on lego (AOS_P1_SIZING_SECONDS, 3600)
+#   submit.sh <run name> sizing smoke|grid-1|grid-2|hull-a|hull-b|color-a         Phase 1's sizing on lego (AOS_P1_SIZING_SECONDS, 3600)
 # options are job.sh's (--size 400|800, --opacity-reset, and the recipe's choices), passed through.
 #   submit.sh <run name> build <tet|gsplat|lpips-weights> [--from-lock DIR]
 #   submit.sh <run name> data <Drive file id> [--license-id <Drive file id>]
@@ -60,7 +60,7 @@ case $mode in
       (( $# == 0 )) || { echo "submit: toolchain takes no arguments" >&2; exit 2; }
       span=$(( 2 * (toolchain_limit + kill_after) + margin ))
     elif [[ $mode == sizing ]]; then
-      [[ $# == 1 && $1 == (smoke|grid-1|grid-2|hull-a|hull-b) ]] || { echo "submit: sizing takes one plan: smoke, grid-1, grid-2, hull-a or hull-b" >&2; exit 2; }
+      [[ $# == 1 && $1 == (smoke|grid-1|grid-2|hull-a|hull-b|color-a) ]] || { echo "submit: sizing takes one plan: smoke, grid-1, grid-2, hull-a, hull-b or color-a" >&2; exit 2; }
       sizing_limit=${AOS_P1_SIZING_SECONDS:-3600}
       [[ $sizing_limit =~ '^[1-9][0-9]*$' ]] || { echo "submit: AOS_P1_SIZING_SECONDS must be whole seconds" >&2; exit 2; }
       span=$(( sizing_limit + kill_after + margin ))
