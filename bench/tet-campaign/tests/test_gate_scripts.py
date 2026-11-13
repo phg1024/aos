@@ -78,6 +78,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("composite", &composite_launch)
 '''
 
 
+# What the route sweep looks for: the interpreter's modules and those that run processes, open files or sockets.
+SWEEP_TARGETS = ("sys", "os", "builtins", "importlib", "ctypes", "gc", "inspect", "signal", "subprocess", "threading",
+                 "_thread", "socket", "pickle", "marshal", "shutil", "runpy", "site", "atexit", "posix", "io",
+                 "pathlib", "tempfile", "shelve")
+
+
 def write_tree(root: Path, files: dict) -> Path:
     for rel, text in files.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -343,36 +349,51 @@ class PurityTest(Tmp):
                                     "void launch() { cudaMemcpyAsync(0, 0, 0, cudaMemcpyDeviceToDevice); }\n"}), [])
 
     def test_every_route_to_the_interpreter_from_an_allowed_module_is_refused(self):
-        # Depth 2 from each allowed module importable here (torch on the node): every attribute path whose
-        # value is one of these modules must be refused, so the coverage is shown, not assumed.
-        import builtins, ctypes, gc, importlib, inspect, signal, types
-        targets = {id(m): m.__name__ for m in (sys, os, builtins, importlib, ctypes, gc, inspect, signal)}
+        # To depth 4 from each allowed module importable here (torch on the node): every attribute path whose
+        # value is one of TARGETS, matched by value so that an alias (import sys as system) counts, must be
+        # refused. Only modules are walked into; dunders are skipped; no module repeats within a path.
+        import ast, importlib, types
+        targets = {}
+        for name in SWEEP_TARGETS:
+            try:
+                targets[id(importlib.import_module(name))] = name
+            except ImportError:
+                continue
         found = []
+
+        def walk(mod, path, seen, depth):
+            for a in dir(mod):
+                if a.startswith("__"):
+                    continue
+                try:
+                    v = getattr(mod, a)
+                except Exception:  # noqa: BLE001 - a lazy attribute that fails to load is not a route
+                    continue
+                here = f"{path}.{a}"
+                if id(v) in targets:
+                    found.append(here)
+                elif isinstance(v, types.ModuleType) and depth < 4 and id(v) not in seen:
+                    walk(v, here, seen | {id(v)}, depth + 1)
+
         for root in sorted(purity.IMPORTS - {"__future__"}):
             try:
                 mod = importlib.import_module(root)
             except ImportError:
                 continue
-            paths = []
-            for a in dir(mod):
-                try:
-                    v = getattr(mod, a)
-                except Exception:  # noqa: BLE001 - lazy attributes that fail to load are not routes
-                    continue
-                if id(v) in targets:
-                    paths.append(a)
-                elif isinstance(v, types.ModuleType):
-                    for b in dir(v):
-                        try:
-                            if id(getattr(v, b)) in targets:
-                                paths.append(f"{a}.{b}")
-                        except Exception:  # noqa: BLE001
-                            continue
-            for path in paths:
-                rules = self.lint({"tetcand/__init__.py": f"import {root}\nx = {root}.{path}\n"})
-                found.append((f"{root}.{path}", bool(rules)))
-        self.assertTrue(found)  # typing.sys at least
-        self.assertEqual([p for p, refused in found if not refused], [])
+            walk(mod, root, {id(mod)}, 1)
+        passed = []
+        for path in found:
+            lint = purity.PyLint({"tetcand"})
+            lint.visit(ast.parse(f"import {path.split('.')[0]}\nx = {path}\n"))
+            if not lint.findings:
+                passed.append(path)
+        self.assertGreater(len(found), 15)
+        self.assertEqual(passed, [])
+
+    def test_numpys_io_route_is_refused(self):
+        for code in ("import numpy\nf = numpy.compat.py3k.io.open('/x')", "import numpy\ng = numpy.compat.py3k.io.FileIO('/x')"):
+            rules = self.lint({"tetcand/__init__.py": code + "\n"})
+            self.assertTrue(any("compat" in r or "io" in r for r in rules), (code, rules))
 
     def test_cli(self):
         root = write_tree(self.base / "cli", {"r.py": "import sys\n"})

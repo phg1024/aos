@@ -85,9 +85,10 @@ REACH = {
     "ag_frame", "tb_frame", "tb_next",
     # names by string: attrgetter("sys.modules"), "{0.sys.modules}".format(...)
     "attrgetter", "methodcaller", "format", "format_map",
-    # files
+    # files, and the modules that open them (numpy.compat.py3k.io.open)
     "load", "save", "savez", "savez_compressed", "fromfile", "tofile", "memmap", "loadtxt", "savetxt", "genfromtxt",
-    "fromregex", "DataSource", "from_file",
+    "fromregex", "DataSource", "from_file", "io", "pathlib", "tempfile", "shelve", "compat", "open", "FileIO",
+    "open_code",
     # a fit's tensors in place, and the process's numerics
     "data", "set_float32_matmul_precision",
 }
