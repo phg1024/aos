@@ -110,13 +110,24 @@ work leans on it.
    recipe fields and job options. Their defaults stay gsplat's until a
    measurement says otherwise:
 
-   | field (job option) | default (gsplat 1.5.3's example) | 3DGS, from memory: check against its repo |
+   | field (job option) | default (gsplat 1.5.3's example) | 3DGS (graphdeco-inria/gaussian-splatting, read 2026-11-12) |
    | --- | --- | --- |
    | `opacity_reset` (`--opacity-reset`) | `3dgs` (restored; `none` is 1.5.3 as released) | resets at 3k, 6k, 9k, 12k |
-   | `opacities_lr` (`--opacities-lr`) | 0.05 | 0.025 in its current code; possibly 0.05 when the paper's numbers were made |
-   | `loss_ssim_padding` (`--ssim-padding`) | `valid` | `same` (zero padding) |
-   | `init_colors` (`--init-colors`) | `uniform` RGB in [0, 1] | `3dgs`: every point 127/255 (its random SH DC, through points3d.ply as uint8) |
-   | `init_quats` (`--init-quats`) | `random` | `identity` |
+   | `opacities_lr` (`--opacities-lr`) | 0.05 | 0.05 in `arguments/__init__.py` at f11001b (2023-10-23) and in the initial 2023-07 release, which made the paper's numbers; 0.025 on main since the 2024-08/10 releases. **Same as ours.** |
+   | `loss_ssim_padding` (`--ssim-padding`) | `valid` | `same`: `utils/loss_utils.py`, `F.conv2d(..., padding=window_size // 2)`. **Differs.** |
+   | `init_colors` (`--init-colors`) | `uniform` RGB in [0, 1] | `3dgs`: `scene/dataset_readers.py` draws SH DC uniform in [0, 1/255]; `storePly` writes `SH2RGB(shs) * 255` as `u1`, and `fetchPly` reads it back over 255, so every point is 127/255. **Differs.** |
+   | `init_quats` (`--init-quats`) | `random` | `identity`: `scene/gaussian_model.py` `create_from_pcd`, `rots[:, 0] = 1`. **Differs.** |
+
+   The initial points, scales and opacities match 3DGS (`create_from_pcd`).
+   The points are 100,000, uniform in [-1.3, 1.3]^3. The opacities are
+   logit(0.1) for both. The scales are both log(sqrt(mean squared distance to
+   the 3 nearest neighbours)), with init_scale 1.0. Two small differences, not
+   recipe fields:
+   - 3DGS clamps the squared distance at 1e-7, where we clamp the distance.
+     Neither is ever reached here: the points' typical spacing is about 0.03.
+   - 3DGS computes the distances with `distCUDA2` (simple-knn) and we use an
+     exact `cKDTree`. Whether simple-knn's search is exact has not been
+     checked.
 
    A run whose fits disagree on the size or on any of these fails
    `summarize.py`; a report from before a field existed reads as what it ran
