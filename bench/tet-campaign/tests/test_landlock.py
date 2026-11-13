@@ -1,7 +1,7 @@
 """Tests for reference/landlock.py, the child confinement. Standard library only.
 
-The rule tests run anywhere. The child tests need Linux with Landlock ABI 3 or
-later and are skipped elsewhere; they run in the Linux container too:
+The rule tests run anywhere. The child tests need Linux with Landlock ABI 4
+(landlock.MIN_ABI) or later and are skipped elsewhere; they run in the Linux container too:
 
     python3 -m unittest discover -s bench/tet-campaign/tests -p test_landlock.py
 """
@@ -15,6 +15,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reference"))
 
@@ -44,6 +45,9 @@ class RuleTest(unittest.TestCase):
         self.assertEqual(granted["/out"], landlock.OUTPUT)
         self.assertFalse(granted["/out"] & landlock.EXECUTE)
         self.assertEqual(granted["/dev/null"] & landlock.WRITE_FILE, landlock.WRITE_FILE)
+        # Only the named devices: /dev itself, and so /dev/shm, is not granted.
+        self.assertNotIn("/dev", granted)
+        self.assertFalse(any(p.startswith("/dev/shm") for p in granted))
         self.assertFalse(any(p.startswith("/dev/nvidia") for p in granted))
         # /proc is read-only without a card.
         self.assertEqual([a for p, a in landlock.rules([], "/out") if p == "/proc"], [landlock.READ])
@@ -59,6 +63,11 @@ class RuleTest(unittest.TestCase):
             with self.assertRaisesRegex(landlock.Unavailable, "needs 5"):
                 landlock.rules([], "/out", UUID, version=4, info_root=root)
 
+    def test_confine_refuses_a_kernel_without_the_network_rule(self):
+        with mock.patch.object(landlock, "abi", return_value=3), tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(landlock.Unavailable, "needs 4 or later"):
+                landlock.confine([], d)
+
     def test_ruleset_attr_grows_with_the_abi(self):
         self.assertEqual(len(landlock.ruleset_attr(3)), 8)
         self.assertEqual(len(landlock.ruleset_attr(4)), 16)
@@ -67,7 +76,7 @@ class RuleTest(unittest.TestCase):
         self.assertFalse(landlock.handled_access(4) & landlock.IOCTL_DEV)
 
 
-@unittest.skipUnless(landlock.abi() >= 3, "needs Linux with Landlock ABI 3 or later")
+@unittest.skipUnless(landlock.abi() >= landlock.MIN_ABI, "needs Linux with Landlock ABI 4 or later")
 class ChildTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -116,7 +125,6 @@ class ChildTest(unittest.TestCase):
                 except PermissionError:
                     print("refused")""", "refused")
 
-    @unittest.skipUnless(landlock.abi() >= 4, "TCP is handled from ABI 4")
     def test_no_tcp(self):
         self.assertChild("""
             import socket

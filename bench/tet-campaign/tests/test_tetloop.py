@@ -15,6 +15,8 @@ import importlib.util
 import io
 import json
 import math
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -87,6 +89,25 @@ class ModelFormatTest(unittest.TestCase):
             self.assertEqual(tetloop.main(base + ["--renderer", d, "--color", "vertex"]), 2)
             (Path(d) / "model.npz").write_bytes(b"")
             self.assertEqual(tetloop.main(base), 2)
+
+
+class LoaderTest(unittest.TestCase):
+    def test_a_candidate_loads_from_its_build(self):
+        import build
+        with tempfile.TemporaryDirectory() as d:
+            cand = Path(d) / "c"
+            (cand / "tetcand").mkdir(parents=True)
+            (cand / "tetcand" / "__init__.py").write_text("WHERE = __file__\n")
+            self.assertTrue(build.build(cand, Path(d) / "b")["passed"])
+            code = (f"import sys; sys.path.insert(0, {str(CAMPAIGN / 'reference')!r}); import tetloop; "
+                    f"print(tetloop.load_renderer({str(Path(d) / 'b')!r}).WHERE)")
+            r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.stdout.strip(), str((Path(d) / "b" / "src" / "tetcand" / "__init__.py").resolve()),
+                             r.stderr)
+            with self.assertRaisesRegex(ValueError, "not a build"):
+                tetloop.load_renderer(str(cand))
+            for root, dirs, files in os.walk(d):
+                os.chmod(root, 0o755)
 
 
 def ring_camera_gl(angle: float, elevation: float = 0.45, radius: float = 4.0) -> np.ndarray:

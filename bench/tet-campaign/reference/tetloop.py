@@ -8,8 +8,9 @@ The renderer is a module with prepare(vertices, tets, neighbors=..., device=...)
 once, and render(mesh, params, camera) -> [H, W, 3], differentiable in params = {"density": [T]} and
 one color layout (spec.py): "sh" [T, 4, 3], "corner_sh" [T, 4, 4, 3] or "vertex_sh" [V, 4, 3], as the
 recipe's color says; camera = {"w2c", "K", "width", "height"} as tetref/spec.py says. "tetref" is the
-reference; a directory is a candidate, imported as the package tetcand inside it (provisional: build.py
-fixes the layout). A candidate runs only the frozen layout, "tet" ("sh"): "corner" and "vertex" are the
+reference; a directory is a candidate's build (build.py's --out): the package tetcand from <dir>/src and
+its extension modules from <dir>/work/ext, as <dir>/build.json lists them. The parent that starts this
+loop checks the build first (build.verify); the loop only loads it. A candidate runs only the frozen layout, "tet" ("sh"): "corner" and "vertex" are the
 reference's measured alternatives (sizing c1 and h3c), for reruns of the sizing only, and the loop
 refuses them with a candidate. The loop owns everything else, so a candidate cannot change the recipe:
 - views: one per iteration, in a random order per pass over the train views (torch.Generator seeded
@@ -150,9 +151,10 @@ def load_renderer(name: str):
         import tetref
         return tetref
     path = Path(name).resolve()
-    if not (path / "tetcand" / "__init__.py").is_file():
-        raise ValueError(f"{path} has no tetcand package")
-    sys.path.insert(0, str(path))
+    if not (path / "src" / "tetcand" / "__init__.py").is_file():
+        raise ValueError(f"{path} is not a build with a tetcand package")
+    record = json.loads((path / "build.json").read_text())
+    sys.path[:0] = [str(path / "src")] + [str(path / "work" / "ext" / e["name"]) for e in record["extensions"]]
     import tetcand
     return tetcand
 

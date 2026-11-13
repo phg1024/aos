@@ -8,22 +8,26 @@ script already (AOS's sandbox in a round, nothing in the post-hoc grade):
                                out=outdir, gpu=os.environ["CUDA_VISIBLE_DEVICES"])
     subprocess.Popen(argv, preexec_fn=preexec, ...)
 
-The child may read and execute the system directories, /proc, /sys and /dev,
-and read what `read` names. It may create, write and remove files and
+The child may read and execute the system directories and /proc and /sys, read
+and write the character devices in SYSTEM_DEVICES (nothing else under /dev: not
+/dev/shm, which holds other processes' shared memory), and read what `read`
+names. /proc does not reach other processes' environ, mem, root, cwd or fd:
+Landlock refuses ptrace access to processes outside the domain, and those files
+need it; cmdline stays readable (the preflight scans it for secrets). It may create, write and remove files and
 directories inside `out`, a directory the parent made with mkdtemp, and
 nothing else. With `gpu`, a card's UUID, it may also open that card's own
 /dev/nvidiaN and the two nodes every card shares, /dev/nvidiactl and
 /dev/nvidia-uvm, for writing and ioctl, and write in /proc, which CUDA needs
 to name its threads (as AOS's sandbox grants it, sandbox_linux.go). No other
-card's node can be opened. Where the kernel can (Landlock ABI 4 and 6), the
-child also has no TCP and cannot signal or reach the abstract sockets of
+card's node can be opened. The child has no TCP (ABI 4, required), and where
+the kernel can (ABI 6) it cannot signal or reach the abstract sockets of
 processes outside its domain, the parent included.
 
 `python3 -I landlock.py` prints what this kernel can enforce (coverage); UDP and connect() to
 pathname Unix sockets are covered at no ABI, which the plan's Limits state.
 
-confine() raises Unavailable when the kernel's Landlock is older than ABI 3,
-or than ABI 5 with a card (ioctl on a device cannot be granted otherwise),
+confine() raises Unavailable when the kernel's Landlock is older than MIN_ABI
+(4: the network rule is not optional), or than ABI 5 with a card (ioctl on a device cannot be granted otherwise),
 and when the card is not on this machine: the scripts then fail rather than
 run the candidate unconfined.
 """
@@ -63,11 +67,12 @@ OUTPUT = READ_FILE | READ_DIR | WRITE_FILE | TRUNCATE | MAKE_REG | MAKE_DIR | RE
 DEVICE = READ_FILE | WRITE_FILE | TRUNCATE | IOCTL_DEV
 
 # Everything a candidate may need to read, besides what the parent names.
-SYSTEM_READ = ("/usr", "/lib", "/lib32", "/lib64", "/libx32", "/bin", "/etc", "/proc", "/sys", "/dev")
+SYSTEM_READ = ("/usr", "/lib", "/lib32", "/lib64", "/libx32", "/bin", "/etc", "/proc", "/sys")
 # Character devices a process writes without meaning to: Python's subprocess.DEVNULL, for one.
 SYSTEM_DEVICES = ("/dev/null", "/dev/zero", "/dev/full", "/dev/urandom", "/dev/random")
 GPU_SHARED = ("/dev/nvidiactl", "/dev/nvidia-uvm")
 GPU_INFO = "/proc/driver/nvidia/gpus"
+MIN_ABI = 4
 
 
 class Unavailable(RuntimeError):
@@ -137,8 +142,8 @@ def rules(read: list, out: str, gpu: str | None = None, version: int = 6, info_r
 def confine(read: list, out, gpu: str | None = None):
     """A preexec_fn that confines the child as the module says. out must be an existing directory."""
     version = abi()
-    if version < 3:
-        raise Unavailable(f"Landlock ABI {version}; the child confinement needs 3 or later")
+    if version < MIN_ABI:
+        raise Unavailable(f"Landlock ABI {version}; the child confinement needs {MIN_ABI} or later")
     if not os.path.isdir(out) or os.path.islink(out):
         raise Unavailable(f"the output directory {out} must exist and not be a link")
     handled = handled_access(version)
@@ -195,4 +200,4 @@ if __name__ == "__main__":
     import sys
 
     print(json.dumps(coverage(abi()), indent=2))
-    sys.exit(0 if abi() >= 3 else 1)
+    sys.exit(0 if abi() >= MIN_ABI else 1)

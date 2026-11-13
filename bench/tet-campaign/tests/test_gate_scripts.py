@@ -226,6 +226,12 @@ class PurityTest(Tmp):
                                     "csrc/kernels.cu": GOOD_CUDA, "csrc/kernels.cuh": "#pragma once\n",
                                     "README.md": "notes"}), [])
 
+    def test_the_candidates_own_extensions_import(self):
+        # build.py builds csrc/<name>/ into the module <name>.
+        self.assertEqual(self.lint({"tetcand/__init__.py": "import tetcand_kern\nfrom tetcand_kern import go\n",
+                                    "csrc/tetcand_kern/k.cu": GOOD_CUDA}), [])
+        self.assertTrue(any("import tetcand_other" in r for r in self.lint({"tetcand/__init__.py": "import tetcand_other\n"})))
+
     def test_python_escapes_are_refused(self):
         cases = {
             "import sys": "import sys",

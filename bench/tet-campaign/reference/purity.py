@@ -196,11 +196,15 @@ class PyLint(ast.NodeVisitor):
 
 
 def own_modules(root: Path, files: list) -> set:
+    """The candidate's module names: its Python packages and modules, and its extensions (build.py:
+    csrc/<name>/ builds the module <name>, always tetcand_...)."""
     names = set()
     for rel in files:
-        top = rel.split("/")[0]
+        parts = rel.split("/")
         if rel.endswith(".py"):
-            names.add(top.removesuffix(".py"))
+            names.add(parts[0].removesuffix(".py"))
+        elif parts[0] == "csrc" and len(parts) > 2 and parts[1].startswith("tetcand_"):
+            names.add(parts[1])
     return names
 
 
