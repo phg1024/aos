@@ -588,8 +588,22 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
                     best.append((ratios[key], key))
                 low = min(best)
                 faults[name][cls] = {"separation": low[0], "by": low[1], "enough": low[0] >= FAULT_SEPARATION}
+    # The unceiled classes job by job (the largest over the variants), so their ceilings can be set from it.
+    per_job = {}
+    for s_, (metrics, classes) in enumerate(per_seed):
+        for name, jobs in metrics.items():
+            if kinds[name] != "variant":
+                continue
+            for jid, m in jobs.items():
+                if classes[jid] in CEILED:
+                    continue
+                row = per_job.setdefault(f"seed-{s_}/{jid}", {})
+                for q, ms in worst({jid: m}).items():
+                    for k, v in ms.items():
+                        row[f"{q}.{k}"] = max(row.get(f"{q}.{k}", 0.0), v)
     unceiled = [c for c in present if c not in CEILED]
     report.update(maxima=maxima, tolerances=tolerances, findings=findings, probes=probes, faults=faults,
+                  unceiled_jobs=per_job,
                   review=[f"{c}: no fixed ceiling; its tolerances are MARGIN x the measured maximum" for c in unceiled],
                   proposed={"gradcheck": {"tolerances": tolerances, "rtol": RTOL, "atol": ATOL}})
     (out / "calibration.json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")

@@ -333,6 +333,10 @@ class CalibrationTest(Tmp):
         self.assertEqual(report["findings"], [])
         self.assertEqual(len(report["review"]), 1)
         self.assertIn("degenerate: no fixed ceiling", report["review"][0])
+        # The degenerate jobs one by one: vertex-400 and face-400, two param sets each, per seed.
+        self.assertEqual(sorted(report["unceiled_jobs"]), sorted(f"seed-{s}/{c}-0-{x}" for s in range(2)
+                                                                  for c in ("face-400", "vertex-400") for x in "ab"))
+        self.assertAlmostEqual(report["unceiled_jobs"]["seed-0/face-400-0-a"]["image.rel_l2"], 3e-6)
         saved = json.loads((self.base / "cal" / "calibration.json").read_text())
         self.assertEqual(saved["proposed"]["gradcheck"]["tolerances"], report["tolerances"])
         self.assertEqual(sorted(p.name for p in (self.base / "cal").iterdir()), ["calibration.json"])
