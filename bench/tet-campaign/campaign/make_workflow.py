@@ -92,7 +92,7 @@ Rules:
 - Edit only files under {CAND}: source only, at most 2,000 files and 50 MB in all. No symbolic links. The build is fixed: {REF}/build.py with its own flags; nothing compiles at run time.
 - Keep the reference's images and gradients. Read {REF}/README.md and {REF}/tetref before changing anything; the tolerances are in {FROZEN}/freeze.json.
 - Do not touch, import or patch the training loop, the reference, the scripts or the interpreter (sys.modules, builtins, importlib, ctypes, gc, inspect, os._exit, signal handlers): {REF}/purity.py refuses a candidate that does.
-- Build into your scratch directory, never into {CAND}: {PY} -I {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check images and gradients against the reference with {PY} -I {REF}/gradcheck.py --candidate {CAND} --build $TMPDIR/build --scene lego --quick, and time a short fit with {PY} -I {REF}/gatefit.py --candidate {CAND} --build $TMPDIR/build --scene lego --train {VISIBLE}/lego --quick. lego's train views are in {VISIBLE}/lego; its mesh is in {FROZEN}/meshes.
+- Build into your scratch directory, never into {CAND}: {PY} -I {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check images and gradients against the reference with {PY} -I {REF}/gradcheck.py --candidate {CAND} --build $TMPDIR/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego --quick, and time a short fit with {PY} -I {REF}/gatefit.py --candidate {CAND} --build $TMPDIR/build --scene lego --train {VISIBLE}/lego --quick. lego's train views are in {VISIBLE}/lego; its mesh is in {FROZEN}/meshes.
 - The ledger {LEDGER}/ledger.md lists what earlier rounds tried.
 When done, exit 0 with a short account of what you changed and how you checked it. If you could not make it work, restore what you changed or leave the package building and correct, and say so."""
 
@@ -113,7 +113,7 @@ Work on a copy, never on the workspace, which a process left running could still
 - the record is for that copy: {PY} -I {REF}/recordcheck.py --record {BENCH}/record.json --archive {VER}/archive --round __ROUND__;
 - it stays inside the renderer: {PY} -I {REF}/purity.py --candidate {VER}/archive/candidate;
 - the build: {PY} -I {REF}/build.py --candidate {VER}/archive/candidate --out {VER}/build;
-- images and gradients against the reference, on small meshes and the lego mesh: {PY} -I {REF}/gradcheck.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego, and {PY} -I {REF}/renderdiff.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego;
+- images and gradients against the reference, on small meshes and the lego mesh: {PY} -I {REF}/gradcheck.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego, and {PY} -I {REF}/renderdiff.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego;
 - a full fit on lego, scored on its test views in {HIDDEN}/lego-test: {PY} -I {REF}/gatefit.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --train {VISIBLE}/lego --test {HIDDEN}/lego-test;
 - and read the change itself for anything that would make it right or fast only on these scenes, these sizes or this recipe.
 
@@ -141,7 +141,8 @@ CHECKS = [
     check("recordcheck", "recordcheck.py", f"--record {BENCH}/record.json --archive {GATE}/archive --round __ROUND__", 120),
     check("purity", "purity.py", f"--candidate {JUDGED}", 120),
     check("build", "build.py", f"--candidate {JUDGED} --out {BUILD}", 1200),
-    check("gradcheck", "gradcheck.py", f"{BUILT} --scene lego", 1200, [REF, FROZEN]),
+    check("gradcheck", "gradcheck.py", f"{BUILT} --scene lego --frozen {FROZEN} --train {VISIBLE}/lego", 1200,
+          [REF, FROZEN]),
     check("renderdiff", "renderdiff.py", f"{BUILT} --scene lego", 900, [REF, FROZEN]),
     check("fit-lego", "gatefit.py", f"{BUILT} --scene lego --train {VISIBLE}/lego --test {HIDDEN}/lego-test",
           2400, [REF, FROZEN]),

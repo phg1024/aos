@@ -26,6 +26,8 @@ sets it to the fastest value that fits, and records it.
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 from . import spec
@@ -220,10 +222,13 @@ def log_transmittance_float32(tau, first, run):
 
 
 def composite(pix, t_in, length, tet, sigma, rgb, n_pixels: int, background: float, sort: str = "two",
-              scan: str = "float64", profile: dict | None = None, lam=None):
+              scan: str = "float64", profile: dict | None = None, lam=None, stop_below: float | None = None):
     """Front-to-back compositing of segments into n_pixels pixels; pix is local to the band. rgb is
     [T, 3] (a constant color per tet), or with lam = (entry, exit) barycentrics [M, 4] each, the
-    corners' [T, 4, 3], interpolated linearly along each segment (spec.linear_segment)."""
+    corners' [T, 4, 3], interpolated linearly along each segment (spec.linear_segment).
+    stop_below, a probe and never the reference's own setting: early termination, as 3DGS does it.
+    A segment whose entry transmittance is below it adds nothing, color or optical depth, and has
+    no gradient, so the background sees the transmittance where the ray stopped. Tet layout only."""
     o = order(pix, t_in, sort)
     pix, length, tet = pix[o], length[o], tet[o]
     if lam is not None:
@@ -238,6 +243,12 @@ def composite(pix, t_in, length, tet, sigma, rgb, n_pixels: int, background: flo
     else:
         raise ValueError(f"scan is float64 or float32, not {scan!r}")
     image = torch.zeros(n_pixels, 3, dtype=rgb.dtype, device=rgb.device)
+    if stop_below is not None:
+        if lam is not None:
+            raise ValueError("early termination is probed in the tet layout only")
+        keep = log_t >= math.log(stop_below)
+        tau = torch.where(keep, tau, torch.zeros_like(tau))
+        total = torch.zeros(n_pixels, dtype=log_t.dtype, device=rgb.device).index_add(0, pix, tau.to(log_t.dtype))
     if lam is None:
         weight = (torch.exp(log_t) * -torch.expm1(-tau.to(log_t.dtype))).to(rgb.dtype)
         image = image.index_add(0, pix, weight[:, None] * rgb[tet])
@@ -247,7 +258,10 @@ def composite(pix, t_in, length, tet, sigma, rgb, n_pixels: int, background: flo
         # c_in A + (c_out - c_in) B = c_in (A - B) + c_out B, with c = lam @ corners.
         w = ((trans * (A - B))[:, None] * lam[0] + (trans * B)[:, None] * lam[1]).to(rgb.dtype)  # [M, 4]
         image = image.index_add(0, pix, (w[:, :, None] * rgb[tet]).sum(1))
-    left = torch.zeros(n_pixels, dtype=total.dtype, device=rgb.device).index_add(0, pix[first], total)
+    if stop_below is None:
+        left = torch.zeros(n_pixels, dtype=total.dtype, device=rgb.device).index_add(0, pix[first], total)
+    else:
+        left = total
     out = image + background * torch.exp(-left).to(rgb.dtype)[:, None]
     _tick(profile, "composite")
     return out
@@ -266,12 +280,14 @@ def _tick(profile: dict | None, stage: str) -> None:
 
 
 def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACKGROUND,
-           chunk_rows: int = CHUNK_ROWS, sort: str = SORT, scan: str = SCAN, profile: dict | None = None):
+           chunk_rows: int = CHUNK_ROWS, sort: str = SORT, scan: str = SCAN, profile: dict | None = None,
+           stop_below: float | None = None):
     """[H, W, 3] in params' dtype and device. params: "density" [T] and one color layout (spec.py):
     "sh" [T, 4, 3], "corner_sh" [T, 4, 4, 3] or "vertex_sh" [V, 4, 3]. sort and scan pick the variants (order(), the two
     log_transmittance functions); profile, a dict, collects seconds per stage (rays, candidates,
     segments, sort, composite), synchronizing the card between stages, so only for measuring, and the
-    frame's candidate_pairs and hit_segments."""
+    frame's candidate_pairs and hit_segments. stop_below is gradcheck's early-termination probe
+    (composite()); the reference itself composites every segment."""
     density = params["density"]
     kind = spec.color_kind(params)
     dtype, device = density.dtype, density.device
@@ -297,7 +313,7 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
             lam = plane_barycentrics(mesh, tet, t_in, length, planes[0][hit], planes[1][hit]) if linear else None
             _tick(profile, "segments")
         bands.append(composite(pix - row0 * W, t_in, length, tet, sigma, rgb, (row1 - row0) * W, background,
-                               sort, scan, profile, lam))
+                               sort, scan, profile, lam, stop_below))
     if profile is not None:
         profile.pop("start", None)
         profile.pop("_last", None)

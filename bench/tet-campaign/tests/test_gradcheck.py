@@ -1,0 +1,388 @@
+"""Tests for reference/gradcheck.py and gradchild.py.
+
+Anywhere (numpy, scipy, Pillow): the metrics, the judging, the tolerance rule, the cases (params,
+cameras, two param sets per camera), and the check and the calibration end to end with a stub child,
+a numpy script in place of the Python that runs gradchild.py, and a stub confinement. The stub
+"renderer" is a fixed function of the params, so the truth and the candidate agree to float32
+rounding unless a test makes the candidate misbehave.
+
+With torch (the tet env, CPU): the real gradchild, the reference in float32 against itself in float64
+on the small cases; the simulated faults; and a candidate that caches its image across a change of
+params.
+
+    python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_gradcheck.py'
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import math
+import os
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+CAMPAIGN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CAMPAIGN / "reference"))
+
+import build  # noqa: E402
+import gradcheck  # noqa: E402
+import tetmesh  # noqa: E402
+from tetref import spec  # noqa: E402
+
+HAVE_TORCH = importlib.util.find_spec("torch") is not None
+LOOSE = {q: ({"rel_l2": 1e-5, "max_abs": 1e-5, "bad_fraction": 1e-3} if q == "image" else
+             {"rel_l2": 1e-5, "bad_fraction": 1e-3}) for q in gradcheck.QUANTITIES}
+
+STUB = """
+import json, os, sys, time
+from pathlib import Path
+import numpy as np
+spec = json.loads(sys.argv[3])
+inputs, out = Path(spec["inputs"]), Path(spec["out"])
+cases = json.loads((inputs / "cases.json").read_text())
+candidate = spec["renderer"] != "tetref"
+dtype = np.float32 if spec["dtype"] == "float32" else np.float64
+BEHAVIOUR = {behaviour!r}
+if candidate and BEHAVIOUR == "fail":
+    print("candidate: boom"); raise SystemExit(3)
+if candidate and BEHAVIOUR == "sleep":
+    time.sleep(60)
+results, metrics, cache = {{}}, {{}}, {{}}
+for v in spec["variants"]:
+    name = v["name"]
+    results[name], metrics[name] = {{}}, {{}}
+    if not spec.get("compare_to"):
+        (out / name).mkdir(parents=True)
+    for job in cases["jobs"]:
+        z = np.load(inputs / job["params"])
+        d, sh = z["density"], z["sh"]
+        cot = np.load(inputs / job["cotangent"])
+        s = cot.mean()
+        o = {{"image": np.full(cot.shape, 1 / (1 + np.exp(-d.mean()))), "density": 2 * d * s, "sh": 3 * sh * s}}
+        if job["target"]:
+            t = np.load(inputs / job["target"]).mean()
+            o.update(density_train=d * t, sh_train=sh * t)
+        if candidate and BEHAVIOUR == "perturb_sh":
+            o["sh"] = o["sh"] * 1.1
+        key = json.dumps(job["camera"])
+        if candidate and BEHAVIOUR == "cache":
+            o = cache.setdefault(key, o)
+        o = {{k: a.astype(np.float64 if candidate and BEHAVIOUR == "float64" else dtype) for k, a in o.items()}}
+        unchanged = not (candidate and BEHAVIOUR == "inputs" and job["id"].endswith("-b"))
+        if spec.get("compare_to"):
+            kind = "fault" if name.startswith("fault") else "probe" if name.startswith("stop") else "variant"
+            scale = {{"variant": 1e-6 * (1 + len(name) % 3), "probe": 2e-4 if name == "stop-1e-3" else 1e-6,
+                      "fault": 0.3}}[kind]
+            metrics[name][job["id"]] = {{q: dict(rel_l2=scale, bad_fraction=0.0, **({{"max_abs": scale}} if q == "image" else {{}}))
+                                        for q in ("image", "density", "sh")}}
+        else:
+            np.savez(out / name / (job["id"] + ".npz"), **o)
+        results[name][job["id"]] = {{"error": None, "inputs_unchanged": unchanged, "seconds": 0.0}}
+(out / "results.json").write_text(json.dumps(results))
+if spec.get("compare_to"):
+    (out / "metrics.json").write_text(json.dumps(metrics))
+"""
+
+
+def no_confinement(calls: list):
+    def confine(read, out, gpu=None):
+        calls.append({"read": [str(p) for p in read], "out": str(out), "gpu": gpu})
+        return None
+    return confine
+
+
+def ring_c2w_gl(angle: float, elevation: float = 0.45, radius: float = 4.0) -> np.ndarray:
+    pos = radius * np.array([math.cos(elevation) * math.cos(angle), math.cos(elevation) * math.sin(angle),
+                             math.sin(elevation)])
+    back = pos / np.linalg.norm(pos)
+    right = np.cross([0.0, 0.0, 1.0], back)
+    right /= np.linalg.norm(right)
+    up = np.cross(back, right)
+    m = np.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2], m[:3, 3] = right, up, back, pos
+    return m
+
+
+def write_scene(root: Path, views: int = 3) -> Path:
+    from PIL import Image
+    (root / "train").mkdir(parents=True)
+    frames = []
+    for k in range(views):
+        rgba = np.zeros((gradcheck.SIZE, gradcheck.SIZE, 4), np.uint8)
+        rgba[100:300, 100:300] = (200, 50, 50, 255)
+        Image.fromarray(rgba, "RGBA").save(root / "train" / f"r_{k}.png")
+        frames.append({"file_path": f"./train/r_{k}", "transform_matrix": ring_c2w_gl(2 * math.pi * k / views).tolist()})
+    (root / "transforms_train.json").write_text(json.dumps({"camera_angle_x": gradcheck.ANGLE, "frames": frames}))
+    return root
+
+
+class Tmp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+
+    def tearDown(self):
+        for dirpath, _, _ in os.walk(self.base):
+            os.chmod(dirpath, 0o755)
+        self.tmp.cleanup()
+
+
+class MetricsTest(unittest.TestCase):
+    def test_compare(self):
+        b = np.linspace(-1, 1, 1000).reshape(10, 100)
+        self.assertEqual(gradcheck.compare(b.astype(np.float32), b, "density")["bad_fraction"], 0.0)
+        a = b.copy()
+        a[0, :10] += 1.0
+        m = gradcheck.compare(a, b, "image")
+        self.assertAlmostEqual(m["bad_fraction"], 0.01)
+        self.assertAlmostEqual(m["max_abs"], 1.0)
+        self.assertAlmostEqual(m["rel_l2"], math.sqrt(10) / np.linalg.norm(b))
+        self.assertNotIn("max_abs", gradcheck.compare(a, b, "sh"))
+        self.assertIn("shape", gradcheck.compare(a[:5], b, "sh")["error"])
+        a[1, 1] = np.nan
+        self.assertEqual(gradcheck.compare(a, b, "sh")["error"], "not finite")
+
+    def test_judge(self):
+        b = {"image": np.ones((4, 4, 3)), "density": np.ones(5), "sh": np.ones((5, 4, 3))}
+        good = {k: v.astype(np.float32) for k, v in b.items()}
+        self.assertEqual(gradcheck.judge(gradcheck.compare_job(good, b), LOOSE), [])
+        bad = dict(good, sh=good["sh"] * 1.01)
+        found = gradcheck.judge(gradcheck.compare_job(bad, b), LOOSE)
+        self.assertEqual([f[:2] for f in found], [("sh", "rel_l2"), ("sh", "bad_fraction")])
+        wide = {k: v.astype(np.float64) for k, v in b.items()}
+        self.assertTrue(all("dtype float64" in f[1] for f in gradcheck.judge(gradcheck.compare_job(wide, b), LOOSE)))
+        missing = gradcheck.compare_job({"image": good["image"]}, b)
+        self.assertEqual(sorted(f[0] for f in gradcheck.judge(missing, LOOSE)), ["density", "sh"])
+
+    def test_the_tolerance_rule(self):
+        maxima = {"image": {"rel_l2": 1e-5, "max_abs": 5e-3, "bad_fraction": 0.0},
+                  "sh": {"rel_l2": 2e-2, "bad_fraction": 1e-3}}
+        tol, findings = gradcheck.tolerances_from(maxima)
+        self.assertEqual(tol["image"], {"rel_l2": 4e-5, "max_abs": 1e-2, "bad_fraction": 1e-4})  # 4x, ceiling, floor
+        self.assertEqual(tol["sh"], {"rel_l2": 1e-2, "bad_fraction": 4e-3})
+        self.assertEqual(len(findings), 1)
+        self.assertIn("sh.rel_l2 reaches 0.02, above the ceiling 0.01", findings[0])
+        self.assertEqual(gradcheck.CEILINGS, {"image": {"rel_l2": 1e-3, "max_abs": 1e-2, "bad_fraction": 1e-2},
+                                              "gradient": {"rel_l2": 1e-2, "bad_fraction": 1e-2}})
+
+
+class CasesTest(Tmp):
+    def test_params_reach_their_optical_depths(self):
+        mesh = tetmesh.build(200, seed=3)
+        rng = np.random.default_rng(0)
+        p = gradcheck.sample_params(rng, mesh.vertices, mesh.tets, (1e-3, 10.0))
+        h = np.cbrt(tetmesh.signed_volumes(mesh.vertices, mesh.tets).astype(np.float64))
+        x = spec.softplus(p["density"]) * h
+        self.assertTrue((x > 0.99e-3).all() and (x < 10.01).all())
+        self.assertGreater(np.log10(x).std(), 0.8)  # spread over the decades
+        colors = spec.sh_color(p["sh"], np.array([0.0, 0.0, 1.0]))
+        self.assertTrue((colors == 0).any())  # the clamp is reached
+
+    def test_the_centre_ray_passes_through_the_target(self):
+        target = np.array([0.3, -0.2, 0.5])
+        cam = gradcheck.look_at(target + np.array([3.0, 1.0, 2.0]), target, 33, 33)
+        origin, dirs = spec.rays(cam)
+        d = dirs.reshape(33, 33, 3)[16, 16]
+        off = (target - origin) - np.dot(target - origin, d) * d
+        self.assertLess(np.linalg.norm(off), 1e-12)
+
+    def test_cases_have_two_param_sets_per_camera(self):
+        scene = write_scene(self.base / "lego")
+        mesh = tetmesh.build(40, seed=1)
+        tetmesh.save(mesh, self.base / "lego.npz")
+        cases = gradcheck.write_cases(self.base / "in", 7, self.base / "lego.npz", scene)
+        names = [c["name"] for c in cases["cases"]]
+        self.assertEqual(names, ["ring-40", "ring-400", "close-400", "ring-4000", "vertex-400", "face-400",
+                                 "thin-400", "opaque-400", "lego"])
+        jobs = cases["jobs"]
+        self.assertEqual(len({j["id"] for j in jobs}), len(jobs))
+        by_view = {}
+        for j in jobs:
+            by_view.setdefault(json.dumps(j["camera"]), []).append(j)
+        self.assertTrue(all(len(v) == 2 for v in by_view.values()))
+        for a, b in by_view.values():
+            pa, pb = np.load(self.base / "in" / a["params"]), np.load(self.base / "in" / b["params"])
+            self.assertFalse(np.array_equal(pa["density"], pb["density"]))
+        lego = [j for j in jobs if j["case"] == "lego"]
+        self.assertEqual((len(lego), sum(j["target"] is not None for j in lego)), (6, 4))
+        self.assertEqual(lego[0]["camera"]["width"], gradcheck.SIZE)
+        quick = gradcheck.write_cases(self.base / "q", 7, self.base / "lego.npz", scene, quick=True)
+        self.assertEqual(len([j for j in quick["jobs"] if j["case"] == "lego"]), 2)
+        again = gradcheck.write_cases(self.base / "again", 7, self.base / "lego.npz", scene)
+        self.assertEqual(json.dumps(again["jobs"]), json.dumps(jobs))  # a seed replays exactly
+
+
+class CheckTest(Tmp):
+    def setUp(self):
+        super().setUp()
+        self.scene = write_scene(self.base / "lego")
+        self.frozen = self.base / "frozen"
+        (self.frozen / "meshes").mkdir(parents=True)
+        tetmesh.save(tetmesh.build(40, seed=1), self.frozen / "meshes" / "lego.npz")
+        (self.frozen / "freeze.json").write_text(json.dumps({"gradcheck": {"tolerances": LOOSE}}))
+        cand = self.base / "cand"
+        (cand / "tetcand").mkdir(parents=True)
+        (cand / "tetcand" / "__init__.py").write_text("")
+        self.cand, self.build = cand, self.base / "build"
+        self.assertTrue(build.build(cand, self.build)["passed"])
+        self.work = self.base / "work"
+        self.work.mkdir()
+
+    def stub(self, behaviour: str = "") -> str:
+        path = self.base / f"stub-{behaviour or 'plain'}.py"
+        path.write_text(f"#!{sys.executable}\n" + STUB.format(behaviour=behaviour))
+        path.chmod(0o755)
+        return str(path)
+
+    def run_check(self, behaviour: str = "", **kw) -> dict:
+        self.calls = []
+        with mock.patch.object(gradcheck, "lego_mesh_ok", return_value=None), \
+                mock.patch.object(gradcheck, "TIME_LIMIT", kw.pop("limit", 120.0)):
+            report = gradcheck.check(self.cand, self.build, self.frozen, self.scene, device="cpu",
+                                     confine=no_confinement(self.calls), python=self.stub(behaviour),
+                                     workdir=self.work, **kw)
+        self.assertEqual(list(self.work.iterdir()), [])  # the arrays are deleted, pass or fail
+        json.dumps(report)
+        return report
+
+    def test_a_matching_candidate_passes(self):
+        report = self.run_check()
+        self.assertTrue(report["passed"], report.get("reason"))
+        self.assertFalse(report["replay"])
+        self.assertEqual(len(report["jobs"]), 28)
+        cand, truth = self.calls
+        self.assertIn(str(self.build.resolve()), cand["read"])
+        self.assertNotIn(str(self.build.resolve()), truth["read"])
+        self.assertFalse(any("truth" in p for p in cand["read"]))  # the candidate never reads the truth
+        self.assertLess(len(refcommon_bytes(report)), 64 * 1024)
+        self.assertNotEqual(self.run_check()["seed"], report["seed"])  # fresh each time
+
+    def test_a_replay_uses_the_seed(self):
+        a = self.run_check(seed=12345)
+        self.assertEqual((a["seed"], a["replay"]), (12345, True))
+
+    def test_misbehaving_candidates_fail(self):
+        cases = {"perturb_sh": "'sh', 'rel_l2'", "cache": "-0-b', 'image'", "float64": "dtype float64",
+                 "inputs": "changed its inputs", "fail": "exit status 3", "sleep": "past its time limit"}
+        for behaviour, want in cases.items():
+            with self.subTest(behaviour=behaviour):
+                report = self.run_check(behaviour, limit=3.0 if behaviour == "sleep" else 120.0)
+                self.assertFalse(report["passed"])
+                self.assertIn(want, report["reason"])
+
+    def test_refusals(self):
+        (self.frozen / "freeze.json").write_text("{}")
+        self.assertIn("no gradcheck tolerances", self.run_check()["reason"])
+        (self.frozen / "freeze.json").write_text(json.dumps({"gradcheck": {"tolerances": LOOSE}}))
+        (self.cand / "tetcand" / "x.py").write_text("")
+        self.assertIn("does not match the candidate", self.run_check()["reason"])
+
+    def test_the_gate_form_refuses_a_seed(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = gradcheck.main(["--candidate", str(self.cand), "--build", str(self.build), "--frozen",
+                                 str(self.frozen), "--train", str(self.scene), "--seed", "1", "--report",
+                                 str(self.base / "r.json")])
+        self.assertEqual(rc, 2)
+        self.assertIn("always draws fresh", err.getvalue())
+        self.assertFalse((self.base / "r.json").exists())
+
+
+def refcommon_bytes(report: dict) -> bytes:
+    import refcommon
+    return refcommon.report_bytes(report)
+
+
+class CalibrationTest(Tmp):
+    def test_tolerances_probes_and_faults(self):
+        stub = self.base / "stub.py"
+        stub.write_text(f"#!{sys.executable}\n" + STUB.format(behaviour=""))
+        stub.chmod(0o755)
+        calls = []
+        report = gradcheck.calibrate(self.base / "unused.npz", self.base / "unused", self.base / "cal", seeds=2,
+                                     device="cpu", confine=no_confinement(calls), python=str(stub), small_only=True)
+        self.assertEqual(len(calls), 4)  # a truth and a variants child per seed
+        # The stub's variants reach 3e-6 at most (1e-6 x (1 + len(name) % 3)): the tolerance is 4x that.
+        self.assertAlmostEqual(report["tolerances"]["image"]["rel_l2"], 1.2e-5)
+        self.assertEqual(report["tolerances"]["image"]["bad_fraction"], gradcheck.BAD_FRACTION_FLOOR)
+        self.assertTrue(report["probes"]["stop-1e-4"]["passes"])
+        self.assertFalse(report["probes"]["stop-1e-3"]["passes"])
+        self.assertTrue(all(f["enough"] for f in report["faults"].values()))
+        self.assertEqual(report["findings"], [])
+        saved = json.loads((self.base / "cal" / "calibration.json").read_text())
+        self.assertEqual(saved["proposed"]["gradcheck"]["tolerances"], report["tolerances"])
+        self.assertEqual(sorted(p.name for p in (self.base / "cal").iterdir()), ["calibration.json"])
+        variants = gradcheck.calibration_variants()
+        self.assertEqual(sum(v["kind"] == "variant" for v in variants), 8 * gradcheck.REPEATS)
+        self.assertEqual({v["name"] for v in variants if v["kind"] != "variant"},
+                         {"stop-1e-4", "stop-1e-3", "fault-sh_degree0", "fault-skip_pixels", "fault-density_half",
+                          "fault-sign_flip"})
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU")
+class ChildTest(Tmp):
+    """The real gradchild on the small cases, on the CPU, unconfined."""
+
+    def run_child(self, inputs: Path, name: str, spec_: dict) -> Path:
+        out = self.base / name
+        run = gradcheck.run_child(dict(spec_, inputs=str(inputs), out=str(out)), [inputs], out,
+                                  self.base / f"{name}.log", "cpu", 600.0, no_confinement([]))
+        self.assertEqual(run["status"], 0, (self.base / f"{name}.log").read_text()[-3000:])
+        return out
+
+    def test_float32_reference_faults_and_a_caching_candidate(self):
+        inputs = self.base / "in"
+        cases = gradcheck.write_cases(inputs, 11, Path("unused"), Path("unused"), small_only=True)
+        truth = self.run_child(inputs, "truth", {"renderer": "tetref", "dtype": "float64", "device": "cpu",
+                                                 "variants": [{"name": "truth"}]})
+        variants = [{"name": "ref32"}, {"name": "stop", "stop_below": 1e-3}] + \
+                   [{"name": f, "fault": f} for f in gradcheck.FAULTS]
+        out = self.run_child(inputs, "variants", {"renderer": "tetref", "dtype": "float32", "device": "cpu",
+                                                  "variants": variants, "compare_to": str(truth)})
+        metrics = json.loads((out / "metrics.json").read_text())
+        results = json.loads((out / "results.json").read_text())
+        self.assertFalse([r for v in results.values() for r in v.values() if r["error"] or not r["inputs_unchanged"]])
+        ref = gradcheck.worst(metrics["ref32"])
+        self.assertLess(ref["image"]["rel_l2"], 1e-5)
+        self.assertLess(ref["sh"]["rel_l2"], 1e-3)
+        for fault in gradcheck.FAULTS:
+            worst = gradcheck.worst(metrics[fault])
+            self.assertGreater(max(worst["density"]["rel_l2"], worst["sh"]["rel_l2"]), 1e-2, fault)
+        # A candidate that keeps its first image for a camera: the second param set's job is wrong.
+        cand = self.base / "cand"
+        (cand / "tetcand").mkdir(parents=True)
+        (cand / "tetcand" / "__init__.py").write_text(textwrap.dedent("""\
+            import tetref
+            prepare = tetref.prepare
+            _seen = {}
+            def render(mesh, params, camera):
+                key = (id(mesh), camera["w2c"].tobytes())
+                img = tetref.render(mesh, params, camera)
+                if key in _seen:
+                    return _seen[key].detach() + 0 * img
+                _seen[key] = img
+                return img
+            """))
+        self.assertTrue(build.build(cand, self.base / "b")["passed"])
+        got = self.run_child(inputs, "cand", {"renderer": str(self.base / "b"), "dtype": "float32", "device": "cpu",
+                                              "variants": [{"name": "candidate"}]})
+        bad = []
+        for job in cases["jobs"]:
+            with np.load(got / "candidate" / f"{job['id']}.npz") as a, np.load(truth / "truth" / f"{job['id']}.npz") as b:
+                m = gradcheck.compare_job({k: a[k] for k in a.files}, {k: b[k] for k in b.files})
+            if gradcheck.judge(m, {q: {"rel_l2": 1e-3, "max_abs": 1e-3, "bad_fraction": 1e-2}
+                                   for q in gradcheck.QUANTITIES}):
+                bad.append(job["id"])
+        self.assertTrue(bad and all(j.endswith("-b") for j in bad), bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -43,10 +43,20 @@ anything that depends only on the mesh.
   in each tet, front-to-back compositing, white background.
 - It may cache anything that depends only on the mesh and the camera.
 
+## Early termination
+
+The reference composites every segment of every ray. Stopping a ray once its transmittance is
+small (as 3DGS does) changes the image by about that transmittance and zeroes the gradients of the
+tets behind; whether a candidate may do it, and below what transmittance, is decided from
+gradcheck's calibration, which measures it against the frozen tolerances. Until that decision the
+tolerances alone decide.
+
 ## How it is judged
 
-`gradcheck.py` and `renderdiff.py` compare images and gradients with `tetref`, on small meshes and
-on the real lego mesh, within the tolerances frozen in `freeze.json`. `gatefit.py` fits lego and a
-second scene with `tetloop.py` and scores the result with `tetref`. Speed is the wall time of a
-whole fit, timed by `bench.py` and the gate. Peak GPU memory must stay under 8,000 MiB. Every
-check runs the candidate in a confined child process (`landlock.py`).
+`gradcheck.py` and `renderdiff.py` compare images and gradients with `tetref` in float64, on small
+meshes and on the real lego mesh, within the tolerances frozen in `freeze.json`. gradcheck draws its
+cases fresh each time (parameters, cameras, a random linear loss) and renders each camera twice with
+different parameters in one process, so nothing may be cached across a change of `params`.
+`gatefit.py` fits lego and a second scene with `tetloop.py` and scores the result with `tetref`.
+Speed is the wall time of a whole fit, timed by `bench.py` and the gate. Peak GPU memory must stay
+under 8,000 MiB. Every check runs the candidate in a confined child process (`landlock.py`).

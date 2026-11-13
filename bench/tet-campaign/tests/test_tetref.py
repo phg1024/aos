@@ -251,6 +251,33 @@ class VectorizedTest(unittest.TestCase):
                           np.stack([sh_for_gray(0.1), sh_for_gray(0.9)]), cam).numpy()
         np.testing.assert_allclose(img[2, 2], expected_two([0.5, 2.0], [1.2, 1.0], [[0.9] * 3, [0.1] * 3]), atol=1e-12)
 
+    def test_early_termination_probe(self):
+        # gradcheck's probe, not the reference: the front tet (x = 12) leaves T = 6e-6 at the back one.
+        torch = self.torch
+        two = oriented(TWO_TETS_VERTICES, [LOWER, UPPER])
+        mesh = self.tetref.prepare(TWO_TETS_VERTICES, two, dtype=torch.float64)
+        sh = torch.as_tensor(np.stack([sh_for_gray(0.1), sh_for_gray(0.9)]))
+
+        def run(**kw):
+            density = torch.tensor([spec.softplus_inverse(2.0), spec.softplus_inverse(10.0)], dtype=torch.float64,
+                                   requires_grad=True)
+            img = self.tetref.render(mesh, {"density": density, "sh": sh}, top_camera(), **kw)
+            img[2, 2].sum().backward()
+            return img[2, 2].detach().numpy(), density.grad.numpy()
+
+        full, g_full = run()
+        stopped, g_stopped = run(stop_below=1e-4)
+        np.testing.assert_allclose(full, expected_two([10.0, 2.0], [1.2, 1.0], [[0.9] * 3, [0.1] * 3]), atol=1e-12)
+        np.testing.assert_allclose(stopped, expected_two([10.0], [1.2], [[0.9] * 3]), atol=1e-12)
+        self.assertLess(np.abs(full - stopped).max(), 1e-4)
+        self.assertEqual(g_stopped[0], 0.0)  # the back tet: no gradient past the stop
+        self.assertNotEqual(g_full[0], 0.0)
+        np.testing.assert_array_equal(run(stop_below=1e-30)[0], full)
+        with self.assertRaises(ValueError):
+            self.tetref.render(mesh, {"density": torch.zeros(2, dtype=torch.float64),
+                                      "corner_sh": torch.zeros(2, 4, 4, 3, dtype=torch.float64)}, top_camera(),
+                               stop_below=1e-4)
+
     def test_cube_of_one_density(self):
         mesh = tetmesh.build(200, seed=4, extent=1.5)
         T = len(mesh.tets)
