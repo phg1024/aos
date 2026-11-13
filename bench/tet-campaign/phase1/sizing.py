@@ -15,7 +15,9 @@ its points and placement):
    A shorter fit's wall time is derived (the whole fit's, less the loop seconds not spent) and
    marked derived;
 3. train and test PSNR and SSIM at each iteration level, with the reference renderer;
-4. the render time per frame over test poses, one at a time, each synchronized.
+4. the render time per frame over test poses, one at a time, each synchronized, and the chapter's
+   figure: test view FIGURE_VIEW (r_0) at the last level, ground truth | render | error, as
+   view-<mesh>-r_0.png (visuals.py's strip), with its PSNR.
 Before the fits, a plan with alloc_ab runs two short fits at one size, PyTorch's default allocator
 against ALLOC_CONF, for the NVML peak, PyTorch's reserved peak and the step time.
 Then, at the plan's profile size, on the fitted model:
@@ -61,6 +63,8 @@ LIMIT_MIB = 8000
 # The fit's allocator, tetloop's: s1 held 7.1 GB on the card for 2.8 GB allocated with the default pool.
 ALLOC_CONF = tetloop.ALLOC_CONF
 VARIANTS = [("two", "float64"), ("key", "float64"), ("two", "float32"), ("key", "float32")]
+# The chapter's figure: this test view of every mesh at its last level, the same in uniform and hull runs.
+FIGURE_VIEW = "r_0"
 # Retuned after smoke (s1: 0.32 s an iteration at 20k points, 134k tets, so 3000 iterations take
 # about 16 minutes, the freeze's target). The grid brackets it: 10k to 40k points, each to 3000
 # iterations, two sizes a job. Candidate pairs grow about as the cube root of the tet count: about
@@ -242,6 +246,20 @@ def render_times(prepared, params, split, views: int, warmup: int = 3, **kw) -> 
     return times
 
 
+def figure(path: Path, prepared, params, split, view: str = None) -> dict:
+    """The fixed figure view at the fit's last level: ground truth | render | error (visuals.py), and its PSNR."""
+    import torch
+    import quality
+    import tetref
+    import visuals
+    view = view or FIGURE_VIEW
+    i = visuals.view_index(split.names, view)
+    with torch.no_grad():
+        img = tetref.render(prepared, params, tetloop.camera(split, i)).clamp(0.0, 1.0).double().cpu().numpy()
+    visuals.write_png(path, visuals.comparison(split.images[i], img))
+    return {"view": view, "file": path.name, "psnr": quality.psnr(img, split.images[i].astype(np.float64) / 255.0)}
+
+
 def train_step_times(prepared, params, train, views: int, warmup: int = 1, **kw) -> dict:
     """Seconds per stage of a training step: render (by stage), loss, backward, Adam."""
     import torch
@@ -368,6 +386,7 @@ def run(scene_dir: Path, out: Path, plan_name: str, seconds: float) -> int:
             prepared, params, _ = gpu_model(meshes[name], cell / "model.npz")
             report.setdefault("render_ms_per_frame", {})[name] = median_ms(
                 render_times(prepared, params, test, plan["render_views"]))
+            report.setdefault("figures", {})[name] = figure(out / f"view-{name}-{FIGURE_VIEW}.png", prepared, params, test)
             del prepared, params
             torch.cuda.empty_cache()
             write(out, report)

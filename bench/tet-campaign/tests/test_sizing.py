@@ -76,6 +76,11 @@ class SizingTest(unittest.TestCase):
             self.assertEqual(sizing.child_env(sizing.ALLOC_CONF)["PYTORCH_CUDA_ALLOC_CONF"], sizing.ALLOC_CONF)
             self.assertEqual(sizing.child_env(None)["KEEP"], "1")
 
+    def test_the_figure_view_is_fixed(self):
+        self.assertEqual(sizing.FIGURE_VIEW, "r_0")
+        import visuals
+        self.assertEqual(visuals.view_index([f"test/r_{i}.png" for i in range(200)], sizing.FIGURE_VIEW), 0)
+
     def test_refuses_an_existing_out(self):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(sizing.main(["--scene-dir", d, "--out", d, "--plan", "smoke"]), 2)
