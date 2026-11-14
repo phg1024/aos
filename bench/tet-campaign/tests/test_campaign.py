@@ -486,6 +486,26 @@ class OutcomeTest(unittest.TestCase):
         self.assertEqual((o["outcome"], o["refused_by"]), ("refused", "gate check fit-ficus"))
         self.assertEqual(o["quality"]["ficus"], False)
 
+    def test_an_instrument_rule_refusal_loses_the_round(self):
+        # The benchmarker wrote its record into the candidate: the engine's evidence check refuses it, the
+        # verifier's pass becomes unverified and the gate runs no checks. Refused, never a rerun.
+        payload = {"status": "unverified", "reason": "verifier exited 0, and the record's instrument is untrusted",
+                   "checks": [], "evidence": [{"publisher": "benchmarker", "type": "raw_record",
+                                               "status": "untrusted_instrument",
+                                               "refused": "the command writes a file a worker can write"}]}
+        (self.rd / "bench" / "record.json").unlink()
+        (self.rd / "state" / "artifacts" / "payloads" / "art-000009.json").write_text(json.dumps(payload))
+        (self.rd / "state" / "artifacts" / "index.json").write_text(json.dumps({
+            "art-000009": {"id": "art-000009", "type": "verification"}}))
+        o = outcome.classify(self.rd, 1, None)
+        self.assertEqual((o["outcome"], o["refused_by"]), ("refused", "evidence unverified: instrument rule"))
+        self.assertIn("a worker can write", o["cause"])
+        # Unverified for another reason (the record unread) stays a plain refusal.
+        payload["evidence"][0]["status"] = "unread"
+        (self.rd / "state" / "artifacts" / "payloads" / "art-000009.json").write_text(json.dumps(payload))
+        o = outcome.classify(self.rd, 1, None)
+        self.assertEqual((o["outcome"], o["refused_by"]), ("refused", "verdict unverified"))
+
     def test_no_verdict_is_infrastructure(self):
         o = outcome.classify(self.rd, 124, None)
         self.assertEqual(o["outcome"], "infrastructure")

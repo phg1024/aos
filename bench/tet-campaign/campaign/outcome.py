@@ -20,7 +20,9 @@ went away during the round) as infrastructure, keeping what it had found. It rea
 Outcomes:
 
     accepted        verdict pass and every one of CHECKS ran and passed
-    refused         any other verdict from a run that ended normally
+    refused         any other verdict from a run that ended normally; an "unverified" verdict whose
+                    evidence the instrument rules refused (untrusted_instrument) has the cause
+                    "evidence unverified: instrument rule"
     infrastructure  no verdict (the run died or timed out), or the bench record names an infrastructure cause
     pipeline        the trusted pipeline disagrees with itself: a saved report that is not what the gate
                     hashed, an accepted candidate whose tree is not the one archived, or an archive work hash
@@ -133,6 +135,14 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
     failed = next((c["name"] for c in verdict.get("checks") or [] if not c.get("passed")), None)
     ran = [c["name"] for c in verdict.get("checks") or []]
     if verdict.get("status") != "pass":
+        untrusted = [e for e in verdict.get("evidence") or [] if e.get("status") == "untrusted_instrument"]
+        if verdict.get("status") == "unverified" and untrusted:
+            # The benchmarker's record was refused by the instrument rules (the command named a file a worker can
+            # write, or no run of the publisher wrote it): an agent's mistake, which loses the round. It is not
+            # infrastructure, which would rerun the round and let a model that keeps doing it loop.
+            why = untrusted[0].get("refused") or ", ".join(untrusted[0].get("untrusted") or []) or "untrusted"
+            out["refused_by"] = "evidence unverified: instrument rule"
+            return {**out, "outcome": "refused", "cause": f"evidence unverified: instrument rule ({why[:300]})"}
         out["refused_by"] = f"gate check {failed}" if failed else f"verdict {verdict.get('status')}"
         return {**out, "outcome": "refused", "cause": out["refused_by"]}
     if tuple(ran) != CHECKS or failed:
