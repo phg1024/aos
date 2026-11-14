@@ -540,7 +540,10 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
     report = {"check": "gradcheck-calibration", "seeds": [], "rtol": RTOL, "atol": ATOL, "margin": MARGIN,
               "ceilings": CEILINGS, "class_ceilings": CLASS_CEILINGS, "ceiled_classes": list(CEILED),
               "fault_separation": FAULT_SEPARATION,
-              "truth_chunk_rows": TRUTH_CHUNK_ROWS}
+              "truth_chunk_rows": TRUTH_CHUNK_ROWS,
+              # The fitted model the lego case was measured on, or null: freezepkg freezes only a
+              # calibration measured on the model it freezes.
+              "fitted_sha256": refcommon.file_sha256(fitted) if fitted is not None else None}
     if out.exists():
         raise ValueError(f"{out} exists")
     if not small_only:

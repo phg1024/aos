@@ -8,7 +8,8 @@ before every round.
 --assemble writes <S>/frozen/ and <S>/frozen-models/, neither of which may exist, from:
 - the freeze set <S>/phase1/freeze/<set>/: lego.json and ficus.json (gatefit --freeze: SEEDS fits each,
   lego's short fits and render runs) and lego-model.npz (seed 0's fit);
-- the two calibrations, gradcheck's and renderdiff's calibration.json;
+- the two calibrations, gradcheck's and renderdiff's calibration.json, each measured on the fitted model
+  (its fitted_sha256 is the review's model_lego);
 - the review (REVIEW_FORMAT), which accepts each of those by sha256 (ACCEPT) and names the calibrations'
   paths relative to <S> ("paths"); an input that does not hash
   to what the review accepts is refused, and so is a calibration finding or review item the review's notes
@@ -250,6 +251,11 @@ def assemble(scratch: Path, set_name: str, review_path: Path, build=build_meshes
         path = scratch / rel
         cal[name] = json.loads(accepted(review, key, path).read_text())
         answered(review, cal[name], name)
+        # The gate adds the fitted model to both checks' lego cases, so their tolerances must be measured on it.
+        if cal[name].get("fitted_sha256") != review["accept"]["model_lego"]:
+            got = cal[name].get("fitted_sha256")
+            raise Refused(f"the {name} calibration was measured on " + (f"fitted model {got[:12]}" if got else
+                          "no fitted model") + f", not the frozen lego model {review['accept']['model_lego'][:12]}")
     reference = reference_block(lego, ficus)
     code_part = code_hashes(code)
     frozen.mkdir()

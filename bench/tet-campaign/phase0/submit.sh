@@ -13,8 +13,10 @@
 #   submit.sh <run name> preflight-rounds <set> [case ...]   the preflight's layer B: scripted rounds through
 #                                            campaign.sh, with AOS_BIN (absolute) passed on and no key; the job
 #                                            checks each round against the windows
-#   submit.sh <run name> calibrate [seeds]   gradcheck's and renderdiff's calibrations on lego, one job
-#                                            (AOS_P1_CALIBRATE_SECONDS for both, by default 300 + 900 s a seed)
+#   submit.sh <run name> calibrate [seeds [fitted model]]
+#                                            gradcheck's and renderdiff's calibrations on lego, one job
+#                                            (AOS_P1_CALIBRATE_SECONDS for both, by default 300 + 900 s a seed),
+#                                            with the fitted model (a plain absolute path in the scratch) if named
 # options are job.sh's (--size 400|800, --opacity-reset, and the recipe's choices), passed through.
 #   submit.sh <run name> build <tet|gsplat|lpips-weights> [--from-lock DIR]
 #   submit.sh <run name> data <Drive file id> [--license-id <Drive file id>]
@@ -104,7 +106,13 @@ case $mode in
       # Must match job.sh: one case's 7,200 s.
       span=$(( 7200 + kill_after + margin ))
     elif [[ $mode == calibrate ]]; then
-      [[ $# -le 1 && ${1:-2} =~ '^([1-9]|10)$' ]] || { echo "submit: calibrate takes a seed count, 1 to 10" >&2; exit 2; }
+      [[ $# -le 2 && ${1:-2} =~ '^([1-9]|10)$' ]] ||
+        { echo "submit: calibrate takes a seed count, 1 to 10, and optionally the fitted lego model" >&2; exit 2; }
+      # The node's job.sh checks the file itself; here, only its form and that it names the scratch.
+      if (( $# == 2 )); then
+        [[ $2 =~ '^/[A-Za-z0-9._/-]+$' && $2 == $AOS_CH13_SCRATCH/* && ! $2 =~ '(^|/)\.\.?(/|$)' ]] ||
+          { echo "submit: the fitted model must be a plain absolute path inside the scratch" >&2; exit 2; }
+      fi
       # Must match job.sh: the mesh's 300 s and 900 s a seed.
       calibrate_limit=${AOS_P1_CALIBRATE_SECONDS:-$((300 + 900 * ${1:-2}))}
       [[ $calibrate_limit =~ '^[1-9][0-9]*$' ]] || { echo "submit: AOS_P1_CALIBRATE_SECONDS must be whole seconds" >&2; exit 2; }

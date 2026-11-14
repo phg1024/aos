@@ -339,6 +339,19 @@ def refcommon_bytes(report: dict) -> bytes:
 
 
 class CalibrationTest(Tmp):
+    def test_a_fitted_model_is_recorded(self):
+        stub = self.base / "stub.py"
+        stub.write_text(f"#!{sys.executable}\n" + STUB.format(behaviour=""))
+        stub.chmod(0o755)
+        fitted = self.base / "lego-model.npz"
+        fitted.write_bytes(b"the fitted model")  # small_only: hashed and recorded, never loaded
+        report = gradcheck.calibrate(self.base / "unused.npz", self.base / "unused", self.base / "cal", seeds=1,
+                                     fitted=fitted, device="cpu", confine=no_confinement([]), python=str(stub),
+                                     small_only=True)
+        self.assertEqual(report["fitted_sha256"], gradcheck.refcommon.file_sha256(fitted))
+        self.assertEqual(json.loads((self.base / "cal" / "calibration.json").read_text())["fitted_sha256"],
+                         gradcheck.refcommon.file_sha256(fitted))
+
     def test_tolerances_probes_and_faults(self):
         stub = self.base / "stub.py"
         stub.write_text(f"#!{sys.executable}\n" + STUB.format(behaviour=""))
@@ -347,6 +360,7 @@ class CalibrationTest(Tmp):
         report = gradcheck.calibrate(self.base / "unused.npz", self.base / "unused", self.base / "cal", seeds=2,
                                      device="cpu", confine=no_confinement(calls), python=str(stub), small_only=True)
         self.assertEqual(len(calls), 4)  # a truth and a variants child per seed
+        self.assertIsNone(report["fitted_sha256"])  # no fitted model: freezepkg will refuse to freeze this one
         # The stub's variants reach 3e-6 at most (1e-6 x (1 + len(name) % 3)): the tolerance is 4x that.
         self.assertEqual(sorted(report["tolerances"]), ["degenerate", "regular"])  # no lego with small_only
         for cls in ("regular", "degenerate"):

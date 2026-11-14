@@ -237,6 +237,23 @@ outcome "job.sh: calibrate builds lego's mesh, then both calibrations against it
 expect_job "calibration with 5 seeds" 0 gc2 -- calibrate 5
 grep -q -- "--seeds 5\$" "$STUB_LOG/calls"
 outcome "job.sh: the seed count passes through" "$([[ $? == 0 ]] || cat "$STUB_LOG/calls")"
+outcome "job.sh: calibrate without a fitted model passes no --fitted" "$(grep -- "--fitted" "$STUB_LOG/calls")"
+mkdir -p "$S/phase1/freeze/f2" && echo model > "$S/phase1/freeze/f2/lego-model.npz"
+expect_job "calibration with the fitted model" 0 gc9 -- calibrate 3 "$S/phase1/freeze/f2/lego-model.npz"
+bad=
+grep -q "^tet gradcheck.py .* --seeds 3 --fitted $S/phase1/freeze/f2/lego-model.npz\$" "$STUB_LOG/calls" || bad="gradcheck has no --fitted"
+grep -q "^tet renderdiff.py .* --seeds 3 --fitted $S/phase1/freeze/f2/lego-model.npz\$" "$STUB_LOG/calls" || bad="$bad; renderdiff has no --fitted"
+outcome "job.sh: calibrate passes the fitted model to both calibrations" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
+ln -s "$S/phase1/freeze/f2/lego-model.npz" "$S/phase1/freeze/f2/link.npz"
+echo model > "$T/outside.npz"
+for bad_model in "$T/outside.npz" "$S/phase1/freeze/f2/missing.npz" "$S/phase1/freeze/f2/link.npz" \
+    "$S/phase1/freeze/../freeze/f2/lego-model.npz" "phase1/freeze/f2/lego-model.npz" "$S/phase1/freeze/f2/lego model.npz"; do
+  expect_job "a fitted model at $bad_model" 2 gcx -- calibrate 3 "$bad_model"
+  rm -rf "$S/phase0/runs/gcx"
+done
+NOW=2026-11-11T05:30:00-08:00 expect_job "a calibration with a fitted model at 05:30" 8 gc10 -- calibrate 3 "$S/phase1/freeze/f2/lego-model.npz"
+[[ $(cat "$S/phase0/runs/gc10/remaining.txt" 2>/dev/null) == "calibrate 3 $S/phase1/freeze/f2/lego-model.npz" ]]
+outcome "job.sh: a window leaves the calibration and its fitted model in remaining.txt" "$([[ $? == 0 ]] || cat "$S/phase0/runs/gc10/remaining.txt")"
 expect_job "a failed mesh build" 7 gc3 STUB_MESH_FAIL=1 -- calibrate
 outcome "job.sh: no calibration after a failed mesh build" "$(grep -q gradcheck.py "$STUB_LOG/calls" && echo "it calibrated")"
 expect_job "a failed calibration" 7 gc4 STUB_CALIBRATE_FAIL=1 -- calibrate
@@ -594,6 +611,13 @@ bad= args=$(ray_args)
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
 outcome "submit.sh calibrate: the card, one limit for both (300 + 900 s a seed), the seeds passed through, no key" "${bad:+$bad: $args}"
 refuse_submit "calibration with eleven seeds" 2 zsh "$campaign/phase0/submit.sh" c2 calibrate 11
+submit zsh "$campaign/phase0/submit.sh" c5 calibrate 10 "$S/phase1/freeze/f2/lego-model.npz"
+[[ $(ray_args) == *"$S/code/phase0/job.sh c5 calibrate 10 $S/phase1/freeze/f2/lego-model.npz "* ]]
+outcome "submit.sh calibrate: the fitted model passed through" "$([[ $? == 0 ]] || ray_args)"
+refuse_submit "calibration with a fitted model outside the scratch" 2 zsh "$campaign/phase0/submit.sh" c6 calibrate 10 /etc/lego-model.npz
+refuse_submit "calibration with a relative fitted model" 2 zsh "$campaign/phase0/submit.sh" c7 calibrate 10 phase1/lego-model.npz
+refuse_submit "calibration with a .. in the fitted model" 2 zsh "$campaign/phase0/submit.sh" c8 calibrate 10 "$S/phase1/../x.npz"
+refuse_submit "calibration with three arguments" 2 zsh "$campaign/phase0/submit.sh" c9 calibrate 10 "$S/a.npz" x
 submit zsh "$campaign/phase0/submit.sh" fz1 freeze-fits f1 lego 0,1,2,3,4,5,6,7,8,9 0,1,2,3,4,5,6,7,8,9
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-freeze-fits-fz1 "* ]] || bad="submission id"

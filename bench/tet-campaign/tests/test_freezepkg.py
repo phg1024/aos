@@ -67,7 +67,8 @@ class Scratch(unittest.TestCase):
                             ("renderdiff", {"renderdiff": {"tolerances": {"ring": {"psnr": 60.0}}, "bad_level": 1 / 255}})):
             path = S / "phase0" / "runs" / "cal" / name / "calibration.json"
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"proposed": block, "findings": [], "review": []}))
+            path.write_text(json.dumps({"proposed": block, "findings": [], "review": [],
+                                        "fitted_sha256": freezepkg.sha256(fset / "lego-model.npz")}))
             self.cal[name] = path
         self.write_review()
 
@@ -132,6 +133,11 @@ class AssembleTest(Scratch):
             path.write_text(json.dumps(dict(json.loads(path.read_text()), **fields)))
             self.write_review()  # reviewed as changed: what is refused is the content itself
 
+        def fitted(name, sha):
+            path = self.cal[name]
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), fitted_sha256=sha)))
+            self.write_review()  # reviewed as it is: the calibration itself is what is refused
+
         def unanswered():
             self.cal["gradcheck"].write_text(json.dumps({"proposed": {}, "review": [],
                                                          "findings": ["regular: sh.rel_l2 reaches 0.02"]}))
@@ -146,6 +152,9 @@ class AssembleTest(Scratch):
             ("do not recompute", lambda: edit_record("lego", quality={"psnr_min": 99.0})),
             ("no path inside the scratch", lambda: self.write_review(paths={"gradcheck_calibration": "/etc/x",
                                                                            "renderdiff_calibration": "x"})),
+            ("gradcheck calibration was measured on no fitted model", lambda: fitted("gradcheck", None)),
+            ("renderdiff calibration was measured on fitted model 0123456789ab, not the frozen lego model",
+             lambda: fitted("renderdiff", "0123456789ab" + "0" * 52)),
         ]
         for want, setup in cases:
             with self.subTest(want=want):
@@ -160,6 +169,9 @@ class AssembleTest(Scratch):
         T = len(MESH.tets)
         tetloop.save_model(fset / "lego-model.npz", {"density": np.zeros(T), "sh": np.zeros((T, 4, 3))},
                            {"recipe": dict(tetloop.RECIPE, iterations=10), "mesh_sha256": MESH.meta["sha256"]})
+        for path in self.cal.values():  # calibrated on this model too: what is refused is the model itself
+            path.write_text(json.dumps(dict(json.loads(path.read_text()),
+                                            fitted_sha256=freezepkg.sha256(fset / "lego-model.npz"))))
         self.write_review()
         with self.assertRaisesRegex(ValueError, "frozen recipe"):
             self.assemble()

@@ -420,7 +420,9 @@ def calibrate(mesh: Path, out: Path, seeds: int = 10, fitted: Path | None = None
               confine=landlock.confine, python: str = sys.executable, nvml=None, check_mesh: bool = True) -> dict:
     report = {"check": "renderdiff-calibration", "seeds": [], "margin_db": PSNR_MARGIN_DB,
               "psnr_floor_min": PSNR_FLOOR_MIN, "ceilings": CEILINGS, "bad_level": BAD_LEVEL,
-              "fault_separation": gradcheck.FAULT_SEPARATION, "pair_factor": PAIR_FACTOR}
+              "fault_separation": gradcheck.FAULT_SEPARATION, "pair_factor": PAIR_FACTOR,
+              # Set "b"'s fitted model, or null (as gradcheck's): freezepkg checks it is the frozen one.
+              "fitted_sha256": refcommon.file_sha256(fitted) if fitted is not None else None}
     if out.exists():
         raise ValueError(f"{out} exists")
     if check_mesh:

@@ -7,9 +7,11 @@
 #                                                          default lego:0 ficus:0
 #   job.sh <run name> sizing smoke|grid-1|grid-2|hull-a|hull-b|color-a|equal-tet|equal-corner                   Phase 1: phase1/sizing.py on lego in the tet env,
 #                                                          under AOS_P1_SIZING_SECONDS (default 3600)
-#   job.sh <run name> calibrate [seeds]                    Phase 1: lego's frozen mesh (hull.py), then
+#   job.sh <run name> calibrate [seeds [fitted model]]     Phase 1: lego's frozen mesh (hull.py), then
 #                                                          gradcheck.py --calibrate and renderdiff.py
-#                                                          --calibrate (default 2 seeds each), together under
+#                                                          --calibrate (default 2 seeds each; with a fitted
+#                                                          model, a plain absolute path to a file inside the
+#                                                          scratch, --fitted to both), together under
 #                                                          AOS_P1_CALIBRATE_SECONDS (default: the mesh's 300 s
 #                                                          plus 900 s a seed); writes
 #                                                          <run>/calibration/ and <run>/renderdiff/, each with
@@ -87,7 +89,16 @@ sizing_limit=${AOS_P1_SIZING_SECONDS:-3600}
 # gradcheck_share percent of it, renderdiff whatever gradcheck left.
 mesh_limit=300 seed_seconds=900 gradcheck_share=35
 if [[ $mode == calibrate ]]; then
-  [[ $# -le 1 && ${1:-2} =~ ^([1-9]|10)$ ]] || { echo "job: calibrate takes a seed count, 1 to 10" >&2; exit 2; }
+  [[ $# -le 2 && ${1:-2} =~ ^([1-9]|10)$ ]] ||
+    { echo "job: calibrate takes a seed count, 1 to 10, and optionally the fitted lego model" >&2; exit 2; }
+  # The fitted model both calibrations add to their lego cases, as the gate does once frozen-models/lego.npz
+  # exists. Read by the calibrations' own (unconfined) parents, which write its noisy copies into the inputs.
+  fitted=()
+  if (( $# == 2 )); then
+    [[ $2 =~ ^/[A-Za-z0-9._/-]+$ && $2 == "$root"/* && ! $2 =~ (^|/)\.\.?(/|$) && -f $2 && ! -L $2 && -r $2 ]] ||
+      { echo "job: the fitted model must be a plain absolute path to a readable file inside the scratch" >&2; exit 2; }
+    fitted=(--fitted "$2")
+  fi
   calibrate_limit=${AOS_P1_CALIBRATE_SECONDS:-$((mesh_limit + seed_seconds * ${1:-2}))}
   [[ $calibrate_limit =~ ^[1-9][0-9]*$ ]] && (( calibrate_limit > mesh_limit )) ||
     { echo "job: AOS_P1_CALIBRATE_SECONDS must be whole seconds above $mesh_limit" >&2; exit 2; }
@@ -229,7 +240,7 @@ fi
 if [[ $mode == calibrate ]]; then
   if ! window_clear $((calibrate_limit + 2 * kill_after + margin)); then
     echo "job: the calibration would cross a quiet window: nothing ran" >&2
-    echo "calibrate ${1:-2}" > "$run_dir/remaining.txt"
+    echo "calibrate ${1:-2}${2:+ $2}" > "$run_dir/remaining.txt"
     exit 8
   fi
   scene=$root/data/nerf_synthetic/lego
@@ -246,7 +257,7 @@ if [[ $mode == calibrate ]]; then
   started=$SECONDS
   run_in_group $(((calibrate_limit - mesh_limit) * gradcheck_share / 100)) "$run_dir/calibrate.log" \
     "$run_dir/calibrate.err" "$py" -I "$code/reference/gradcheck.py" --calibrate --mesh "$run_dir/lego.npz" \
-    --train "$scene" --out "$run_dir/calibration" --seeds "${1:-2}"
+    --train "$scene" --out "$run_dir/calibration" --seeds "${1:-2}" ${fitted[@]+"${fitted[@]}"}
   status=$?
   echo "job: gradcheck calibration: exit $status"
   (( status == 0 )) || exit 7
@@ -254,7 +265,7 @@ if [[ $mode == calibrate ]]; then
   (( left > 60 )) || { echo "job: no time left for renderdiff's calibration" >&2; exit 7; }
   run_in_group "$left" "$run_dir/renderdiff.log" "$run_dir/renderdiff.err" \
     "$py" -I "$code/reference/renderdiff.py" --calibrate --mesh "$run_dir/lego.npz" \
-    --out "$run_dir/renderdiff" --seeds "${1:-2}"
+    --out "$run_dir/renderdiff" --seeds "${1:-2}" ${fitted[@]+"${fitted[@]}"}
   status=$?
   echo "job: renderdiff calibration: exit $status"
   (( status == 0 )) || exit 7

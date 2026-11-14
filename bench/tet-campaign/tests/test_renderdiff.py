@@ -296,6 +296,22 @@ class CalibrationTest(Tmp):
         self.assertTrue(all(p["truth_seconds"] == 0.5 and p["pairs"] > 0 for p in report["poses"]))
         self.assertTrue(all(p["pairs_over_cap"] <= 1.0 for p in report["poses"] if p["class"] != "ring"))
         self.assertEqual(sorted(p.name for p in (self.base / "cal").iterdir()), ["calibration.json"])
+        self.assertIsNone(json.loads((self.base / "cal" / "calibration.json").read_text())["fitted_sha256"])
+
+    def test_a_fitted_model_is_recorded(self):
+        import tetloop
+        stub = self.base / "stub.py"
+        stub.write_text(f"#!{sys.executable}\n" + STUB.format(behaviour=""))
+        stub.chmod(0o755)
+        T = len(self.mesh.tets)
+        fitted = self.base / "lego-model.npz"
+        tetloop.save_model(fitted, {"density": np.full(T, 0.5), "sh": np.zeros((T, 4, 3))},
+                           {"recipe": tetloop.RECIPE, "iterations": 2500, "mesh_sha256": self.mesh.meta["sha256"]})
+        report = renderdiff.calibrate(self.base / "lego.npz", self.base / "cal", seeds=1, fitted=fitted, device="cpu",
+                                      confine=no_confinement([]), python=str(stub), check_mesh=False)
+        self.assertEqual(report["fitted_sha256"], refcommon.file_sha256(fitted))
+        self.assertEqual(json.loads((self.base / "cal" / "calibration.json").read_text())["fitted_sha256"],
+                         refcommon.file_sha256(fitted))
 
 
 @unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU")
