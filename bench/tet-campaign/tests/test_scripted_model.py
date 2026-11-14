@@ -156,6 +156,20 @@ class ScriptsTest(unittest.TestCase):
         self.assertEqual([preflight_rounds.EDIT in g for g in goals], [False, True])
 
 
+class WindowTest(unittest.TestCase):
+    def test_a_driver_stopped_for_a_window_records_nothing_and_exits_8(self):
+        import subprocess
+        import tempfile
+        real = preflight_rounds.subprocess.run
+        self.addCleanup(setattr, preflight_rounds.subprocess, "run", real)
+        preflight_rounds.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            status = preflight_rounds.main(["--scratch", tmp, "--set", "p1", "--out", str(out), "--case", "stale"])
+            self.assertEqual(status, 8)
+            self.assertFalse((out / "preflight.json").exists())
+
+
 class JudgeTest(unittest.TestCase):
     def test_judge(self):
         ok = {"outcome": "accepted", "cause": "verdict pass and every gate check passed", "new_best": False}

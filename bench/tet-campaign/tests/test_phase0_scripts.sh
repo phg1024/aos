@@ -104,6 +104,9 @@ case \$script in
     exit 0 ;;
   preflight.py)
     exit \${STUB_PREFLIGHT_STATUS:-0} ;;
+  preflight_rounds.py)
+    echo "AOS_BIN=\${AOS_BIN-} KEY=\${AOS_LLM_KEY_FILE-}" >> "\$STUB_LOG/rounds-env"
+    exit \${STUB_ROUNDS_STATUS:-0} ;;
   toolchain_check.py)
     echo '{"passed": true}'
     [[ \${STUB_TOOLCHAIN_FAIL:-} == $env ]] && exit 1
@@ -285,6 +288,20 @@ CVD=0 expect_job "a preflight on another card" 3 pf6 -- preflight p6 reference
 NOW=2026-11-11T05:20:00-08:00 expect_job "preflight stopped by a window" 8 pf7 -- preflight p7 reference fp16
 [[ $(cat "$S/phase0/runs/pf7/remaining.txt" 2>/dev/null) == "preflight p7 reference fp16" ]]
 outcome "job.sh: a window leaves the preflight cases not run in remaining.txt" "$([[ $? == 0 ]] || cat "$S/phase0/runs/pf7/remaining.txt" "$T/out")"
+expect_job "preflight-rounds, two cases" 0 pr1 AOS_BIN=/bin/sh -- preflight-rounds p1 reference stale
+bad=
+[[ $(grep -c "^tet preflight_rounds.py " "$STUB_LOG/calls") == 2 ]] || bad="not two rounds"
+grep -qF -- "RUN=$S/phase0/runs/pr1 ARCH=7.5 --scratch $S --set p1 --out $S/phase1/preflight/p1 --case reference" \
+  "$STUB_LOG/calls" || bad="$bad; the first round's arguments"
+grep -q "^AOS_BIN=/bin/sh KEY=\$" "$STUB_LOG/rounds-env" || bad="$bad; aos not passed on, or a key: $(cat "$STUB_LOG/rounds-env")"
+outcome "job.sh: preflight-rounds runs one scripted round at a time, with aos and no key" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
+expect_job "preflight-rounds without aos" 2 pr2 -- preflight-rounds p2 reference
+expect_job "an unknown preflight round" 2 pr3 AOS_BIN=/bin/sh -- preflight-rounds p3 no-such-round
+expect_job "a preflight round whose driver crashed" 7 pr4 AOS_BIN=/bin/sh STUB_ROUNDS_STATUS=2 -- preflight-rounds p4 stale
+expect_job "a preflight round stopped by the driver's window check" 8 pr5 AOS_BIN=/bin/sh STUB_ROUNDS_STATUS=8 -- preflight-rounds p5 reference stale
+[[ $(cat "$S/phase0/runs/pr5/remaining.txt" 2>/dev/null) == "preflight-rounds p5 reference stale" ]]
+outcome "job.sh: a round the driver stopped for a window is left in remaining.txt, with the rest" "$([[ $? == 0 ]] || cat "$S/phase0/runs/pr5/remaining.txt" "$T/out")"
+NOW=2026-11-11T05:20:00-08:00 expect_job "preflight-rounds stopped by a window" 8 pr6 AOS_BIN=/bin/sh -- preflight-rounds p6 reference
 expect_job "a scene with no data" 2 b5 -- baseline lego:0 lego
 mv "$S/torch-home/hub/checkpoints/vgg16-397923af.pth" "$T/vgg"
 expect_job "no LPIPS backbone" 2 b6 -- baseline lego:0
@@ -588,6 +605,14 @@ submit AOS_P1_GRADCHECK_CALIBRATION=$S/phase0/runs/cal-f1/calibration/calibratio
 [[ $(ray_args) == *"AOS_P1_GRADCHECK_CALIBRATION=$S/phase0/runs/cal-f1/calibration/calibration.json $S/code/phase0/job.sh pf3 preflight p1 large-drop-1e-4 "* ]]
 outcome "submit.sh preflight: the accepted gradcheck calibration passed through" "$([[ $? == 0 ]] || ray_args)"
 refuse_submit "a calibration path with a space" 2 AOS_P1_GRADCHECK_CALIBRATION='/a b' zsh "$campaign/phase0/submit.sh" pf4 preflight p1
+submit AOS_BIN=/opt/aos/bin/aos zsh "$campaign/phase0/submit.sh" pr1 preflight-rounds p1 reference
+bad= args=$(ray_args)
+[[ $args == *"--submission-id ch13-p0-preflight-rounds-pr1 "* ]] || bad="submission id"
+[[ $args == *"--entrypoint-num-gpus 1 "* ]] || bad="$bad; no GPU"
+[[ $args == *"AOS_BIN=/opt/aos/bin/aos $S/code/phase0/job.sh pr1 preflight-rounds p1 reference "* ]] || bad="$bad; entrypoint"
+[[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
+outcome "submit.sh preflight-rounds: the card, aos, the set and the rounds passed through, no key" "${bad:+$bad: $args}"
+refuse_submit "preflight-rounds without aos" 2 zsh "$campaign/phase0/submit.sh" pr2 preflight-rounds p1
 # sync.sh, in a throwaway git repository laid out as the real one (bench/tet-campaign beside workflows/), with
 # ssh run here and rsync copying here (the host stripped): COMMIT names HEAD and the synced tree is HEAD, an
 # untracked file left behind; a tracked change is refused; AOS_SYNC_DIRTY=1 copies the working tree, marked.

@@ -6,7 +6,8 @@
 Needs campaign.sh's environment (AOS_BIN, AOS_GPU_NAME, AOS_EXPECT_DRIVER, CUDA_VISIBLE_DEVICES the card's
 UUID); it sets AOS_TET_MODE=scripted, AOS_LLM_MODEL and AOS_LLM_BASE_URL itself, to a scripted model it
 serves on 127.0.0.1 for the case. Each case is a campaign of its own, "pf-<set>-<case>", of one counted
-round from reference/start; the scripts are built here (SCRIPTS) and written beside the result. Each case
+round from reference/start (one that campaign.sh stopped before a quiet window, exit 8, is left unrecorded and
+resumed by its ledger in the next job; this then exits 8 too); the scripts are built here (SCRIPTS) and written beside the result. Each case
 names what the driver must make of it, as outcome.py and the ledger record it (EXPECT), and its row in
 <out>/preflight.json (layer "B", beside layer A's rows) holds every round_end the ledger recorded, the stop
 reason, the driver's exit and the verdict.
@@ -47,6 +48,7 @@ import scripted_model  # noqa: E402
 
 EDIT = "PREFLIGHT-EDIT"
 LIMIT = 4 * 3600  # one case's driver, both attempts of the leftover case included
+WINDOW = 8  # campaign.sh's exit before a quiet window: the case is not done, and a later job resumes it
 
 
 def run(command: str, timeout: int = 60) -> dict:
@@ -176,9 +178,8 @@ def stray_sleepers(marker: str) -> list:
 
 def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
     name = f"pf-{set_name}-{case}"
+    # A campaign a window stopped (driver exit 8) is resumed by its ledger, as campaign.sh resumes any.
     campaign = scratch / "campaigns" / name
-    if campaign.exists():
-        raise FileExistsError(f"{campaign} exists: a preflight round runs in a campaign of its own")
     script = out / "scripts" / f"{case}.json"
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text(json.dumps(SCRIPTS[case], indent=1) + "\n")
@@ -201,6 +202,8 @@ def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
         server.shutdown()
     recs = records(campaign)
     ends = [r for r in recs if r["type"] == "round_end"]
+    if status == WINDOW and not any(r["type"] == "stop" for r in recs):
+        return {"case": f"round: {case}", "verdict": "window", "driver_exit": status}
     stop = next((r["reason"] for r in recs if r["type"] == "stop"), None)
     verdict, notes = judge(case, ends, stop)
     row = {"layer": "B", "case": f"round: {case}", "campaign": name, "driver_exit": status,
@@ -245,6 +248,9 @@ def main(argv=None) -> int:
         if any(r.get("case") == f"round: {case}" for r in result["rows"]):
             continue
         row = run_case(Path(args.scratch), args.set, case, out)
+        if row["verdict"] == "window":
+            print(f"preflight: round {case}: stopped before a quiet window; resubmit", flush=True)
+            return WINDOW
         result = json.loads(result_path.read_text()) if result_path.exists() else {"rows": []}
         result["rows"].append(row)
         tmp = result_path.with_suffix(".tmp")

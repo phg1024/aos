@@ -30,6 +30,10 @@
 #                                                          AOS_P1_GRADCHECK_CALIBRATION, if set, names the
 #                                                          accepted gradcheck calibration.json for the
 #                                                          large-drop rows' separations
+#   job.sh <run name> preflight-rounds <set> [case ...]   Phase 1: campaign/preflight_rounds.py, layer B: one
+#                                                          scripted round (campaign.sh, its own campaign) at a
+#                                                          time, each window-checked, into the same set's
+#                                                          preflight.json; needs AOS_BIN; never a key
 # options, passed to train_blender.py as given (its defaults otherwise): --size 400|800,
 # --opacity-reset 3dgs|none, --opacities-lr 0.NNN, --ssim-padding valid|same, --init-colors uniform|3dgs,
 # --init-quats random|identity. At --size 800 a fit's limit defaults to 7200 s, at 400 to 3600.
@@ -48,7 +52,7 @@
 # 6 a toolchain check failed, 7 a fit (or the mesh or the calibration) failed, 8 stopped before a quiet
 # window, 143 stopped.
 set -u
-name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, freeze-fits or preflight}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, freeze-fits, preflight or preflight-rounds}; shift 2
 : "${AOS_CH13_SCRATCH:?}" "${AOS_GPU_NAME:?}" "${AOS_EXPECT_DRIVER:?}"
 root=$AOS_CH13_SCRATCH
 code=$(cd "$(dirname "$0")/.." && pwd)
@@ -57,7 +61,7 @@ kill_after=60
 margin=120
 toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
-case $mode in toolchain|baseline|visuals|sizing|calibrate|freeze-fits|preflight) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing, calibrate, freeze-fits or preflight" >&2; exit 2 ;; esac
+case $mode in toolchain|baseline|visuals|sizing|calibrate|freeze-fits|preflight|preflight-rounds) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing, calibrate, freeze-fits, preflight or preflight-rounds" >&2; exit 2 ;; esac
 # A reference fit and its scoring (gatefit's FIT_LIMIT and SCORE_LIMIT, a resume inside them), and a short fit.
 freeze_fit_limit=2400 freeze_short_limit=900 freeze_render_limit=1200 freeze_renders=10
 if [[ $mode == freeze-fits ]]; then
@@ -67,7 +71,10 @@ if [[ $mode == freeze-fits ]]; then
 fi
 # One preflight case: its whole gate (build, gradcheck, renderdiff, both fits, bench) and its independent runs.
 preflight_case_limit=7200
-if [[ $mode == preflight ]]; then
+# One scripted round through campaign.sh: preflight_rounds.py's 4 h a case (both attempts of the leftover case),
+# and room for it to write its row.
+preflight_round_limit=15000
+if [[ $mode == preflight || $mode == preflight-rounds ]]; then
   [[ $# -ge 1 && $1 =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "job: preflight takes a set name and optionally cases" >&2; exit 2; }
   for c in "${@:2}"; do
     [[ $c =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad preflight case: $c" >&2; exit 2; }
@@ -285,6 +292,48 @@ if [[ $mode == preflight ]]; then
   if (( ${#left[@]} )); then
     echo "preflight $set_name ${left[*]}" > "$run_dir/remaining.txt"
     echo "job: a quiet window: the cases left are in remaining.txt" >&2
+    exit 8
+  fi
+  exit 0
+fi
+
+if [[ $mode == preflight-rounds ]]; then
+  set_name=$1
+  shift
+  [[ ${AOS_BIN:-} == /* && -x ${AOS_BIN:-} ]] || { echo "job: preflight-rounds needs AOS_BIN, the absolute path of aos" >&2; exit 2; }
+  known=$(python3 -I "$code/campaign/preflight_rounds.py" --list | sed 's/:.*//')
+  cases=("$@")
+  (( ${#cases[@]} )) || read -r -a cases <<< "$(echo $known)"
+  for c in "${cases[@]}"; do
+    grep -qx -- "$c" <<< "$known" || { echo "job: preflight-rounds has no case $c" >&2; exit 2; }
+  done
+  card=${CUDA_VISIBLE_DEVICES-}
+  [[ $card =~ ^GPU-[0-9a-f-]+$ ]] || { echo "job: CUDA_VISIBLE_DEVICES is '$card', want one card's UUID" >&2; exit 3; }
+  out=$root/phase1/preflight/$set_name
+  mkdir -p "$out"
+  py=$root/envs/tet/bin/python
+  left=()
+  for c in "${cases[@]}"; do
+    if (( ${#left[@]} )) || ! window_clear $((preflight_round_limit + kill_after + margin)); then
+      left+=("$c")
+      continue
+    fi
+    health
+    # campaign.sh's environment, as a campaign job has it (AOS_CH13_SCRATCH, AOS_BIN, AOS_GPU_NAME,
+    # AOS_EXPECT_DRIVER, the card); preflight_rounds.py adds the scripted mode and its model's address.
+    run_in_group "$preflight_round_limit" "$run_dir/rounds-$c.log" "$run_dir/rounds-$c.err" "$py" -I \
+      "$code/campaign/preflight_rounds.py" --scratch "$root" --set "$set_name" --out "$out" --case "$c"
+    status=$?
+    echo "job: preflight round $c: exit $status"
+    if (( status == 8 )); then
+      left+=("$c")
+      continue
+    fi
+    (( status <= 1 )) || exit 7
+  done
+  if (( ${#left[@]} )); then
+    echo "preflight-rounds $set_name ${left[*]}" > "$run_dir/remaining.txt"
+    echo "job: a quiet window: the rounds left are in remaining.txt" >&2
     exit 8
   fi
   exit 0
