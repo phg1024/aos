@@ -276,6 +276,9 @@ expect_job "preflight, every case by default" 0 pf2 -- preflight p2
 (( $(grep -c "^tet preflight.py " "$STUB_LOG/calls") == $("$REAL_PY" -I "$campaign/campaign/preflight.py" --list | wc -l) ))
 outcome "job.sh: preflight with no cases runs every case preflight.py lists" "$([[ $? == 0 ]] || cat "$STUB_LOG/calls")"
 expect_job "a preflight case not as expected is a result" 0 pf3 STUB_PREFLIGHT_STATUS=1 -- preflight p3 near-cull
+expect_job "preflight with the calibration named" 0 pf8 AOS_P1_GRADCHECK_CALIBRATION=/s/cal.json -- preflight p8 large-drop-1e-4
+grep -qF -- "--case large-drop-1e-4 --gradcheck-calibration /s/cal.json" "$STUB_LOG/calls"
+outcome "job.sh: preflight passes the named calibration on" "$([[ $? == 0 ]] || cat "$STUB_LOG/calls")"
 expect_job "a preflight run that crashed" 7 pf4 STUB_PREFLIGHT_STATUS=2 -- preflight p4 near-cull
 expect_job "an unknown preflight case" 2 pf5 -- preflight p5 no-such-case
 CVD=0 expect_job "a preflight on another card" 3 pf6 -- preflight p6 reference
@@ -581,6 +584,10 @@ bad= args=$(ray_args)
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
 outcome "submit.sh preflight: the card, the set and the cases passed through, no key" "${bad:+$bad: $args}"
 refuse_submit "a bad preflight case" 2 zsh "$campaign/phase0/submit.sh" pf2 preflight p1 'x;y'
+submit AOS_P1_GRADCHECK_CALIBRATION=$S/phase0/runs/cal-f1/calibration/calibration.json zsh "$campaign/phase0/submit.sh" pf3 preflight p1 large-drop-1e-4
+[[ $(ray_args) == *"AOS_P1_GRADCHECK_CALIBRATION=$S/phase0/runs/cal-f1/calibration/calibration.json $S/code/phase0/job.sh pf3 preflight p1 large-drop-1e-4 "* ]]
+outcome "submit.sh preflight: the accepted gradcheck calibration passed through" "$([[ $? == 0 ]] || ray_args)"
+refuse_submit "a calibration path with a space" 2 AOS_P1_GRADCHECK_CALIBRATION='/a b' zsh "$campaign/phase0/submit.sh" pf4 preflight p1
 # sync.sh, in a throwaway git repository laid out as the real one (bench/tet-campaign beside workflows/), with
 # ssh run here and rsync recorded: COMMIT names HEAD; a tracked change is refused; AOS_SYNC_DIRTY=1 marks it.
 R=$T/syncrepo

@@ -26,7 +26,10 @@
 #                                                          independent runs) at a time, each window-checked, into
 #                                                          <scratch>/phase1/preflight/<set>/preflight.json (cases
 #                                                          already there are skipped); by default every case;
-#                                                          cases a window would cut are left in remaining.txt
+#                                                          cases a window would cut are left in remaining.txt;
+#                                                          AOS_P1_GRADCHECK_CALIBRATION, if set, names the
+#                                                          accepted gradcheck calibration.json for the
+#                                                          large-drop rows' separations
 # options, passed to train_blender.py as given (its defaults otherwise): --size 400|800,
 # --opacity-reset 3dgs|none, --opacities-lr 0.NNN, --ssim-padding valid|same, --init-colors uniform|3dgs,
 # --init-quats random|identity. At --size 800 a fit's limit defaults to 7200 s, at 400 to 3600.
@@ -272,7 +275,8 @@ if [[ $mode == preflight ]]; then
     fi
     health
     run_in_group "$preflight_case_limit" "$run_dir/preflight-$c.log" "$run_dir/preflight-$c.err" "$py" -I \
-      "$code/campaign/preflight.py" --scratch "$root" --gpu "$card" --out "$out" --case "$c"
+      "$code/campaign/preflight.py" --scratch "$root" --gpu "$card" --out "$out" --case "$c" \
+      ${AOS_P1_GRADCHECK_CALIBRATION:+--gradcheck-calibration "$AOS_P1_GRADCHECK_CALIBRATION"}
     status=$?
     echo "job: preflight $c: exit $status"
     # 0: as expected; 1: a case not as expected, which is a result for the review, not a failed job.

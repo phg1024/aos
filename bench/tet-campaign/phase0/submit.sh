@@ -83,6 +83,11 @@ case $mode in
       for c in ${@:2}; do
         [[ $c =~ '^[a-z0-9][a-z0-9-]{0,40}$' ]] || { echo "submit: bad preflight case: $c" >&2; exit 2; }
       done
+      if [[ -n ${AOS_P1_GRADCHECK_CALIBRATION:-} ]]; then
+        [[ $AOS_P1_GRADCHECK_CALIBRATION =~ '^/[A-Za-z0-9._/-]+$' ]] ||
+          { echo "submit: AOS_P1_GRADCHECK_CALIBRATION must be a plain absolute path" >&2; exit 2; }
+        gradcheck_calibration=$AOS_P1_GRADCHECK_CALIBRATION
+      fi
       # Must match job.sh: one case's 7,200 s.
       span=$(( 7200 + kill_after + margin ))
     elif [[ $mode == calibrate ]]; then
@@ -106,6 +111,7 @@ case $mode in
     entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_GPU_NAME=$AOS_GPU_NAME AOS_EXPECT_DRIVER=$AOS_EXPECT_DRIVER
       AOS_P0_FIT_SECONDS=$fit_limit ${sizing_limit:+AOS_P1_SIZING_SECONDS=$sizing_limit}
       ${calibrate_limit:+AOS_P1_CALIBRATE_SECONDS=$calibrate_limit}
+      ${gradcheck_calibration:+AOS_P1_GRADCHECK_CALIBRATION=$gradcheck_calibration}
       $AOS_CH13_SCRATCH/code/phase0/job.sh $name $mode $@) ;;
   build)
     [[ ${1:-} == (tet|gsplat|lpips-weights) ]] || { echo "submit: build tet, gsplat or lpips-weights" >&2; exit 2; }

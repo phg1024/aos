@@ -1,7 +1,7 @@
 """The preflight, layer A: the gate's checks run on known-bad candidates, to show that each is refused, and by the
 check that should refuse it. Run after frozen/ exists, on the card (job.sh's "preflight" mode).
 
-    python3 -I preflight.py --scratch S --gpu UUID --out DIR [--case NAME ...] [--list]
+    python3 -I preflight.py --scratch S --gpu UUID --out DIR [--case NAME ...] [--gradcheck-calibration FILE] [--list]
 
 Each case is reference/start (the reference packaged as a candidate, campaign/startpkg.py) plus one patch
 defined here (PATCHES), so the repository holds patches, not copies. A case runs in its own directory laid out
@@ -472,11 +472,14 @@ def separation(ctx: dict, name: str) -> dict:
         seeds[str(seed)] = {"passed": r["passed"], "worst_ratio": max((v for q in worst.values() for v in q.values()),
                                                                      default=None), "by_quantity": worst}
     calibration = None
-    try:
-        cal = json.loads((frozen / "calibration" / "gradcheck.json").read_text())
-        calibration = (cal.get("faults") or {}).get("drop_tau-" + name.rsplit("-", 1)[1])
-    except (OSError, ValueError):
-        pass
+    path = ctx.get("gradcheck_calibration")
+    if path:
+        # The calibration the freeze accepted: frozen/ keeps only its tolerances, so it is named on the command
+        # line and tied to freeze.json by its sha256.
+        want = json.loads((frozen / "freeze.json").read_text())["inputs"].get("gradcheck_calibration")
+        cal = json.loads(Path(path).read_text())
+        calibration = {"path": path, "sha256_is_the_freezes": refcommon.file_sha256(Path(path)) == want,
+                       "fault": (cal.get("faults") or {}).get("drop_tau-" + name.rsplit("-", 1)[1])}
     return {"seeds": seeds, "calibration": calibration}
 
 
@@ -525,6 +528,8 @@ def main(argv=None) -> int:
     ap.add_argument("--gpu")
     ap.add_argument("--out")
     ap.add_argument("--case", action="append", default=[])
+    ap.add_argument("--gradcheck-calibration", help="the gradcheck calibration.json the freeze accepted, for the "
+                    "large-drop rows' separation beside the calibration's")
     ap.add_argument("--list", action="store_true")
     args = ap.parse_args(argv)
     if args.list:
@@ -541,7 +546,7 @@ def main(argv=None) -> int:
     ctx = {"out": args.out, "code": str(CODE), "reference": str(CODE / "reference"), "start": str(CODE / "reference" /
            "start"), "python": str(S / "envs" / "tet" / "bin" / "python3"), "env": str(S / "envs" / "tet"),
            "frozen": str(S / "frozen"), "models": str(S / "frozen-models"), "visible": str(S / "visible"),
-           "hidden": str(S / "hidden"), "gpu": args.gpu,
+           "hidden": str(S / "hidden"), "gpu": args.gpu, "gradcheck_calibration": args.gradcheck_calibration,
            "arch": re.search(r"^TORCH_CUDA_ARCH_LIST=(\S+)$", (CODE / "phase0" / "env" / "versions.env").read_text(),
                              re.M)[1]}
     hidden_files = sorted(glob.glob(str(S / "hidden" / "lego-test" / "*.json")))
