@@ -554,6 +554,26 @@ bad= args=$(ray_args)
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
 outcome "submit.sh freeze-fits: the card, the set, scene and seeds passed through, no key" "${bad:+$bad: $args}"
 refuse_submit "freeze-fits on ship" 2 zsh "$campaign/phase0/submit.sh" fz2 freeze-fits f1 ship 0
+# sync.sh, with ssh run here and rsync recorded: it writes code/COMMIT with HEAD, and refuses a tracked tree with
+# changes unless AOS_SYNC_DIRTY=1, which marks it.
+mkdir -p "$T/syncbin" "$T/synced/code"
+printf '#!/bin/bash\nshift\nexec bash -c "$1"\n' > "$T/syncbin/ssh"
+printf '#!/bin/bash\necho "$*" >> "%s/rsync.log"\n' "$T" > "$T/syncbin/rsync"
+chmod +x "$T/syncbin/"*
+head=$(git -C "$campaign/../.." rev-parse HEAD 2>/dev/null)
+if [[ -z $head ]]; then
+  echo "skip sync.sh: not in a git checkout"
+else
+  if [[ -n $(git -C "$campaign/../.." status --porcelain --untracked-files=no) ]]; then want=true; else want=false; fi
+  PATH="$T/syncbin:$PATH" AOS_CH13_HOST=node AOS_CH13_SCRATCH="$T/synced" AOS_SYNC_DIRTY=1 zsh "$campaign/phase0/sync.sh" > "$T/out" 2>&1
+  got=$(cat "$T/synced/code/COMMIT" 2>/dev/null)
+  [[ $got == "{\"commit\": \"$head\", \"dirty\": $want}" ]]
+  outcome "sync.sh: code/COMMIT names HEAD and whether the tracked tree was dirty" "$([[ $? == 0 ]] || echo "COMMIT: $got $(cat "$T/out")")"
+  if [[ $want == true ]]; then
+    PATH="$T/syncbin:$PATH" AOS_CH13_HOST=node AOS_CH13_SCRATCH="$T/synced" zsh "$campaign/phase0/sync.sh" > "$T/out" 2>&1
+    outcome "sync.sh: a tracked tree with changes is refused without AOS_SYNC_DIRTY" "$([[ $? == 2 ]] || echo "it synced")"
+  fi
+fi
 NOW=2026-11-11T05:30:00-08:00 submit zsh "$campaign/phase0/submit.sh" c3 calibrate
 outcome "submit.sh calibrate: refused at 05:30, the 2-seed limit's 39 min do not fit before 06:00" "$([[ $? == 3 ]] || echo "exit $?: $(cat "$T/out")")"
 submit zsh "$campaign/phase0/submit.sh" c4 calibrate 10

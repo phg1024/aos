@@ -1,7 +1,7 @@
 """Fills workflows/tet-round.json in for one round, with no hand edit.
 
     python3 -I render.py TEMPLATE ROUND_DIR --round N --reference DIR --python FILE --env DIR \
-        --frozen DIR --visible DIR --hidden DIR --gpu UUID
+        --frozen DIR --models DIR --visible DIR --hidden DIR --gpu UUID
 
 Writes ROUND_DIR/workflow.json, which must not exist, and prints its path.
 Every path must be absolute, plain (letters, digits and . _ - / only, since the
@@ -22,7 +22,7 @@ from pathlib import Path
 
 PLAIN = re.compile(r"^/[A-Za-z0-9._/-]+$")
 UUID = re.compile(r"^GPU-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
-DIRS = ("reference", "env", "frozen", "visible", "hidden")
+DIRS = ("reference", "env", "frozen", "models", "visible", "hidden")
 
 
 class Refused(ValueError):
@@ -55,7 +55,7 @@ def fills(args) -> dict:
                 raise Refused(f"{a_name} {a} and {b_name} {b} nest; the sandbox cannot mount one inside another")
     return {
         "__ROUND_DIR__": round_dir, "__ROUND__": str(args.round), "__REFERENCE__": paths["reference"],
-        "__PYTHON__": args.python, "__ENV__": paths["env"], "__FROZEN__": paths["frozen"],
+        "__PYTHON__": args.python, "__ENV__": paths["env"], "__FROZEN__": paths["frozen"], "__MODELS__": paths["models"],
         "__VISIBLE__": paths["visible"], "__HIDDEN__": paths["hidden"], "__GPU_UUID__": args.gpu,
     }
 

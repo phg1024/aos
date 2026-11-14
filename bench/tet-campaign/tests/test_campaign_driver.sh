@@ -4,7 +4,8 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 pkg=$(cd "$here/.." && pwd)
-driver=$pkg/campaign/campaign.sh
+# The driver runs from a synced-style copy, as on the node (sync.sh: <scratch>/code with workflows/ inside).
+driver=
 T=$(mktemp -d "${TMPDIR:-/tmp}/tet-driver-test.XXXXXX")
 T=$(cd "$T" && pwd -P)
 server=
@@ -22,7 +23,30 @@ UUID=GPU-11111111-2222-3333-4444-555555555555
 S=$T/scratch
 mkdir -p "$T/bin" "$S/envs/tet/bin" "$S/frozen" "$S/visible" "$S/hidden" "$S/start/renderer"
 printf '#!/bin/sh\nexit 0\n' > "$S/envs/tet/bin/python3"
-echo '{"reference": {"fit_lego_seconds": 900.0}}' > "$S/frozen/freeze.json"
+mkdir -p "$S/code/workflows" "$S/frozen-models"
+cp -R "$pkg/phase0" "$pkg/phase1" "$pkg/reference" "$pkg/campaign" "$pkg/node" "$S/code/"
+cp "$pkg/../../workflows/tet-round.json" "$S/code/workflows/"
+find "$S/code" -name __pycache__ -prune -exec rm -rf {} +
+driver=$S/code/campaign/campaign.sh
+# A freeze the check accepts: freeze.json with the fields it needs, a model, and the manifest of this copy.
+python3 -I - "$S" <<'PY'
+import json, os, sys
+from pathlib import Path
+S = Path(sys.argv[1])
+sys.path.insert(0, str(S / "code" / "reference"))
+import freezepkg
+(S / "code" / "COMMIT").write_text(json.dumps({"commit": "a" * 40, "dirty": False}))
+(S / "frozen-models" / "lego.npz").write_bytes(b"model")
+code = freezepkg.code_hashes(S / "code")
+tol = {"tolerances": {"regular": {}}}
+freeze = {"format": freezepkg.FORMAT, "reference": {"fit_lego_seconds": 900.0, "short_fit_lego_seconds": 180.0,
+          "render_ms": 250.0}, "quality": {"lego": {}, "ficus": {}}, "gradcheck": tol, "renderdiff": tol,
+          "measured_code": freezepkg.measured(code)}
+(S / "frozen" / "freeze.json").write_text(json.dumps(freeze))
+(S / "frozen" / "manifest.json").write_text(json.dumps(freezepkg.manifest(S, "a" * 40, [])))
+freezepkg.read_only(S / "frozen")
+freezepkg.read_only(S / "frozen-models")
+PY
 echo '{"stages": {}}' > "$S/staged.json"
 echo 'def render(mesh, params, camera): ...' > "$S/start/renderer/__init__.py"
 
@@ -162,7 +186,7 @@ chmod +x "$T/bin/"* "$T/aos" "$S/envs/tet/bin/python3"
 base_env=(AOS_CH13_SCRATCH="$S" AOS_BIN="$T/aos" AOS_GPU_NAME=2080_Ti AOS_EXPECT_DRIVER=595.99.02
   AOS_LLM_BASE_URL=http://127.0.0.1:9/v1 AOS_LLM_MODEL=scripted AOS_TET_MODE=scripted AOS_TET_START="$S/start"
   AOS_P0_EXTRA_PATH="$T/bin" AOS_P0_NOW=2026-11-11T12:00:00-08:00 CUDA_VISIBLE_DEVICES=$UUID
-  STUB_REF="$pkg/reference" STUB_LOG="$T/aos.log" STUB_SYSTEMD="$T/systemd.log" STUB_ACTIVE="$T/active-units")
+  STUB_REF="$S/code/reference" STUB_LOG="$T/aos.log" STUB_SYSTEMD="$T/systemd.log" STUB_ACTIVE="$T/active-units")
 # drive [VAR=value ...] -- campaign [rounds]: runs the driver; its status is in $status.
 drive() {
   local extra=()
@@ -408,6 +432,14 @@ if command -v flock > /dev/null; then
 else
   echo "skip a second driver (no flock here)"
 fi
+
+# A changed byte in the synced code: the freeze check refuses the round, a pipeline failure (exit 5).
+chmod u+w "$S/code/campaign/ledger.py"
+echo "# changed" >> "$S/code/campaign/ledger.py"
+drive -- c20 1
+if (( status == 5 )) && grep -q "the freeze check failed" "$S/campaigns/c20/ledger.jsonl" 2>/dev/null; then
+  ok "a changed code file stops the round before it starts (freezepkg --check)"
+else bad "freeze check" "exit $status"; fi
 
 echo "$passed passed"
 exit $failed

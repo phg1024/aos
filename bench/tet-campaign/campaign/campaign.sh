@@ -7,7 +7,8 @@
 # as infrastructure and rerun. Per round:
 #   1. the ledger says the next round, or that the campaign stops (its stop rules);
 #   2. the round would not cross a quiet window (node/windows.py, the round's outer limit), the
-#      node is healthy (node/health.sh), the staged data are unchanged (stage.py --verify), and, live,
+#      node is healthy (node/health.sh), the freeze holds (freezepkg.py --check), the staged data are
+#      unchanged (stage.py --verify), and, live,
 #      the model endpoint is the one recorded (identity.py);
 #   3. a fresh round directory: the workspace seeded with the best accepted candidate (the start
 #      candidate, AOS_TET_START, in round 1), its tree hash checked; the ledger's markdown,
@@ -53,7 +54,7 @@ template=${AOS_TET_TEMPLATE:-$code/workflows/tet-round.json}
 start=${AOS_TET_START:-$ref/start}
 env_dir=$root/envs/tet
 py=$env_dir/bin/python3
-frozen=$root/frozen visible=$root/visible hidden=$root/hidden
+frozen=$root/frozen models=$root/frozen-models visible=$root/visible hidden=$root/hidden
 campaign=$root/campaigns/$name
 budget=3600 kill_after=60
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "campaign: bad campaign name: $name" >&2; exit 2; }
@@ -216,6 +217,13 @@ while (( done_rounds < rounds )); do
     cat "$job_dir/health.txt" >&2
     exit 3
   fi
+  # The freeze: the code, frozen/ and frozen-models/ as the manifest says, read-only, the measured code
+  # unchanged (freezepkg.py --check). Anything else is a pipeline failure.
+  if ! python3 -I "$ref/freezepkg.py" --check --scratch "$root" --code "$code" > "$job_dir/freeze-check.json" 2>&1; then
+    ledger note "$campaign" "round $n not started: the freeze check failed: $(head -c 400 "$job_dir/freeze-check.json")"
+    cat "$job_dir/freeze-check.json" >&2
+    exit 5
+  fi
   if ! python3 -I "$camp/stage.py" --verify "$root" 2> "$job_dir/stage.txt"; then
     ledger note "$campaign" "round $n not started: the staged data changed"
     cat "$job_dir/stage.txt" >&2
@@ -241,7 +249,8 @@ while (( done_rounds < rounds )); do
     > "$round_dir/trusted/bench.json" || exit 5
   chmod -R a-w "$round_dir/ledger" "$round_dir/trusted"
   python3 -I "$camp/render.py" "$template" "$round_dir" --round "$n" --reference "$ref" --python "$py" \
-    --env "$env_dir" --frozen "$frozen" --visible "$visible" --hidden "$hidden" --gpu "$card" > /dev/null || exit 5
+    --env "$env_dir" --frozen "$frozen" --models "$models" --visible "$visible" --hidden "$hidden" --gpu "$card" \
+    > /dev/null || exit 5
   # The round's scope, decided before the ledger records a start. Live, a round never runs without one: the
   # cgroup is what stops everything the round started. Scripted runs and tests may go without.
   scope=() round_unit=ch13-round-$name-$n-$attempt

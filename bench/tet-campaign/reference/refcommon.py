@@ -63,6 +63,12 @@ def tree_hash(root) -> str:
     return digest.hexdigest()
 
 
+def frozen_model(frozen, scene: str) -> Path:
+    """The reference's fitted model of a scene: beside frozen/, in frozen-models/, which only the benchmarker
+    and the verifier mount (the writer never sees a fitted model)."""
+    return Path(frozen).parent / "frozen-models" / f"{scene}.npz"
+
+
 class TooLarge(ValueError):
     pass
 

@@ -14,6 +14,7 @@ node but the round number and the card:
     __ROUND_DIR__  the round's directory       __REFERENCE__  the trusted package (reference/)
     __ROUND__      the round number            __PYTHON__     the tet env's python3
     __ENV__        the tet env                 __FROZEN__     meshes, recipe and thresholds from the freeze
+    __MODELS__     the freeze's fitted models: the benchmarker and the verifier only, never the writer
     __VISIBLE__    lego's train views          __HIDDEN__     lego's test views and all of ficus
     __GPU_UUID__   the 2080 Ti's UUID
 
@@ -39,6 +40,7 @@ REF = "__REFERENCE__"
 PY = "__PYTHON__"
 ENV = "__ENV__"
 FROZEN = "__FROZEN__"
+MODELS = "__MODELS__"
 VISIBLE = "__VISIBLE__"
 HIDDEN = "__HIDDEN__"
 GPU = ["__GPU_UUID__"]
@@ -183,7 +185,7 @@ SPEC = {
         "policy": "required",
         "verifier": "verifier",
         "task": TASK,
-        "trusted": [REF, ENV, FROZEN, VISIBLE, HIDDEN, TRUSTED],
+        "trusted": [REF, ENV, FROZEN, MODELS, VISIBLE, HIDDEN, TRUSTED],
         "evidence": [{"publisher": "benchmarker", "type": "raw_record", "from_file": True, "trusted_instrument": True}],
         "checks": CHECKS,
     },
@@ -199,7 +201,8 @@ SPEC = {
                 mount("candidate", CAND),
                 mount("bench", BENCH),
                 mount("verification", VER),
-                *ro(("reference", REF), ("trusted", TRUSTED), *TOOLCHAIN, ("visible", VISIBLE), ("hidden", HIDDEN)),
+                *ro(("reference", REF), ("trusted", TRUSTED), *TOOLCHAIN, ("models", MODELS), ("visible", VISIBLE),
+                    ("hidden", HIDDEN)),
             ],
             "capabilities": {
                 "read_paths": [LEDGER, CAND, BENCH, REF],
@@ -207,7 +210,7 @@ SPEC = {
                 "tools": ["spawn_agent", *READ_TOOLS, "write_file", "list_artifacts", "read_artifact"],
             },
             "delegable": {
-                "read_paths": [VER, TRUSTED, ENV, FROZEN, VISIBLE, HIDDEN],
+                "read_paths": [VER, TRUSTED, ENV, FROZEN, MODELS, VISIBLE, HIDDEN],
                 "write_paths": [CAND, BENCH, VER],
                 "tools": ["run", "edit_file", "publish_artifact"],
                 "allow_gpu": GPU,
@@ -233,9 +236,9 @@ SPEC = {
             "max_steps": 12,
             "system_prompt": BENCHMARKER,
             "mounts": [mount("bench", BENCH), *ro(("reference", REF), ("trusted", TRUSTED), ("candidate", CAND),
-                                                  *TOOLCHAIN, ("visible", VISIBLE))],
+                                                  *TOOLCHAIN, ("models", MODELS), ("visible", VISIBLE))],
             "capabilities": {
-                "read_paths": [BENCH, REF, TRUSTED, CAND, ENV, FROZEN, VISIBLE],
+                "read_paths": [BENCH, REF, TRUSTED, CAND, ENV, FROZEN, MODELS, VISIBLE],
                 "write_paths": [BENCH],
                 "tools": [*READ_TOOLS, "run", "publish_artifact"],
                 "allow_gpu": GPU,
@@ -247,10 +250,10 @@ SPEC = {
             "max_steps": 50,
             "system_prompt": VERIFIER,
             "mounts": [mount("verification", VER), *ro(("candidate", CAND), ("bench", BENCH), ("reference", REF),
-                                                       ("trusted", TRUSTED), *TOOLCHAIN, ("visible", VISIBLE),
-                                                       ("hidden", HIDDEN))],
+                                                       ("trusted", TRUSTED), *TOOLCHAIN, ("models", MODELS),
+                                                       ("visible", VISIBLE), ("hidden", HIDDEN))],
             "capabilities": {
-                "read_paths": [VER, CAND, BENCH, REF, TRUSTED, ENV, FROZEN, VISIBLE, HIDDEN],
+                "read_paths": [VER, CAND, BENCH, REF, TRUSTED, ENV, FROZEN, MODELS, VISIBLE, HIDDEN],
                 "write_paths": [VER],
                 "tools": [*READ_TOOLS, "write_file", "run", "list_artifacts", "read_artifact"],
                 "allow_gpu": GPU,

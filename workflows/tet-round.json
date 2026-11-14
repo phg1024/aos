@@ -10,6 +10,7 @@
       "__REFERENCE__",
       "__ENV__",
       "__FROZEN__",
+      "__MODELS__",
       "__VISIBLE__",
       "__HIDDEN__",
       "__ROUND_DIR__/trusted"
@@ -145,6 +146,11 @@
           "read_only": true
         },
         {
+          "name": "models",
+          "host_path": "__MODELS__",
+          "read_only": true
+        },
+        {
           "name": "visible",
           "host_path": "__VISIBLE__",
           "read_only": true
@@ -180,6 +186,7 @@
           "__ROUND_DIR__/trusted",
           "__ENV__",
           "__FROZEN__",
+          "__MODELS__",
           "__VISIBLE__",
           "__HIDDEN__"
         ],
@@ -296,6 +303,11 @@
           "read_only": true
         },
         {
+          "name": "models",
+          "host_path": "__MODELS__",
+          "read_only": true
+        },
+        {
           "name": "visible",
           "host_path": "__VISIBLE__",
           "read_only": true
@@ -309,6 +321,7 @@
           "__ROUND_DIR__/workspace/candidate",
           "__ENV__",
           "__FROZEN__",
+          "__MODELS__",
           "__VISIBLE__"
         ],
         "write_paths": [
@@ -367,6 +380,11 @@
           "read_only": true
         },
         {
+          "name": "models",
+          "host_path": "__MODELS__",
+          "read_only": true
+        },
+        {
           "name": "visible",
           "host_path": "__VISIBLE__",
           "read_only": true
@@ -386,6 +404,7 @@
           "__ROUND_DIR__/trusted",
           "__ENV__",
           "__FROZEN__",
+          "__MODELS__",
           "__VISIBLE__",
           "__HIDDEN__"
         ],

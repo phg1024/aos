@@ -109,6 +109,21 @@ class WorkflowTest(unittest.TestCase):
                 for b_path in mounted[i + 1:]:
                     self.assertFalse(render.nested(a_path, b_path), (aid, a_path, b_path))
 
+    def test_only_the_benchmarker_and_the_verifier_read_the_fitted_models(self):
+        # frozen-models/ holds the reference's fitted lego model: the material for a memorised-model cheat.
+        for aid, a in self.agents.items():
+            mounted = [m["host_path"] for m in a["mounts"]]
+            readable = a["capabilities"].get("read_paths", [])
+            if aid in ("benchmarker", "verifier"):
+                self.assertIn("__MODELS__", readable, aid)
+            else:
+                self.assertNotIn("__MODELS__", readable, aid)
+            if aid == "writer":
+                self.assertNotIn("__MODELS__", mounted)
+            for m in a["mounts"]:
+                if m["host_path"] == "__MODELS__":
+                    self.assertTrue(m["read_only"], aid)
+
     def test_the_bench_command_is_the_instruments(self):
         prompt = self.agents["benchmarker"]["system_prompt"]
         self.assertIn("__PYTHON__ -I __REFERENCE__/bench.py --round=__ROUND__ > record.json\n", prompt)
@@ -118,7 +133,7 @@ class RenderTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name).resolve()
-        self.dirs = {d: base / d for d in ("round", "reference", "env", "frozen", "visible", "hidden")}
+        self.dirs = {d: base / d for d in ("round", "reference", "env", "frozen", "models", "visible", "hidden")}
         for d in self.dirs.values():
             d.mkdir()
         self.py = self.dirs["env"] / "python3"
@@ -133,7 +148,7 @@ class RenderTest(unittest.TestCase):
         d.update(over)
         return [str(ROOT / "workflows" / "tet-round.json"), d["round"], "--round", over.get("round_n", "3"),
                 "--reference", d["reference"], "--python", str(self.py), "--env", d["env"], "--frozen", d["frozen"],
-                "--visible", d["visible"], "--hidden", d["hidden"], "--gpu", over.get("gpu", UUID)]
+                "--models", d["models"], "--visible", d["visible"], "--hidden", d["hidden"], "--gpu", over.get("gpu", UUID)]
 
     def test_fills_everything_once(self):
         self.assertEqual(quiet(render.main, self.argv()), 0)

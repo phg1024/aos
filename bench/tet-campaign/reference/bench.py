@@ -350,7 +350,7 @@ def bench(config: dict, round_no: int, python: str = sys.executable, confine=lan
             times.append(f["wall_seconds"])
         record["fit"]["median"] = statistics.median(times)
         # Render speed, then the spot-check of two of the timed poses against the reference.
-        params = frozen / "models" / "lego.npz"
+        params = refcommon.frozen_model(frozen, "lego")
         if not params.exists():
             import gradcheck
             import tetmesh

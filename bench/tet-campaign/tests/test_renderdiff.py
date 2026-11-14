@@ -64,7 +64,8 @@ for v in spec["variants"]:
     for job in cases["jobs"]:
         d = np.load(inputs / job["params"])["density"]
         cam = job["camera"]
-        img = np.full((cam["height"], cam["width"], 3), 1 / (1 + np.exp(-d.mean())))
+        # One tet's density, not the mean: two independent sets' means can nearly coincide, one value cannot.
+        img = np.full((cam["height"], cam["width"], 3), 1 / (1 + np.exp(-d[0] / 10)))
         img[0, 0] = cam["K"][0][2] / 1000.0
         if candidate and BEHAVIOUR == "perturb":
             img[:10, :10] += 0.05

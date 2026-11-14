@@ -13,7 +13,7 @@ forward mode): a fresh seed per invocation (--seed replays and is refused with -
 in a new directory, two confined children watched by memcap (the candidate in float32, then the truth,
 tetref in float64 at gradcheck.TRUTH_CHUNK_ROWS), the arrays deleted whatever happens.
 
-The model: one sampled set (gradcheck.sample_params), and <frozen>/models/lego.npz (the freeze-time
+The model: one sampled set (gradcheck.sample_params), and frozen-models/lego.npz (refcommon.frozen_model) (the freeze-time
 reference fit) with fresh noise, or until it exists a second sampled set. Each pose is rendered with every set, in turn,
 in one child, so an image cached across a change of params fails.
 
@@ -312,7 +312,7 @@ def check(candidate: Path, build_dir: Path, frozen: Path, quick: bool = False, s
     problem = gradcheck.lego_mesh_ok(lego_mesh)
     if problem:
         return failed(problem)
-    fitted = frozen / "models" / "lego.npz"
+    fitted = refcommon.frozen_model(frozen, "lego")
     work = Path(tempfile.mkdtemp(prefix="renderdiff-", dir=workdir))
     try:
         cases = write_cases(work / "inputs", seed, lego_mesh, quick, fitted if fitted.exists() else None)

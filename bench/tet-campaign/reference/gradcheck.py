@@ -24,7 +24,7 @@ The cases, fresh each invocation:
 - the frozen lego mesh at 400 x 400: two train views, whose jobs also carry the training loss against
   the view's image, and one random pose on the cameras' sphere (--quick: one train view).
 Each camera is rendered twice, in one child, with two parameter sets (so a result cached across a change
-of params is caught), and with --fitted / <frozen>/models/lego.npz, a third for lego: the reference's
+of params is caught), and with --fitted / frozen-models/lego.npz (refcommon.frozen_model), a third for lego: the reference's
 fitted model plus noise. Densities come from a target optical depth per tet, log-uniform over
 [1e-3, 10] (sample_params); the SH colours reach the clamp at 0.
 Each job's gradients are of a random linear functional, sum(cotangent * image), cotangent ~ N(0, 1).
@@ -427,7 +427,7 @@ def check(candidate: Path, build_dir: Path, frozen: Path, train: Path, quick: bo
     problem = lego_mesh_ok(lego_mesh)
     if problem:
         return failed(problem)
-    fitted = frozen / "models" / "lego.npz"
+    fitted = refcommon.frozen_model(frozen, "lego")
     work = Path(tempfile.mkdtemp(prefix="gradcheck-", dir=workdir))
     try:
         cases = write_cases(work / "inputs", seed, lego_mesh, train, quick, fitted if fitted.exists() else None)
@@ -630,6 +630,7 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
                             into[k] = min(into.get(k, math.inf), v)
                 low = min(best)
                 faults[name][cls] = {"separation": low[0], "by": low[1], "enough": low[0] >= FAULT_SEPARATION,
+                                     "per_seed": [v for v, _ in best], "per_seed_by": [k for _, k in best],
                                      "per_metric": table, "reported_metric": reported}
     # PER_JOB_CLASSES job by job (the largest over the variants), beside their class maxima.
     per_job = {}

@@ -357,6 +357,9 @@ class CalibrationTest(Tmp):
             self.assertTrue(all(f[cls]["enough"] for f in report["faults"].values()))
             where = "per_metric" if cls == "regular" else "reported_metric"
             self.assertAlmostEqual(report["faults"]["fault-sign_flip"][cls][where]["sh.rel_l2"], 0.3 / 1.2e-5)
+            per_seed = report["faults"]["fault-sign_flip"][cls]["per_seed"]
+            self.assertEqual(len(per_seed), 2)  # one best separation per seed, for the freeze review's min and median
+            self.assertEqual(min(per_seed), report["faults"]["fault-sign_flip"][cls]["separation"])
         self.assertEqual(report["findings"], [])
         # The degenerate class's gradient rel_l2 is reported, not judged, in the probes and the faults.
         self.assertNotIn("sh.rel_l2", report["probes"]["stop-1e-3"]["degenerate"]["worst_ratio"])
