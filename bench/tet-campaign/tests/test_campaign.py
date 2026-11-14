@@ -266,6 +266,23 @@ class LedgerTest(unittest.TestCase):
         s = self.run_round(end(3, "refused"))
         self.assertEqual(s.next_round(), (4, 1))
 
+    def test_a_new_best_must_beat_the_noise_floor(self):
+        # min_improvement 0.05 (the default; a campaign takes the freeze's): 900 s is the reference.
+        s = self.run_round(end(1, "accepted", fit=880.0))  # 2.2% faster: noise, not a new best
+        self.assertFalse(s.ends[-1]["new_best"])
+        self.assertEqual(s.best["round"], 0)
+        s = self.run_round(end(2, "accepted", fit=855.0))  # exactly 5%: a new best
+        self.assertTrue(s.ends[-1]["new_best"])
+        s = self.run_round(end(3, "accepted", fit=900.0))  # the reference's own time again
+        self.assertFalse(s.ends[-1]["new_best"])
+        self.assertEqual(s.best["fit_lego_seconds"], 855.0)
+
+    def test_init_takes_the_freezes_floor(self):
+        c = Path(self.tmp.name) / "c2"
+        self.assertEqual(ledger.main(["init", str(c), "--reference-fit-seconds", "1000", "--round-limit-seconds",
+                                      "12540", "--min-improvement", "0.031"]), 0)
+        self.assertEqual(ledger.State(ledger.read(c)).rules["min_improvement"], 0.031)
+
     def test_infrastructure_reruns_and_their_limit(self):
         s = self.run_round(end(1, "infrastructure", sha="a1"))
         self.assertEqual(s.next_round(), (1, 2))

@@ -67,7 +67,10 @@ MEASURED_FILES = ("reference/tetloop.py", "reference/hull.py", "reference/tetmes
                   "phase0/env/versions.env")
 MEASURED_DIRS = ("reference/tetref",)
 ACCEPT = ("gradcheck_calibration", "renderdiff_calibration", "freeze_lego", "freeze_ficus", "model_lego")
-REQUIRED = (("reference", "fit_lego_seconds"), ("reference", "short_fit_lego_seconds"), ("reference", "render_ms"),
+# The noise floor (reference_block): max(2%, 3 coefficients of variation of the reference's lego fits).
+MIN_IMPROVEMENT_FLOOR, NOISE_CVS = 0.02, 3.0
+REQUIRED = (("reference", "fit_lego_seconds"), ("reference", "min_improvement"), ("reference", "short_fit_lego_seconds"),
+            ("reference", "render_ms"),
             ("quality", "lego"), ("quality", "ficus"), ("gradcheck", "tolerances"), ("renderdiff", "tolerances"),
             ("measured_code",))
 
@@ -195,7 +198,12 @@ def reference_block(lego: dict, ficus: dict) -> dict:
         raise Refused("lego's short fits are not all there")
     if len(lego.get("render", [])) < RENDERS:
         raise Refused("lego's render runs are not all there")
-    return {"fit_lego_seconds": statistics.median(r["wall_seconds"] for r in lego["fits"]),
+    fits = [r["wall_seconds"] for r in lego["fits"]]
+    cv = statistics.stdev(fits) / statistics.mean(fits)
+    return {"fit_lego_seconds": statistics.median(fits),
+            # The campaign's noise floor: a new best must beat the best by at least this fraction of its fit
+            # time, and rounds that each improve by less count toward the plateau (campaign/ledger.py).
+            "fit_lego_cv": cv, "min_improvement": max(MIN_IMPROVEMENT_FLOOR, NOISE_CVS * cv),
             "fit_ficus_seconds": statistics.median(r["wall_seconds"] for r in ficus["fits"]),
             "short_fit_lego_seconds": statistics.median(r["wall_seconds"] for r in lego["short"]),
             "render_ms": statistics.median(r["median"] for r in lego["render"]),

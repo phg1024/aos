@@ -145,7 +145,10 @@ limit=${AOS_TET_ROUND_LIMIT:-$(python3 -I "$camp/make_workflow.py" --limit)} || 
 if [[ ! -e $campaign/ledger.jsonl ]]; then
   ref_fit=$(python3 -I -c 'import json, sys; print(float(json.load(open(sys.argv[1]))["reference"]["fit_lego_seconds"]))' \
     "$frozen/freeze.json") || { echo "campaign: $frozen/freeze.json has no reference.fit_lego_seconds" >&2; exit 5; }
-  ledger init "$campaign" --reference-fit-seconds "$ref_fit" --round-limit-seconds "$limit" > /dev/null || exit 5
+  min_improvement=$(python3 -I -c 'import json, sys; print(float(json.load(open(sys.argv[1]))["reference"]["min_improvement"]))' \
+    "$frozen/freeze.json") || { echo "campaign: $frozen/freeze.json has no reference.min_improvement" >&2; exit 5; }
+  ledger init "$campaign" --reference-fit-seconds "$ref_fit" --round-limit-seconds "$limit" \
+    --min-improvement "$min_improvement" > /dev/null || exit 5
 fi
 
 # identity_check WHEN: the endpoint's identity, live; returns identity.py's status.

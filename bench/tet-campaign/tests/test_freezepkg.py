@@ -110,6 +110,11 @@ class AssembleTest(Scratch):
         self.assertEqual(saved["renderdiff"], json.loads(self.cal["renderdiff"].read_text())["proposed"]["renderdiff"])
         self.assertEqual(saved["reference"]["fit_lego_seconds"], 1004.5)
         self.assertEqual(saved["reference"]["short_fit_lego_seconds"], 204.5)
+        # The noise floor: the fits 1000..1009 s vary by 0.3%, so the 2% floor holds, not 3 CVs.
+        import statistics
+        fits = [1000.0 + s for s in range(10)]
+        self.assertAlmostEqual(saved["reference"]["fit_lego_cv"], statistics.stdev(fits) / statistics.mean(fits))
+        self.assertEqual(saved["reference"]["min_improvement"], 0.02)
         self.assertEqual(saved["reference"]["render_ms"], 244.5)
         self.assertEqual((saved["aos_commit"], saved["review_sha256"]), ("a" * 40, freezepkg.sha256(self.review)))
         self.assertIn("reference/tetref/vectorized.py", saved["measured_code"])

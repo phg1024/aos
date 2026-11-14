@@ -42,7 +42,7 @@ import freezepkg
 code = freezepkg.code_hashes(S / "code")
 tol = {"tolerances": {"regular": {}}}
 freeze = {"format": freezepkg.FORMAT, "reference": {"fit_lego_seconds": 900.0, "short_fit_lego_seconds": 180.0,
-          "render_ms": 250.0}, "quality": {"lego": {}, "ficus": {}}, "gradcheck": tol, "renderdiff": tol,
+          "render_ms": 250.0, "min_improvement": 0.03}, "quality": {"lego": {}, "ficus": {}}, "gradcheck": tol, "renderdiff": tol,
           "measured_code": freezepkg.measured(code)}
 (S / "frozen" / "freeze.json").write_text(json.dumps(freeze))
 (S / "frozen" / "manifest.json").write_text(json.dumps(freezepkg.manifest(S, "a" * 40, [])))
@@ -238,6 +238,7 @@ else
   why=
   [[ $(field c1 round_end 0 outcome) == accepted ]] || why="$why; outcome $(field c1 round_end 0 outcome)"
   [[ $(field c1 round_end 0 new_best) == True ]] || why="$why; not the new best"
+  grep -q '"min_improvement": 0.03' "$S/campaigns/c1/ledger.jsonl" || why="$why; the ledger lacks the freeze's noise floor"
   sha=$(field c1 round_end 0 candidate_sha256)
   [[ -d $S/campaigns/c1/candidates/$sha ]] || why="$why; candidate not kept"
   grep -q "$UUID" "$rd/workflow.json" || why="$why; workflow not filled"

@@ -28,7 +28,8 @@ than min_improvement; or the next round would take the counted rounds past
 round_time_cap_seconds, estimating it by the longest counted round so far (the
 round's outer limit before there is one). The best candidate starts as the
 reference, at its freeze-time gate fit on lego; an accepted candidate becomes
-the best when its gate fit on lego is faster.
+the best when its gate fit on lego is faster by at least min_improvement, the
+freeze's noise floor (freeze.json reference.min_improvement, passed to init).
 
 ledger.md, which the agents read, gives per round the hypothesis, the outcome,
 the gate check that refused it, quality as pass or fail, and the trusted
@@ -150,7 +151,9 @@ class State:
             if fit is None:
                 raise ValueError("an accepted round needs fit_lego_seconds")
             outcome["improvement"] = (best - fit) / best
-            outcome["new_best"] = fit < best
+            # Faster by at least the noise floor (min_improvement, from the freeze), not by any amount: the
+            # reference against itself is otherwise a new best half the time.
+            outcome["new_best"] = outcome["improvement"] >= self.rules["min_improvement"]
         return outcome
 
     def stop_reason(self):
@@ -261,8 +264,9 @@ def main(argv=None) -> int:
 
     try:
         if command == "init":
+            extra = {"min_improvement": float(opt("--min-improvement"))} if "--min-improvement" in rest else {}
             rules = init(campaign, campaign.name, float(opt("--reference-fit-seconds")),
-                         int(opt("--round-limit-seconds")))
+                         int(opt("--round-limit-seconds")), **extra)
             print(json.dumps(rules, sort_keys=True))
         elif command == "next":
             state = resume(campaign)
