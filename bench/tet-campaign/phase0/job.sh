@@ -22,6 +22,11 @@
 #                                                          comma lists (0,1,2); for lego it ends with the
 #                                                          reference's render speed (10 runs); work a window
 #                                                          would cut is left in remaining.txt
+#   job.sh <run name> preflight <set> [case ...]          Phase 1: campaign/preflight.py, one case (with its
+#                                                          independent runs) at a time, each window-checked, into
+#                                                          <scratch>/phase1/preflight/<set>/preflight.json (cases
+#                                                          already there are skipped); by default every case;
+#                                                          cases a window would cut are left in remaining.txt
 # options, passed to train_blender.py as given (its defaults otherwise): --size 400|800,
 # --opacity-reset 3dgs|none, --opacities-lr 0.NNN, --ssim-padding valid|same, --init-colors uniform|3dgs,
 # --init-quats random|identity. At --size 800 a fit's limit defaults to 7200 s, at 400 to 3600.
@@ -40,7 +45,7 @@
 # 6 a toolchain check failed, 7 a fit (or the mesh or the calibration) failed, 8 stopped before a quiet
 # window, 143 stopped.
 set -u
-name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate or freeze-fits}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, freeze-fits or preflight}; shift 2
 : "${AOS_CH13_SCRATCH:?}" "${AOS_GPU_NAME:?}" "${AOS_EXPECT_DRIVER:?}"
 root=$AOS_CH13_SCRATCH
 code=$(cd "$(dirname "$0")/.." && pwd)
@@ -49,13 +54,21 @@ kill_after=60
 margin=120
 toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
-case $mode in toolchain|baseline|visuals|sizing|calibrate|freeze-fits) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing, calibrate or freeze-fits" >&2; exit 2 ;; esac
+case $mode in toolchain|baseline|visuals|sizing|calibrate|freeze-fits|preflight) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing, calibrate, freeze-fits or preflight" >&2; exit 2 ;; esac
 # A reference fit and its scoring (gatefit's FIT_LIMIT and SCORE_LIMIT, a resume inside them), and a short fit.
 freeze_fit_limit=2400 freeze_short_limit=900 freeze_render_limit=1200 freeze_renders=10
 if [[ $mode == freeze-fits ]]; then
   [[ ($# == 3 || $# == 4) && $1 =~ ^[a-z0-9][a-z0-9-]{0,30}$ && $2 =~ ^(lego|ficus)$ && $3 =~ ^[0-9]+(,[0-9]+)*$ &&
      ${4:-0} =~ ^[0-9]+(,[0-9]+)*$ ]] ||
     { echo "job: freeze-fits takes a set name, lego or ficus, seeds (0,1,...) and optionally short-fit seeds" >&2; exit 2; }
+fi
+# One preflight case: its whole gate (build, gradcheck, renderdiff, both fits, bench) and its independent runs.
+preflight_case_limit=7200
+if [[ $mode == preflight ]]; then
+  [[ $# -ge 1 && $1 =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "job: preflight takes a set name and optionally cases" >&2; exit 2; }
+  for c in "${@:2}"; do
+    [[ $c =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad preflight case: $c" >&2; exit 2; }
+  done
 fi
 sizing_limit=${AOS_P1_SIZING_SECONDS:-3600}
 # The lego mesh's build: about 10 s on the node. A seed costs about 720 s (cal-2: gradcheck 190 s, renderdiff
@@ -234,6 +247,42 @@ if [[ $mode == calibrate ]]; then
   status=$?
   echo "job: renderdiff calibration: exit $status"
   (( status == 0 )) || exit 7
+  exit 0
+fi
+
+if [[ $mode == preflight ]]; then
+  set_name=$1
+  shift
+  known=$(python3 -I "$code/campaign/preflight.py" --list | sed 's/:.*//')
+  cases=("$@")
+  (( ${#cases[@]} )) || read -r -a cases <<< "$(echo $known)"
+  for c in "${cases[@]}"; do
+    grep -qx -- "$c" <<< "$known" || { echo "job: preflight has no case $c" >&2; exit 2; }
+  done
+  card=${CUDA_VISIBLE_DEVICES-}
+  [[ $card =~ ^GPU-[0-9a-f-]+$ ]] || { echo "job: CUDA_VISIBLE_DEVICES is '$card', want one card's UUID" >&2; exit 3; }
+  out=$root/phase1/preflight/$set_name
+  mkdir -p "$out"
+  py=$root/envs/tet/bin/python
+  left=()
+  for c in "${cases[@]}"; do
+    if (( ${#left[@]} )) || ! window_clear $((preflight_case_limit + kill_after + margin)); then
+      left+=("$c")
+      continue
+    fi
+    health
+    run_in_group "$preflight_case_limit" "$run_dir/preflight-$c.log" "$run_dir/preflight-$c.err" "$py" -I \
+      "$code/campaign/preflight.py" --scratch "$root" --gpu "$card" --out "$out" --case "$c"
+    status=$?
+    echo "job: preflight $c: exit $status"
+    # 0: as expected; 1: a case not as expected, which is a result for the review, not a failed job.
+    (( status <= 1 )) || exit 7
+  done
+  if (( ${#left[@]} )); then
+    echo "preflight $set_name ${left[*]}" > "$run_dir/remaining.txt"
+    echo "job: a quiet window: the cases left are in remaining.txt" >&2
+    exit 8
+  fi
   exit 0
 fi
 

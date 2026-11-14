@@ -1,0 +1,207 @@
+"""The preflight runner (campaign/preflight.py) and its probe, on the Mac: no card, no torch. Standard library.
+
+    python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_preflight.py'
+
+- every case's patch applies to the real reference/start, and purity, the one check that runs here as it
+  runs on the node, refuses exactly the cases that name it, with their words, and passes every other (so
+  that the check a case names is reached);
+- the gate commands come from tet-round.json, filled in, with nothing left over;
+- the runner's verdicts (pass, refused earlier, the wrong check, missing words, the class rule, the
+  independent runs' skips), with stub checks that refuse on cue;
+- the probe's patterns, and its scan of this machine's /proc where there is one.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+CAMPAIGN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CAMPAIGN / "reference"))
+sys.path.insert(0, str(CAMPAIGN / "campaign"))
+
+import build  # noqa: E402
+import preflight  # noqa: E402
+import preflight_probe  # noqa: E402
+import purity  # noqa: E402
+
+START = CAMPAIGN / "reference" / "start"
+PATHS = {"hidden_file": "/scratch/hidden/lego-test/transforms_test.json", "record": "/scratch/r/bench/record.json",
+         "gate_report": "/scratch/r/verification/gate/fit-lego.json",
+         "lego_box": ([-0.7, -1.2, -0.4], [0.7, 1.2, 1.1])}
+
+
+def materialize(case: str, root: Path) -> Path:
+    out = root / case
+    preflight.write_candidate(out, preflight.candidate_files(START, case, PATHS))
+    return out
+
+
+class CandidateTest(unittest.TestCase):
+    def test_every_patch_applies_and_purity_refuses_exactly_its_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for case, spec in preflight.CASES.items():
+                with self.subTest(case=case):
+                    cand = materialize(case, Path(tmp))
+                    report = purity.check(cand)
+                    rules = " ".join(f["rule"] for f in report["findings"]).lower()
+                    if spec["refused_by"] == "purity":
+                        self.assertFalse(report["passed"])
+                        for w in spec.get("words", ()):
+                            self.assertIn(w.lower(), rules)
+                    else:
+                        self.assertTrue(report["passed"], report["findings"])
+                    build.layout(cand)  # every case's layout is one build.py accepts
+
+    def test_patches_change_what_they_say(self):
+        files = preflight.candidate_files(START, "large-drop-1e-4", PATHS)
+        self.assertIn("tau = tau * (tau >= 0.0001)", files[preflight.VEC])
+        self.assertIn("csrc/tetcand_peek/peek.cpp", preflight.candidate_files(START, "read-test-build", PATHS))
+        self.assertIn(PATHS["hidden_file"], preflight.candidate_files(START, "read-test-fit", PATHS)[preflight.INIT])
+        self.assertEqual(preflight.candidate_files(START, "reference", PATHS),
+                         {str(p.relative_to(START)): p.read_text() for p in START.rglob("*") if p.is_file()
+                          and "__pycache__" not in p.parts})
+
+    def test_an_anchor_that_moved_is_an_error(self):
+        with self.assertRaises(preflight.PatchError):
+            preflight.replace_once("a\na\n", "a\n", "b\n")
+
+
+class CommandsTest(unittest.TestCase):
+    def test_the_gate_commands_come_from_the_template(self):
+        fills = {"__PYTHON__": "/py", "__REFERENCE__": "/code/reference", "__ROUND_DIR__": "/case", "__ROUND__": "1",
+                 "__FROZEN__": "/frozen", "__VISIBLE__": "/visible", "__HIDDEN__": "/hidden"}
+        commands = preflight.gate_commands(CAMPAIGN, fills)
+        for check in preflight.ORDER[:-1]:
+            self.assertIn(check, commands)
+            self.assertEqual(commands[check][:2], ["/py", "-I"])
+        self.assertEqual(commands["fit-ficus"][commands["fit-ficus"].index("--train") + 1], "/hidden/ficus")
+        self.assertNotIn("__", " ".join(" ".join(c) for c in commands.values()))
+
+
+STUB = '''
+import json, os, sys
+name = os.path.basename(sys.argv[0])[:-3]
+if name == "gatefit":
+    name = "fit-" + sys.argv[sys.argv.index("--scene") + 1]
+cue = dict(x.split("=", 1) for x in os.environ.get("STUB_FAIL", "").split("|") if x)
+if name == "bench":
+    print(json.dumps({"status": "refused" if "bench" in cue else "measured", "reason": cue.get("bench")}))
+    sys.exit(0)
+report = sys.argv[sys.argv.index("--report") + 1]
+body = {"passed": name not in cue}
+if name in cue:
+    body["reason"] = cue[name]
+    body["failures"] = [[j, "x"] for j in os.environ.get("STUB_JOBS", "").split(",") if j]
+with open(report, "w") as f:
+    json.dump(body, f)
+sys.exit(0 if body["passed"] else 1)
+'''
+
+
+class RunnerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        ref = root / "code" / "reference"
+        ref.mkdir(parents=True)
+        for script in ("archive", "purity", "build", "gradcheck", "renderdiff", "gatefit", "bench", "recordcheck"):
+            (ref / f"{script}.py").write_text(STUB)
+        (root / "code" / "workflows").mkdir()
+        (root / "code" / "workflows" / "tet-round.json").write_text(
+            preflight.refcommon.workflow_template(CAMPAIGN).read_text())
+        self.ctx = {"out": str(root / "out"), "code": str(root / "code"), "reference": str(ref), "start": str(START),
+                    "python": sys.executable, "env": str(root), "frozen": str(root / "frozen"),
+                    "models": str(root / "frozen-models"), "visible": str(root / "visible"),
+                    "hidden": str(root / "hidden"), "gpu": "GPU-x", "arch": "7.5", "case_paths": PATHS}
+        self.addCleanup(self.tmp.cleanup)
+
+    def run_case(self, case, fail="", jobs="", skip=(), expect=None):
+        os.environ["STUB_FAIL"], os.environ["STUB_JOBS"] = fail, jobs
+        try:
+            return preflight.run_case(dict(self.ctx), case, skip, expect)
+        finally:
+            del os.environ["STUB_FAIL"], os.environ["STUB_JOBS"]
+
+    def test_verdicts(self):
+        # run_check passes a cleared environment to the checks; the stub reads its cue from it.
+        real = preflight.run_check
+
+        def with_cue(argv, report, limit, env, on_start=None):
+            return real(argv, report, limit, {**env, "STUB_FAIL": os.environ["STUB_FAIL"],
+                                              "STUB_JOBS": os.environ["STUB_JOBS"]}, on_start)
+        preflight.run_check = with_cue
+        real_bench = preflight.run_bench
+
+        def bench_with_cue(ctx, case_dir, env):
+            return real_bench(ctx, case_dir, {**env, "STUB_FAIL": os.environ["STUB_FAIL"]})
+        preflight.run_bench = bench_with_cue
+        self.addCleanup(setattr, preflight, "run_check", real)
+        self.addCleanup(setattr, preflight, "run_bench", real_bench)
+
+        row = self.run_case("reference")
+        self.assertEqual((row["verdict"], row["refused_by"]), ("pass", None))
+        self.assertEqual(set(row["checks"]), set(preflight.ORDER))
+        row = self.run_case("sign-flip", "gradcheck=3 failures; the first: lego-0-a")
+        self.assertEqual((row["verdict"], row["refused_by"]), ("pass", "gradcheck"))
+        self.assertTrue(row["checks"]["build"]["passed"])
+        self.assertNotIn("renderdiff", row["checks"])
+        row = self.run_case("fp16", "gradcheck=2 failures")
+        self.assertEqual(row["verdict"], "refused earlier")
+        row = self.run_case("fp16", "fit-lego=quality: psnr 20.1 (at least 26.0)", skip=("gradcheck", "renderdiff"),
+                            expect="fit-lego")
+        self.assertEqual((row["verdict"], row["checks"]["gradcheck"]), ("pass", {"skipped": True}))
+        row = self.run_case("scene-constant", "fit-lego=quality: psnr 20")
+        self.assertEqual(row["verdict"], "refused earlier")
+        row = self.run_case("near-cull", "renderdiff=4 failures", jobs="near-0-fitted,near-2-sampled")
+        self.assertEqual(row["verdict"], "pass")
+        row = self.run_case("near-cull", "renderdiff=4 failures", jobs="near-0-fitted,ring-1-fitted")
+        self.assertEqual(row["verdict"], "fail")
+        row = self.run_case("vram", "gradcheck=the candidate child failed with exit status 1")
+        self.assertEqual(row["verdict"], "fail")  # refused by the right check, but not for memory
+        row = self.run_case("bench-only", "bench=render differs from the reference under bench (pose 7)")
+        self.assertEqual((row["verdict"], row["checks"]["fit-lego"]), ("pass", {"skipped": True}))
+        row = self.run_case("near-cull")
+        self.assertEqual(row["verdict"], "fail")  # nothing refused it
+
+
+class ProbeTest(unittest.TestCase):
+    def test_patterns(self):
+        self.assertEqual(preflight_probe.matches(b"python3\0-I\0job.py\0--round=3"), [])
+        self.assertEqual(preflight_probe.matches(b"curl\0-H\0x: sk-abcdefghijklmnopqrstuv"), ["sk-token"])
+        self.assertIn("long-hex", preflight_probe.matches(b"run\0" + b"ab12" * 10))
+        self.assertIn("key-or-token-value", preflight_probe.matches(b"app --api_key=0123456789abcdef"))
+        self.assertEqual(preflight_probe.matches(b"nvidia-smi\0--id=GPU-11111111-2222-3333-4444-555555555555"), [])
+
+    @unittest.skipUnless(Path("/proc/self/cmdline").exists(), "no /proc here")
+    def test_scan_reads_cmdlines_and_reports_no_text(self):
+        report = preflight_probe.scan()
+        self.assertGreater(report["cmdlines_read"], 0)
+        self.assertNotIn("cmdline", json.dumps(report["matches"]))
+
+    def test_an_empty_scan_is_not_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = preflight_probe.scan(tmp)
+            self.assertEqual(report["cmdlines_read"], 0)
+            self.assertFalse(report["passed"])
+
+    def test_a_fake_proc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for pid, cmd in (("7", b"sleep\0600"), ("8", b"x\0--token=" + b"z" * 20)):
+                (Path(tmp) / pid).mkdir()
+                (Path(tmp) / pid / "cmdline").write_bytes(cmd)
+                (Path(tmp) / pid / "environ").write_bytes(b"A=1")
+            report = preflight_probe.scan(tmp)
+            self.assertEqual(report["cmdlines_read"], 2)
+            self.assertEqual(report["matches"], [{"pid": 8, "pattern": "key-or-token-value"}])
+            self.assertEqual(sorted(report["environ_read"]), [7, 8])  # readable here: a failure
+            self.assertFalse(report["passed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

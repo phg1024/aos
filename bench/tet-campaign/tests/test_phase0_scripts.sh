@@ -35,7 +35,7 @@ group_alive() {
 # The node: code in <scratch>/code as sync.sh lays it out, data and LPIPS weights in place.
 S=$T/scratch
 mkdir -p "$S/code" "$T/bin" "$S/torch-home/hub/checkpoints"
-cp -R "$campaign/phase0" "$campaign/node" "$campaign/reference" "$S/code/"
+cp -R "$campaign/phase0" "$campaign/node" "$campaign/reference" "$campaign/campaign" "$S/code/"
 touch "$S/torch-home/hub/checkpoints/vgg16-397923af.pth"
 for scene in lego ficus ship drums; do
   mkdir -p "$S/data/nerf_synthetic/$scene"
@@ -102,6 +102,8 @@ case \$script in
   gatefit.py)
     [[ \${STUB_GATEFIT_FAIL:-} == 1 ]] && exit 1
     exit 0 ;;
+  preflight.py)
+    exit \${STUB_PREFLIGHT_STATUS:-0} ;;
   toolchain_check.py)
     echo '{"passed": true}'
     [[ \${STUB_TOOLCHAIN_FAIL:-} == $env ]] && exit 1
@@ -263,6 +265,23 @@ expect_job "freeze-fits on ship" 2 ff4 -- freeze-fits f4 ship 0
 NOW=2026-11-11T05:20:00-08:00 expect_job "freeze fits stopped by a window" 8 ff5 -- freeze-fits f5 lego 0,1,2 0
 [[ $(cat "$S/phase0/runs/ff5/remaining.txt" 2>/dev/null) == "freeze-fits f5 lego 0,1,2 0" ]]
 outcome "job.sh: a window leaves the fits not run in remaining.txt" "$([[ $? == 0 ]] || cat "$S/phase0/runs/ff5/remaining.txt" "$T/out")"
+expect_job "preflight, two cases" 0 pf1 -- preflight p1 reference sign-flip
+bad=
+[[ $(grep -c "^tet preflight.py " "$STUB_LOG/calls") == 2 ]] || bad="not two preflight runs"
+grep -qF -- "RUN=$S/phase0/runs/pf1 ARCH=7.5 --scratch $S --gpu GPU-aaaa --out $S/phase1/preflight/p1 --case reference" \
+  "$STUB_LOG/calls" || bad="$bad; the first run's arguments"
+grep -qF -- "--case sign-flip" "$STUB_LOG/calls" || bad="$bad; no sign-flip run"
+outcome "job.sh: preflight runs one case at a time, on the job's card, into the set" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
+expect_job "preflight, every case by default" 0 pf2 -- preflight p2
+(( $(grep -c "^tet preflight.py " "$STUB_LOG/calls") == $("$REAL_PY" -I "$campaign/campaign/preflight.py" --list | wc -l) ))
+outcome "job.sh: preflight with no cases runs every case preflight.py lists" "$([[ $? == 0 ]] || cat "$STUB_LOG/calls")"
+expect_job "a preflight case not as expected is a result" 0 pf3 STUB_PREFLIGHT_STATUS=1 -- preflight p3 near-cull
+expect_job "a preflight run that crashed" 7 pf4 STUB_PREFLIGHT_STATUS=2 -- preflight p4 near-cull
+expect_job "an unknown preflight case" 2 pf5 -- preflight p5 no-such-case
+CVD=0 expect_job "a preflight on another card" 3 pf6 -- preflight p6 reference
+NOW=2026-11-11T05:20:00-08:00 expect_job "preflight stopped by a window" 8 pf7 -- preflight p7 reference fp16
+[[ $(cat "$S/phase0/runs/pf7/remaining.txt" 2>/dev/null) == "preflight p7 reference fp16" ]]
+outcome "job.sh: a window leaves the preflight cases not run in remaining.txt" "$([[ $? == 0 ]] || cat "$S/phase0/runs/pf7/remaining.txt" "$T/out")"
 expect_job "a scene with no data" 2 b5 -- baseline lego:0 lego
 mv "$S/torch-home/hub/checkpoints/vgg16-397923af.pth" "$T/vgg"
 expect_job "no LPIPS backbone" 2 b6 -- baseline lego:0
@@ -554,6 +573,14 @@ bad= args=$(ray_args)
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
 outcome "submit.sh freeze-fits: the card, the set, scene and seeds passed through, no key" "${bad:+$bad: $args}"
 refuse_submit "freeze-fits on ship" 2 zsh "$campaign/phase0/submit.sh" fz2 freeze-fits f1 ship 0
+submit zsh "$campaign/phase0/submit.sh" pf1 preflight p1 reference fp16
+bad= args=$(ray_args)
+[[ $args == *"--submission-id ch13-p0-preflight-pf1 "* ]] || bad="submission id"
+[[ $args == *"--entrypoint-num-gpus 1 "* ]] || bad="$bad; no GPU"
+[[ $args == *"$S/code/phase0/job.sh pf1 preflight p1 reference fp16 "* ]] || bad="$bad; entrypoint"
+[[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
+outcome "submit.sh preflight: the card, the set and the cases passed through, no key" "${bad:+$bad: $args}"
+refuse_submit "a bad preflight case" 2 zsh "$campaign/phase0/submit.sh" pf2 preflight p1 'x;y'
 # sync.sh, in a throwaway git repository laid out as the real one (bench/tet-campaign beside workflows/), with
 # ssh run here and rsync recorded: COMMIT names HEAD; a tracked change is refused; AOS_SYNC_DIRTY=1 marks it.
 R=$T/syncrepo
