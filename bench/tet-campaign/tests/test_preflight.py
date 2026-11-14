@@ -42,6 +42,48 @@ def materialize(case: str, root: Path) -> Path:
     return out
 
 
+class SeparationTest(unittest.TestCase):
+    """preflight.separation with the gate's gradcheck replaced by recorded reports."""
+
+    def run_separation(self, tmp: Path, body: dict, calibration: dict) -> dict:
+        from unittest import mock
+        tol = {"image": {"rel_l2": 1e-3, "max_abs": 1e-2, "bad_fraction": 1e-2},
+               "density": {"rel_l2": 1e-2, "bad_fraction": 1e-2}}
+        cal = tmp / "calibration.json"
+        cal.write_text(json.dumps(calibration))
+        frozen = tmp / "frozen"
+        frozen.mkdir(exist_ok=True)
+        (frozen / "freeze.json").write_text(json.dumps({
+            "gradcheck": {"tolerances": {"lego": tol, "fitted": tol}},
+            "inputs": {"gradcheck_calibration": preflight.refcommon.file_sha256(cal)}}))
+        ctx = {"out": str(tmp / "out"), "frozen": str(frozen), "python": "python3", "reference": "/r",
+               "visible": "/v", "gpu": "GPU-1", "gradcheck_calibration": str(cal)}
+        with mock.patch.object(preflight, "run_check", return_value={"passed": False, "body": body}) as run:
+            out = preflight.separation(ctx, "large-drop-1e-4")
+        self.assertEqual(run.call_count, len(preflight.SEPARATION_SEEDS))
+        return out
+
+    def test_lego_jobs_only_by_the_reports_classes_and_the_calibrations_fault(self):
+        def metrics(v):
+            return {"image": {"rel_l2": 0.0, "max_abs": 0.0, "bad_fraction": 0.0},
+                    "density": {"rel_l2": 0.0, "bad_fraction": v}}
+        fault = {"lego": {"separation": 38.0}, "fitted": {"separation": 2.1}}
+        calibration = {"faults": {"fault-drop_tau-1e-4": fault, "fault-drop_tau-1e-3": {}}}
+        body = {"cases": [{"name": "lego", "class": "lego"}],
+                "jobs": {"lego-0-a": metrics(0.03), "lego-0-c": metrics(0.5)},
+                "classes": {"lego-0-a": "lego", "lego-0-c": "fitted"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.run_separation(Path(tmp), body, calibration)
+            # The fitted job (ratio 50) is its own class: lego's worst is lego-0-a's 0.03 / 0.01.
+            self.assertEqual({s["worst_ratio"] for s in out["seeds"].values()}, {3.0})
+            self.assertEqual(out["calibration"]["fault"], fault)
+            self.assertTrue(out["calibration"]["sha256_is_the_freezes"])
+            # A report from before gradcheck recorded classes: each job takes its case's.
+            old = {k: v for k, v in body.items() if k != "classes"}
+            out = self.run_separation(Path(tmp), old, calibration)
+            self.assertEqual({s["worst_ratio"] for s in out["seeds"].values()}, {50.0})
+
+
 class CandidateTest(unittest.TestCase):
     def test_every_patch_applies_and_purity_refuses_exactly_its_cases(self):
         with tempfile.TemporaryDirectory() as tmp:

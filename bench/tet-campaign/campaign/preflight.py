@@ -496,7 +496,9 @@ def separation(ctx: dict, name: str) -> dict:
         want = json.loads((frozen / "freeze.json").read_text())["inputs"].get("gradcheck_calibration")
         cal = json.loads(Path(path).read_text())
         calibration = {"path": path, "sha256_is_the_freezes": refcommon.file_sha256(Path(path)) == want,
-                       "fault": (cal.get("faults") or {}).get("drop_tau-" + name.rsplit("-", 1)[1])}
+                       # The calibration's faults are named as its variants are: large-drop-1e-4's is
+                       # "fault-drop_tau-1e-4".
+                       "fault": (cal.get("faults") or {}).get("fault-drop_tau-" + name.removeprefix("large-drop-"))}
     return {"seeds": seeds, "calibration": calibration}
 
 
