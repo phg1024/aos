@@ -390,8 +390,8 @@ def diagnose(mesh: Path, train: Path, fitted: Path, out: Path, seeds: int = 2, r
             work.mkdir()
             inputs = work / "inputs"
             cases = gradcheck.write_cases(inputs, seed, mesh, train, False, fitted)
-            lego = [j for j in cases["jobs"] if j["class"] == "lego"]
-            only = dict(cases, jobs=lego, cases=[c for c in cases["cases"] if c["class"] == "lego"],
+            lego = [j for j in cases["jobs"] if j["case"] == "lego"]  # the fitted set's jobs are their own class
+            only = dict(cases, jobs=lego, cases=[c for c in cases["cases"] if c["name"] == "lego"],
                         meshes={"lego": cases["meshes"]["lego"]})
             (inputs / "cases.json").write_text(json.dumps(only) + "\n")
             base = {"inputs": str(inputs), "renderer": "tetref", "device": device}

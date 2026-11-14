@@ -477,11 +477,13 @@ def separation(ctx: dict, name: str) -> dict:
                "CUDA_VISIBLE_DEVICES": ctx["gpu"]}
         r = run_check(argv, report, LIMITS["gradcheck"], env)
         body = r["body"]
-        classes = {}
+        # Each job's class as the check assigned it (lego's fitted set is a class of its own); before gradcheck
+        # recorded them, its case's.
+        classes = dict(body.get("classes") or {})
         for c in body.get("cases", []):
             for jid in body.get("jobs", {}):
                 if jid.startswith(c["name"] + "-"):
-                    classes[jid] = c["class"]
+                    classes.setdefault(jid, c["class"])
         lego = {j: m for j, m in body.get("jobs", {}).items() if classes.get(j) == "lego"}
         worst = gradcheck.worst(lego, tolerances["lego"]) if lego else {}
         seeds[str(seed)] = {"passed": r["passed"], "worst_ratio": max((v for q in worst.values() for v in q.values()),

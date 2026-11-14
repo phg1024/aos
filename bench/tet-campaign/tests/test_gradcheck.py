@@ -182,6 +182,22 @@ class MetricsTest(unittest.TestCase):
         missing = gradcheck.compare_job({"image": good["image"]}, b)
         self.assertEqual(sorted(f[0] for f in gradcheck.judge(missing, LOOSE)), ["density", "sh"])
 
+    def test_the_fitted_class_judges_all_but_the_training_gradients(self):
+        b = {"image": np.ones((4, 4, 3)), "density": np.ones(5), "sh": np.ones((5, 4, 3)),
+             "density_train": np.ones(5), "sh_train": np.ones((5, 4, 3))}
+        good = {k: v.astype(np.float32) for k, v in b.items()}
+        train = gradcheck.compare_job(dict(good, density_train=good["density_train"] * -1.0,
+                                           sh_train=good["sh_train"] * 2.0), b)
+        self.assertEqual(gradcheck.judge(train, LOOSE, cls="fitted"), [])
+        self.assertEqual({f[0] for f in gradcheck.judge(train, LOOSE, cls="lego")}, {"density_train", "sh_train"})
+        for q in ("image", "density", "sh"):
+            off = gradcheck.compare_job(dict(good, **{q: good[q] * 1.01}), b)
+            self.assertEqual({f[:2] for f in gradcheck.judge(off, LOOSE, cls="fitted")},
+                             {(q, k) for k in gradcheck.metrics_for(q)}, q)
+        self.assertEqual(gradcheck.judged_table(["fitted"]),
+                         {"fitted": {"image": ["rel_l2", "max_abs", "bad_fraction"], "density": ["rel_l2", "bad_fraction"],
+                                     "sh": ["rel_l2", "bad_fraction"], "density_train": [], "sh_train": []}})
+
     def test_the_tolerance_rule(self):
         maxima = {"image": {"rel_l2": 1e-5, "max_abs": 5e-3, "bad_fraction": 0.0},
                   "sh": {"rel_l2": 2e-2, "bad_fraction": 1e-3}}
@@ -197,8 +213,24 @@ class MetricsTest(unittest.TestCase):
                          (1e-3, 4e-5, 8e-2, 4e-3))
         self.assertEqual(findings, ["degenerate: the reference's own float32 image.max_abs reaches 0.005, "
                                     "above the ceiling 0.001"])
-        self.assertEqual(gradcheck.CLASS_CEILINGS, {"degenerate": {
-            "image": {"rel_l2": 1e-4, "max_abs": 1e-3, "bad_fraction": 1e-3}, "gradient": {"bad_fraction": 1e-2}}})
+        # The fitted class: its gradient bad_fraction ceiling is 0.02 (gd-f3's 4.0e-3 keeps its 4x), and its
+        # training gradients, reported but not judged, are neither capped nor findings.
+        fitted = {"image": {"rel_l2": 1e-5, "max_abs": 5e-3, "bad_fraction": 0.0},
+                  "density": {"rel_l2": 1e-3, "bad_fraction": 4e-3}, "sh": {"rel_l2": 2e-2, "bad_fraction": 2.6e-3},
+                  "density_train": {"rel_l2": 0.5, "bad_fraction": 0.0158}, "sh_train": {"rel_l2": 0.3, "bad_fraction": 0.03}}
+        tol, findings = gradcheck.tolerances_from(fitted, "fitted")
+        self.assertEqual((tol["density"]["bad_fraction"], tol["sh"]["bad_fraction"]), (1.6e-2, 1.04e-2))
+        self.assertEqual((tol["image"]["max_abs"], tol["sh"]["rel_l2"]), (1e-2, 1e-2))  # the default ceilings
+        self.assertEqual((tol["density_train"]["bad_fraction"], tol["sh_train"]["rel_l2"]), (4 * 0.0158, 4 * 0.3))
+        self.assertEqual(findings, ["fitted: the reference's own float32 sh.rel_l2 reaches 0.02, above the ceiling 0.01"])
+        lego = gradcheck.tolerances_from({"density_train": {"rel_l2": 0.5, "bad_fraction": 0.0158}}, "lego")[1]
+        self.assertEqual(len(lego), 2)  # judged in lego: both are findings there
+        self.assertEqual(gradcheck.CLASS_CEILINGS, {
+            "degenerate": {"image": {"rel_l2": 1e-4, "max_abs": 1e-3, "bad_fraction": 1e-3},
+                           "gradient": {"bad_fraction": 1e-2}},
+            "fitted": {"image": {"rel_l2": 1e-3, "max_abs": 1e-2, "bad_fraction": 1e-2},
+                       "gradient": {"rel_l2": 1e-2, "bad_fraction": 2e-2}}})
+        self.assertEqual(gradcheck.CLASSES, ("regular", "degenerate", "lego", "fitted"))
         self.assertEqual(gradcheck.CEILED, gradcheck.CLASSES)
         self.assertEqual(gradcheck.CEILINGS, {"image": {"rel_l2": 1e-3, "max_abs": 1e-2, "bad_fraction": 1e-2},
                                               "gradient": {"rel_l2": 1e-2, "bad_fraction": 1e-2}})
@@ -256,6 +288,29 @@ class CasesTest(Tmp):
         self.assertEqual(len([j for j in quick["jobs"] if j["case"] == "lego"]), 2)
         again = gradcheck.write_cases(self.base / "again", 7, self.base / "lego.npz", scene)
         self.assertEqual(json.dumps(again["jobs"]), json.dumps(jobs))  # a seed replays exactly
+        self.assertNotIn("fitted", {j["class"] for j in jobs})  # no fitted model, no fitted class
+
+    def test_the_fitted_set_is_its_own_class(self):
+        scene = write_scene(self.base / "lego")
+        mesh = tetmesh.build(40, seed=1)
+        tetmesh.save(mesh, self.base / "lego.npz")
+        cases = gradcheck.write_cases(self.base / "in", 7, self.base / "lego.npz", scene,
+                                      fitted=fitted_model(mesh, self.base / "model.npz"))
+        lego = [j for j in cases["jobs"] if j["case"] == "lego"]
+        self.assertEqual({j["id"][-1]: j["class"] for j in lego}, {"a": "lego", "b": "lego", "c": "fitted"})
+        self.assertEqual(len(lego), 9)
+        case = next(c for c in cases["cases"] if c["name"] == "lego")
+        self.assertEqual((case["class"], case["set_classes"]), ("lego", {"c": "fitted"}))
+        self.assertTrue(all(c["set_classes"] == {} for c in cases["cases"] if c["name"] != "lego"))
+
+
+def fitted_model(mesh, path: Path) -> Path:
+    import tetloop
+    rng = np.random.default_rng(3)
+    T = len(mesh.tets)
+    tetloop.save_model(path, {"density": rng.normal(size=T), "sh": rng.normal(0, 0.3, (T, 4, 3))},
+                       {"mesh_sha256": mesh.meta["sha256"]})
+    return path
 
 
 class CheckTest(Tmp):
@@ -302,6 +357,30 @@ class CheckTest(Tmp):
         self.assertFalse(any("truth" in p for p in cand["read"]))  # the candidate never reads the truth
         self.assertLess(len(refcommon_bytes(report)), 64 * 1024)
         self.assertNotEqual(self.run_check()["seed"], report["seed"])  # fresh each time
+
+    def test_the_fitted_jobs_are_judged_in_their_class(self):
+        (self.frozen.parent / "frozen-models").mkdir()
+        fitted_model(tetmesh.load(self.frozen / "meshes" / "lego.npz"),
+                     self.frozen.parent / "frozen-models" / "lego.npz")
+        report = self.run_check()
+        self.assertTrue(report["passed"], report.get("reason"))
+        self.assertEqual(len(report["jobs"]), 31)  # the 28 and lego's fitted set, one job a view
+        self.assertEqual({j for j, c in report["classes"].items() if c == "fitted"},
+                         {"lego-0-c", "lego-1-c", "lego-2-c"})
+        # A freeze without the fitted class's tolerances is refused, not judged against lego's.
+        three = {c: LOOSE for c in ("regular", "degenerate", "lego")}
+        (self.frozen / "freeze.json").write_text(json.dumps({"gradcheck": {"tolerances": three}}))
+        report = self.run_check()
+        self.assertFalse(report["passed"])
+        self.assertIn("no gradcheck tolerances frozen for the classes ['fitted']", report["reason"])
+        # Judged against the fitted class's own: a fitted job over it fails there, under lego's it would pass.
+        tight = dict(LOOSE, image={"rel_l2": 0.0, "max_abs": 1.0, "bad_fraction": 1.0})
+        (self.frozen / "freeze.json").write_text(json.dumps({"gradcheck": {"tolerances": dict(
+            FROZEN_LOOSE, fitted=tight)}}))
+        report = self.run_check()
+        self.assertFalse(report["passed"])
+        self.assertEqual({f[0][-1] for f in report["failures"]}, {"c"})
+        self.assertTrue(all(f[0].startswith("lego-") for f in report["failures"]))
 
     def test_a_replay_uses_the_seed(self):
         a = self.run_check(seed=12345)
@@ -351,6 +430,27 @@ class CalibrationTest(Tmp):
         self.assertEqual(report["fitted_sha256"], gradcheck.refcommon.file_sha256(fitted))
         self.assertEqual(json.loads((self.base / "cal" / "calibration.json").read_text())["fitted_sha256"],
                          gradcheck.refcommon.file_sha256(fitted))
+
+    def test_the_fitted_class_is_calibrated_beside_lego(self):
+        scene = write_scene(self.base / "lego")
+        mesh = tetmesh.build(40, seed=1)
+        tetmesh.save(mesh, self.base / "lego.npz")
+        stub = self.base / "stub.py"
+        stub.write_text(f"#!{sys.executable}\n" + STUB.format(behaviour=""))
+        stub.chmod(0o755)
+        with mock.patch.object(gradcheck, "lego_mesh_ok", return_value=None):
+            report = gradcheck.calibrate(self.base / "lego.npz", scene, self.base / "cal", seeds=1,
+                                         fitted=fitted_model(mesh, self.base / "model.npz"), device="cpu",
+                                         confine=no_confinement([]), python=str(stub))
+        self.assertEqual(sorted(report["tolerances"]), sorted(gradcheck.CLASSES))
+        self.assertEqual(sorted(report["maxima"]), sorted(gradcheck.CLASSES))
+        for name in gradcheck.PROBES:
+            self.assertIn("fitted", report["probes"][name])
+        for name in report["faults"]:
+            self.assertEqual(len(report["faults"][name]["fitted"]["per_seed"]), 1)
+            self.assertIn("separation", report["faults"][name]["lego"])
+        self.assertEqual(report["judged"]["fitted"]["density_train"], [])
+        self.assertEqual(report["proposed"]["gradcheck"]["tolerances"]["fitted"], report["tolerances"]["fitted"])
 
     def test_tolerances_probes_and_faults(self):
         stub = self.base / "stub.py"

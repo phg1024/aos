@@ -25,7 +25,7 @@ The cases, fresh each invocation:
   the view's image, and one random pose on the cameras' sphere (--quick: one train view).
 Each camera is rendered twice, in one child, with two parameter sets (so a result cached across a change
 of params is caught), and with --fitted / frozen-models/lego.npz (refcommon.frozen_model), a third for lego: the reference's
-fitted model plus noise. Densities come from a target optical depth per tet, log-uniform over
+fitted model plus noise, whose jobs are a class of their own ("fitted"). Densities come from a target optical depth per tet, log-uniform over
 [1e-3, 10] (sample_params); the SH colours reach the clamp at 0.
 Each job's gradients are of a random linear functional, sum(cotangent * image), cotangent ~ N(0, 1).
 
@@ -42,8 +42,8 @@ four faults that do not enter the tolerances. A tolerance is min(MARGIN x the la
 CEILINGS, or a class's own in CLASS_CEILINGS); bad_fraction has a floor. It writes <out>/calibration.json for review: the maxima, the
 proposed tolerances, whether each early-termination probe passes them, each fault's separation (the
 best metric's value over its tolerance, at least FAULT_SEPARATION), and findings (a reference
-maximum above a ceiling), each per tolerance class (CLASSES: the regular small cases, the degenerate
-ones, lego). Nothing is frozen by this script.
+maximum above a ceiling on a judged metric), each per tolerance class (CLASSES: the regular small cases,
+the degenerate ones, lego's sampled sets, lego's fitted set). Nothing is frozen by this script.
 
 Exit status: 0 pass, 1 fail.
 """
@@ -81,17 +81,25 @@ BAD_FRACTION_FLOOR = 1e-4
 # Tolerance classes, calibrated apart: a ray along a face or through a vertex is a tie that float32 and
 # float64 may break differently (h3 diagnosis: a face-plane ray moved 0.027 of length between the face's
 # two tets), and one pooled maximum would let those cases loosen the rest.
-CLASSES = ("regular", "degenerate", "lego")
+# The fitted class (Book, from the gd-f3 diagnosis): lego's third param set, the fitted model plus noise,
+# is a reference near its optimum, unlike the sampled sets, and the float32 reference's error there is of
+# another kind (see JUDGED); pooled with lego's sampled sets, it lifted their tolerances past what
+# stop-1e-4 reaches.
+CLASSES = ("regular", "degenerate", "lego", "fitted")
 CASE_CLASS = {"vertex-400": "degenerate", "face-400": "degenerate", "lego": "lego"}
+FITTED_CLASS = "fitted"
 # Fixed beside the measured tolerances (Book, 2026-11-13): a tolerance never exceeds these, and a
 # reference maximum above one is a finding. The degenerate class has its own (Book, from gc-cal-1's
 # per-job maxima, about an order above them), and none on the gradients' rel_l2, which it reports
 # but does not judge (JUDGED).
 CEILINGS = {"image": {"rel_l2": 1e-3, "max_abs": 1e-2, "bad_fraction": 1e-2},
             "gradient": {"rel_l2": 1e-2, "bad_fraction": 1e-2}}
+# The fitted class's gradient bad_fraction ceiling is 0.02, so that its tolerance is MARGIN x gd-f3's 4.0e-3
+# (the linear functional's float32 accumulation on small elements), not capped at 2.5x; the rest are CEILINGS.
 CLASS_CEILINGS = {"degenerate": {"image": {"rel_l2": 1e-4, "max_abs": 1e-3, "bad_fraction": 1e-3},
-                                 "gradient": {"bad_fraction": 1e-2}}}
-CEILED = ("regular", "degenerate", "lego")
+                                 "gradient": {"bad_fraction": 1e-2}},
+                  "fitted": {"image": CEILINGS["image"], "gradient": {"rel_l2": 1e-2, "bad_fraction": 2e-2}}}
+CEILED = ("regular", "degenerate", "lego", "fitted")
 # Reported job by job in the calibration, beside the class maxima.
 PER_JOB_CLASSES = ("degenerate",)
 FAULT_SEPARATION = 10.0
@@ -121,7 +129,14 @@ def metrics_for(quantity: str) -> tuple:
 # (the face case's two tets are made equal) but the per-tet split of the gradients is not: gc-cal-1's
 # seed-1 face job moved one in-plane segment, and so its SH gradient (sh rel_l2 2e-2), from one tet of
 # the pair to the other. So the degenerate class judges its gradients by bad_fraction alone.
-JUDGED = {"degenerate": {"density": ("bad_fraction",), "sh": ("bad_fraction",)}}
+# Near the fitted model's optimum the training loss's L1 term is ill-posed in float32: its subgradient,
+# sign(image - target), flips wherever the residual is within the float32 image's rounding (gd-f3: residual
+# p10 4e-6, the float32 image error's p90 3.6e-6; 0.15% of pixel-channels flipped, and half of
+# density_train's bad tets crossed one, against 2% of the visible tets), and near the optimum the gradient
+# is a cancellation (density_train rms 1.9e-8, the linear functional's 3.5e-3). So the fitted class judges
+# the image and the linear functional's gradients, and reports density_train and sh_train unjudged.
+JUDGED = {"degenerate": {"density": ("bad_fraction",), "sh": ("bad_fraction",)},
+          "fitted": {"density_train": (), "sh_train": ()}}
 
 
 def judged(quantity: str, cls: str) -> tuple:
@@ -283,9 +298,11 @@ def write_cases(inputs: Path, seed: int, lego_mesh: Path, train: Path, quick: bo
         (inputs / d).mkdir()
     cases = {"seed": seed, "meshes": {}, "jobs": [], "cases": []}
 
-    def add(case: str, mesh_name: str, mesh, cams: list, param_sets) -> None:
+    def add(case: str, mesh_name: str, mesh, cams: list, param_sets, set_classes=()) -> None:
+        """set_classes: a class per param set, where a set's class is not its case's (lego's fitted set)."""
         cases["cases"].append({"name": case, "class": case_class(case), "mesh": mesh_name, "tets": int(len(mesh.tets)),
-                               "views": len(cams), "size": [cams[0][0]["width"], cams[0][0]["height"]]})
+                               "views": len(cams), "size": [cams[0][0]["width"], cams[0][0]["height"]],
+                               "set_classes": {"abc"[j]: c for j, c in enumerate(set_classes) if c}})
         for k, (camera, target, depth) in enumerate(cams):
             sets = param_sets(depth)
             cot = rng.normal(size=(camera["height"], camera["width"], 3)).astype(np.float32)
@@ -293,7 +310,8 @@ def write_cases(inputs: Path, seed: int, lego_mesh: Path, train: Path, quick: bo
                 jid = f"{case}-{k}-{'abc'[j]}"
                 np.savez(inputs / "params" / f"{jid}.npz", density=params["density"], sh=params["sh"])
                 np.save(inputs / "cotangents" / f"{jid}.npy", cot)
-                job = {"id": jid, "case": case, "class": case_class(case), "mesh": mesh_name, "camera": camera,
+                cls = (set_classes[j] if j < len(set_classes) else None) or case_class(case)
+                job = {"id": jid, "case": case, "class": cls, "mesh": mesh_name, "camera": camera,
                        "params": f"params/{jid}.npz", "cotangent": f"cotangents/{jid}.npy", "target": None}
                 if target is not None:
                     np.save(inputs / "targets" / f"{jid}.npy", target)
@@ -327,7 +345,8 @@ def write_cases(inputs: Path, seed: int, lego_mesh: Path, train: Path, quick: bo
                              "sh": base["sh"] + rng.normal(0, 0.02, base["sh"].shape)})
             return sets
 
-        add("lego", "lego", lego, [(c, t, None) for c, t in lego_cameras(rng, train, quick)], lego_sets)
+        add("lego", "lego", lego, [(c, t, None) for c, t in lego_cameras(rng, train, quick)], lego_sets,
+            (None, None, FITTED_CLASS) if base is not None else ())
     (inputs / "cases.json").write_text(json.dumps(cases) + "\n")
     return cases
 
@@ -433,6 +452,10 @@ def check(candidate: Path, build_dir: Path, frozen: Path, train: Path, quick: bo
     try:
         cases = write_cases(work / "inputs", seed, lego_mesh, train, quick, fitted if fitted.exists() else None)
         report["cases"] = cases["cases"]
+        report["classes"] = {j["id"]: j["class"] for j in cases["jobs"]}
+        missing = sorted({j["class"] for j in cases["jobs"]} - set(tolerances))
+        if missing:
+            return failed(f"no gradcheck tolerances frozen for the classes {missing} in {frozen}/freeze.json")
         nvml = nvml if nvml is not None else open_nvml(device)
         runs = {}
         runs["candidate"] = run_child({"inputs": str(work / "inputs"), "out": str(work / "candidate"),
@@ -501,7 +524,8 @@ def calibration_variants() -> list:
 
 def tolerances_from(maxima: dict, cls: str = "regular") -> tuple:
     """(tolerances, findings) of one class from the reference's maxima {quantity: {metric: value}}:
-    MARGIN x the maximum (bad_fraction at least its floor), capped by CEILINGS in the CEILED classes."""
+    MARGIN x the maximum (bad_fraction at least its floor), capped by CEILINGS in the CEILED classes on the
+    metrics the class is judged on (JUDGED); a reported-only metric is neither capped nor a finding."""
     tol, findings = {}, []
     for q, ms in maxima.items():
         tol[q] = {}
@@ -509,7 +533,7 @@ def tolerances_from(maxima: dict, cls: str = "regular") -> tuple:
             t = MARGIN * value
             if name == "bad_fraction":
                 t = max(t, BAD_FRACTION_FLOOR)
-            cap = ceiling(q, cls).get(name) if cls in CEILED else None
+            cap = ceiling(q, cls).get(name) if cls in CEILED and name in judged(q, cls) else None
             if cap is not None:
                 if value > cap:
                     findings.append(f"{cls}: the reference's own float32 {q}.{name} reaches {value:.3g}, "
