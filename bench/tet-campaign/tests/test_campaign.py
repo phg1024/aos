@@ -277,6 +277,28 @@ class LedgerTest(unittest.TestCase):
         self.assertFalse(s.ends[-1]["new_best"])
         self.assertEqual(s.best["fit_lego_seconds"], 855.0)
 
+    def test_the_plateau_is_its_own_rule(self):
+        # A 2% noise floor: 3% improvements are new bests, but two in a row are a plateau under the plan's 5%.
+        c = Path(self.tmp.name) / "c3"
+        ledger.init(c, "c3", reference_fit_seconds=1000.0, round_limit_seconds=12540, min_improvement=0.02)
+        self.c = c
+        s = self.run_round(end(1, "accepted", fit=970.0))
+        self.assertTrue(s.ends[-1]["new_best"])
+        self.assertIsNone(s.stop_reason())
+        s = self.run_round(end(2, "accepted", fit=940.0))
+        self.assertTrue(s.ends[-1]["new_best"])
+        self.assertRegex(s.stop_reason(), "less than 5%")
+
+    def test_a_noise_floor_above_the_plateau_raises_it(self):
+        # A floor of 8%: a 6% round is not a new best, so it cannot count as progress either.
+        c = Path(self.tmp.name) / "c4"
+        ledger.init(c, "c4", reference_fit_seconds=1000.0, round_limit_seconds=12540, min_improvement=0.08)
+        self.c = c
+        s = self.run_round(end(1, "accepted", fit=940.0))
+        self.assertFalse(s.ends[-1]["new_best"])
+        s = self.run_round(end(2, "accepted", fit=940.0))
+        self.assertRegex(s.stop_reason(), "less than 8%")
+
     def test_init_takes_the_freezes_floor(self):
         c = Path(self.tmp.name) / "c2"
         self.assertEqual(ledger.main(["init", str(c), "--reference-fit-seconds", "1000", "--round-limit-seconds",

@@ -24,7 +24,7 @@ checked before each round: a pipeline failure; the same candidate's round
 ending infrastructure twice in a row; more infrastructure rounds than
 may be rerun; max_rounds counted; dry_rounds counted in a row with nothing
 accepted; plateau_rounds accepted in a row, each improving the best by less
-than min_improvement; or the next round would take the counted rounds past
+than plateau_improvement (5%, the plan's; never less than min_improvement); or the next round would take the counted rounds past
 round_time_cap_seconds, estimating it by the longest counted round so far (the
 round's outer limit before there is one). The best candidate starts as the
 reference, at its freeze-time gate fit on lego; an accepted candidate becomes
@@ -49,7 +49,11 @@ DEFAULTS = {
     "max_infrastructure": 3,
     "dry_rounds": 3,
     "plateau_rounds": 2,
+    # The noise floor: the least improvement that makes a new best. A campaign takes the freeze's
+    # (freeze.json reference.min_improvement, max(2%, 3 CVs)); this default is for tests.
     "min_improvement": 0.05,
+    # The plan's plateau: progress worth continuing for, a separate question from the noise floor.
+    "plateau_improvement": 0.05,
     "round_time_cap_seconds": 14 * 3600,
 }
 COUNTED = ("accepted", "refused")
@@ -175,11 +179,13 @@ class State:
         tail = self.counted[-r["dry_rounds"]:]
         if len(tail) == r["dry_rounds"] and all(e["outcome"] != "accepted" for e in tail):
             return f"{r['dry_rounds']} rounds in a row with nothing accepted"
+        # Never below the noise floor: a round that is not a new best is not progress either.
+        plateau = max(r.get("plateau_improvement", DEFAULTS["plateau_improvement"]), r["min_improvement"])
         tail = self.counted[-r["plateau_rounds"]:]
         if len(tail) == r["plateau_rounds"] and all(
-                e["outcome"] == "accepted" and e["improvement"] < r["min_improvement"] for e in tail):
+                e["outcome"] == "accepted" and e["improvement"] < plateau for e in tail):
             return (f"{r['plateau_rounds']} accepted rounds in a row each improved the best by less than "
-                    f"{r['min_improvement']:.0%}")
+                    f"{plateau:.0%}")
         used = sum(e["seconds"] for e in self.counted)
         estimate = max((e["seconds"] for e in self.counted), default=r["round_limit_seconds"])
         if used + estimate > r["round_time_cap_seconds"]:
