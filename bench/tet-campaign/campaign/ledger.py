@@ -24,7 +24,8 @@ checked before each round: a pipeline failure; the same candidate's round
 ending infrastructure twice in a row; more infrastructure rounds than
 may be rerun; max_rounds counted; dry_rounds counted in a row with nothing
 accepted; plateau_rounds accepted in a row, each improving the best by less
-than plateau_improvement (5%, the plan's; never less than min_improvement); or the next round would take the counted rounds past
+than plateau_improvement (5%, the plan's; never less than min_improvement);
+or the next round would take the counted rounds past
 round_time_cap_seconds, estimating it by the longest counted round so far (the
 round's outer limit before there is one). The best candidate starts as the
 reference, at its freeze-time gate fit on lego; an accepted candidate becomes

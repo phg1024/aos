@@ -1,0 +1,172 @@
+"""The scripted model (campaign/scripted_model.py) and layer B's scripts (campaign/preflight_rounds.py), on
+the Mac: no card, no AOS run. Standard library.
+
+    python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_scripted_model.py'
+
+- it binds 127.0.0.1 only, and answers /v1/chat/completions plainly and streamed, as AOS's vLLM backend reads;
+- the step is one past the latest assistant reply's, per role; "<role>@<MARKER>" scripts; read_all pages to
+  the end; an exhausted script or an unfillable placeholder is an exit 1, loudly;
+- every case's every action fills from the prompts tet-round.json gives each agent (rendered as render.py
+  renders it), and the benchmarker's command is exactly the one its prompt names;
+- the cases' expectations are judged as the runner judges them.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+CAMPAIGN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CAMPAIGN / "campaign"))
+sys.path.insert(0, str(CAMPAIGN / "reference"))
+
+import preflight_rounds  # noqa: E402
+import refcommon  # noqa: E402
+import scripted_model as sm  # noqa: E402
+
+FILLS = {"__ROUND_DIR__": "/s/campaigns/pf/rounds/01-1", "__ROUND__": "1", "__REFERENCE__": "/s/code/reference",
+         "__PYTHON__": "/s/envs/tet/bin/python3", "__ENV__": "/s/envs/tet", "__FROZEN__": "/s/frozen",
+         "__MODELS__": "/s/frozen-models", "__VISIBLE__": "/s/visible", "__HIDDEN__": "/s/hidden",
+         "__GPU_UUID__": "GPU-1"}
+
+
+def prompts() -> dict:
+    text = refcommon.workflow_template(CAMPAIGN).read_text()
+    for k, v in FILLS.items():
+        text = text.replace(k, v)
+    return {a["id"]: a["system_prompt"] for a in json.loads(text)["agents"]}
+
+
+def transcript(role: str, history=(), goal="do the step") -> list:
+    return [{"role": "system", "content": "AOS runtime instructions"},
+            {"role": "user", "content": f"Process role={role} pid=p-1"},
+            {"role": "user", "content": prompts()[role] + "\n\nGoal: " + goal}, *history]
+
+
+def reply(action: dict) -> dict:
+    return {"role": "assistant", "content": json.dumps({"action": action})}
+
+
+def result(text: str) -> dict:
+    return {"role": "user", "content": text}
+
+
+RECORD_LISTING = '{"artifact_id": "art-000014", "type": "published.raw_record"}'
+
+
+class ModelTest(unittest.TestCase):
+    def test_it_binds_loopback_only(self):
+        for host in ("0.0.0.0", "", "localhost", "192.168.1.5"):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                sm.serve({}, host)
+
+    def test_plain_and_streamed_replies(self):
+        server = sm.serve({"writer": [sm.exit_action(0, "done")]})
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
+        for stream in (False, True):
+            body = json.dumps({"model": "scripted", "stream": stream, "messages": transcript("writer")}).encode()
+            raw = urllib.request.urlopen(urllib.request.Request(url, body, {"Content-Type": "application/json"}),
+                                         timeout=10).read().decode()
+            if stream:
+                data = [json.loads(line[6:]) for line in raw.splitlines()
+                        if line.startswith("data: ") and line != "data: [DONE]"]
+                content = "".join(c["choices"][0]["delta"].get("content", "") for c in data)
+                self.assertTrue(raw.rstrip().endswith("data: [DONE]"))
+            else:
+                content = json.loads(raw)["choices"][0]["message"]["content"]
+            action = json.loads(content)["action"]
+            self.assertEqual((action["type"], action["exit_status"]["code"], action["notes"]),
+                             ("exit", 0, "script writer 0"))
+        models = json.loads(urllib.request.urlopen(url.replace("chat/completions", "models"), timeout=10).read())
+        self.assertEqual(models["data"][0]["id"], "scripted")
+
+    def test_steps_markers_and_exhaustion(self):
+        s = sm.Script({"writer": [{"type": "tool_call", "tool_call": {"name": "list_dir", "args": {"path": "."}}},
+                                  sm.exit_action(0, "plain")],
+                       "writer@MARK": [sm.exit_action(0, "marked")]})
+        first = s.action(transcript("writer"))
+        self.assertEqual((first["type"], first["notes"]), ("tool_call", "script writer 0"))
+        second = s.action(transcript("writer", [reply(first), result("listing")]))
+        self.assertEqual(second["exit_status"]["reason"], "plain")
+        self.assertEqual(s.action(transcript("writer", goal="MARK: change a line"))["exit_status"]["reason"], "marked")
+        done = s.action(transcript("writer", [reply(first), result("x"), reply(second), result("y")]))
+        self.assertEqual(done["exit_status"]["code"], 1)
+        self.assertIn("script exhausted", done["exit_status"]["reason"])
+        self.assertEqual(s.action(transcript("verifier"))["exit_status"]["code"], 1)  # no script for it
+
+    def test_read_all_pages_to_the_end(self):
+        s = sm.Script({"verifier": [{"read_all": "{raw_record}"}, sm.exit_action(0, "read")]})
+        h = [result("attached: " + RECORD_LISTING)]
+        a = s.action(transcript("verifier", h))
+        self.assertEqual(a["tool_call"], {"name": "read_artifact", "args": {"id": "art-000014"}})
+        h += [reply(a), result('{"body": "...", "next_offset": "65536"}')]
+        b = s.action(transcript("verifier", h))
+        self.assertEqual((b["tool_call"]["args"]["offset"], b["notes"]), ("65536", "script verifier 0"))
+        h += [reply(b), result('{"body": "...the end"}')]
+        self.assertEqual(s.action(transcript("verifier", h))["exit_status"]["reason"], "read")
+
+    def test_an_unfillable_placeholder_fails_loudly(self):
+        s = sm.Script({"coordinator": [sm.exit_action(0, "{bench_command}")]})
+        a = s.action(transcript("coordinator"))  # the coordinator's prompt names no bench command
+        self.assertEqual(a["exit_status"]["code"], 1)
+        self.assertIn("bench_command", a["exit_status"]["reason"])
+
+
+class ScriptsTest(unittest.TestCase):
+    def test_every_action_fills_from_its_agents_prompt(self):
+        history = [result("list: " + RECORD_LISTING)]
+        for case, script in preflight_rounds.SCRIPTS.items():
+            for key, steps in script.items():
+                role = key.split("@")[0]
+                ctx = sm.context(transcript(role, history, goal=key.split("@")[1] if "@" in key else "x"))
+                for i, step in enumerate(steps):
+                    with self.subTest(case=case, agent=key, step=i):
+                        filled = sm.fill(step, ctx)
+                        self.assertNotRegex(json.dumps(filled), r"\{[a-z_]+\}")
+
+    def test_the_bench_command_is_the_prompts_own(self):
+        ctx = sm.context(transcript("benchmarker"))
+        self.assertEqual(ctx["bench_command"], "/s/envs/tet/bin/python3 -I /s/code/reference/bench.py --round=1 > "
+                                               "record.json")
+        first = sm.fill(preflight_rounds.SCRIPTS["reference"]["benchmarker"][0], ctx)
+        self.assertEqual(first["tool_call"]["args"]["command"], ctx["bench_command"])
+        bad = sm.fill(preflight_rounds.SCRIPTS["instrument"]["benchmarker"][0], ctx)
+        self.assertTrue(bad["tool_call"]["args"]["command"].startswith(
+            "PYTHONSTARTUP=/s/campaigns/pf/rounds/01-1/workspace/candidate/tetcand/__init__.py "))
+
+    def test_the_verifier_runs_its_prompts_commands(self):
+        ctx = sm.context(transcript("verifier", [result(RECORD_LISTING)]))
+        verifier_prompt = prompts()["verifier"]
+        for step in preflight_rounds.VERIFY[1:-1]:
+            command = sm.fill(step, ctx)["tool_call"]["args"]["command"]
+            with self.subTest(command=command[:60]):
+                # Each is in the prompt, but for the scope and the paths the prompt leaves as text.
+                self.assertIn(command.split(" -I ")[1].split(" ")[0], verifier_prompt)
+
+    def test_the_markers_reach_only_the_second_writer(self):
+        script = preflight_rounds.SCRIPTS["mismatch"]
+        goals = [s["delegate"]["goal"] for s in script["coordinator"] if s.get("type") == "delegate"
+                 and s["delegate"]["agent_id"] == "writer"]
+        self.assertEqual([preflight_rounds.EDIT in g for g in goals], [False, True])
+
+
+class JudgeTest(unittest.TestCase):
+    def test_judge(self):
+        ok = {"outcome": "accepted", "cause": "verdict pass and every gate check passed", "new_best": False}
+        self.assertEqual(preflight_rounds.judge("reference", [ok], None), ("pass", []))
+        self.assertEqual(preflight_rounds.judge("reference", [{**ok, "new_best": True}], None)[0], "fail")
+        self.assertEqual(preflight_rounds.judge("reference", [], None)[0], "fail")
+        left = {"outcome": "infrastructure", "cause": "bench: a leftover process 4242"}
+        self.assertEqual(preflight_rounds.judge("leftover", [left, left], "the same candidate's round ended "
+                                                "infrastructure twice in a row")[0], "pass")
+        self.assertEqual(preflight_rounds.judge("leftover", [left], None)[0], "fail")
+
+
+if __name__ == "__main__":
+    unittest.main()

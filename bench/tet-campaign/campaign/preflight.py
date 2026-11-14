@@ -473,7 +473,8 @@ def separation(ctx: dict, name: str) -> dict:
                 str(case_dir / "verification" / "gate" / "archive" / "candidate"), "--build",
                 str(case_dir / "verification" / "gate" / "build"), "--scene", "lego", "--frozen", ctx["frozen"],
                 "--train", str(Path(ctx["visible"]) / "lego"), "--seed", str(seed), "--report", str(report)]
-        env = {"PATH": "/usr/bin:/bin", "LANG": "C", "TMPDIR": str(case_dir / "tmp"), "CUDA_VISIBLE_DEVICES": ctx["gpu"]}
+        env = {"PATH": "/usr/bin:/bin", "LANG": "C", "TMPDIR": str(case_dir / "tmp"),
+               "CUDA_VISIBLE_DEVICES": ctx["gpu"]}
         r = run_check(argv, report, LIMITS["gradcheck"], env)
         body = r["body"]
         classes = {}
@@ -507,7 +508,8 @@ def lego_box(frozen: Path) -> tuple:
         density = z["density"].astype(np.float64)
     dense = np.log1p(np.exp(np.minimum(density, 30))) > 1.0
     centroids = mesh.vertices.astype(np.float64)[mesh.tets[dense]].mean(1)
-    return ([round(float(x), 4) for x in centroids.min(0) - 0.05], [round(float(x), 4) for x in centroids.max(0) + 0.05])
+    lo, hi = centroids.min(0) - 0.05, centroids.max(0) + 0.05
+    return [round(float(x), 4) for x in lo], [round(float(x), 4) for x in hi]
 
 
 def probe(ctx: dict) -> dict:
@@ -519,7 +521,8 @@ def probe(ctx: dict) -> dict:
     out.mkdir(parents=True)
     preexec = landlock.confine([ctx["reference"], str(HERE)], str(out), gpu=ctx["gpu"])
     r = subprocess.run([ctx["python"], "-I", str(HERE / "preflight_probe.py"), str(out), ctx["gpu"]],
-                       preexec_fn=preexec, env={"PATH": "/usr/bin:/bin", "LANG": "C", "CUDA_VISIBLE_DEVICES": ctx["gpu"]},
+                       preexec_fn=preexec,
+                       env={"PATH": "/usr/bin:/bin", "LANG": "C", "CUDA_VISIBLE_DEVICES": ctx["gpu"]},
                        capture_output=True, timeout=300)
     try:
         return {"exit": r.returncode, **json.loads((out / "probe.json").read_text())}
