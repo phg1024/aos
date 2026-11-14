@@ -99,6 +99,9 @@ case \$script in
   renderdiff.py)
     [[ \${STUB_RENDERDIFF_FAIL:-} == 1 ]] && exit 1
     exit 0 ;;
+  graddiag.py)
+    [[ \${STUB_GRADDIAG_FAIL:-} == 1 ]] && exit 1
+    exit 0 ;;
   gatefit.py)
     [[ \${STUB_GATEFIT_FAIL:-} == 1 ]] && exit 1
     exit 0 ;;
@@ -262,6 +265,33 @@ expect_job "a failed renderdiff calibration" 7 gc8 STUB_RENDERDIFF_FAIL=1 -- cal
 expect_job "eleven seeds" 2 gc5 -- calibrate 11
 expect_job "two seed counts" 2 gc6 -- calibrate 2 3
 NOW=2026-11-11T05:30:00-08:00 expect_job "a calibration at 05:30 is not started" 8 gc7 -- calibrate
+model=$S/phase1/freeze/f2/lego-model.npz
+expect_job "the lego diagnosis" 0 gd1 -- graddiag 2 "$model"
+bad=
+grep -q "^tet hull.py .*RUN=$S/phase0/runs/gd1 ARCH=7.5 $S/phase0/runs/gd1/lego.npz --scene-dir $S/data/nerf_synthetic/lego\$" "$STUB_LOG/calls" || bad="no mesh build"
+grep -q "^tet graddiag.py .*RUN=$S/phase0/runs/gd1 ARCH=7.5 --mesh $S/phase0/runs/gd1/lego.npz --train $S/data/nerf_synthetic/lego --fitted $model --out $S/phase0/runs/gd1/graddiag --seeds 2\$" "$STUB_LOG/calls" || bad="$bad; no diagnosis"
+[[ $(grep -o 'hull.py\|graddiag.py\|gradcheck.py\|renderdiff.py' "$STUB_LOG/calls" | tr '\n' ' ') == "hull.py graddiag.py " ]] || bad="$bad; not mesh, then the diagnosis alone"
+outcome "job.sh: graddiag builds lego's mesh, then runs the diagnosis on the fitted model, fresh seeds, marked" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
+mkdir -p "$S/phase0/runs/cal-f3/calibration" && echo '{}' > "$S/phase0/runs/cal-f3/calibration/calibration.json"
+cal=$S/phase0/runs/cal-f3/calibration/calibration.json
+expect_job "the lego diagnosis replaying a calibration" 0 gd2 -- graddiag 3 "$model" "$cal"
+grep -q -- "^tet graddiag.py .* --fitted $model --out $S/phase0/runs/gd2/graddiag --seeds 3 --replay $cal\$" "$STUB_LOG/calls"
+outcome "job.sh: graddiag passes the calibration to replay" "$([[ $? == 0 ]] || cat "$STUB_LOG/calls")"
+for bad_args in "2" "11 $model" "0 $model" "x $model" "2 $model $cal extra" "2 $T/outside.npz" "2 $model $T/outside.npz" \
+    "2 $model $S/phase1/freeze/f2/link.npz" "2 $model $S/phase0/runs/cal-f3/../cal-f3/calibration/calibration.json" \
+    "2 $model $S/phase0/runs/cal-f3/missing.json"; do
+  read -r -a bad_list <<< "$bad_args"
+  expect_job "graddiag $bad_args" 2 gdx -- graddiag "${bad_list[@]}"
+  [[ -e $STUB_LOG/calls ]] && outcome "job.sh: nothing ran for graddiag $bad_args" "$(cat "$STUB_LOG/calls")"
+  rm -rf "$S/phase0/runs/gdx"
+done
+NOW=2026-11-11T05:30:00-08:00 expect_job "a diagnosis at 05:30" 8 gd3 -- graddiag 2 "$model" "$cal"
+[[ $(cat "$S/phase0/runs/gd3/remaining.txt" 2>/dev/null) == "graddiag 2 $model $cal" ]]
+outcome "job.sh: a window leaves the diagnosis, its model and calibration in remaining.txt" "$([[ $? == 0 ]] || cat "$S/phase0/runs/gd3/remaining.txt")"
+AOS_P1_GRADDIAG_SECONDS=600 NOW=2026-11-11T05:30:00-08:00 expect_job "a 10 min diagnosis at 05:30" 0 gd4 -- graddiag 2 "$model"
+expect_job "a failed diagnosis" 7 gd5 STUB_GRADDIAG_FAIL=1 -- graddiag 2 "$model"
+expect_job "a diagnosis after a failed mesh build" 7 gd6 STUB_MESH_FAIL=1 -- graddiag 2 "$model"
+outcome "job.sh: no diagnosis after a failed mesh build" "$(grep -q graddiag.py "$STUB_LOG/calls" && echo "it ran")"
 expect_job "freeze fits" 0 ff1 -- freeze-fits f1 lego 0,1 0
 bad=
 grep -q "^tet hull.py .*RUN=$S/phase0/runs/ff1 ARCH=7.5 $S/phase0/runs/ff1/lego.npz --scene-dir $S/data/nerf_synthetic/lego\$" "$STUB_LOG/calls" || bad="no mesh build"
@@ -618,6 +648,22 @@ refuse_submit "calibration with a fitted model outside the scratch" 2 zsh "$camp
 refuse_submit "calibration with a relative fitted model" 2 zsh "$campaign/phase0/submit.sh" c7 calibrate 10 phase1/lego-model.npz
 refuse_submit "calibration with a .. in the fitted model" 2 zsh "$campaign/phase0/submit.sh" c8 calibrate 10 "$S/phase1/../x.npz"
 refuse_submit "calibration with three arguments" 2 zsh "$campaign/phase0/submit.sh" c9 calibrate 10 "$S/a.npz" x
+submit zsh "$campaign/phase0/submit.sh" d1 graddiag 2 "$S/phase1/freeze/f2/lego-model.npz" "$S/phase0/runs/cal-f3/calibration/calibration.json"
+bad= args=$(ray_args)
+[[ $args == *"--submission-id ch13-p0-graddiag-d1 "* ]] || bad="submission id"
+[[ $args == *"--entrypoint-num-gpus 1 "* ]] || bad="$bad; no card"
+[[ $args == *"AOS_P0_FIT_SECONDS=3600 AOS_P1_GRADDIAG_SECONDS=2100 $S/code/phase0/job.sh d1 graddiag 2 $S/phase1/freeze/f2/lego-model.npz $S/phase0/runs/cal-f3/calibration/calibration.json " ]] || bad="$bad; entrypoint"
+[[ $args == *KEY* || $args == *CALIBRATE_SECONDS* ]] && bad="$bad; a key or the calibration's limit"
+outcome "submit.sh graddiag: the card, 300 + 900 s a seed, the model and calibration passed through" "${bad:+$bad: $args}"
+AOS_P1_GRADDIAG_SECONDS=5000 submit zsh "$campaign/phase0/submit.sh" d2 graddiag 1 "$S/m.npz"
+[[ $(ray_args) == *"AOS_P1_GRADDIAG_SECONDS=5000 $S/code/phase0/job.sh d2 graddiag 1 $S/m.npz "* ]]
+outcome "submit.sh graddiag: AOS_P1_GRADDIAG_SECONDS passes through" "$([[ $? == 0 ]] || ray_args)"
+refuse_submit "graddiag without a fitted model" 2 zsh "$campaign/phase0/submit.sh" d3 graddiag 2
+refuse_submit "graddiag with eleven seeds" 2 zsh "$campaign/phase0/submit.sh" d4 graddiag 11 "$S/m.npz"
+refuse_submit "graddiag with a model outside the scratch" 2 zsh "$campaign/phase0/submit.sh" d5 graddiag 2 /etc/m.npz
+refuse_submit "graddiag with a relative calibration" 2 zsh "$campaign/phase0/submit.sh" d6 graddiag 2 "$S/m.npz" c.json
+refuse_submit "graddiag with a .. in the calibration" 2 zsh "$campaign/phase0/submit.sh" d7 graddiag 2 "$S/m.npz" "$S/a/../c.json"
+refuse_submit "graddiag with four arguments" 2 zsh "$campaign/phase0/submit.sh" d8 graddiag 2 "$S/m.npz" "$S/c.json" x
 submit zsh "$campaign/phase0/submit.sh" fz1 freeze-fits f1 lego 0,1,2,3,4,5,6,7,8,9 0,1,2,3,4,5,6,7,8,9
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-freeze-fits-fz1 "* ]] || bad="submission id"

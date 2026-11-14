@@ -335,8 +335,9 @@ def write_cases(inputs: Path, seed: int, lego_mesh: Path, train: Path, quick: bo
 # --- children -----------------------------------------------------------------------------------------
 
 def run_child(spec_: dict, read: list, out: Path, log: Path, device: str, limit: float, confine=landlock.confine,
-              python: str = sys.executable, nvml=None) -> dict:
-    """Runs gradchild.py confined; {"status": exit status or None, "seconds", "nvml"}."""
+              python: str = sys.executable, nvml=None, script: str = "gradchild.py") -> dict:
+    """Runs gradchild.py (or another child of this directory, graddiag's) confined; {"status": exit status or
+    None, "seconds", "nvml"}."""
     out.mkdir()
     gpu = os.environ.get("CUDA_VISIBLE_DEVICES") if device == "cuda" else None
     preexec = confine(read=[str(HERE), *[str(p) for p in read]], out=str(out), gpu=gpu)
@@ -345,7 +346,7 @@ def run_child(spec_: dict, read: list, out: Path, log: Path, device: str, limit:
                CUDA_CACHE_PATH=str(out / ".nv"), PYTHONDONTWRITEBYTECODE="1")
     start = time.monotonic()
     with open(log, "xb") as f:
-        proc = subprocess.Popen([python, "-I", str(HERE / "gradchild.py"), json.dumps(spec_)], env=env,
+        proc = subprocess.Popen([python, "-I", str(HERE / script), json.dumps(spec_)], env=env,
                                 stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, preexec_fn=preexec,
                                 start_new_session=True, cwd=str(out))
 

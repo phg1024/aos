@@ -17,6 +17,10 @@
 #                                            gradcheck's and renderdiff's calibrations on lego, one job
 #                                            (AOS_P1_CALIBRATE_SECONDS for both, by default 300 + 900 s a seed),
 #                                            with the fitted model (a plain absolute path in the scratch) if named
+#   submit.sh <run name> graddiag <seeds> <fitted model> [calibration]
+#                                            the lego class's diagnosis (graddiag.py), with a gradcheck calibration's
+#                                            seeds replayed if named (both plain absolute paths in the scratch);
+#                                            AOS_P1_GRADDIAG_SECONDS, by default 300 + 900 s a seed
 # options are job.sh's (--size 400|800, --opacity-reset, and the recipe's choices), passed through.
 #   submit.sh <run name> build <tet|gsplat|lpips-weights> [--from-lock DIR]
 #   submit.sh <run name> data <Drive file id> [--license-id <Drive file id>]
@@ -33,7 +37,7 @@
 # nothing passed to the job is a key, and Phase 0 calls no model. Every value passed is one shell word
 # (spaces in the card's name as underscores), because Ray runs the entrypoint as one command line.
 set -e
-name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, freeze-fits, preflight, preflight-rounds, build or data}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, graddiag, freeze-fits, preflight, preflight-rounds, build or data}; shift 2
 : ${AOS_RAY:?the ray command}; : ${AOS_RAY_ADDRESS:?}; : ${AOS_RAY_RESOURCES:?entrypoint resources are required}
 : ${AOS_CH13_SCRATCH:?}
 memory=${AOS_RAY_MEMORY:-17179869184}
@@ -64,7 +68,7 @@ print(json.dumps({hosts[0]: 0.001}, separators=(",", ":")))' $AOS_RAY_RESOURCES 
   { echo "submit: AOS_RAY_RESOURCES must be vram_mib 8500 and one host_* of 0.001: $AOS_RAY_RESOURCES" >&2; exit 2; }
 
 case $mode in
-  toolchain|baseline|visuals|sizing|calibrate|freeze-fits|preflight|preflight-rounds)
+  toolchain|baseline|visuals|sizing|calibrate|graddiag|freeze-fits|preflight|preflight-rounds)
     : ${AOS_GPU_NAME:?}; : ${AOS_EXPECT_DRIVER:?}
     for value in $AOS_GPU_NAME $AOS_EXPECT_DRIVER; do
       [[ $value =~ '^[A-Za-z0-9._/:-]+$' ]] || { echo "submit: not one plain word: $value" >&2; exit 2; }
@@ -117,6 +121,18 @@ case $mode in
       calibrate_limit=${AOS_P1_CALIBRATE_SECONDS:-$((300 + 900 * ${1:-2}))}
       [[ $calibrate_limit =~ '^[1-9][0-9]*$' ]] || { echo "submit: AOS_P1_CALIBRATE_SECONDS must be whole seconds" >&2; exit 2; }
       span=$(( calibrate_limit + 2 * kill_after + margin ))
+    elif [[ $mode == graddiag ]]; then
+      [[ ($# == 2 || $# == 3) && $1 =~ '^([1-9]|10)$' ]] ||
+        { echo "submit: graddiag takes a seed count, 1 to 10, the fitted lego model and optionally a calibration to replay" >&2; exit 2; }
+      # The node's job.sh checks the files themselves; here, only their form and that they name the scratch.
+      for value in ${@:2}; do
+        [[ $value =~ '^/[A-Za-z0-9._/-]+$' && $value == $AOS_CH13_SCRATCH/* && ! $value =~ '(^|/)\.\.?(/|$)' ]] ||
+          { echo "submit: the fitted model and the calibration must be plain absolute paths inside the scratch" >&2; exit 2; }
+      done
+      # Must match job.sh: the mesh's 300 s and 900 s a seed.
+      graddiag_limit=${AOS_P1_GRADDIAG_SECONDS:-$((300 + 900 * $1))}
+      [[ $graddiag_limit =~ '^[1-9][0-9]*$' ]] || { echo "submit: AOS_P1_GRADDIAG_SECONDS must be whole seconds" >&2; exit 2; }
+      span=$(( graddiag_limit + 2 * kill_after + margin ))
     else
       # The fits named, not counting the options and their values.
       fits=0
@@ -132,6 +148,7 @@ case $mode in
     entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_GPU_NAME=$AOS_GPU_NAME AOS_EXPECT_DRIVER=$AOS_EXPECT_DRIVER
       AOS_P0_FIT_SECONDS=$fit_limit ${sizing_limit:+AOS_P1_SIZING_SECONDS=$sizing_limit}
       ${calibrate_limit:+AOS_P1_CALIBRATE_SECONDS=$calibrate_limit}
+      ${graddiag_limit:+AOS_P1_GRADDIAG_SECONDS=$graddiag_limit}
       ${gradcheck_calibration:+AOS_P1_GRADCHECK_CALIBRATION=$gradcheck_calibration}
       ${aos_bin:+AOS_BIN=$aos_bin}
       $AOS_CH13_SCRATCH/code/phase0/job.sh $name $mode $@) ;;
@@ -161,7 +178,7 @@ case $mode in
     resources=(--entrypoint-num-cpus 2 --entrypoint-resources $host_only)
     entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_DATASTORE=$AOS_DATASTORE
       $AOS_CH13_SCRATCH/code/phase0/data/data_job.sh $name $@) ;;
-  *) echo "submit: mode must be toolchain, baseline, visuals, sizing, calibrate, freeze-fits, preflight, preflight-rounds, build or data" >&2; exit 2 ;;
+  *) echo "submit: mode must be toolchain, baseline, visuals, sizing, calibrate, graddiag, freeze-fits, preflight, preflight-rounds, build or data" >&2; exit 2 ;;
 esac
 # windows.py prints the planned start on stderr and the seconds to wait, last, on stdout.
 planned=$(python3 -I $campaign/node/windows.py --seconds $span ${AOS_P0_NOW:+--now} ${AOS_P0_NOW:-} 2>&1) ||

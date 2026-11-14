@@ -16,6 +16,14 @@
 #                                                          plus 900 s a seed); writes
 #                                                          <run>/calibration/ and <run>/renderdiff/, each with
 #                                                          its calibration.json; nothing frozen
+#   job.sh <run name> graddiag <seeds> <fitted model> [calibration]
+#                                                          Phase 1: lego's frozen mesh, then graddiag.py: the
+#                                                          lego class's diagnosis (Book, after cal-f3), seeds
+#                                                          1 to 10, fresh or with a gradcheck calibration.json
+#                                                          the first of its seeds replayed; paths as calibrate's
+#                                                          fitted model; under AOS_P1_GRADDIAG_SECONDS (default
+#                                                          300 s plus 900 s a seed); writes
+#                                                          <run>/graddiag/diagnosis.json; nothing frozen
 #   job.sh <run name> freeze-fits <set> lego|ficus <seeds> [<short seeds>]
 #                                                          Phase 1: the scene's frozen mesh (hull.py), then the
 #                                                          reference's fits (gatefit.py --freeze), one at a
@@ -55,7 +63,7 @@
 # 6 a toolchain check failed, 7 a fit (or the mesh or the calibration) failed, 8 stopped before a quiet
 # window, 143 stopped.
 set -u
-name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, freeze-fits, preflight or preflight-rounds}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, graddiag, freeze-fits, preflight or preflight-rounds}; shift 2
 : "${AOS_CH13_SCRATCH:?}" "${AOS_GPU_NAME:?}" "${AOS_EXPECT_DRIVER:?}"
 root=$AOS_CH13_SCRATCH
 code=$(cd "$(dirname "$0")/.." && pwd)
@@ -64,7 +72,7 @@ kill_after=60
 margin=120
 toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
-case $mode in toolchain|baseline|visuals|sizing|calibrate|freeze-fits|preflight|preflight-rounds) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing, calibrate, freeze-fits, preflight or preflight-rounds" >&2; exit 2 ;; esac
+case $mode in toolchain|baseline|visuals|sizing|calibrate|graddiag|freeze-fits|preflight|preflight-rounds) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing, calibrate, graddiag, freeze-fits, preflight or preflight-rounds" >&2; exit 2 ;; esac
 # A reference fit and its scoring (gatefit's FIT_LIMIT and SCORE_LIMIT, a resume inside them), and a short fit.
 freeze_fit_limit=2400 freeze_short_limit=900 freeze_render_limit=1200 freeze_renders=10
 if [[ $mode == freeze-fits ]]; then
@@ -88,6 +96,11 @@ sizing_limit=${AOS_P1_SIZING_SECONDS:-3600}
 # 530 s); the default limit allows 900 s a seed. The calibrations share what the mesh leaves: gradcheck gets
 # gradcheck_share percent of it, renderdiff whatever gradcheck left.
 mesh_limit=300 seed_seconds=900 gradcheck_share=35
+# A file the calibrations or the diagnosis read in their own (unconfined) parents: a plain absolute path to a
+# readable file inside the scratch, not a link.
+scratch_file() {
+  [[ $1 =~ ^/[A-Za-z0-9._/-]+$ && $1 == "$root"/* && ! $1 =~ (^|/)\.\.?(/|$) && -f $1 && ! -L $1 && -r $1 ]]
+}
 if [[ $mode == calibrate ]]; then
   [[ $# -le 2 && ${1:-2} =~ ^([1-9]|10)$ ]] ||
     { echo "job: calibrate takes a seed count, 1 to 10, and optionally the fitted lego model" >&2; exit 2; }
@@ -95,13 +108,24 @@ if [[ $mode == calibrate ]]; then
   # exists. Read by the calibrations' own (unconfined) parents, which write its noisy copies into the inputs.
   fitted=()
   if (( $# == 2 )); then
-    [[ $2 =~ ^/[A-Za-z0-9._/-]+$ && $2 == "$root"/* && ! $2 =~ (^|/)\.\.?(/|$) && -f $2 && ! -L $2 && -r $2 ]] ||
+    scratch_file "$2" ||
       { echo "job: the fitted model must be a plain absolute path to a readable file inside the scratch" >&2; exit 2; }
     fitted=(--fitted "$2")
   fi
   calibrate_limit=${AOS_P1_CALIBRATE_SECONDS:-$((mesh_limit + seed_seconds * ${1:-2}))}
   [[ $calibrate_limit =~ ^[1-9][0-9]*$ ]] && (( calibrate_limit > mesh_limit )) ||
     { echo "job: AOS_P1_CALIBRATE_SECONDS must be whole seconds above $mesh_limit" >&2; exit 2; }
+fi
+if [[ $mode == graddiag ]]; then
+  [[ ($# == 2 || $# == 3) && $1 =~ ^([1-9]|10)$ ]] ||
+    { echo "job: graddiag takes a seed count, 1 to 10, the fitted lego model and optionally a calibration to replay" >&2; exit 2; }
+  scratch_file "$2" && { (( $# == 2 )) || scratch_file "$3"; } ||
+    { echo "job: the fitted model and the calibration must be plain absolute paths to readable files inside the scratch" >&2; exit 2; }
+  replay=()
+  (( $# == 3 )) && replay=(--replay "$3")
+  graddiag_limit=${AOS_P1_GRADDIAG_SECONDS:-$((mesh_limit + seed_seconds * $1))}
+  [[ $graddiag_limit =~ ^[1-9][0-9]*$ ]] && (( graddiag_limit > mesh_limit )) ||
+    { echo "job: AOS_P1_GRADDIAG_SECONDS must be whole seconds above $mesh_limit" >&2; exit 2; }
 fi
 if [[ $mode == sizing ]]; then
   [[ ${1:-} =~ ^(smoke|grid-1|grid-2|hull-a|hull-b|color-a|equal-tet|equal-corner)$ && $# == 1 ]] || { echo "job: sizing takes one plan: smoke, grid-1, grid-2, hull-a, hull-b, color-a, equal-tet or equal-corner" >&2; exit 2; }
@@ -268,6 +292,30 @@ if [[ $mode == calibrate ]]; then
     --out "$run_dir/renderdiff" --seeds "${1:-2}" ${fitted[@]+"${fitted[@]}"}
   status=$?
   echo "job: renderdiff calibration: exit $status"
+  (( status == 0 )) || exit 7
+  exit 0
+fi
+
+if [[ $mode == graddiag ]]; then
+  if ! window_clear $((graddiag_limit + 2 * kill_after + margin)); then
+    echo "job: the diagnosis would cross a quiet window: nothing ran" >&2
+    echo "graddiag $*" > "$run_dir/remaining.txt"
+    exit 8
+  fi
+  scene=$root/data/nerf_synthetic/lego
+  [[ -r $scene/transforms_train.json ]] || { echo "job: no data for lego" >&2; exit 2; }
+  health
+  py=$root/envs/tet/bin/python
+  run_in_group "$mesh_limit" "$run_dir/mesh.log" "$run_dir/mesh.err" \
+    "$py" -I "$code/reference/hull.py" "$run_dir/lego.npz" --scene-dir "$scene"
+  status=$?
+  echo "job: lego mesh: exit $status"
+  (( status == 0 )) || exit 7
+  run_in_group $((graddiag_limit - mesh_limit)) "$run_dir/graddiag.log" "$run_dir/graddiag.err" \
+    "$py" -I "$code/reference/graddiag.py" --mesh "$run_dir/lego.npz" --train "$scene" --fitted "$2" \
+    --out "$run_dir/graddiag" --seeds "$1" ${replay[@]+"${replay[@]}"}
+  status=$?
+  echo "job: graddiag: exit $status"
   (( status == 0 )) || exit 7
   exit 0
 fi
