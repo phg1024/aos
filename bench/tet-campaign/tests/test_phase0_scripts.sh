@@ -589,31 +589,44 @@ submit AOS_P1_GRADCHECK_CALIBRATION=$S/phase0/runs/cal-f1/calibration/calibratio
 outcome "submit.sh preflight: the accepted gradcheck calibration passed through" "$([[ $? == 0 ]] || ray_args)"
 refuse_submit "a calibration path with a space" 2 AOS_P1_GRADCHECK_CALIBRATION='/a b' zsh "$campaign/phase0/submit.sh" pf4 preflight p1
 # sync.sh, in a throwaway git repository laid out as the real one (bench/tet-campaign beside workflows/), with
-# ssh run here and rsync recorded: COMMIT names HEAD; a tracked change is refused; AOS_SYNC_DIRTY=1 marks it.
+# ssh run here and rsync copying here (the host stripped): COMMIT names HEAD and the synced tree is HEAD, an
+# untracked file left behind; a tracked change is refused; AOS_SYNC_DIRTY=1 copies the working tree, marked.
 R=$T/syncrepo
-mkdir -p "$R/bench/tet-campaign/phase0" "$R/workflows" "$T/syncbin" "$T/synced/code"
+for d in phase0 phase1 node reference campaign honest tests; do
+  mkdir -p "$R/bench/tet-campaign/$d"
+  echo "# $d" > "$R/bench/tet-campaign/$d/keep.py"
+done
+mkdir -p "$R/workflows" "$T/syncbin" "$T/synced/code"
 cp "$campaign/phase0/sync.sh" "$R/bench/tet-campaign/phase0/"
 echo '{}' > "$R/workflows/tet-round.json"
-echo "x = 1" > "$R/bench/tet-campaign/tracked.py"
+echo "x = 1" > "$R/bench/tet-campaign/campaign/tracked.py"
 git -C "$R" init -q && git -C "$R" add -A &&
   git -C "$R" -c user.name=t -c user.email=t@example.invalid commit -q -m init
 head=$(git -C "$R" rev-parse HEAD)
+echo "draft = 1" > "$R/bench/tet-campaign/campaign/draft.py"  # untracked
 printf '#!/bin/bash\nshift\nexec bash -c "$1"\n' > "$T/syncbin/ssh"
-printf '#!/bin/bash\necho "$*" >> "%s/rsync.log"\n' "$T" > "$T/syncbin/rsync"
+printf '#!/bin/bash\necho "$*" >> "%s/rsync.log"\nexec /usr/bin/rsync "${@/#node:/}"\n' "$T" > "$T/syncbin/rsync"
 chmod +x "$T/syncbin/"*
 sync_run() { PATH="$T/syncbin:$PATH" AOS_CH13_HOST=node AOS_CH13_SCRATCH="$T/synced" "$@" zsh "$R/bench/tet-campaign/phase0/sync.sh" > "$T/out" 2>&1; }
 sync_run env
 got=$(cat "$T/synced/code/COMMIT" 2>/dev/null)
 [[ $got == "{\"commit\": \"$head\", \"dirty\": false}" ]]
 outcome "sync.sh: a clean tree's COMMIT names HEAD, not dirty" "$([[ $? == 0 ]] || echo "COMMIT: $got $(cat "$T/out")")"
-echo "x = 2" > "$R/bench/tet-campaign/tracked.py"
+bad=
+[[ -f $T/synced/code/campaign/tracked.py && -f $T/synced/code/honest/keep.py && -f $T/synced/code/workflows/tet-round.json ]] ||
+  bad="the tracked files did not arrive: $(cd "$T/synced/code" && find . -type f | sort | tr '\n' ' ')"
+[[ -e $T/synced/code/campaign/draft.py ]] && bad="$bad; the untracked campaign/draft.py was synced"
+[[ -x $T/synced/code/phase0/sync.sh ]] || bad="$bad; an executable lost its mode"
+outcome "sync.sh: the synced tree is HEAD's, an untracked file left behind" "$bad"
+echo "x = 2" > "$R/bench/tet-campaign/campaign/tracked.py"
 rm -f "$T/synced/code/COMMIT"
 sync_run env
 outcome "sync.sh: a tracked change is refused without AOS_SYNC_DIRTY" "$([[ $? == 2 && ! -e $T/synced/code/COMMIT ]] || echo "it synced")"
 sync_run env AOS_SYNC_DIRTY=1
 got=$(cat "$T/synced/code/COMMIT" 2>/dev/null)
-[[ $got == "{\"commit\": \"$head\", \"dirty\": true}" ]]
-outcome "sync.sh: AOS_SYNC_DIRTY=1 syncs it, marked dirty" "$([[ $? == 0 ]] || echo "COMMIT: $got $(cat "$T/out")")"
+[[ $got == "{\"commit\": \"$head\", \"dirty\": true}" && $(cat "$T/synced/code/campaign/tracked.py") == "x = 2" &&
+   -e $T/synced/code/campaign/draft.py ]]
+outcome "sync.sh: AOS_SYNC_DIRTY=1 syncs the working tree, marked dirty" "$([[ $? == 0 ]] || echo "COMMIT: $got $(cat "$T/out")")"
 NOW=2026-11-11T05:30:00-08:00 submit zsh "$campaign/phase0/submit.sh" c3 calibrate
 outcome "submit.sh calibrate: refused at 05:30, the 2-seed limit's 39 min do not fit before 06:00" "$([[ $? == 3 ]] || echo "exit $?: $(cat "$T/out")")"
 submit zsh "$campaign/phase0/submit.sh" c4 calibrate 10
