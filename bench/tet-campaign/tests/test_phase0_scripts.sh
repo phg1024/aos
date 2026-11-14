@@ -256,9 +256,18 @@ for line in open(sys.argv[1]):
         print(f"{m.group(1)}:{m.group(2)}", end=" ")' "$STUB_LOG/calls")
 [[ $calls == "0: 1: :0 " ]] || bad="$bad; the fits were $calls"
 grep -q -- "--seeds= --short= --renders 10" "$STUB_LOG/calls" || bad="$bad; no render-speed run for lego"
-grep -qF -- "--freeze --scene lego --mesh $S/phase0/runs/ff1/lego.npz --train $S/data/nerf_synthetic/lego --test $S/data/nerf_synthetic/lego --out $S/phase1/freeze/f1 --seeds 0 --short=" "$STUB_LOG/calls" || bad="$bad; the first fit's arguments"
+grep -qF -- "--freeze --scene lego --mesh $S/phase0/runs/ff1/lego.npz --train $S/data/nerf_synthetic/lego --test $S/data/nerf_synthetic/lego --out $S/phase1/freeze/f1 --plan-seeds 0,1 --plan-short=0 --seeds 0 --short=" "$STUB_LOG/calls" || bad="$bad; the first fit's arguments"
+(( $(grep -c -- "gatefit\.py .*--plan-seeds 0,1 --plan-short=0 " "$STUB_LOG/calls") == 4 )) || bad="$bad; not every call names the plan"
 outcome "job.sh: freeze-fits builds the mesh, then one gatefit --freeze per fit, then per short fit, into the set" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
-expect_job "a failed freeze fit" 7 ff2 STUB_GATEFIT_FAIL=1 -- freeze-fits f2 lego 0
+# A continuation: the set's record (with its plan) is there, so the seeds left are passed without one.
+mkdir -p "$S/phase1/freeze/f7" && echo '{}' > "$S/phase1/freeze/f7/ficus.json"
+expect_job "continued freeze fits" 0 ff7 -- freeze-fits f7 ficus 2
+bad=
+grep -q -- "gatefit\.py .*--seeds 2 --short=$" "$STUB_LOG/calls" || bad="no fit for seed 2"
+grep -q -- "--plan-" "$STUB_LOG/calls" && bad="$bad; a plan passed to a record that has one"
+outcome "job.sh: a continuation passes no plan" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
+expect_job "a failed freeze fit" 7 ff2 STUB_GATEFIT_FAIL=1 -- freeze-fits f2 lego 0,1
+outcome "job.sh: a failed freeze fit stops the job at once" "$( (( $(grep -c "gatefit\.py" "$STUB_LOG/calls") == 1 )) || cat "$STUB_LOG/calls")"
 expect_job "ficus freeze fits" 0 ff6 -- freeze-fits f6 ficus 0
 outcome "job.sh: ficus has no render-speed run" "$(grep -q -- "--renders" "$STUB_LOG/calls" && echo "it ran one")"
 expect_job "freeze-fits with bad seeds" 2 ff3 -- freeze-fits f3 lego 0,x

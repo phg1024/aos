@@ -21,7 +21,8 @@
 #                                                          <scratch>/phase1/freeze/<set>/<scene>.json; seeds are
 #                                                          comma lists (0,1,2); for lego it ends with the
 #                                                          reference's render speed (10 runs); work a window
-#                                                          would cut is left in remaining.txt
+#                                                          would cut is left in remaining.txt; a fit that fails
+#                                                          for a reason not infrastructure stops it (exit 7)
 #   job.sh <run name> preflight <set> [case ...]          Phase 1: campaign/preflight.py, one case (with its
 #                                                          independent runs) at a time, each window-checked, into
 #                                                          <scratch>/phase1/preflight/<set>/preflight.json (cases
@@ -356,7 +357,10 @@ if [[ $mode == freeze-fits ]]; then
   echo "job: $scene mesh: exit $status"
   (( status == 0 )) || exit 7
   # One fit at a time, so a quiet window costs at most the fit it would cut; gatefit appends each to the set's
-  # record and skips seeds already there.
+  # record and skips seeds already there. A new record gets its plan, these seeds, so its quality is the whole
+  # set's; a continuation's record has it already, and its seeds (remaining.txt's) are what is left of it.
+  plan=()
+  [[ -e $out/$scene.json ]] || plan=(--plan-seeds "$3" "--plan-short=${4:-}")
   done_seeds=() done_shorts=() stopped=0
   for kind in fit short; do
     if [[ $kind == fit ]]; then list=(${seeds[@]+"${seeds[@]}"}) limit=$freeze_fit_limit
@@ -369,7 +373,8 @@ if [[ $mode == freeze-fits ]]; then
       # --short= and --seeds=: no empty argument, which bash 3.2 can turn into a stray byte inside "${a[@]}".
       if [[ $kind == fit ]]; then which=(--seeds "$seed" --short=); else which=(--seeds= --short "$seed"); fi
       run_in_group "$limit" "$run_dir/$kind-$seed.log" "$run_dir/$kind-$seed.err" "$py" -I "$code/reference/gatefit.py" \
-        --freeze --scene "$scene" --mesh "$run_dir/$scene.npz" --train "$data" --test "$data" --out "$out" "${which[@]}"
+        --freeze --scene "$scene" --mesh "$run_dir/$scene.npz" --train "$data" --test "$data" --out "$out" \
+        ${plan[@]+"${plan[@]}"} "${which[@]}"
       status=$?
       echo "job: $scene $kind seed $seed: exit $status"
       (( status == 0 )) || exit 7
@@ -381,8 +386,8 @@ if [[ $mode == freeze-fits ]]; then
   if (( ! stopped )) && [[ $scene == lego ]]; then
     if window_clear $((freeze_render_limit + kill_after + margin)); then
       run_in_group "$freeze_render_limit" "$run_dir/render.log" "$run_dir/render.err" "$py" -I "$code/reference/gatefit.py" \
-        --freeze --scene lego --mesh "$run_dir/lego.npz" --train "$data" --test "$data" --out "$out" --seeds= --short= \
-        --renders "$freeze_renders"
+        --freeze --scene lego --mesh "$run_dir/lego.npz" --train "$data" --test "$data" --out "$out" \
+        ${plan[@]+"${plan[@]}"} --seeds= --short= --renders "$freeze_renders"
       status=$?
       echo "job: lego render speed: exit $status"
       (( status == 0 )) || exit 7

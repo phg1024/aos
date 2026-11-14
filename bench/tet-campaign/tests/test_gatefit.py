@@ -42,7 +42,7 @@ STUB = f"""#!{sys.executable}
 import json, os, signal, sys, time
 from pathlib import Path
 sys.path.insert(0, {str(CAMPAIGN / "reference")!r})
-import numpy as np, tetloop, tetmesh
+import numpy as np, scorechild, tetloop, tetmesh
 here = Path(__file__).resolve().parent
 mode = json.loads((here / "mode.json").read_text())["mode"]
 script, args = Path(sys.argv[2]).name, sys.argv[3:]
@@ -50,6 +50,11 @@ if script == "scorechild.py":
     spec = json.loads(args[0])
     if mode == "refusemodel":
         (Path(spec["out"]) / "refused.json").write_text(json.dumps({{"reason": "density float64"}}))
+        sys.exit(3)
+    try:  # the real model check, recipe and all, as scorechild runs it
+        scorechild.check_model(Path(spec["model"]), tetmesh.load(Path(spec["mesh"])), spec)
+    except scorechild.Refused as e:
+        (Path(spec["out"]) / "refused.json").write_text(json.dumps({{"reason": str(e)}}))
         sys.exit(3)
     psnr = 10.0 if mode == "badquality" else 30.0
     (Path(spec["out"]) / "scores.json").write_text(json.dumps({{"psnr": psnr, "ssim": 0.95, "views": 3,
@@ -351,7 +356,8 @@ class FreezeTest(Tmp):
         test.mkdir()
         with mock.patch.object(fitrun, "POLL_SECONDS", 0.05):
             record = gatefit.freeze("lego", mesh, train, test, out, [0, 1, 2], [0, 1], "cpu", no_confinement([]),
-                                    str(self.stub), health=lambda: True, check_mesh=False)
+                                    str(self.stub), health=lambda: True, check_mesh=False,
+                                    plan={"fits": [0, 1, 2], "short": [0, 1]})
         self.assertEqual([r["seed"] for r in record["fits"]], [0, 1, 2])
         self.assertEqual(len(record["short"]), 2)
         self.assertAlmostEqual(record["quality"]["psnr_min"], 30.0 - 0.2)  # sd 0: the 0.2 dB floor
@@ -366,6 +372,125 @@ class FreezeTest(Tmp):
                                    str(self.stub), health=lambda: True, check_mesh=False)
         fit.assert_not_called()
         self.assertEqual(again["quality"], record["quality"])
+
+    def setup_freeze(self):
+        mesh = self.base / "lego.npz"
+        tetmesh.save(tetmesh.build(40, seed=4), mesh)
+        train, test = self.base / "train", self.base / "test"
+        train.mkdir()
+        test.mkdir()
+        return mesh, train, test, self.base / "freeze"
+
+    def freeze(self, seeds, short, plan=None, out=None):
+        mesh, train, test, default = self.paths
+        with mock.patch.object(fitrun, "POLL_SECONDS", 0.05):
+            return gatefit.freeze("lego", mesh, train, test, out or default, seeds, short, "cpu", no_confinement([]),
+                                  str(self.stub), health=lambda: True, check_mesh=False, plan=plan)
+
+    def test_each_fit_is_scored_against_the_recipe_it_ran(self):
+        # fit and score stubbed in-process: the fit writes the model tetloop --seed writes; the score child's
+        # spec goes through scorechild's own check, which stays strict about the seed.
+        mesh, train, test, out = self.setup_freeze()
+        specs = []
+
+        def fit(argv, read, fit_out, *a, **k):
+            seed = int(argv[argv.index("--seed") + 1])
+            m = tetmesh.load(mesh)
+            tetloop.save_model(fit_out / "model.npz", {"density": np.zeros(len(m.tets)), "sh": np.zeros((len(m.tets), 4, 3))},
+                               {"recipe": dict(tetloop.RECIPE, seed=seed), "iterations": tetloop.RECIPE["iterations"],
+                                "mesh_sha256": m.meta["sha256"]})
+            return {"kind": "ok", "reason": "", "wall_seconds": 10.0 + seed, "resumed": False, "runs": []}
+
+        def run(argv, read, score_out, *a, **k):
+            spec = json.loads(argv[-1])
+            specs.append(spec)
+            scorechild.check_model(Path(spec["model"]), tetmesh.load(Path(spec["mesh"])), spec)
+            (score_out / "scores.json").write_text(json.dumps({"psnr": 30.0, "ssim": 0.95, "views": 3}))
+            return {"status": 0, "signal": None, "killed_by_parent": None, "leftovers": [], "xid": [], "nvml": {}}
+
+        with mock.patch.object(gatefit, "fit", side_effect=fit), mock.patch.object(gatefit.fitrun, "run", side_effect=run):
+            record = gatefit.freeze("lego", mesh, train, test, out, [0, 1], [], "cpu", no_confinement([]), "python",
+                                    health=lambda: True, check_mesh=False, plan={"fits": [0, 1], "short": []})
+        self.assertEqual([s["recipe"]["seed"] for s in specs], [0, 1])
+        self.assertEqual(specs[1]["recipe"], dict(tetloop.RECIPE, seed=1))
+        self.assertEqual([r["seed"] for r in record["fits"]], [0, 1])
+        self.assertNotIn("failed", record)
+        # The gate's recipe, seed 0, is still refused for seed 1's model: the check was not loosened.
+        m = self.base / "seed1.npz"
+        fit(["--seed", "1"], [], self.base, None)
+        os.replace(self.base / "model.npz", m)
+        with self.assertRaisesRegex(scorechild.Refused, "frozen recipe"):
+            scorechild.check_model(m, tetmesh.load(mesh), dict(specs[1], recipe=tetloop.RECIPE))
+
+    def test_per_seed_calls_leave_no_quality_until_the_plan_is_in(self):
+        self.paths = self.setup_freeze()
+        out = self.paths[3]
+        plan = {"fits": [0, 1, 2], "short": [0]}
+        steps = [([0], [], plan), ([1], [], None), ([], [0], plan), ([2], [], None)]
+        for i, (seeds, short, p) in enumerate(steps):
+            record = self.freeze(seeds, short, p)
+            on_disk = json.loads((out / "lego.json").read_text())
+            self.assertEqual(on_disk["plan"], plan)
+            last = i == len(steps) - 1
+            for key in gatefit.QUALITY_FIELDS:
+                with self.subTest(step=i, key=key):
+                    self.assertEqual(key in record, last)
+                    self.assertEqual(key in on_disk, last)
+        self.assertEqual([r["seed"] for r in record["fits"]], [0, 1, 2])
+        # A stale record's fields from a partial set are dropped by the next call that cannot complete it.
+        stale = dict(on_disk, quality={"psnr_min": 1.0}, fits=on_disk["fits"][:1])
+        (out / "lego.json").write_text(json.dumps(stale))
+        with mock.patch.object(gatefit, "fit") as fit:
+            again = self.freeze([], [], None)
+        fit.assert_not_called()
+        self.assertNotIn("quality", again)
+
+    def test_the_plan(self):
+        self.paths = self.setup_freeze()
+        with self.assertRaisesRegex(ValueError, "no plan yet"):
+            self.freeze([0], [])
+        self.assertEqual(self.freeze([0], [], {"fits": [0, 1], "short": []})["plan"], {"fits": [0, 1], "short": []})
+        with self.assertRaisesRegex(ValueError, "plans"):
+            self.freeze([1], [], {"fits": [0, 1, 2], "short": []})
+        with self.assertRaisesRegex(ValueError, r"fits seeds \[5\] are not in"):
+            self.freeze([5], [])
+        with self.assertRaisesRegex(ValueError, r"short seeds \[0\] are not in"):
+            self.freeze([], [0])
+
+    def test_a_failure_that_is_not_infrastructure_stops_the_call(self):
+        self.paths = self.setup_freeze()
+        out = self.paths[3]
+        plan = {"fits": [0, 1], "short": []}
+        for mode, words in (("refusemodel", "score refused"), ("crash", "fits seed 0: refused")):
+            with self.subTest(mode=mode):
+                self.mode(mode)
+                where = out / mode
+                with mock.patch.object(gatefit, "score", wraps=gatefit.score) as sc, \
+                        self.assertRaisesRegex(gatefit.Failed, words):
+                    self.freeze([0, 1], [], plan, out=where)
+                record = json.loads((where / "lego.json").read_text())
+                self.assertEqual(([f["seed"] for f in record["failed"]], record["fits"]), ([0], []))  # seed 1 never ran
+                self.assertLessEqual(sc.call_count, 1)
+                self.assertFalse(set(gatefit.QUALITY_FIELDS) & set(record))
+        # Infrastructure (a signal from outside, no checkpoint to resume from) is recorded, and the call goes on.
+        self.mode("killed_early")
+        record = self.freeze([0, 1], [], plan, out=out / "infra")
+        self.assertEqual([(f["seed"], f["kind"]) for f in record["failed"]], [(0, "infrastructure"), (1, "infrastructure")])
+        # main: a Failed is exit 1, a wrong plan too.
+        mesh, train, test, _ = self.paths
+        args = ["--freeze", "--scene", "lego", "--mesh", str(mesh), "--train", str(train), "--test", str(test), "--out",
+                str(out / "main"), "--device", "cpu", "--seeds", "0", "--plan-seeds", "0", "--plan-short="]
+        for error in (gatefit.Failed("lego fits seed 0: score refused"), ValueError("not in the plan")):
+            with self.subTest(error=error), mock.patch.object(gatefit, "freeze", side_effect=error), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(gatefit.main(args), 1)
+                self.assertIn(str(error), err.getvalue())
+        with mock.patch.object(gatefit, "freeze") as fz, contextlib.redirect_stdout(io.StringIO()):
+            fz.return_value = {"scene": "lego"}
+            self.assertEqual(gatefit.main(args), 0)
+        self.assertEqual(fz.call_args.kwargs["plan"], {"fits": [0], "short": []})
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            gatefit.main(args[:-1])  # --plan-seeds without --plan-short
 
     def test_the_frozen_mesh_only(self):
         mesh = self.base / "lego.npz"
