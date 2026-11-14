@@ -387,7 +387,10 @@ class ChildTest(Tmp):
         # float32 against float64: the same segments but for ties, close lengths.
         self.assertLess(np.abs(raw["f32_count"] - raw["f64_count"]).sum(), 0.01 * raw["f64_count"].sum())
         seen = raw["f64_count"] > 0
-        np.testing.assert_allclose(raw["f32_sum_len"][seen], raw["f64_sum_len"][seen], rtol=1e-3)
+        # A segment's ends are float32 ray parameters at a distance of about 4, each rounded by about
+        # eps32 x 4 = 5e-7 whatever the segment's length, so a short length needs an absolute floor (the
+        # node, seed 5: 2.4e-7 on a 2.4e-4 sum, 1.007e-3 relative).
+        np.testing.assert_allclose(raw["f32_sum_len"][seen], raw["f64_sum_len"][seen], rtol=1e-3, atol=1e-6)
 
 
 if __name__ == "__main__":
