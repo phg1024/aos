@@ -98,11 +98,9 @@ def files_under(root: Path) -> list:
 
 
 def code_file(code: Path, rel: str) -> Path:
-    """A CODE_FILES file: in the synced tree, or where a repository checkout keeps workflows/ (two levels up)."""
-    path = code / rel
-    if not path.exists() and rel.startswith("workflows/"):
-        path = code.parent.parent / rel
-    return path
+    """A CODE_FILES file: in the synced tree, or, for the round template, at a repository checkout's root."""
+    import refcommon
+    return refcommon.workflow_template(code) if rel == "workflows/tet-round.json" else code / rel
 
 
 def code_hashes(code: Path) -> dict:

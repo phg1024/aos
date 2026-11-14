@@ -26,6 +26,10 @@ import unittest
 from pathlib import Path
 
 CAMPAIGN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CAMPAIGN / "reference"))
+
+import refcommon  # noqa: E402
+
 # What sync.sh copies to <scratch>/code.
 SYNCED = ("phase0", "phase1", "node", "reference", "campaign")
 # The scripts with an argparse --help.
@@ -58,7 +62,7 @@ class EntrypointTest(unittest.TestCase):
             shutil.copytree(CAMPAIGN / d, cls.code / d, ignore=shutil.ignore_patterns("__pycache__"))
         (cls.code / "workflows").mkdir()
         # In the repository workflows/ is two levels up; on the node, sync.sh puts it in code/.
-        workflows = CAMPAIGN / "workflows" if (CAMPAIGN / "workflows").is_dir() else CAMPAIGN.parents[1] / "workflows"
+        workflows = refcommon.workflow_template(CAMPAIGN).parent
         shutil.copy(workflows / "tet-round.json", cls.code / "workflows")
         cls.cwd = Path(cls.tmp.name) / "elsewhere"
         cls.cwd.mkdir()

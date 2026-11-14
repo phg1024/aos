@@ -204,7 +204,7 @@ class ArchiveRecordTest(Tmp):
         self.assertEqual(r.stdout, report_path.read_bytes())
 
 
-@unittest.skipUnless(shutil.which("go"), "needs go")
+@unittest.skipUnless(shutil.which("go") and (ROOT / "go.mod").exists(), "needs go and the repository")
 class WorkHashAgainstGoTest(Tmp):
     def test_same_hash_as_aos(self):
         tree = write_tree(self.base / "w", {"a.txt": "a", "d/b.txt": "bb", "d/e/c.txt": "ccc", "x/skip.txt": "s"})

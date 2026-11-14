@@ -25,7 +25,9 @@ mkdir -p "$T/bin" "$S/envs/tet/bin" "$S/frozen" "$S/visible" "$S/hidden" "$S/sta
 printf '#!/bin/sh\nexit 0\n' > "$S/envs/tet/bin/python3"
 mkdir -p "$S/code/workflows" "$S/frozen-models"
 cp -R "$pkg/phase0" "$pkg/phase1" "$pkg/reference" "$pkg/campaign" "$pkg/node" "$S/code/"
-cp "$pkg/../../workflows/tet-round.json" "$S/code/workflows/"
+# The round template beside the code (synced) or at the repository's root (a checkout).
+if [[ -r $pkg/workflows/tet-round.json ]]; then cp "$pkg/workflows/tet-round.json" "$S/code/workflows/"
+else cp "$pkg/../../workflows/tet-round.json" "$S/code/workflows/"; fi
 find "$S/code" -name __pycache__ -prune -exec rm -rf {} +
 driver=$S/code/campaign/campaign.sh
 # A freeze the check accepts: freeze.json with the fields it needs, a model, and the manifest of this copy.

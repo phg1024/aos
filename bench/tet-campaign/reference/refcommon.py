@@ -63,6 +63,14 @@ def tree_hash(root) -> str:
     return digest.hexdigest()
 
 
+def workflow_template(code) -> Path:
+    """workflows/tet-round.json for a code tree in either layout: beside it as sync.sh puts it (<scratch>/code),
+    or at the repository's root, two levels up from bench/tet-campaign."""
+    code = Path(code)
+    synced = code / "workflows" / "tet-round.json"
+    return synced if synced.exists() else code.parents[1] / "workflows" / "tet-round.json"
+
+
 def frozen_model(frozen, scene: str) -> Path:
     """The reference's fitted model of a scene: beside frozen/, in frozen-models/, which only the benchmarker
     and the verifier mount (the writer never sees a fitted model)."""

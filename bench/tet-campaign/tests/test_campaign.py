@@ -20,7 +20,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 CAMPAIGN = Path(__file__).resolve().parents[1]
-ROOT = CAMPAIGN.parents[1]
 for p in (CAMPAIGN / "campaign", CAMPAIGN / "reference", CAMPAIGN / "phase0" / "data"):
     sys.path.insert(0, str(p))
 
@@ -33,6 +32,8 @@ import refcommon  # noqa: E402
 import render  # noqa: E402
 import stage  # noqa: E402
 import unpack  # noqa: E402
+
+TEMPLATE = refcommon.workflow_template(CAMPAIGN)  # synced (<scratch>/code) or the repository's
 
 UUID = "GPU-11111111-2222-3333-4444-555555555555"
 
@@ -47,11 +48,11 @@ class WorkflowTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.spec = json.loads((ROOT / "workflows" / "tet-round.json").read_text())
+        cls.spec = json.loads(TEMPLATE.read_text())
         cls.agents = {a["id"]: a for a in cls.spec["agents"]}
 
     def test_checked_in_json_is_what_the_generator_writes(self):
-        self.assertEqual((ROOT / "workflows" / "tet-round.json").read_text(), make_workflow.render())
+        self.assertEqual(TEMPLATE.read_text(), make_workflow.render())
 
     def test_gate(self):
         v = self.spec["verification"]
@@ -146,7 +147,7 @@ class RenderTest(unittest.TestCase):
     def argv(self, **over):
         d = {k: str(v) for k, v in self.dirs.items()}
         d.update(over)
-        return [str(ROOT / "workflows" / "tet-round.json"), d["round"], "--round", over.get("round_n", "3"),
+        return [str(TEMPLATE), d["round"], "--round", over.get("round_n", "3"),
                 "--reference", d["reference"], "--python", str(self.py), "--env", d["env"], "--frozen", d["frozen"],
                 "--models", d["models"], "--visible", d["visible"], "--hidden", d["hidden"], "--gpu", over.get("gpu", UUID)]
 

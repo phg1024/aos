@@ -24,6 +24,7 @@ CAMPAIGN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CAMPAIGN / "reference"))
 
 import freezepkg  # noqa: E402
+import refcommon  # noqa: E402
 import gatefit  # noqa: E402
 import tetloop  # noqa: E402
 import tetmesh  # noqa: E402
@@ -45,7 +46,7 @@ class Scratch(unittest.TestCase):
         (code / "workflows").mkdir(parents=True)
         for d in ("phase0", "reference", "campaign", "node"):
             shutil.copytree(CAMPAIGN / d, code / d, ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copy(CAMPAIGN.parents[1] / "workflows" / "tet-round.json", code / "workflows")
+        shutil.copy(refcommon.workflow_template(CAMPAIGN), code / "workflows")
         self.commit("a" * 40, False)
         fset = S / "phase1" / "freeze" / "f1"
         fset.mkdir(parents=True)
