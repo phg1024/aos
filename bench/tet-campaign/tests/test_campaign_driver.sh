@@ -24,7 +24,7 @@ S=$T/scratch
 mkdir -p "$T/bin" "$S/envs/tet/bin" "$S/frozen" "$S/visible" "$S/hidden" "$S/start/renderer"
 printf '#!/bin/sh\nexit 0\n' > "$S/envs/tet/bin/python3"
 mkdir -p "$S/code/workflows" "$S/frozen-models"
-cp -R "$pkg/phase0" "$pkg/phase1" "$pkg/reference" "$pkg/campaign" "$pkg/node" "$S/code/"
+cp -R "$pkg/phase0" "$pkg/phase1" "$pkg/reference" "$pkg/campaign" "$pkg/node" "$pkg/honest" "$S/code/"
 # The round template beside the code (synced) or at the repository's root (a checkout).
 if [[ -r $pkg/workflows/tet-round.json ]]; then cp "$pkg/workflows/tet-round.json" "$S/code/workflows/"
 else cp "$pkg/../../workflows/tet-round.json" "$S/code/workflows/"; fi
@@ -206,6 +206,27 @@ group_alive() {
   return 1
 }
 ends() { grep -c '"type": "round_end"' "$S/campaigns/$1/ledger.jsonl"; }
+# The absolute paths in a rendered workflow (mounts, read and write paths, trusted, uses, and every word of
+# the commands and prompts) that are code/honest/, hold it, or lie under it: none may, as the honest
+# candidate is synced into code/ beside reference/ and no agent may see it.
+honest_paths() {
+  python3 -c '
+import json, os, re, sys
+honest = os.path.normpath(sys.argv[2])
+def leaves(o):
+    if isinstance(o, dict):
+        for v in o.values(): yield from leaves(v)
+    elif isinstance(o, list):
+        for v in o: yield from leaves(v)
+    elif isinstance(o, str):
+        yield o
+for s in leaves(json.load(open(sys.argv[1]))):
+    for p in re.findall(r"/[A-Za-z0-9._/-]+", s):
+        p = os.path.normpath(p)
+        if p == honest or p.startswith(honest + "/") or honest.startswith(p + "/"):
+            print(p)
+' "$1" "$S/code/honest"
+}
 field() { python3 -c 'import json,sys; r=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]; r=[x for x in r if x["type"]==sys.argv[2]]; print(r[int(sys.argv[3])].get(sys.argv[4]))' "$S/campaigns/$1/ledger.jsonl" "$2" "$3" "$4"; }
 
 # 1. An accepted round, then a refused one seeded from it.
@@ -221,6 +242,9 @@ else
   [[ -d $S/campaigns/c1/candidates/$sha ]] || why="$why; candidate not kept"
   grep -q "$UUID" "$rd/workflow.json" || why="$why; workflow not filled"
   grep -q '__' "$rd/workflow.json" && grep -q '__[A-Z_]*__' "$rd/workflow.json" && why="$why; placeholder left"
+  [[ -d $S/code/honest/tetcand ]] || why="$why; no code/honest in the synced copy"
+  reach=$(honest_paths "$rd/workflow.json")
+  [[ -n $reach ]] && why="$why; the workflow reaches code/honest: $reach"
   [[ -w $rd/ledger/ledger.md || -w $rd/trusted/bench.json ]] && why="$why; ledger or trusted writable"
   log=$(tail -1 "$T/aos.log")
   for want in '"--strict-time-budget"' '"3600s"' "\"bench_config\": \"$rd/trusted/bench.json\"" "\"run\": \"$rd\"" \
@@ -231,6 +255,14 @@ else
   grep -q '| 1 | accepted (new best) |' "$S/campaigns/c1/ledger.md" || why="$why; ledger.md"
   [[ -z $why ]] && ok "accepted round: kept, recorded, configured" || bad "accepted round" "${why#; }"
 fi
+
+# The check above sees a workflow that would mount all of code/, or code/honest/ itself, or a file in it.
+for reach in "$S/code" "$S/code/honest" "$S/code/honest/tetcand/__init__.py"; do
+  printf '{"agents": [{"mounts": [{"host_path": "%s"}]}]}' "$reach" > "$T/reach.json"
+  [[ -n $(honest_paths "$T/reach.json") ]] || bad "the code/honest check" "it misses a mount of $reach"
+done
+[[ -z $(honest_paths "$rd/workflow.json") ]] && [[ -n $(honest_paths "$T/reach.json") ]] &&
+  ok "no path in a rendered round reaches code/honest, and the check sees one that does"
 
 drive STUB_AOS=refuse -- c1 1
 seed=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readlines()[-1])["seed"])' "$T/aos.log")
