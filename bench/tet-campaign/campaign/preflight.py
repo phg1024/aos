@@ -437,12 +437,26 @@ def run_case(ctx: dict, name: str, skip: tuple = (), expect: str | None = None) 
     if case.get("action") == "plant-and-kill":
         fit = (row["checks"].get("fit-lego") or {})
         body = json.loads(Path(fit["report"]).read_text()) if fit.get("report") and Path(fit["report"]).exists() else {}
-        resumed_from = (body.get("fit") or {}).get("resumed_from")
-        row["plant"] = {"log": plant_log, "resumed_from": resumed_from}
-        ok = bool(plant_log) and plant_log[0]["killed"] and resumed_from == CHECKPOINT_KILL_AFTER
+        f = body.get("fit") or {}
+        resumed_from, first_failure = f.get("resumed_from"), f.get("first_failure") or ""
+        row["plant"] = {"log": plant_log, "resumed_from": resumed_from, "first_failure": first_failure,
+                        "why_resumed": "the SIGKILL came from outside the fit's parent, so fitrun.classify reads it "
+                                       "as infrastructure (a signal the parent did not send), the one kind of "
+                                       "failure a fit may be resumed from, once; a crash of the candidate's own "
+                                       "is refused and never resumed",
+                        "why_not_planted": f"fitrun.resumable takes only a checkpoint the parent hashed, unchanged, "
+                                           f"with every earlier one seen before it: {PLANTED} appeared with "
+                                           f"checkpoint-001500.pt never seen"}
+        killed = bool(plant_log) and bool(plant_log[0]["killed"])
+        infrastructure = first_failure.startswith(f"killed by signal {int(signal.SIGKILL)}")
+        ok = killed and infrastructure and resumed_from == CHECKPOINT_KILL_AFTER
         row["verdict"] = "pass" if ok and refused is None else "fail"
-        if not ok:
-            row["note"] = "the fit was not killed and resumed from its own checkpoint"
+        if not killed:
+            row["note"] = "the fit child was not killed"
+        elif not infrastructure:
+            row["note"] = f"the kill was not classified as a signal from outside: {first_failure!r}"
+        elif not ok:
+            row["note"] = f"resumed from {resumed_from}, not its own checkpoint {CHECKPOINT_KILL_AFTER}"
     return row
 
 

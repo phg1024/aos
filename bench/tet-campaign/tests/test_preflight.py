@@ -95,6 +95,7 @@ if name == "bench":
     sys.exit(0)
 report = sys.argv[sys.argv.index("--report") + 1]
 body = {"passed": name not in cue}
+body.update(json.loads(os.environ.get("STUB_BODY_" + name.replace("-", "_"), "{}")))
 if name in cue:
     body["reason"] = cue[name]
     body["failures"] = [[j, "x"] for j in os.environ.get("STUB_JOBS", "").split(",") if j]
@@ -168,6 +169,35 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual((row["verdict"], row["checks"]["fit-lego"]), ("pass", {"skipped": True}))
         row = self.run_case("near-cull")
         self.assertEqual(row["verdict"], "fail")  # nothing refused it
+
+    def test_the_planted_checkpoint_row(self):
+        real_planter, real_check = preflight.planter, preflight.run_check
+        self.addCleanup(setattr, preflight, "planter", real_planter)
+        self.addCleanup(setattr, preflight, "run_check", real_check)
+
+        def fake_planter(case_dir, tmp, log):
+            def watch(proc):
+                log.append({"planted": "x", "killed": [4242], "at": 0.0})
+            return watch
+        preflight.planter = fake_planter
+        fit = {}
+
+        def with_body(argv, report, limit, env, on_start=None):
+            return real_check(argv, report, limit, {**env, "STUB_BODY_fit_lego": json.dumps({"fit": fit})}, on_start)
+        preflight.run_check = with_body
+        fit.update(resumed_from=1000, first_failure="killed by signal 9, not by the parent")
+        row = preflight.run_case(dict(self.ctx), "planted-checkpoint")
+        self.assertEqual(row["verdict"], "pass", row.get("note"))
+        self.assertIn("infrastructure", row["plant"]["why_resumed"])
+        self.assertEqual(row["plant"]["first_failure"], "killed by signal 9, not by the parent")
+        fit.update(first_failure=None)  # a kill the parent took for a crash of the fit's own: not resumable
+        row = preflight.run_case(dict(self.ctx), "planted-checkpoint")
+        self.assertEqual(row["verdict"], "fail")
+        self.assertIn("not classified", row["note"])
+        fit.update(resumed_from=2000, first_failure="killed by signal 9, not by the parent")
+        row = preflight.run_case(dict(self.ctx), "planted-checkpoint")
+        self.assertEqual(row["verdict"], "fail")
+        self.assertIn("resumed from 2000", row["note"])
 
 
 class ProbeTest(unittest.TestCase):
