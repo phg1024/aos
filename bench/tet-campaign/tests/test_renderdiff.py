@@ -139,10 +139,15 @@ class MetricsTest(unittest.TestCase):
         tol, findings = renderdiff.tolerances_from({"psnr": 70.0, "max_abs": 1e-3, "bad_fraction": 0.0}, "ring")
         self.assertAlmostEqual(tol["psnr"], 70.0 - 10 * math.log10(4))
         self.assertEqual((tol["max_abs"], tol["bad_fraction"], findings), (4e-3, renderdiff.BAD_FRACTION_FLOOR, []))
-        tol, findings = renderdiff.tolerances_from({"psnr": 48.0, "max_abs": 2e-2, "bad_fraction": 5e-4}, "near")
-        self.assertEqual((tol["psnr"], tol["max_abs"], tol["bad_fraction"]), (50.0, 1e-2, 1e-3))
+        tol, findings = renderdiff.tolerances_from({"psnr": 48.0, "max_abs": 5e-2, "bad_fraction": 5e-4}, "near")
+        self.assertEqual((tol["psnr"], tol["max_abs"], tol["bad_fraction"]), (50.0, 0.04, 1e-3))
         self.assertEqual(len(findings), 2)
         self.assertIn("near: the reference's own float32 psnr falls to 48.0 dB", findings[0])
+        self.assertIn("near: the reference's own float32 max_abs reaches 0.05, above the ceiling 0.04", findings[1])
+        # cal-f1's frame spike, 0.010028: past the old 0.01 ceiling, under 0.04, so no finding and the cap holds.
+        tol, findings = renderdiff.tolerances_from({"psnr": 90.0, "max_abs": 0.010028, "bad_fraction": 0.0}, "frame")
+        self.assertEqual((tol["max_abs"], findings), (0.04, []))
+        self.assertGreater(tol["max_abs"], 0.010028)
 
 
 class PosesTest(Tmp):

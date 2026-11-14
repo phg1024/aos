@@ -76,7 +76,9 @@ BAD_LEVEL = 1.0 / 255.0
 PSNR_MARGIN_DB = 10 * math.log10(gradcheck.MARGIN)
 PSNR_FLOOR_MIN = 50.0
 PSNR_CAP = 300.0
-CEILINGS = {"max_abs": 1e-2, "bad_fraction": 1e-3}
+# max_abs at 0.04 (about 10/255): the reference's own float32 single-pixel spikes (face-plane ties) reached
+# 0.0100 in cal-f1, and the psnr floor already refuses an error of 0.04 over more than a few pixels.
+CEILINGS = {"max_abs": 0.04, "bad_fraction": 1e-3}
 BAD_FRACTION_FLOOR = 1e-5  # about one pixel of the smallest frame (320 x 400)
 MARGIN = gradcheck.MARGIN
 POSES = {"ring": 8, "near": 6, "frame": 6}
