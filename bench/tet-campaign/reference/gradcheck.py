@@ -483,7 +483,9 @@ def add_spread(work: Path, jobs: list, device: str, confine=landlock.confine, py
             link(inputs / rel, jit / rel)
         entries += [dict(job, id=f"{job['id']}-j{k}", camera=cam, target=None)
                     for k, cam in enumerate(jitter_cameras(job["camera"]))]
-    (jit / "cases.json").write_text(json.dumps(dict(cases, jobs=entries)) + "\n")
+    # Only the jobs' own meshes: gradchild loads every mesh cases.json lists, and only these are linked.
+    meshes = {m: cases["meshes"][m] for m in sorted({j["mesh"] for j in jobs})}
+    (jit / "cases.json").write_text(json.dumps(dict(cases, jobs=entries, meshes=meshes)) + "\n")
     run = run_child({"inputs": str(jit), "out": str(work / "jitter"), "renderer": "tetref", "dtype": "float64",
                      "device": device, "forward": True,
                      "variants": [{"name": "jitter", "chunk_rows": TRUTH_CHUNK_ROWS}]},

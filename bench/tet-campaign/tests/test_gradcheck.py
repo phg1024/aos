@@ -506,7 +506,10 @@ class CalibrationTest(Tmp):
             spec = json.loads(sys.argv[3])
             assert spec["forward"] and spec["dtype"] == "float64"
             inputs, out = Path(spec["inputs"]), Path(spec["out"])
-            jobs = json.loads((inputs / "cases.json").read_text())["jobs"]
+            cases = json.loads((inputs / "cases.json").read_text())
+            jobs = cases["jobs"]
+            for f in cases["meshes"].values():
+                np.load(inputs / f)  # every listed mesh, as gradchild prepares them
             (out / "jitter").mkdir(parents=True)
             for j in jobs:
                 np.load(inputs / j["params"])  # linked into the child's own inputs
@@ -518,7 +521,12 @@ class CalibrationTest(Tmp):
         calls = []
         run, problem = gradcheck.add_spread(self.base / "w", jobs, "cpu", no_confinement(calls), str(stub))
         self.assertIsNone(problem, run)
-        self.assertEqual(len(json.loads((self.base / "w" / "jitter-inputs" / "cases.json").read_text())["jobs"]), 8)
+        jit_cases = json.loads((self.base / "w" / "jitter-inputs" / "cases.json").read_text())
+        self.assertEqual(len(jit_cases["jobs"]), 8)
+        # A subset of the jobs: the cases list three meshes, these jobs use one, and only it is listed.
+        self.assertEqual(len(cases["meshes"]), 3)
+        self.assertEqual(sorted(jit_cases["meshes"]), sorted({j["mesh"] for j in jobs}))
+        self.assertEqual(len(jit_cases["meshes"]), 1)
         for job in jobs:
             with np.load(self.base / "w" / "truth" / "truth" / f"{job['id']}.npz") as z:
                 spread = z["image_spread"]

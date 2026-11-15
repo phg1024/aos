@@ -76,6 +76,8 @@ if script == "graddiagchild.py":
     raise SystemExit(0)
 import gradcheck
 cases = json.loads((inputs / "cases.json").read_text())
+for f in cases["meshes"].values():
+    np.load(inputs / f)  # every listed mesh, as gradchild prepares them
 f32 = spec["dtype"] == "float32"
 results, metrics = {{}}, {{}}
 for v in spec["variants"]:
