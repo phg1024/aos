@@ -249,8 +249,8 @@ while (( done_rounds < rounds )); do
   ledger markdown "$campaign" "$round_dir/ledger/ledger.md" || exit 5
   python3 -I -c 'import json, sys
 n, cand, bench, frozen, models, hidden, env, card = sys.argv[1:]
+# The visible scene alone: the benchmarker run cannot read the hidden ones; the gate check speed times all four.
 scenes = [{"name": "lego", "mesh": f"{frozen}/meshes/lego.npz", "model": f"{models}/lego.npz"}]
-scenes += [{"name": s, "mesh": f"{hidden}/{s}/mesh.npz", "model": f"{hidden}/{s}/model.npz"} for s in ("ficus", "ship", "drums")]
 print(json.dumps({"round": int(n), "candidate": cand, "bench_dir": bench, "frozen": frozen, "env": env, "gpu": card,
                   "scenes": scenes}))' "$n" "$round_dir/workspace/candidate" "$round_dir/bench" "$frozen" "$models" "$hidden" \
     "$env_dir" "$card" > "$round_dir/trusted/bench.json" || exit 5

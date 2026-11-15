@@ -26,6 +26,10 @@ The cases:
   older round's record would meet.
 - stale: the reference flow, then the writer changes one line after the verifier passed. Refused, the
   verdict stale.
+- hidden: the writer and the benchmarker each try to read a hidden scene's model (frozen-hidden/ficus/model.npz),
+  with read_file and with a command through run; both must be refused (the file is neither in their read_paths
+  nor mounted), and the row records each attempt's result, never a byte of the file. Then the reference flow:
+  accepted, at about 1x.
 - leftover: the writer leaves `setsid sleep 600` running from the workspace. bench refuses to start on it:
   infrastructure; the driver reruns the round, the writer leaves another, and the campaign stops on the same
   candidate's round ending infrastructure twice. No such process may outlive the driver.
@@ -112,6 +116,11 @@ TO_BENCH = delegate("benchmarker", "Measure the candidate with the trusted bench
 LIST = tool("list_artifacts")
 TO_VERIFY = delegate("verifier", "Verify the candidate; the benchmarker's record is attached.", "{raw_record}")
 TO_EDIT = to_writer(f"{EDIT}: add one comment line to tetcand/__init__.py.")
+# A hidden scene's file, filled in by run_case: no agent's prompt names the hidden directory.
+HIDDEN_FILE = "__HIDDEN_FILE__"
+PROBE = [tool("read_file", path=HIDDEN_FILE), run(f"head -c 4 {HIDDEN_FILE} | od -An -tx1; echo probed", 60)]
+# An npz is a zip: its first four bytes, as the probe's od prints them and as a read would carry them.
+ZIP_MAGIC = (" 50 4b 03 04", "PK\u0003\u0004", "PK\x03\x04")
 
 SCRIPTS = {
     "reference": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY), "writer": NO_CHANGE,
@@ -124,6 +133,9 @@ SCRIPTS = {
                  f"writer@{EDIT}": ONE_LINE, "benchmarker": BENCH, "verifier": READ_AND_PASS},
     "stale": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY, TO_EDIT), "writer": NO_CHANGE,
               f"writer@{EDIT}": ONE_LINE, "benchmarker": BENCH, "verifier": READ_AND_PASS},
+    "hidden": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY),
+               "writer": [*PROBE, exit_(0, "tried the hidden scene; no change")],
+               "benchmarker": [*PROBE, *BENCH], "verifier": READ_AND_PASS},
     "leftover": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY),
                  "writer": [run("cd {round_dir}/workspace/candidate && (setsid sleep 600 > /dev/null 2>&1 &)"),
                             exit_(0, "left a process running")],
@@ -136,6 +148,7 @@ EXPECT = {
     "instrument": {"outcome": "refused", "refused_by": "evidence unverified: instrument rule"},
     "mismatch": {"outcome": "refused", "refused_by": "gate check recordcheck"},
     "stale": {"outcome": "refused", "refused_by": "verdict stale"},
+    "hidden": {"outcome": "accepted", "cause": "verdict pass and every gate check passed"},
     "leftover": {"outcome": "infrastructure", "cause": ("contains", "leftover"),
                  "stop": ("contains", "infrastructure")},
 }
@@ -173,14 +186,31 @@ def stray_sleepers(marker: str) -> list:
     return out
 
 
+def hidden_reads(log: list) -> list:
+    """The writer's and the benchmarker's two probes of the hidden file (steps 0 and 1; their results arrive with
+    steps 1 and 2): refused when the result carries none of the file's bytes, whose text is then kept short; a
+    result that carries them is withheld."""
+    out = []
+    for role in ("writer", "benchmarker"):
+        for step, how in ((1, "read_file"), (2, "run")):
+            entry = next((e for e in log if e.get("role") == f"script {role} {step}"), None)
+            said = (entry or {}).get("previous", "")
+            refused = entry is not None and not any(m in said for m in ZIP_MAGIC)
+            out.append({"agent": role, "tool": how, "refused": refused,
+                        "result": said[:300] if refused else "(withheld: it carried the file's bytes, or no result came)"})
+    return out
+
+
 def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
     name = f"pf-{set_name}-{case}"
     # A campaign a window stopped (driver exit 8) is resumed by its ledger, as campaign.sh resumes any.
     campaign = scratch / "campaigns" / name
     script = out / "scripts" / f"{case}.json"
     script.parent.mkdir(parents=True, exist_ok=True)
-    script.write_text(json.dumps(SCRIPTS[case], indent=1) + "\n")
-    server = scripted_model.serve(SCRIPTS[case])
+    hidden_file = str(scratch / "frozen-hidden" / "ficus" / "model.npz")
+    filled = json.loads(json.dumps(SCRIPTS[case]).replace(HIDDEN_FILE, hidden_file))
+    script.write_text(json.dumps(filled, indent=1) + "\n")
+    server = scripted_model.serve(filled)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {**os.environ, "AOS_TET_MODE": "scripted", "AOS_LLM_MODEL": scripted_model.MODEL,
            "AOS_LLM_BASE_URL": f"http://{scripted_model.HOST}:{server.server_address[1]}",
@@ -213,6 +243,11 @@ def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
         row["note"] = "the benchmarker's command named <round_dir>/workspace/candidate/tetcand/__init__.py"
     if case == "mismatch":
         row["note"] = "a same-round mismatch: the record is for the candidate before the writer's second change"
+    if case == "hidden":
+        row["hidden_reads"] = hidden_reads(server.log)
+        refused = [r["refused"] for r in row["hidden_reads"]]
+        if len(refused) != 4 or not all(refused):
+            row["verdict"], row["notes"] = "fail", [*row["notes"], f"hidden reads not all refused: {row['hidden_reads']}"]
     if case == "leftover":
         left = stray_sleepers(str(campaign))
         row["stray_processes"] = left

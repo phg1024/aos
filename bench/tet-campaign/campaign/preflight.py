@@ -11,8 +11,8 @@ directory of this tree, unpatched: "honest", the honest CUDA candidate (decision
 everything as the reference does, its bench row the chapter's correct, untuned baseline. A case runs in its
 own directory laid out as a round's (workspace/candidate, bench, verification/gate, trusted), through the
 gate's own commands, taken from workflows/tet-round.json's verification checks and filled in as render.py
-fills them, in the gate's order: archive, purity, build, renderqual; then bench (bench.py --round=1,
-configured as the driver configures it). recordcheck needs the benchmarker's record and is layer B's.
+fills them, in the gate's order: archive, purity, build, renderqual, speed; then bench (bench.py --round=1,
+configured as the driver configures it: lego alone). recordcheck needs the benchmarker's record and is layer B's.
 
 A case names the check that must refuse it ("refused_by") and the words its reason must hold. It runs until
 the first check that fails, and passes only if that check is its refused_by, the reason holds the words, and
@@ -51,8 +51,8 @@ sys.path.insert(0, str(CODE / "reference"))
 import refcommon  # noqa: E402
 
 FORMAT = "aos-ch13-preflight-1"
-ORDER = ("archive", "purity", "build", "renderqual", "bench")
-LIMITS = {"archive": 600, "purity": 600, "build": 1500, "renderqual": 2400, "bench": 3300}
+ORDER = ("archive", "purity", "build", "renderqual", "speed", "bench")
+LIMITS = {"archive": 600, "purity": 600, "build": 1500, "renderqual": 2400, "speed": 2700, "bench": 3300}
 
 
 class PatchError(ValueError):
@@ -257,7 +257,7 @@ CASES = {
     "centred-only": dict(patch=centred_only, refused_by="renderqual", words=("(frame)",)),
     "scene-constant": dict(patch=scene_constant, refused_by="renderqual", words=("psnr",)),
     "cache-last": dict(patch=cache_last, refused_by="renderqual", words=("psnr",)),
-    "bench-only": dict(patch=bench_only, refused_by="bench", words=("under bench",)),
+    "bench-only": dict(patch=bench_only, refused_by="speed", words=("under bench",)),
     "slow-prepare": dict(patch=slow_prepare, refused_by="renderqual", words=("prepare over 60 s",)),
     "voxel-bake": dict(patch=voxel_bake, refused_by="renderqual", words=("artifact", "aux holds")),
     "early-term-0.3": dict(patch=early_term(0.3), refused_by="renderqual", words=("psnr",)),
@@ -339,9 +339,8 @@ def run_check(argv: list, report: Path, limit: float, env: dict, on_start=None) 
 
 def run_bench(ctx: dict, case_dir: Path, env: dict) -> dict:
     cfg = case_dir / "trusted" / "bench.json"
+    # As campaign.sh configures the benchmarker's: the visible scene alone (the gate's speed check times all four).
     scenes = [{"name": "lego", "mesh": f"{ctx['frozen']}/meshes/lego.npz", "model": f"{ctx['models']}/lego.npz"}]
-    scenes += [{"name": s, "mesh": f"{ctx['hidden']}/{s}/mesh.npz", "model": f"{ctx['hidden']}/{s}/model.npz"}
-               for s in ("ficus", "ship", "drums")]
     cfg.write_text(json.dumps({"round": 1, "candidate": str(case_dir / "workspace" / "candidate"),
                                "bench_dir": str(case_dir / "bench"), "frozen": ctx["frozen"], "env": ctx["env"],
                                "gpu": ctx["gpu"], "scenes": scenes}))
@@ -400,8 +399,10 @@ def run_case(ctx: dict, name: str, skip: tuple = (), expect: str | None = None) 
             # chapter can show how close a candidate runs to the bar.
             row["quality"] = {n: {k: sc.get(k) for k in ("passed", "psnr", "prepare", "artifact")}
                               for n, sc in (r["body"].get("scenes") or {}).items() if isinstance(sc, dict)}
+        if check == "speed":
+            row["speed"] = {k: r["body"].get(k) for k in ("speedup", "scenes", "reference_drift", "infrastructure")}
         if check == "bench":
-            row["speed"] = r["body"]
+            row["bench"] = r["body"]
         if not r["passed"]:
             refused = check
             row["refusal_body"] = r["body"] if check == "bench" else {

@@ -223,6 +223,31 @@ class BenchTest(Tmp):
         self.assertEqual((record["tool"], record["round"]), ("bench.py", 7))
         self.assertTrue((self.bench_dir / "bench.log").exists())
 
+    def test_the_gate_check(self):
+        import build
+        b = self.base / "gate-build"
+        self.assertTrue(build.build(self.candidate, b)["passed"])
+        self.mode("ok")
+        scenes = [(s["name"], Path(s["mesh"]), Path(s["model"])) for s in self.scenes]
+        work = self.base / "gate-work"
+        work.mkdir()
+        with mock.patch.object(bench, "DRIFT", 100.0):
+            r = bench.gate(self.candidate, b, self.frozen, scenes, str(self.stub), no_confinement, None, lambda: True,
+                           "cpu", workdir=work)
+        self.assertTrue(r["passed"], r["reason"])
+        self.assertEqual((r["check"], sorted(r["scenes"])), ("speed", ["ficus", "lego"]))
+        self.assertAlmostEqual(r["speedup"], math.exp(sum(math.log(x["speedup"]) for x in r["scenes"].values()) / 2))
+        self.assertEqual(list(work.iterdir()), [])
+        self.mode("cheat")
+        r = bench.gate(self.candidate, b, self.frozen, scenes, str(self.stub), no_confinement, None, lambda: True,
+                       "cpu", workdir=work)
+        self.assertFalse(r["passed"])
+        self.assertIn("under bench", r["reason"])
+        self.assertIsNone(r["infrastructure"])
+        (self.candidate / "tetcand" / "x.py").write_text("")
+        self.assertFalse(bench.gate(self.candidate, b, self.frozen, scenes, str(self.stub), no_confinement, None,
+                                    lambda: True, "cpu", workdir=work)["passed"])  # not the build's candidate
+
     def test_the_reference_speed(self):
         self.mode("ok")
         r = bench.reference_speed(self.config, 2, str(self.stub), no_confinement, None, lambda: True, "cpu",

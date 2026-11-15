@@ -29,7 +29,7 @@ or the next round would take the counted rounds past
 round_time_cap_seconds, estimating it by the longest counted round so far (the
 round's outer limit before there is one). The best candidate starts as the
 reference, at a speedup of 1; an accepted candidate becomes the best when its
-bench speedup (the geometric mean over the scenes, decision 12) beats the
+gate speedup (the speed check's geometric mean over the scenes, decision 12) beats the
 best's by at least min_improvement, the freeze's noise floor (freeze.json
 reference.min_improvement, passed to init).
 
@@ -217,8 +217,8 @@ def markdown(state: State) -> str:
         "",
         "Kept by the campaign's driver; agents read it and cannot change it. One row per round, in order.",
         "Quality is the gate's worst PSNR per scene against the reference's render (the bar: mean 40 dB, worst",
-        "35 dB a scene); speedups are the trusted benchmark's frame times against the reference's, per scene and",
-        "their geometric mean, which ranks candidates.",
+        "35 dB a scene); speedups are the gate's frame times against the reference's, per scene and their",
+        "geometric mean, which ranks candidates (the benchmarker's record measures lego alone).",
         "",
         f"Best so far: {'the reference' if state.best['round'] == 0 else 'round ' + str(state.best['round'])}"
         + (f", {state.best['speedup']:.2f}x" if state.best["round"] else "") + ".",
@@ -238,7 +238,7 @@ def markdown(state: State) -> str:
         return ", ".join(f"{k} {fmt(v)}" for k, v in values.items() if v is not None)
 
     for e in state.ends:
-        bench = e.get("bench") or {}
+        speed = e.get("speed") or {}
         quality = e.get("quality") or {}
         outcome = e["outcome"] + (" (new best)" if e.get("new_best") else "")
         if e["outcome"] == "infrastructure":
@@ -247,8 +247,8 @@ def markdown(state: State) -> str:
             f"{e['round']}" + (f" (attempt {e['attempt']})" if e["attempt"] > 1 else ""),
             cell(outcome), cell(e.get("refused_by")),
             scenes({k: (q or {}).get("psnr_worst") for k, q in quality.items()}, lambda v: f"{v:.1f} dB"),
-            scenes({k: (b or {}).get("speedup") for k, b in (bench.get("scenes") or {}).items()}, x),
-            x(bench.get("speedup")), cell(e.get("hypothesis")),
+            scenes({k: (b or {}).get("speedup") for k, b in (speed.get("scenes") or {}).items()}, x),
+            x(e.get("speedup")), cell(e.get("hypothesis")),
         ]) + " |")
     if state.stopped:
         lines += ["", f"Stopped: {state.stopped['reason']}"]

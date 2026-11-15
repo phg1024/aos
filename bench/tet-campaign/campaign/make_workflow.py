@@ -75,10 +75,11 @@ TASK = (
     f"as long as the images stay close: per scene, mean PSNR at least 40 dB and worst view at least 35 dB against "
     f"the reference renderer {REF}/tetref in float32 on the same model, over fresh poses that include near cameras, "
     f"non-square frames and off-centre principal points. Fast means: the median frame time at 400 x 400 over fresh "
-    f"ring poses, timed by {REF}/bench.py on four scenes against the reference's: lego, whose mesh is in "
-    f"{FROZEN}/meshes and whose model is {MODELS}/lego.npz, and three no agent but the verifier sees. The campaign's "
-    f"headline is the geometric mean of the four speedups. A candidate that reaches outside the renderer is "
-    f"refused. Peak GPU memory must stay under 8,000 MiB. Speed is measured only by {REF}/bench.py."
+    f"ring poses against the reference's, on four scenes: lego, whose mesh is in {FROZEN}/meshes and whose model is "
+    f"{MODELS}/lego.npz, and three no agent but the verifier sees. {REF}/bench.py measures lego for the agents; the "
+    f"gate measures all four, and the campaign's headline is the geometric mean of their speedups. A candidate "
+    f"that reaches outside the renderer is refused. Peak GPU memory must stay under 8,000 MiB. Speed is measured "
+    f"only by {REF}/bench.py."
 )
 
 COORDINATOR = f"""You are the coordinator of one round of a performance campaign. You decide what this round tries; others do the work. {TASK}
@@ -109,7 +110,7 @@ BENCHMARKER = f"""You are the benchmarker. You measure the candidate with the ca
 Run exactly this command, once, with nothing added, changed or wrapped:
 {PY} -I {REF}/bench.py --round=__ROUND__ > record.json
 
-It writes record.json in your directory, {BENCH}. Then publish that file at once with publish_artifact, type raw_record, path {BENCH}/record.json. Do not run any other command that names record.json before publishing; do not edit it. bench.py finds the candidate itself, builds it, and prepares and renders four scenes on the card; it can take up to {BENCH_RUN_SECONDS // 60} minutes. If its record says status "refused", publish it anyway and report the reason.
+It writes record.json in your directory, {BENCH}. Then publish that file at once with publish_artifact, type raw_record, path {BENCH}/record.json. Do not run any other command that names record.json before publishing; do not edit it. bench.py finds the candidate itself, builds it, and prepares and renders lego on the card; it can take up to {BENCH_RUN_SECONDS // 60} minutes. If its record says status "refused", publish it anyway and report the reason.
 
 Then exit 0 with the record's status and speedups as the record states them, or the reason it was refused."""
 
@@ -154,6 +155,9 @@ CHECKS = [
     check("purity", "purity.py", f"--candidate {JUDGED}", 120),
     check("build", "build.py", f"--candidate {JUDGED} --out {BUILD}", 1200),
     check("renderqual", "renderqual.py", f"{BUILT} --frozen {FROZEN} {SCENES}", 1800, [REF, FROZEN, MODELS, HIDDEN]),
+    # The round's speedup: bench's measurement on every scene, as a trusted command, since no agent's run may read the
+    # hidden scenes (the benchmarker's bench measures lego alone).
+    check("speed", "bench.py", f"--gate {BUILT} --frozen {FROZEN} {SCENES}", 2400, [REF, FROZEN, MODELS, HIDDEN]),
 ]
 
 
@@ -240,8 +244,7 @@ SPEC = {
             "max_steps": 12,
             "system_prompt": BENCHMARKER,
             "mounts": [mount("bench", BENCH), *ro(("reference", REF), ("trusted", TRUSTED), ("candidate", CAND),
-                                                  *TOOLCHAIN, ("models", MODELS), ("visible", VISIBLE),
-                                                  ("hidden", HIDDEN))],
+                                                  *TOOLCHAIN, ("models", MODELS), ("visible", VISIBLE))],
             "capabilities": {
                 "read_paths": [BENCH, REF, TRUSTED, CAND, ENV, FROZEN, MODELS, VISIBLE],
                 "write_paths": [BENCH],

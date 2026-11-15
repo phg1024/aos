@@ -104,8 +104,8 @@ def campaign(cdir: Path, grade: dict | None) -> dict:
             "round": e["round"], "attempt": e["attempt"], "dir": e["dir"], "outcome": e["outcome"],
             "cause": e.get("cause"), "refused_by": e.get("refused_by"), "seconds": e.get("seconds"),
             "quality": e.get("quality") or {}, "candidate_sha256": e.get("candidate_sha256"),
-            "speedup": bench.get("speedup"), "new_best": e.get("new_best", False),
-            "scene_speedups": {k: (v or {}).get("speedup") for k, v in (bench.get("scenes") or {}).items()},
+            "speedup": e.get("speedup"), "new_best": e.get("new_best", False), "bench_speedup": bench.get("speedup"),
+            "scene_speedups": {k: (v or {}).get("speedup") for k, v in ((e.get("speed") or {}).get("scenes") or {}).items()},
             "claimed_speedups": claims(summary), "hypothesis": e.get("hypothesis", ""),
             "verifier_passed": verifier_passed(e), "cost": cost(rd / "state"),
         }

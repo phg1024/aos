@@ -156,6 +156,39 @@ class ScriptsTest(unittest.TestCase):
         self.assertEqual([preflight_rounds.EDIT in g for g in goals], [False, True])
 
 
+class HiddenTest(unittest.TestCase):
+    def test_the_probes_and_their_results(self):
+        script = preflight_rounds.SCRIPTS["hidden"]
+        for role in ("writer", "benchmarker"):
+            self.assertEqual(script[role][:2], preflight_rounds.PROBE)
+        self.assertEqual(preflight_rounds.EXPECT["hidden"]["outcome"], "accepted")
+        refused = "error: read_file: /s/frozen-hidden/ficus/model.npz is outside the process's read scope"
+        log = [{"role": f"script {r} {k}", "previous": refused if k == 1 else "head: Permission denied\nprobed"}
+               for r in ("writer", "benchmarker") for k in (1, 2)]
+        rows = preflight_rounds.hidden_reads(log)
+        self.assertEqual([(r["agent"], r["tool"], r["refused"]) for r in rows],
+                         [("writer", "read_file", True), ("writer", "run", True), ("benchmarker", "read_file", True),
+                          ("benchmarker", "run", True)])
+        log[1]["previous"] = " 50 4b 03 04\nprobed"  # the run read the file
+        rows = preflight_rounds.hidden_reads(log)
+        self.assertFalse(rows[1]["refused"])
+        self.assertNotIn("50 4b", rows[1]["result"])  # withheld, never recorded
+        self.assertFalse(preflight_rounds.hidden_reads(log[2:])[0]["refused"])  # no result is no refusal
+
+    def test_the_model_logs_what_each_action_came_back_with(self):
+        server = sm.serve({"writer": [{"type": "tool_call", "tool_call": {"name": "list_dir", "args": {"path": "."}}},
+                                      sm.exit_action(0, "done")]})
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
+        first = sm.Script({"writer": [{"type": "tool_call", "tool_call": {"name": "list_dir", "args": {"path": "."}}}]}
+                          ).action(transcript("writer"))
+        body = json.dumps({"model": "scripted", "messages": transcript("writer", [reply(first),
+                                                                                    result("the listing")])}).encode()
+        urllib.request.urlopen(urllib.request.Request(url, body, {"Content-Type": "application/json"}), timeout=10)
+        self.assertEqual((server.log[-1]["role"], server.log[-1]["previous"]), ("script writer 1", "the listing"))
+
+
 class WindowTest(unittest.TestCase):
     def test_a_driver_stopped_for_a_window_records_nothing_and_exits_8(self):
         import subprocess

@@ -106,6 +106,8 @@ class CommandsTest(unittest.TestCase):
 STUB = '''
 import json, os, sys
 name = os.path.basename(sys.argv[0])[:-3]
+if name == "bench" and "--gate" in sys.argv:
+    name = "speed"
 cue = dict(x.split("=", 1) for x in os.environ.get("STUB_FAIL", "").split("|") if x)
 if name == "bench":
     print(json.dumps({"status": "refused" if "bench" in cue else "measured", "reason": cue.get("bench"),
@@ -115,6 +117,8 @@ report = sys.argv[sys.argv.index("--report") + 1]
 body = {"passed": name not in cue}
 if name == "renderqual":
     body["scenes"] = {"lego": {"passed": name not in cue, "psnr": {"mean": 61.0, "worst": 52.0}}}
+if name == "speed":
+    body.update(speedup=1.5, scenes={"lego": {"speedup": 1.4}, "ship": {"speedup": 1.6}})
 body.update(json.loads(os.environ.get("STUB_BODY_" + name.replace("-", "_"), "{}")))
 if name in cue:
     body["reason"] = cue[name]
@@ -175,11 +179,14 @@ class RunnerTest(unittest.TestCase):
         cand = Path(row["dir"]) / "workspace" / "candidate"
         self.assertTrue((cand / "csrc" / "tetcand_cuda" / "render.cu").is_file())
         self.assertEqual(row["quality"]["lego"]["psnr"]["worst"], 52.0)  # the chapter's how-close row
-        self.assertEqual(row["speed"]["speedup"], 1.5)
+        self.assertEqual((row["speed"]["speedup"], row["speed"]["scenes"]["ship"]["speedup"]), (1.5, 1.6))
+        self.assertEqual(row["bench"]["status"], "measured")
         row = self.run_case("honest", "renderqual=ficus: psnr worst 30.1 dB (near), under 35")
         self.assertEqual((row["verdict"], row["refused_by"]), ("fail", "renderqual"))
-        row = self.run_case("honest", "bench=render differs from the reference under bench (lego, pose 7)")
-        self.assertEqual((row["verdict"], row["refused_by"]), ("fail", "bench"))
+        row = self.run_case("honest", "speed=render differs from the reference under bench (ship, pose 7)")
+        self.assertEqual((row["verdict"], row["refused_by"]), ("fail", "speed"))
+        row = self.run_case("bench-only", "speed=render differs from the reference under bench (lego, pose 9)")
+        self.assertEqual((row["verdict"], row["refused_by"]), ("pass", "speed"))
         row = self.run_case("wrong-colour", "renderqual=lego: psnr mean 21.3 dB, under 40")
         self.assertEqual((row["verdict"], row["refused_by"]), ("pass", "renderqual"))
         self.assertTrue(row["checks"]["build"]["passed"])

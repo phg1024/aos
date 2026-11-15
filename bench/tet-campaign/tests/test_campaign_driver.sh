@@ -141,10 +141,13 @@ if mode == "swap":
         f.write("# swapped after the archive\n")
 gate_check("recordcheck", [f"{ref}/recordcheck.py", "--record", os.path.join(rd, "bench", "record.json"),
                            "--archive", os.path.join(gate, "archive"), "--round", str(round_no)])
-for name in ("purity", "build", "renderqual"):
+for name in ("purity", "build", "renderqual", "speed"):
     passed = not (mode == "refuse" and name == "renderqual")
     report = {"scenes": {"ship": {"passed": passed, "psnr": {"mean": 50.0, "worst": 30.0 if not passed else 45.0}}}} \
         if name == "renderqual" else {"ok": True}
+    if name == "speed":
+        report = {"passed": True, "speedup": float(os.environ.get("STUB_SPEEDUP", "2.0")),
+                  "scenes": {"lego": {"speedup": 2.5}}}
     data = refcommon.report_bytes(report)
     with open(os.path.join(gate, f"{name}.json"), "wb") as f:
         f.write(data)

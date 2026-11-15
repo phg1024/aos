@@ -33,9 +33,9 @@ H is the tree hash of the candidate the driver kept (the archive check's copy
 when there is one), W the workspace's at the end of the round.
 
 renderqual's report gives per scene the PSNR (mean, worst, per class) and the artifact, kept as "quality",
-and "infrastructure" (null, or why a child was spoiled, which makes the round infrastructure); the bench
-record's "speedup" (the geometric mean over the scenes) is an accepted round's "speedup", the ledger's
-ranking, beside its per-scene speedups; the archive report {"candidate_sha256": str, "work": {"sha256": str}}.
+and "infrastructure" (null, or why a child was spoiled, which makes the round infrastructure); the speed
+check's "speedup" (bench --gate: the geometric mean over the four scenes) is an accepted round's "speedup", the
+ledger's ranking, beside its per-scene speedups (the benchmarker's record, lego's alone, is kept as "bench"); the archive report {"candidate_sha256": str, "work": {"sha256": str}}.
 Exit status: 0 printed, 2 usage.
 """
 
@@ -51,7 +51,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reference"))
 import refcommon  # noqa: E402
 
 # The render campaign's gate (decision 12): the fit campaign's gradcheck, renderdiff and fits are gone.
-CHECKS = ("archive", "recordcheck", "purity", "build", "renderqual")
+CHECKS = ("archive", "recordcheck", "purity", "build", "renderqual", "speed")
 
 
 def load(path: Path):
@@ -84,7 +84,7 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
     round_dir = Path(round_dir)
     gate = round_dir / "verification" / "gate"
     out = {"aos_exit": aos_exit, "verdict": None, "checks": {}, "refused_by": None, "quality": {},
-           "speedup": None, "bench": None, "candidate_sha256": candidate_sha256,
+           "speedup": None, "speed": None, "bench": None, "candidate_sha256": candidate_sha256,
            "workspace_sha256": workspace_sha256,
            "hypothesis": hypothesis(round_dir / "coordinator" / "summary.txt")}
 
@@ -121,6 +121,14 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
                                     "psnr_worst": psnr.get("worst"),
                                     "classes": psnr.get("classes"), "artifact": scene.get("artifact")}
 
+    speed = reports.get("speed")
+    if isinstance(speed, dict):
+        scenes = speed.get("scenes") if isinstance(speed.get("scenes"), dict) else {}
+        out["speed"] = {"speedup": speed.get("speedup"),
+                        "scenes": {n: {k: (r.get(k) if isinstance(r, dict) else None)
+                                       for k in ("speedup", "median", "prepare_seconds", "artifact")}
+                                   for n, r in scenes.items()}}
+
     archived = (reports.get("archive") or {}).get("candidate_sha256")
     if archived and workspace_sha256 and workspace_sha256 != archived:
         return {**out, "outcome": "pipeline",
@@ -130,9 +138,10 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
         return {**out, "outcome": "infrastructure", "cause": f"bench: {out['bench']['infrastructure']}"}
     # renderqual sets infrastructure from its parent's own signals (childrun.classify): a busy card, a signal
     # from outside, a failed node check. The round is rerun, not refused.
-    cause = (reports.get("renderqual") or {}).get("infrastructure")
-    if cause:
-        return {**out, "outcome": "infrastructure", "cause": f"renderqual: {cause}"}
+    for name in ("renderqual", "speed"):
+        cause = (reports.get(name) or {}).get("infrastructure")
+        if cause:
+            return {**out, "outcome": "infrastructure", "cause": f"{name}: {cause}"}
 
     failed = next((c["name"] for c in verdict.get("checks") or [] if not c.get("passed")), None)
     ran = [c["name"] for c in verdict.get("checks") or []]
@@ -158,9 +167,9 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
     if candidate_sha256 is not None and archive.get("candidate_sha256") != candidate_sha256:
         return {**out, "outcome": "pipeline",
                 "cause": "the candidate the driver kept is not the one the archive check recorded"}
-    speedup = (out["bench"] or {}).get("speedup")
+    speedup = (out["speed"] or {}).get("speedup")
     if not isinstance(speedup, (int, float)) or speedup <= 0:
-        return {**out, "outcome": "pipeline", "cause": "an accepted round's bench record has no speedup"}
+        return {**out, "outcome": "pipeline", "cause": "an accepted round's speed report has no speedup"}
     out["speedup"] = float(speedup)
     return {**out, "outcome": "accepted", "cause": "verdict pass and every gate check passed"}
 

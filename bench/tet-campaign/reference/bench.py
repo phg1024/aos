@@ -3,6 +3,8 @@ agents. Run by the benchmarker, in the form the instrument rules accept:
 
     python3 -I /abs/reference/bench.py --round=N > record.json
     python3 -I /abs/reference/bench.py --reference-speed K --config CONFIG.json --out OUT.json   # the freeze's
+    python3 -I /abs/reference/bench.py --gate --candidate DIR --build DIR --frozen DIR --scene NAME:MESH:MODEL ...
+        [--report OUT.json]                                                                       # gate check speed
 
 Its configuration comes only from AOS_TET_BENCH_CONFIG, the driver's read-only trusted/bench.json (round,
 candidate, bench_dir, frozen, env, gpu, and "scenes": [{"name", "mesh", "model"}]), never from an agent. This
@@ -30,6 +32,10 @@ In order:
    the artifact's tet count, per-tet values and aux bytes; "speedup", the geometric mean over the scenes,
    which the campaign's 50x is judged on; freeze.json's sha256 and the values used.
 status is "measured" or "refused" (with the reason); "infrastructure" (or null) says the round must be rerun.
+The benchmarker's config names the visible scene alone: its run cannot read the hidden ones (an AOS run reads its
+read_paths within its mounts, and a run tool runs any command, so a hidden scene readable by bench there would be
+readable by the agent). --gate (the gate's check `speed`, a trusted command) runs the same measurement on the
+gate's build of the archived candidate over every scene, hidden ones included; its speedup is the round's.
 --reference-speed measures the freeze's reference (the start package, as any candidate is measured) K times
 over the config's scenes, without the spot check or the drift check, into OUT. Exit status 0 once a record
 is written.
@@ -290,6 +296,37 @@ def node_healthy() -> bool:
         return False
 
 
+def measure(record: dict, python: str, build_dir: Path, scenes: list, values: dict, work: Path, gpu, nvml, confine,
+            health, within, device: str, rng, python_build) -> None:
+    """Per scene the prepare, frames and spot check (scene_speed) and the speedup; then the drift check, the
+    start package (built here with python_build) on the first scene; record["speedup"], the geometric mean,
+    unless the drift makes the measurement infrastructure. Raises Refused or Infrastructure."""
+    speedups = []
+    for scene in scenes:
+        name = scene["name"]
+        if name not in values["reference_ms"] or name not in values["scenes"]:
+            raise Infrastructure(f"the freeze has no reference for {name}")
+        row = scene_speed(python, build_dir, scene, values["scenes"][name], work, gpu, nvml, confine, health, within,
+                          device, rng, values["psnr_worst_min"])
+        row["speedup"] = values["reference_ms"][name] / row["median"]
+        record["scenes"][name] = row
+        speedups.append(row["speedup"])
+    s = python_build(START, work / "start-build")
+    if not s["passed"]:
+        raise Infrastructure(f"the reference's build: {s['reason']}")
+    first = scenes[0]
+    (work / "drift").mkdir()
+    ref = scene_speed(python, (work / "start-build").resolve(), first, values["scenes"][first["name"]], work / "drift",
+                      gpu, nvml, confine, health, within, device, rng, None)
+    drift = ref["median"] / values["reference_ms"][first["name"]] - 1
+    record["reference_drift"] = {"scene": first["name"], "median": ref["median"],
+                                 "freeze_ms": values["reference_ms"][first["name"]], "drift": drift}
+    if abs(drift) > DRIFT:
+        record["infrastructure"] = f"drift: the reference's frames on {first['name']} {drift:+.1%} from the freeze's"
+    if not record["infrastructure"]:
+        record["speedup"] = geomean(speedups)
+
+
 def bench(config: dict, round_no: int, python: str = sys.executable, confine=landlock.confine, nvml=None,
           health=None, device: str = "cuda", proc: str = "/proc", rng=None) -> dict:
     health = health or node_healthy
@@ -321,31 +358,9 @@ def bench(config: dict, round_no: int, python: str = sys.executable, confine=lan
         record["build"] = {k: b.get(k) for k in ("passed", "reason", "seconds", "extensions", "landlock_abi")}
         if not b["passed"]:
             raise Refused(f"build: {b['reason']}")
-        speedups = []
-        for scene in config["scenes"]:
-            name = scene["name"]
-            if name not in values["reference_ms"] or name not in values["scenes"]:
-                raise Infrastructure(f"the freeze has no reference for {name}")
-            row = scene_speed(python, (work / "build").resolve(), scene, values["scenes"][name], work, gpu, nvml,
-                              confine, health, within, device, rng, values["psnr_worst_min"])
-            row["speedup"] = values["reference_ms"][name] / row["median"]
-            record["scenes"][name] = row
-            speedups.append(row["speedup"])
-        # The drift check: the reference itself, built here as any candidate is, on the first scene.
-        s = build.build(START, work / "start-build", confine=confine, limit=within(BUILD_LIMIT), python=python)
-        if not s["passed"]:
-            raise Infrastructure(f"the reference's build: {s['reason']}")
-        first = config["scenes"][0]
-        (work / "drift").mkdir()
-        ref = scene_speed(python, (work / "start-build").resolve(), first, values["scenes"][first["name"]],
-                          work / "drift", gpu, nvml, confine, health, within, device, rng, None)
-        drift = ref["median"] / values["reference_ms"][first["name"]] - 1
-        record["reference_drift"] = {"scene": first["name"], "median": ref["median"],
-                                     "freeze_ms": values["reference_ms"][first["name"]], "drift": drift}
-        if abs(drift) > DRIFT:
-            record["infrastructure"] = f"drift: the reference's frames on {first['name']} {drift:+.1%} from the freeze's"
-        if not record["infrastructure"]:
-            record["speedup"] = geomean(speedups)
+        measure(record, python, (work / "build").resolve(), config["scenes"], values, work, gpu, nvml, confine, health,
+                within, device, rng, python_build=lambda src, out: build.build(src, out, confine=confine,
+                                                                              limit=within(BUILD_LIMIT), python=python))
         record["status"] = "measured"
     except Infrastructure as e:
         record["infrastructure"] = str(e)
@@ -359,6 +374,62 @@ def bench(config: dict, round_no: int, python: str = sys.executable, confine=lan
         if work is not None:
             remove(work)
     return record
+
+
+def gate(candidate: Path, build_dir: Path, frozen: Path, scenes: list, python: str = sys.executable,
+         confine=landlock.confine, nvml=None, health=None, device: str = "cuda", workdir: Path | None = None,
+         rng=None) -> dict:
+    """Gate check `speed`: the same measurement on the gate's own build of the archived candidate, on every scene,
+    the hidden ones too, which no agent's run can read (the benchmarker's bench measures the visible scene
+    alone). Its speedup is the round's for the ledger. passed: measured (a spot check off the reference refuses);
+    "infrastructure": the round must be rerun."""
+    health = health or node_healthy
+    rng = rng or random.Random(secrets.randbits(64))
+    report = {"check": "speed", "passed": False, "reason": "", "infrastructure": None, "speedup": None, "scenes": {}}
+    deadline = time.monotonic() + BUDGET_SECONDS
+
+    def within(limit: float) -> float:
+        left = deadline - time.monotonic()
+        if left < MIN_STEP_SECONDS:
+            raise Refused(f"out of time: the check's {BUDGET_SECONDS:.0f} s ran out")
+        return min(limit, left)
+    work = None
+    try:
+        import build
+        build.verify(build_dir, candidate)
+        values = frozen_values(frozen)
+        report["freeze_sha256"] = values["freeze_sha256"]
+        gpu = os.environ.get("CUDA_VISIBLE_DEVICES") if device == "cuda" else None
+        if nvml is None and device == "cuda":
+            nvml = memcap.Nvml()
+        if nvml is not None and gpu:
+            on_card = nvml.processes(nvml.card(gpu))
+            if on_card:
+                raise Infrastructure(f"card busy: compute process {[p for p, _ in on_card]}")
+        work = Path(tempfile.mkdtemp(prefix="speed-", dir=workdir))
+        measure(report, python, build_dir.resolve(), [{"name": n, "mesh": str(m), "model": str(o)} for n, m, o in scenes],
+                values, work, gpu, nvml, confine, health, within, device, rng,
+                python_build=lambda src, out: build.build(src, out, confine=confine, limit=within(BUILD_LIMIT),
+                                                          python=python))
+        report["passed"] = report["infrastructure"] is None
+        report["reason"] = report["infrastructure"] or ""
+    except Infrastructure as e:
+        report.update(infrastructure=str(e), reason=str(e))
+    except Refused as e:
+        report["reason"] = str(e)
+    except (OSError, ValueError, KeyError) as e:
+        report["reason"] = f"{type(e).__name__}: {e}"
+    except Exception as e:  # noqa: BLE001 - the gate needs a report, not a traceback
+        report.update(infrastructure=f"{type(e).__name__}: {e}", reason=f"{type(e).__name__}: {e}")
+    finally:
+        if work is not None:
+            remove(work)
+    return report
+
+
+def parse_scene(text: str) -> tuple:
+    name, mesh, model = text.split(":")
+    return name, Path(mesh), Path(model)
 
 
 def reference_speed(config: dict, runs: int, python: str = sys.executable, confine=landlock.confine, nvml=None,
@@ -418,8 +489,21 @@ def main(argv=None) -> int:
     ap.add_argument("--reference-speed", type=int)
     ap.add_argument("--config")
     ap.add_argument("--out")
+    ap.add_argument("--gate", action="store_true")
+    ap.add_argument("--candidate")
+    ap.add_argument("--build")
+    ap.add_argument("--frozen")
+    ap.add_argument("--scene", action="append", default=[], type=parse_scene)
+    ap.add_argument("--report")
     args = ap.parse_args(argv)
     fitrun.subreaper()
+    if args.gate:
+        if not (args.candidate and args.build and args.frozen and args.scene) or args.round is not None:
+            ap.error("--gate takes --candidate, --build, --frozen and --scene, and no --round")
+        refcommon.stderr_to_log(args.report)
+        report = gate(Path(args.candidate), Path(args.build), Path(args.frozen), args.scene)
+        refcommon.report_to(report, args.report)
+        return 0 if report["passed"] else 1
     if args.reference_speed is not None:
         if not (args.config and args.out) or args.round is not None or args.reference_speed < 1:
             ap.error("--reference-speed K takes --config and --out, and no --round")

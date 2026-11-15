@@ -97,10 +97,10 @@ class WorkflowTest(unittest.TestCase):
         for aid, a in self.agents.items():
             mounted = [m["host_path"] for m in a["mounts"]]
             readable = a["capabilities"].get("read_paths", [])
-            if aid not in ("verifier", "coordinator", "benchmarker"):  # bench reads the hidden scenes in its run
+            if aid not in ("verifier", "coordinator"):
+                # An AOS run reads its read_paths within its mounts, and its run tool runs any command: a hidden
+                # scene must be neither (the gate's speed check times them, as a trusted command).
                 self.assertNotIn(hidden, mounted + readable, aid)
-            if aid == "benchmarker":
-                self.assertNotIn(hidden, readable)  # mounted for bench.py, never read by the agent's own tools
             self.assertNotIn("message_agent", a["capabilities"]["tools"])
             for cap in (a["capabilities"], a.get("delegable", {})):
                 self.assertFalse(cap.get("allow_network") or cap.get("unconfined_run"), aid)
@@ -370,7 +370,7 @@ class LedgerTest(unittest.TestCase):
                                              "--candidate-sha256", "s"]), 0)
         o = Path(self.tmp.name) / "o.json"
         o.write_text(json.dumps(end(1, "accepted", speedup=2.0, hypothesis="tile | the | screen",
-                                    bench={"speedup": 2.0, "scenes": {"lego": {"speedup": 2.5}}})))
+                                    speed={"speedup": 2.0, "scenes": {"lego": {"speedup": 2.5}}})))
         self.assertEqual(quiet(ledger.main, ["end", str(self.c), str(o)]), 0)
         self.assertEqual(quiet(ledger.main, ["end", str(self.c), str(o)]), 1)  # no open round
         md = Path(self.tmp.name) / "l.md"
@@ -400,7 +400,7 @@ class AnalyzeTest(unittest.TestCase):
         ledger.init(self.c, "c1", round_limit_seconds=12540)
         rounds = [
             end(1, "accepted", seconds=3600, speedup=3.0, hypothesis="tile the screen into 16x16 blocks",
-                verdict={"verifier_exit": {"code": 0}}, bench={"speedup": 3.0, "scenes": {"lego": {"speedup": 2.5}}},
+                verdict={"verifier_exit": {"code": 0}}, speed={"speedup": 3.0, "scenes": {"lego": {"speedup": 2.5}}},
                 quality={"lego": {"passed": True, "psnr_worst": 48.0}}),
             end(2, "refused", seconds=1800, refused_by="gate check renderqual", hypothesis="tile the screen into 8x8 blocks",
                 verdict={"verifier_exit": {"code": 0}}),
@@ -465,7 +465,7 @@ class OutcomeTest(unittest.TestCase):
         for d in ("state/artifacts/payloads", "verification/gate", "bench", "coordinator"):
             (self.rd / d).mkdir(parents=True)
         (self.rd / "coordinator" / "summary.txt").write_text("HYPOTHESIS: fuse the backward pass\nmore\n")
-        (self.rd / "bench" / "record.json").write_text(json.dumps({"status": "measured", "speedup": 3.0, "scenes": {
+        (self.rd / "bench" / "record.json").write_text(json.dumps({"status": "measured", "speedup": 2.5, "scenes": {
             "lego": {"speedup": 2.5, "median": 100.0, "prepare_seconds": 0.4, "artifact": {"tets": 9}}}}))
 
     def tearDown(self):
@@ -478,6 +478,9 @@ class OutcomeTest(unittest.TestCase):
             report = reports.get(name, {"ok": True})
             if name == "archive":
                 report = {"candidate_sha256": "c1", "work": {"sha256": archive_work}}
+            if name == "speed":
+                report = reports.get(name, {"passed": True, "speedup": 3.0, "scenes": {
+                    "lego": {"speedup": 2.5, "median": 100.0}, "ship": {"speedup": 3.6, "median": 90.0}}})
             if name == "renderqual":
                 report = reports.get(name, {"scenes": {
                     "lego": {"passed": True, "psnr": {"mean": 52.0, "worst": 47.5, "classes": {}}},
@@ -497,7 +500,7 @@ class OutcomeTest(unittest.TestCase):
         o = outcome.classify(self.rd, 0, "c1")
         self.assertEqual((o["outcome"], o["speedup"], o["hypothesis"]), ("accepted", 3.0, "fuse the backward pass"))
         self.assertEqual((o["quality"]["lego"]["psnr_worst"], o["quality"]["ship"]["passed"]), (47.5, True))
-        self.assertEqual(o["bench"]["scenes"]["lego"]["speedup"], 2.5)
+        self.assertEqual((o["speed"]["scenes"]["ship"]["speedup"], o["bench"]["speedup"]), (3.6, 2.5))
 
     def test_refused_by_a_check(self):
         self.verdict(status="fail", failed="renderqual")
@@ -554,8 +557,10 @@ class OutcomeTest(unittest.TestCase):
         self.verdict(status="pass", failed="purity")
         self.assertEqual(outcome.classify(self.rd, 0, "c1")["outcome"], "pipeline")
         self.verdict()  # accepted, but the record has no speedup: the pipeline contradicts itself
-        (self.rd / "bench" / "record.json").write_text(json.dumps({"status": "measured", "speedup": None}))
-        self.assertRegex(outcome.classify(self.rd, 0, "c1")["cause"], "no speedup")
+        self.verdict(reports={"speed": {"passed": True, "speedup": None}})
+        self.assertRegex(outcome.classify(self.rd, 0, "c1")["cause"], "speed report has no speedup")
+        self.verdict(status="fail", failed="speed", reports={"speed": {"infrastructure": "drift: +14%"}})
+        self.assertEqual(outcome.classify(self.rd, 1, "c1")["cause"], "speed: drift: +14%")
 
     def test_marking_infrastructure_keeps_a_pipeline_failure(self):
         p = self.rd / "o.json"

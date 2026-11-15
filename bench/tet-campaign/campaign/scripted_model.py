@@ -225,7 +225,10 @@ def handler_for(script: Script, log: list):
                 self.send(400, b'{"error": "bad request"}')
                 return
             content = script.reply(messages)
-            log.append({"role": json.loads(content)["action"].get("notes"), "at": time.time()})
+            # With the reply, what the agent's last action came back with (its tool result), for the preflight's
+            # cases that judge what an agent could reach.
+            log.append({"role": json.loads(content)["action"].get("notes"), "at": time.time(),
+                        "previous": str(messages[-1].get("content") or "")[-4000:] if messages else ""})
             if request.get("stream"):
                 body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks(content)) + "data: [DONE]\n\n"
                 self.send(200, body.encode(), "text/event-stream")
@@ -235,7 +238,8 @@ def handler_for(script: Script, log: list):
 
 
 def serve(script: dict, host: str = HOST, port: int = 0) -> ThreadingHTTPServer:
-    """A server on 127.0.0.1 (the only host it takes), not yet serving; server.log lists the replies."""
+    """A server on 127.0.0.1 (the only host it takes), not yet serving; server.log lists the replies, each with
+    the request's last message (the result of the agent's previous action)."""
     if host != HOST:
         raise ValueError(f"the scripted model binds {HOST} only, not {host!r}")
     log = []
