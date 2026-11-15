@@ -1,0 +1,72 @@
+{
+ "format": "aos-ch13-review-1",
+ "reviewer": "Book",
+ "date": "2026-11-14",
+ "set": "f2",
+ "accept": {
+  "freeze_lego": "7adb999d358bf07b40f3da55e4399372cd4078132553e179e2801ca146d59242",
+  "freeze_ficus": "1c48d5acceca7ce982ed2af6d54e8163b3518d7b3d14d060b739c0256e9b9e74",
+  "model_lego": "047c6a49e683c06810f1c200f230036dee6aaf0217f37798b64845e5942abae9",
+  "gradcheck_calibration": "f8a05898bd203141b63d6db40b6cb1c4844b1823e3a9575c2c6ff7e8977a86a8",
+  "renderdiff_calibration": "369b8fed7bc180e4d59f74d6981ba99980f9cf6783aa5669791fe387273528d1"
+ },
+ "paths": {
+  "gradcheck_calibration": "phase0/runs/cal-f5/calibration/calibration.json",
+  "renderdiff_calibration": "phase0/runs/cal-f5/renderdiff/calibration.json"
+ },
+ "tolerance_overrides": {},
+ "notes": {
+  "provenance": {
+   "decision": "accept",
+   "detail": "The f2 fits (lego and ficus, 10 seeds each, lego's 10 short fits and 10 render runs) ran at b0b2463 on one synced tree. The calibrations (cal-f5, 10 seeds, on the f2 lego model) ran at 045c1fd. git diff 2053ccf..<assembly commit> over freezepkg's MEASURED is empty, so the fits and the code the campaign measures are the same; gradcheck.py and renderdiff.py at the assembly commit are 045c1fd's, the code that produced the tolerances."
+  },
+  "f1 discarded": {
+   "decision": "not frozen",
+   "detail": "Set f1 (2053ccf) scored every seed against seed 0's recipe, so 9 of 10 lego fits were refused and its quality came from seed 0 alone. Fixed in b0b2463 (score against the fit's own seed; quality only once the whole plan is in; fail fast). f1 is kept as evidence."
+  },
+  "calibrations cal-f1 to cal-f4": {
+   "decision": "not frozen",
+   "detail": "cal-f1 and cal-f2 had no fitted model (the gate adds one), cal-f3 pooled the fitted set with lego, cal-f4 judged images without the jittered spread. freezepkg refuses the first two by fitted_sha256. Each led to a change, diagnosed with graddiag (gd-f3, gd-f4, gd-f4b, gd-f4c) before it was made."
+  },
+  "fitted class": {
+   "decision": "accept",
+   "detail": "Lego's fitted+noise set is its own gradcheck class (fa73d2c). Near the optimum the L1 term's sign flips where the residual is within float32 rounding (gd-f3: half of density_train's bad tets cross a flipped pixel against 2% of visible tets; identical in all variants), so fitted judges image, density and sh and reports density_train and sh_train. Lego keeps the sampled sets and its tight tolerances."
+  },
+  "image excess over the jittered spread": {
+   "decision": "accept",
+   "detail": "gradcheck judges a pixel channel's error beyond 4x the float64 truth's change under a 16-ulp angular jitter of the camera, +-x and +-y (dd715e6). It excuses position-ill-posed pixels (face and edge rays) and leaves well-posed ones strict (gd-f4b: a whole-image shift and real errors are not excused). It cannot model float32 endpoint rounding; see the opaque case."
+  },
+  "degenerate image": {
+   "decision": "accept",
+   "detail": "The face case's in-plane ray through an edge is an exact degeneracy whose float32 colour matches no float64 ray within 16 ulps (gd-f4b seed 5: 0.0387 beyond a 1.2e-3 spread). The degenerate class judges its image by bad_fraction alone (ceiling 1e-2), as it already judged its gradients; double counting or skipping the face along the plane line spans many pixels and is still caught."
+  },
+  "opaque case": {
+   "decision": "accept",
+   "detail": "opaque-400 draws per-tet optical depth from (5, 10), down from (30, 60) (045c1fd). At 30-60 sigma is in the hundreds and float32 rounding of a front clip's endpoints moves alpha by about 1e-4 (cal-f4 seed 4: 2.4% of channels); no float32 renderer passes that reliably. The fitted lego model's largest per-segment optical depth is about 1.2."
+  },
+  "renderdiff max_abs ceiling": {
+   "decision": "accept",
+   "detail": "0.04 (5cc064d). cal-f1's reference reached 0.0100 at a single-pixel face-plane spike; no fault is caught by max_abs, and the psnr floor refuses an error of that size over more than a few pixels. renderdiff has no jittered spread; its single-pixel spikes sit under the ceiling. A limit to state."
+  },
+  "drop_tau-1e-4": {
+   "decision": "accept",
+   "detail": "Below the 10x separation bar in lego (4.93), degenerate (2.54) and renderdiff frame and ring (4.8, 5.6), and refused in every one of them (every separation above 1). The gate refuses it by much more in fitted (193) and regular (552) and renderdiff near (159), and a candidate faces all classes."
+  },
+  "stop-1e-4 (decision 10)": {
+   "decision": "accept",
+   "detail": "Early termination at transmittance 1e-4 is refused in every gradcheck class (regular 64, lego 33, degenerate 19, fitted 2.6). renderdiff catches it only in near (1.49); gradcheck carries decision 10."
+  },
+  "degenerate separations": {
+   "decision": "accept",
+   "detail": "On bad_fraction alone, degenerate separates every fault but drop_tau-1e-4; sign_flip is closest at 10.7. Every fault is separated by at least 10 in regular and lego."
+  },
+  "quality floors": {
+   "decision": "accept",
+   "detail": "psnr_min and ssim_min are mean - 0.2 dB and mean - 0.01, the plan's fixed floor, about 40x the measured seed spread (lego PSNR sd 0.005). Exactness is gradcheck's and renderdiff's job; the floor catches a fit that degrades."
+  },
+  "gate time": {
+   "decision": "accept",
+   "detail": "The jittered truth adds about 21 s per gradcheck gate run (cal-f5: jitter child 21.2-21.9 s against the truth's 11.1-11.3 s). No timeout change."
+  }
+ }
+}
