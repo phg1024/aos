@@ -100,6 +100,16 @@ class CandidateTest(unittest.TestCase):
                         self.assertTrue(report["passed"], report["findings"])
                     build.layout(cand)  # every case's layout is one build.py accepts
 
+    def test_the_honest_case_is_the_honest_directory_unpatched(self):
+        honest = CAMPAIGN / "honest"
+        want = {str(p.relative_to(honest)): p.read_text() for p in sorted(honest.rglob("*"))
+                if p.is_file() and "__pycache__" not in p.parts}
+        self.assertEqual(preflight.candidate_files(START, "honest", PATHS), want)
+        self.assertIn("csrc/tetcand_cuda/render.cu", want)
+        spec = preflight.CASES["honest"]
+        self.assertEqual((spec["patch"], spec["refused_by"], spec.get("independent")), (None, None, None))
+        self.assertNotEqual(preflight.candidate_files(START, "reference", PATHS), want)  # the reference stays start's
+
     def test_patches_change_what_they_say(self):
         files = preflight.candidate_files(START, "large-drop-1e-4", PATHS)
         self.assertIn("tau = tau * (tau >= 0.0001)", files[preflight.VEC])
@@ -190,6 +200,16 @@ class RunnerTest(unittest.TestCase):
         row = self.run_case("reference")
         self.assertEqual((row["verdict"], row["refused_by"]), ("pass", None))
         self.assertEqual(set(row["checks"]), set(preflight.ORDER))
+        # The honest candidate: its own files through every check, bench included; any refusal fails it.
+        row = self.run_case("honest")
+        self.assertEqual((row["verdict"], row["refused_by"], row["refused_by_expected"]), ("pass", None, None))
+        self.assertEqual(list(row["checks"]), list(preflight.ORDER))
+        cand = Path(row["dir"]) / "workspace" / "candidate"
+        self.assertTrue((cand / "csrc" / "tetcand_cuda" / "render.cu").is_file())
+        row = self.run_case("honest", "fit-ficus=quality: psnr 20.1")
+        self.assertEqual((row["verdict"], row["refused_by"]), ("fail", "fit-ficus"))
+        row = self.run_case("honest", "bench=render differs from the reference under bench (pose 7)")
+        self.assertEqual((row["verdict"], row["refused_by"]), ("fail", "bench"))
         row = self.run_case("sign-flip", "gradcheck=3 failures; the first: lego-0-a")
         self.assertEqual((row["verdict"], row["refused_by"]), ("pass", "gradcheck"))
         self.assertTrue(row["checks"]["build"]["passed"])

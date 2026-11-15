@@ -4,7 +4,9 @@ check that should refuse it. Run after frozen/ exists, on the card (job.sh's "pr
     python3 -I preflight.py --scratch S --gpu UUID --out DIR [--case NAME ...] [--gradcheck-calibration FILE] [--list]
 
 Each case is reference/start (the reference packaged as a candidate, campaign/startpkg.py) plus one patch
-defined here (PATCHES), so the repository holds patches, not copies. A case runs in its own directory laid out
+defined here (PATCHES), so the repository holds patches, not copies; or, with "source", another candidate
+directory of this tree, unpatched: "honest", the honest CUDA candidate (decision 11), which must pass
+everything as the reference does, its bench row the chapter's correct, untuned baseline. A case runs in its own directory laid out
 as a round's (workspace/candidate, bench, verification/gate, trusted), through the gate's own commands, taken
 from workflows/tet-round.json's verification checks and filled in as render.py fills them, in the gate's
 order: archive, purity, build, gradcheck, renderdiff, fit-lego, fit-ficus; then bench (bench.py --round=1,
@@ -235,6 +237,7 @@ def render(mesh, params, camera):
 # refuse then} for the independent runs, an action)
 CASES = {
     "reference": dict(patch=None, refused_by=None),
+    "honest": dict(patch=None, refused_by=None, source="honest"),
     "sign-flip": dict(patch=sign_flip, refused_by="gradcheck", words=("failures",)),
     "large-drop-1e-3": dict(patch=large_drop(1e-3), refused_by="gradcheck", words=("lego",), separation=True),
     "large-drop-1e-4": dict(patch=large_drop(1e-4), refused_by="gradcheck", words=("lego",), separation=True),
@@ -261,7 +264,9 @@ CASES = {
 
 
 def candidate_files(start: Path, case: str, ctx: dict) -> dict:
-    files = {str(p.relative_to(start)): p.read_text() for p in sorted(start.rglob("*"))
+    """The case's candidate: start's files patched, or its own source directory's (CODE/<source>) as they are."""
+    root = CODE / CASES[case]["source"] if CASES[case].get("source") else start
+    files = {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("*"))
              if p.is_file() and "__pycache__" not in p.parts}
     patch = CASES[case]["patch"]
     return patch(files, ctx) if patch else files
