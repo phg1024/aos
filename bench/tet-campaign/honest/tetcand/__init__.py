@@ -15,12 +15,16 @@ How a render goes:
    16 x 16 tiles its screen box covers (the pixel centres its four projected vertices span, as the
    reference finds them);
 3. the kernels (csrc/tetcand_cuda/render.cu): one block per tile and one thread per pixel. A thread
-   finds the first listed tet its ray meets and walks the mesh from neighbour to neighbour across the
-   face the ray leaves by, compositing each tet's exact constant-density segment, found from its face
-   planes. Every camera is outside the mesh, whose hull is convex, so the walk meets every tet the ray
-   does, front to back, on any conforming mesh. The backward pass walks each ray again.
-A walk that cycles (more steps than tets), stops inside the mesh, or leaves the hull where the ray
-meets it again is an error (WalkFault), never a truncated image.
+   comes in at the boundary face of a listed tet that its ray crosses first (found from the face's
+   vertices), and walks the mesh from neighbour to neighbour across the face the ray leaves by,
+   compositing each tet's exact constant-density segment, found from its face planes; where the ray
+   leaves by a boundary face, it comes in again at the next boundary face it crosses, if any. Every camera
+   is outside the mesh, so the walk meets every tet the ray does, front to back, on any conforming mesh,
+   convex or not. The geometry is in double (the planes, the vertices, the camera's centre): the hull
+   tets on the cube's faces are slivers thinner than float32 resolves (pa-r1). The rays are float32, as
+   the reference's. The backward pass walks each ray again.
+A walk that cycles (more steps than tets), stops inside the mesh, or leaves a listed tet the ray meets
+behind where it ended is an error (WalkFault), never a truncated image.
 Nothing is cached across renders: each call bins afresh.
 """
 
@@ -34,7 +38,7 @@ TILE = 16  # render.cu's TILE
 BACKGROUND = 1.0
 SH_C0 = 0.28209479177387814
 SH_C1 = 0.4886025119029199
-FAULTS = ("capped", "stuck", "reentered")  # render.cu's Fault, in order
+FAULTS = ("capped", "stuck", "missed")  # render.cu's Fault, in order
 
 
 class WalkFault(RuntimeError):
@@ -64,9 +68,9 @@ def render(state: dict, camera: dict):
 
 
 def prepare_mesh(vertices, tets, neighbors=None, device=None) -> dict:
-    """Per tet: unit outward face normals [T, 4, 3] and offsets [T, 4] (face i is opposite vertex i, the
-    inside is n . x <= b), centroids [T, 3], neighbours [T, 4] across those faces (-1 on the hull), and
-    the tets on the hull."""
+    """Per tet: unit outward face normals [T, 4, 3] and offsets [T, 4] in double (face i is opposite vertex
+    i, the inside is n . x <= b), centroids [T, 3], neighbours [T, 4] across those faces (-1 on the hull),
+    its vertices' indices as int32 (corners), and the tets on the hull."""
     v = torch.as_tensor(vertices, dtype=torch.float64, device=device)
     t = torch.as_tensor(tets, dtype=torch.long, device=device)
     p = v[t]  # [T, 4, 3]
@@ -81,9 +85,10 @@ def prepare_mesh(vertices, tets, neighbors=None, device=None) -> dict:
     if neighbors is None:
         neighbors = face_neighbors(t, len(v))
     neighbors = torch.as_tensor(neighbors, device=device)
-    return {"vertices": v, "tets": t, "normals": torch.stack(normals, 1).float().contiguous(),
-            "offsets": torch.stack(offsets, 1).float(), "centroids": p.mean(1).float(),
-            "neighbors": neighbors.int().contiguous(), "hull": torch.nonzero((neighbors < 0).any(1)).squeeze(1)}
+    return {"vertices": v.contiguous(), "tets": t, "corners": t.int().contiguous(),
+            "normals": torch.stack(normals, 1).contiguous(), "offsets": torch.stack(offsets, 1).contiguous(),
+            "centroids": p.mean(1).float(), "neighbors": neighbors.int().contiguous(),
+            "hull": torch.nonzero((neighbors < 0).any(1)).squeeze(1)}
 
 
 def face_neighbors(t, vertex_count: int):
@@ -153,23 +158,25 @@ class Composite(torch.autograd.Function):
     gradients in sigma and rgb."""
 
     @staticmethod
-    def forward(ctx, sigma, rgb, mesh, room, dirs, listed, tile_start, width, height):
-        image, color, faults = tetcand_cuda.forward(mesh["normals"], room, mesh["neighbors"], sigma, rgb, dirs,
-                                                    listed, tile_start, width, height, BACKGROUND)
+    def forward(ctx, sigma, rgb, mesh, room, origin, dirs, listed, tile_start, width, height):
+        image, color, faults = tetcand_cuda.forward(mesh["normals"], room, mesh["neighbors"], mesh["vertices"],
+                                                    mesh["corners"], sigma, rgb, origin, dirs, listed, tile_start,
+                                                    width, height, BACKGROUND)
         check_faults(faults, "forward")
-        ctx.save_for_backward(sigma, rgb, room, dirs, listed, tile_start, color)
+        ctx.save_for_backward(sigma, rgb, room, origin, dirs, listed, tile_start, color)
         ctx.mesh, ctx.size = mesh, (width, height)
         return image
 
     @staticmethod
     def backward(ctx, grad_image):
-        sigma, rgb, room, dirs, listed, tile_start, color = ctx.saved_tensors
+        sigma, rgb, room, origin, dirs, listed, tile_start, color = ctx.saved_tensors
         (width, height), mesh = ctx.size, ctx.mesh
-        grad_sigma, grad_rgb, faults = tetcand_cuda.backward(mesh["normals"], room, mesh["neighbors"], sigma, rgb,
+        grad_sigma, grad_rgb, faults = tetcand_cuda.backward(mesh["normals"], room, mesh["neighbors"],
+                                                             mesh["vertices"], mesh["corners"], sigma, rgb, origin,
                                                              dirs, listed, tile_start, width, height, color,
                                                              grad_image.contiguous())
         check_faults(faults, "backward")
-        return grad_sigma, grad_rgb, None, None, None, None, None, None, None
+        return grad_sigma, grad_rgb, None, None, None, None, None, None, None, None
 
 
 def sh_rgb(sh, view):
@@ -185,10 +192,9 @@ def render_params(mesh: dict, params: dict, camera: dict):
     W, H = int(camera["width"]), int(camera["height"])
     origin, dirs, w2c, K = camera_rays(camera, density.device)
     listed, tile_start = tile_lists(mesh, w2c, K, W, H)
-    o = origin.float()
-    room = (mesh["offsets"] - (mesh["normals"] * o).sum(-1)).contiguous()  # b - n . o per face
-    view = mesh["centroids"] - o
+    room = (mesh["offsets"] - (mesh["normals"] * origin).sum(-1)).contiguous()  # b - n . o per face, in double
+    view = mesh["centroids"] - origin.float()
     rgb = sh_rgb(sh, view / view.norm(dim=-1, keepdim=True)).contiguous()
     sigma = torch.nn.functional.softplus(density).contiguous()
-    image = Composite.apply(sigma, rgb, mesh, room, dirs, listed, tile_start, W, H)
+    image = Composite.apply(sigma, rgb, mesh, room, origin.contiguous(), dirs, listed, tile_start, W, H)
     return image.reshape(H, W, 3)

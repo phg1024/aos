@@ -13,8 +13,9 @@ and not in the other (every channel above BACKGROUND_LEVEL).
 Then for the two worst poses, up to --pixels bad pixels, each also seen through a 1 x 1 camera aimed along that
 pixel's ray (the principal point moved by the pixel's column and row, so the ray is the same):
 - the kernel's colour (1 x 1), tetref's in float32 and float64 (1 x 1);
-- test_honest's numpy model of the kernel's walk, in float32, twice: with the full frame's tile list for the
-  pixel's tile (honest.tile_lists) and with the 1 x 1 frame's; its colour, step count and the tets it walks;
+- test_honest's numpy model of the kernel's walk (its double planes and float32 rays), twice: with the full
+  frame's tile list for the pixel's tile (honest.tile_lists) and with the 1 x 1 frame's; its colour, step
+  count and the tets it walks;
 - a brute-force intersection in float64 of the ray with every tet (test_honest.brute_force): the tets it meets
   in order, and the first, which must be on the hull and in the tile's list;
 - what the walk missed or added against the brute force (tets and length), and whether the first tet is listed.
@@ -140,9 +141,9 @@ def main(argv=None) -> int:
         print(f"pose {k:2d} {cls:5s} {cam['width']}x{cam['height']} psnr {row['psnr']:6.1f} bad {row['bad_pixels']}",
               flush=True)
 
-    # The honest mesh state's float32 planes, as the kernel gets them, for the numpy model of its walk.
-    normals = state["mesh"]["normals"].detach().cpu().numpy().astype(np.float32)
-    offsets = state["mesh"]["offsets"].detach().cpu().numpy().astype(np.float32)
+    # The honest mesh state's planes, as the kernel gets them (double), for the numpy model of its walk.
+    normals = state["mesh"]["normals"].detach().cpu().numpy().astype(np.float64)
+    offsets = state["mesh"]["offsets"].detach().cpu().numpy().astype(np.float64)
     normals64, offsets64 = model.planes(mesh.vertices, mesh.tets)
     sigma = np.log1p(np.exp(np.minimum(density.astype(np.float64), 30.0)))
     sigma = np.where(density > 30, density, sigma)
@@ -165,8 +166,8 @@ def main(argv=None) -> int:
             r, c = int(rows[j]), int(cols[j])
             one = one_pixel(cam, r, c)
             _, d64 = model.spec.rays(one)
-            d32 = d64.astype(np.float32)[0]
-            room32 = (offsets - (normals * origin.astype(np.float32)).sum(-1)).astype(np.float32)
+            dk = d64.astype(np.float32).astype(np.float64)[0]  # the kernel's ray: float32, taken to double
+            roomk = offsets - (normals * origin).sum(-1)
             tile = (r // TILE) * tiles_x + c // TILE
             full_list = listed[start[tile]:start[tile + 1]]
             one_list = model.tile_lists(mesh, one).get(0, [])
@@ -187,7 +188,7 @@ def main(argv=None) -> int:
                      "full_list_len": int(len(full_list)), "list_1x1_len": len(one_list)}
             for name, lst in (("walk_full", full_list.tolist()), ("walk_1x1", [int(t) for t in one_list])):
                 try:
-                    steps = model.walk(mesh, normals, room32, lst, d32)
+                    steps = model.walk(mesh, normals, roomk, lst, dk, origin)
                     tets = [int(t) for t, _, _ in steps]
                     walked = {}
                     for t, _, length in steps:
