@@ -94,6 +94,8 @@ for v in spec["variants"]:
                 o["density_train"][:5] *= 1.5  # the fitted set's bad elements, in tets 0 to 4
         if f32 and job["id"] in ("ring-40-0-a", "face-400-0-a"):
             o["image"][1, 1, :] += 0.1  # a regular and a degenerate job's bad pixel, 1 * width + 1
+        if spec.get("forward") and job["id"].startswith("face-400-0-a-j"):
+            o["image"][1, 1, :] += 0.1  # the face job's pixel is ill-posed: the jittered truth moves as far
         o = {{k: a.astype(np.float32 if f32 else np.float64) for k, a in o.items()}}
         if spec.get("compare_to"):
             want = dict(np.load(Path(spec["compare_to"]) / "truth" / (job["id"] + ".npz")))
@@ -342,9 +344,9 @@ class DiagnoseTest(Tmp):
         self.assertEqual(saved["seeds"], report["seeds"])
         self.assertEqual(sorted(p.name for p in (self.base / "d1").iterdir()), ["diagnosis.json"])  # work deleted
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual([c["script"] for c in calls], ["gradchild.py"] * 3 + ["graddiagchild.py"]
-                         + ["gradchild.py"] * 3 + ["graddiagchild.py"])
-        truth, variants, rerun, diag = calls[:4]
+        self.assertEqual([c["script"] for c in calls], (["gradchild.py"] * 4 + ["graddiagchild.py"]) * 2)
+        truth, jitter, variants, rerun, diag = calls[:5]
+        self.assertEqual((jitter["dtype"], len(jitter["variants"])), ("float64", 1))
         self.assertEqual((truth["dtype"], variants["dtype"], rerun["dtype"]), ("float64", "float32", "float32"))
         self.assertEqual(len(variants["variants"]), 8 * gradcheck.REPEATS + 2)
         # Only lego's jobs run: three views (two with a target) x three param sets.
@@ -394,15 +396,30 @@ class DiagnoseTest(Tmp):
         self.assertEqual(len(report["per_job"][0]["key-float32-64-r0"]), 22)  # every small job, no lego
         self.assertEqual(sorted(report["table"]), ["degenerate", "regular"])
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual([c["script"] for c in calls], (["gradchild.py"] * 3 + ["graddiagchild.py"]) * 2)
-        self.assertEqual(len(calls[3]["jobs"]), 2)  # the two stub-made bad jobs, one per class
+        self.assertEqual([c["script"] for c in calls], (["gradchild.py"] * 4 + ["graddiagchild.py"]) * 2)
+        self.assertEqual(len(calls[4]["jobs"]), 2)  # the two stub-made bad jobs, one per class
+        # The face job's bad pixel is excused by its spread; the ring job's (no spread) is not. Both are analysed,
+        # picked by the raw metrics.
+        face_m, ring_m = (report["per_job"][0]["key-float32-64-r0"][j]["image"] for j in ("face-400-0-a", "ring-40-0-a"))
+        self.assertEqual((face_m["bad_fraction"], face_m["excused"]), (0.0, 3 / (33 * 33 * 3)))
+        self.assertGreater(face_m["raw_bad_fraction"], 0)
+        self.assertGreater(ring_m["bad_fraction"], 0)
+        self.assertEqual(report["table"]["degenerate"]["key-float32-64"]["image"]["bad_fraction"], 0.0)
+        self.assertGreater(report["table"]["degenerate"]["key-float32-64"]["image"]["raw_bad_fraction"], 0.0)
         by_job = {a["job"]: a for a in report["analyses"] if a["seed_index"] == 0}
         self.assertEqual(sorted(by_job), ["face-400-0-a", "ring-40-0-a"])
         face = by_job["face-400-0-a"]
         self.assertEqual((face["class"], sorted(r["metric"] for r in face["reasons"])),
                          ("degenerate", ["bad_fraction", "max_abs", "rel_l2"]))
+        excess = {r["metric"]: r["excess"] for r in face["reasons"]}
+        self.assertEqual(excess["bad_fraction"], 0.0)
+        self.assertLess(excess["max_abs"], 1e-6)  # float32 rounding elsewhere; the 0.1 is excused
         pix = face["image"]["pixels"]
         self.assertEqual(pix["bad_pixels"]["pixels"], 1)
+        self.assertEqual((pix["spread"]["excused"], pix["spread"]["bad_by_excess"]), (3, 0))
+        self.assertAlmostEqual(pix["worst"][0]["spread"], 0.1)
+        self.assertEqual(pix["worst"][0]["beyond_spread"], 0.0)
+        self.assertEqual(by_job["ring-40-0-a"]["image"]["pixels"]["spread"]["bad_by_excess"], 3)
         self.assertEqual(pix["worst"][0]["pixel"], 33 + 1)  # row 1, col 1 of the 33-wide face camera
         self.assertEqual((pix["bad_pixels"]["hit_mismatch_share"], pix["bad_pixels"]["near_plane_share"]), (1.0, 1.0))
         self.assertEqual(pix["all_pixels"]["hit_mismatch_share"], 1 / 33 ** 2)

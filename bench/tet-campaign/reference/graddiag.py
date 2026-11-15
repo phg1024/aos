@@ -45,7 +45,10 @@ analyse_image, per job: the image's rms and |b|; at the bad pixels, |b| over rms
 ulps of b, and per pixel whether the ray hits the mesh in each precision (a miss shows the background),
 its segment count change, the clamp margin of its tets, and how near (in float32 ulps of the coordinates)
 its ray runs along a face plane (graze) or passes an edge; each against every pixel's, with the
-WORST_ROWS largest bad channels one by one.
+WORST_ROWS largest bad channels one by one; and with the jittered truth's spread (gradcheck.add_spread,
+run after the truth so that every comparison is the gate's), the spread at the bad channels, how many
+the excess rule still finds bad, and each worst channel's spread and error beyond EXCESS_K x it. The
+image picks are by the raw metrics, so jobs the spread excuses are still analysed.
 The three causes Book named for lego read off as: (a) a float32 scan over large optical depths: the bad tets deep
 (optical_depth_before), the float32-scan variants worse than the float64 ones, a large scan difference
 at their segments; (b) the training loss near the optimum: only the fitted set and the train
@@ -137,8 +140,9 @@ def tables(per_seed: list) -> tuple:
                 for q, qm in m.items():
                     if "error" in qm:
                         continue
-                    for k in gradcheck.metrics_for(q):
-                        row.setdefault(q, {})[k] = max(row.get(q, {}).get(k, 0.0), qm[k])
+                    for k in gradcheck.metrics_for(q) + (gradcheck.IMAGE_INFO if q == "image" else ()):
+                        if k in qm:
+                            row.setdefault(q, {})[k] = max(row.get(q, {}).get(k, 0.0), qm[k])
     return table, probes
 
 
@@ -165,8 +169,9 @@ def worst_jobs(metrics: dict, by: str) -> tuple:
 
 
 def worst_image_jobs(metrics: dict, classes: tuple) -> list:
-    """Per class and image metric, the variant run and job with the largest value (none where it is 0):
-    [{"class", "metric", "variant", "job", "value"}]."""
+    """Per class and image metric, the variant run and job with the largest value (none where it is 0), by
+    the raw metric (of |a - b|) where the truth had a spread, so that jobs the spread excuses are still
+    analysed: [{"class", "metric", "variant", "job", "value", "excess"}]."""
     picks = []
     for cls in classes:
         for k in gradcheck.METRICS["image"]:
@@ -175,11 +180,13 @@ def worst_image_jobs(metrics: dict, classes: tuple) -> list:
                 if name in gradcheck.PROBES:
                     continue
                 for jid, m in sorted(jobs.items()):
-                    v = m.get("image", {}).get(k)
+                    image = m.get("image", {})
+                    v = image.get(f"raw_{k}", image.get(k))
                     if group(jid) == cls and v and (best is None or v > best[0]):
-                        best = (v, name, jid)
+                        best = (v, name, jid, image.get(k))
             if best is not None:
-                picks.append({"class": cls, "metric": k, "variant": best[1], "job": best[2], "value": best[0]})
+                picks.append({"class": cls, "metric": k, "variant": best[1], "job": best[2], "value": best[0],
+                              "excess": best[3]})
     return picks
 
 
@@ -339,7 +346,7 @@ def analyse_job(truth: dict, got: dict, target: np.ndarray | None, params: dict,
                "error_over_rms": {"bad": quantiles(np.abs(a[idx] - b[idx]) / rms if rms else [])}}
         if q == "image":
             row["pixel_grid"] = pixel_grid(idx // 3, width, height)
-            row["pixels"] = analyse_image(got[q], truth[q], raw)
+            row["pixels"] = analyse_image(got[q], truth[q], raw, truth.get("image_spread"))
             out[q] = row
             continue
         tet_of_element = element_tets(q, b.size, n_tets)
@@ -371,8 +378,9 @@ def analyse_job(truth: dict, got: dict, target: np.ndarray | None, params: dict,
     return out
 
 
-def analyse_image(a_img: np.ndarray, b_img: np.ndarray, raw: dict) -> dict:
-    """The image's bad channels against the truth b, pixel by pixel (the module docstring's analyse_image)."""
+def analyse_image(a_img: np.ndarray, b_img: np.ndarray, raw: dict, spread: np.ndarray | None = None) -> dict:
+    """The image's bad channels against the truth b, pixel by pixel (the module docstring's analyse_image);
+    with the jittered truth's spread, how the excess rule treats them."""
     a, b = a_img.ravel(), b_img.ravel()
     bad, rms, excess = bad_mask(a, b)
     idx = np.nonzero(bad)[0]
@@ -402,7 +410,23 @@ def analyse_image(a_img: np.ndarray, b_img: np.ndarray, raw: dict) -> dict:
         rows.append({"pixel": px, "row": px // width, "col": px % width, "channel": int(e % 3), "a": float(a[e]),
                      "b": float(b[e]), "excess": finite(excess[e]), "ulps": finite(ulps[e]),
                      **{k: (bool(v[px]) if v.dtype == bool else finite(v[px])) for k, v in cols.items()}})
-    return {"rms": rms, "b": quantiles(np.abs(b)), "bad_channels": int(len(idx)),
+    out = {}
+    if spread is not None:
+        spread = np.asarray(spread, np.float64).ravel()
+        allowance = gradcheck.RTOL * np.abs(b) + gradcheck.ATOL * rms
+        excess = np.maximum(0.0, np.abs(a.astype(np.float64) - b) - gradcheck.EXCESS_K * spread)
+        still = idx[excess[idx] > allowance[idx]]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out["spread"] = {"all": quantiles(spread), "at_bad": quantiles(spread[idx]),
+                             "error_over_spread_at_bad": quantiles(np.abs(a[idx] - b[idx]) / spread[idx]),
+                             "bad_by_excess": int(len(still)), "excused": int(len(idx) - len(still)),
+                             "bites_share": float((gradcheck.EXCESS_K * spread > allowance).mean()),
+                             "excess_max": float(excess.max()) if excess.size else 0.0,
+                             "still_bad_pixels": np.unique(still // 3).tolist()[:WORST_ROWS]}
+        for r in rows:
+            e = r["pixel"] * 3 + r["channel"]
+            r.update(spread=float(spread[e]), beyond_spread=float(excess[e]))
+    return {**out, "rms": rms, "b": quantiles(np.abs(b)), "bad_channels": int(len(idx)),
             "b_over_rms_bad": quantiles(np.abs(b[idx]) / rms if rms else []),
             "error_bad": quantiles(np.abs(a[idx] - b[idx])), "ulps_bad": quantiles(ulps[idx]),
             "bad_pixels": table(bad_pix), "all_pixels": table(np.arange(len(c64))), "worst": rows}
@@ -457,7 +481,7 @@ def picks_of(metrics: dict, lego: bool, by: str) -> list:
     out = {}
     for p in worst_image_jobs(metrics, SMALL_CLASSES):
         row = out.setdefault((p["variant"], p["job"]), {"variant": p["variant"], "job": p["job"], "reasons": []})
-        row["reasons"].append({k: p[k] for k in ("class", "metric", "value")})
+        row["reasons"].append({k: p[k] for k in ("class", "metric", "value", "excess")})
     return list(out.values())
 
 
@@ -520,6 +544,10 @@ def diagnose(mesh: Path | None, train: Path | None, fitted: Path | None, out: Pa
             child(work, "truth", dict(base, dtype="float64",
                                       variants=[{"name": "truth", "chunk_rows": gradcheck.TRUTH_CHUNK_ROWS}]),
                   [inputs], gradcheck.TIME_LIMIT)
+            run, problem = gradcheck.add_spread(work, jobs, device, confine, python, nvml)
+            report["children"][-1]["jitter"] = run
+            if problem:
+                raise RuntimeError(problem)
             child(work, "variants", dict(base, dtype="float32", variants=variants, compare_to=str(work / "truth")),
                   [inputs, work / "truth"], gradcheck.CALIBRATION_LIMIT)
             results = json.loads((work / "variants" / "results.json").read_text())

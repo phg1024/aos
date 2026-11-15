@@ -8,13 +8,16 @@ on the real lego mesh.
 
 The parent imports neither torch nor the candidate. Per invocation it draws a fresh seed (os.urandom;
 --seed replays a recorded one and is refused with --report, the gate's form), writes the cases into
-a new directory (cases()), and runs gradchild.py twice, each confined (landlock.py: the card, the
+a new directory (cases()), and runs gradchild.py three times, each confined (landlock.py: the card, the
 inputs, this directory; the candidate's child also its build, verified first with build.verify) and
 each watched by memcap at 8,000 MiB with a TIME_LIMIT:
 1. the candidate, in float32;
-2. the truth: tetref in float64, at TRUTH_CHUNK_ROWS rows a band (the image does not depend on it).
-The candidate's child exits before the truth is computed, and never reads it. The parent compares the
-arrays (compare_job) and deletes them, whatever happens.
+2. the truth: tetref in float64, at TRUTH_CHUNK_ROWS rows a band (the image does not depend on it);
+3. the jittered truth (add_spread): the truth's images again (gradchild's forward mode), each camera's
+   principal point moved by JITTER_ULPS float32 ulps of angle, +-x and +-y; each pixel channel's
+   spread is the largest |jittered - truth| of the four.
+The candidate's child exits before the truths are computed, and never reads them. The parent compares
+the arrays (compare_job) and deletes them, whatever happens.
 
 The cases, fresh each invocation:
 - small uniform meshes (40, 400 and 4,000 points) seen by ring cameras at distance 4; a close camera
@@ -32,7 +35,8 @@ Each job's gradients are of a random linear functional, sum(cotangent * image), 
 Per job and quantity (image; density and sh, the linear functional's gradients; density_train and
 sh_train, the training loss's), against the truth, with its class's tolerances (CLASSES), on the
 metrics its class is judged on (JUDGED; every metric is reported): rel_l2 = |a - b| / |b|; max_abs (the image only);
-bad_fraction, the share of elements with |a - b| > RTOL |b| + ATOL rms(b). Each must be at most its
+bad_fraction, the share of elements with |a - b| > RTOL |b| + ATOL rms(b). The image's are of the excess
+over its spread, max(0, |a - b| - EXCESS_K spread), in place of |a - b| (see EXCESS_K). Each must be at most its
 frozen tolerance (<frozen>/freeze.json, "gradcheck"). Also: every output present, of the right shape,
 float32 and finite, and the inputs unchanged by the call.
 
@@ -114,6 +118,21 @@ FAULTS = {"sh_degree0": {"fault": "sh_degree0"}, "skip_pixels": {"fault": "skip_
           "drop_tau-1e-3": {"fault": "drop_tau", "threshold": 1e-3},
           "drop_tau-1e-4": {"fault": "drop_tau", "threshold": 1e-4}}
 TRUTH_CHUNK_ROWS = 16
+# The image's well-posedness per pixel, from the float64 truth itself (Book, from gd-f4): some pixels' colour
+# moves by far more than float32 rounding when the ray moves by a float32-sized step (a ray in a face plane
+# and through an edge; an edge clip of a segment with a large sigma, Sum tau of hundreds), and float32
+# lands anywhere in that range. The jittered truth turns each camera's rays by JITTER_ULPS float32 ulps of
+# angle (at depth D a ray moves JITTER_ULPS x eps32 x D, about 1e-5 at 4: a few times float32's rounding
+# of the coordinates there), and the image is judged on its error beyond EXCESS_K times the largest
+# change that caused, per pixel channel. A well-posed pixel's spread is its gradient times that step, far
+# below any real error; a fault that moves the whole image (shift_cx's pixel) is not excused.
+JITTER_ULPS = 16
+EXCESS_K = MARGIN
+EPS32 = float(np.finfo(np.float32).eps)
+# Reported beside the image's judged metrics: the raw ones (of |a - b|), the share of channels the spread
+# excused (bad by |a - b|, not by the excess), the share where EXCESS_K x the spread exceeds the bad rule's
+# allowance, and the largest spread.
+IMAGE_INFO = ("raw_rel_l2", "raw_max_abs", "raw_bad_fraction", "excused", "spread_bites", "spread_max")
 LIMIT_MIB = 8000
 TIME_LIMIT = 500.0
 CALIBRATION_LIMIT = 3600.0
@@ -156,8 +175,9 @@ def ceiling(quantity: str, cls: str = "regular") -> dict:
 
 # --- comparison --------------------------------------------------------------------------------------
 
-def compare(a: np.ndarray, b: np.ndarray, quantity: str) -> dict:
-    """The metrics of a against the truth b, or {"error": ...}."""
+def compare(a: np.ndarray, b: np.ndarray, quantity: str, spread: np.ndarray | None = None) -> dict:
+    """The metrics of a against the truth b, or {"error": ...}; with the image's spread, of the excess
+    max(0, |a - b| - EXCESS_K spread), and IMAGE_INFO beside them."""
     if a.shape != b.shape:
         return {"error": f"shape {list(a.shape)}, want {list(b.shape)}"}
     a, b = a.astype(np.float64), b.astype(np.float64)
@@ -166,19 +186,37 @@ def compare(a: np.ndarray, b: np.ndarray, quantity: str) -> dict:
     diff = np.abs(a - b)
     norm = float(np.linalg.norm(b))
     rms = norm / math.sqrt(max(b.size, 1))
-    out = {"rel_l2": float(np.linalg.norm(a - b) / norm) if norm > 0 else float(np.linalg.norm(a - b)),
-           "bad_fraction": float((diff > RTOL * np.abs(b) + ATOL * rms).mean()) if b.size else 0.0}
-    if quantity == "image":
-        out["max_abs"] = float(diff.max()) if b.size else 0.0
+    allowance = RTOL * np.abs(b) + ATOL * rms
+
+    def metrics(d: np.ndarray) -> dict:
+        m = {"rel_l2": float(np.linalg.norm(d) / norm) if norm > 0 else float(np.linalg.norm(d)),
+             "bad_fraction": float((d > allowance).mean()) if b.size else 0.0}
+        if quantity == "image":
+            m["max_abs"] = float(d.max()) if b.size else 0.0
+        return m
+
+    if quantity != "image" or spread is None:
+        return metrics(diff)
+    spread = np.asarray(spread, np.float64)
+    if spread.shape != b.shape:
+        return {"error": f"spread shape {list(spread.shape)}, want {list(b.shape)}"}
+    excess = np.maximum(0.0, diff - EXCESS_K * spread)
+    out = metrics(excess)
+    out.update({f"raw_{k}": v for k, v in metrics(diff).items()})
+    if b.size:
+        out.update(excused=float(((diff > allowance) & (excess <= allowance)).mean()),
+                   spread_bites=float((EXCESS_K * spread > allowance).mean()), spread_max=float(spread.max()))
     return out
 
 
 def compare_job(got: dict, want: dict) -> dict:
-    """{quantity: metrics} for every quantity the truth has; a missing one is an error."""
+    """{quantity: metrics} for every quantity the truth has; a missing one is an error. The truth's
+    "image_spread" (add_spread), where it has one, is the image's spread."""
     out = {}
     for q in QUANTITIES:
         if q in want:
-            out[q] = compare(np.asarray(got[q]), want[q], q) if q in got else {"error": "missing"}
+            spread = want.get("image_spread") if q == "image" else None
+            out[q] = compare(np.asarray(got[q]), want[q], q, spread) if q in got else {"error": "missing"}
             if q in got:
                 out[q]["dtype"] = str(np.asarray(got[q]).dtype)
     return out
@@ -408,6 +446,69 @@ def child_failure(name: str, run: dict, log: Path) -> str | None:
     return None
 
 
+def jitter_cameras(camera: dict) -> list:
+    """The camera four times, its principal point moved by +-JITTER_ULPS float32 ulps of angle in x, then
+    in y (fx and fy pixels a radian): each ray turns by about that."""
+    K = np.asarray(camera["K"], np.float64)
+    out = []
+    for axis in (0, 1):
+        step = JITTER_ULPS * EPS32 * K[axis, axis]
+        for sign in (1.0, -1.0):
+            moved = K.copy()
+            moved[axis, 2] += sign * step
+            out.append(dict(camera, K=moved.tolist()))
+    return out
+
+
+def link(src: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.exists():
+        try:
+            os.link(src, dest)
+        except OSError:
+            shutil.copyfile(src, dest)
+
+
+def add_spread(work: Path, jobs: list, device: str, confine=landlock.confine, python: str = sys.executable,
+               nvml=None, limit: float = TIME_LIMIT) -> tuple:
+    """The jittered truth of jobs (whose truth is in work/truth): their params, meshes and cotangents linked
+    into work/jitter-inputs with four jittered cameras each (jitter_cameras), rendered by gradchild in its
+    forward mode in float64, and each job's spread, the largest |jittered - truth| per pixel channel, written
+    into its truth npz as "image_spread". (the child's run, a problem or None)."""
+    inputs, jit = work / "inputs", work / "jitter-inputs"
+    cases = json.loads((inputs / "cases.json").read_text())
+    entries = []
+    for job in jobs:
+        for rel in (cases["meshes"][job["mesh"]], job["params"], job["cotangent"]):
+            link(inputs / rel, jit / rel)
+        entries += [dict(job, id=f"{job['id']}-j{k}", camera=cam, target=None)
+                    for k, cam in enumerate(jitter_cameras(job["camera"]))]
+    (jit / "cases.json").write_text(json.dumps(dict(cases, jobs=entries)) + "\n")
+    run = run_child({"inputs": str(jit), "out": str(work / "jitter"), "renderer": "tetref", "dtype": "float64",
+                     "device": device, "forward": True,
+                     "variants": [{"name": "jitter", "chunk_rows": TRUTH_CHUNK_ROWS}]},
+                    [jit], work / "jitter", work / "jitter.log", device, limit, confine, python, nvml)
+    problem = child_failure("jittered truth", run, work / "jitter.log")
+    if problem:
+        return run, problem
+    results = json.loads((work / "jitter" / "results.json").read_text())["jitter"]
+    for job in jobs:
+        path = work / "truth" / "truth" / f"{job['id']}.npz"
+        if not path.exists():
+            return run, f"the truth has no {job['id']}"
+        with np.load(path) as z:
+            truth = {k: z[k] for k in z.files if k != "image_spread"}
+        spread = np.zeros(truth["image"].shape)
+        for k in range(4):
+            jid = f"{job['id']}-j{k}"
+            if results.get(jid, {}).get("error", "not run"):
+                return run, f"the jittered truth failed on {jid}: {results.get(jid, {}).get('error', 'not run')}"
+            with np.load(work / "jitter" / "jitter" / f"{jid}.npz") as z:
+                spread = np.maximum(spread, np.abs(z["image"].astype(np.float64) - truth["image"]))
+        np.savez(path, **truth, image_spread=spread)
+    return run, None
+
+
 def lego_mesh_ok(path: Path) -> str | None:
     want = json.loads((HERE / "freeze-size.json").read_text())["scenes"]["lego"]["mesh_sha256"]
     got = tetmesh.load(path).meta["sha256"]
@@ -476,8 +577,14 @@ def check(candidate: Path, build_dir: Path, frozen: Path, train: Path, quick: bo
         problem = child_failure("truth", runs["truth"], work / "truth.log")
         if problem:
             return failed(problem)
-        results = json.loads((work / "candidate" / "results.json").read_text())["candidate"]
         truth_results = json.loads((work / "truth" / "results.json").read_text())["truth"]
+        for job in cases["jobs"]:
+            if truth_results.get(job["id"], {}).get("error"):
+                return failed(f"the truth failed on {job['id']}: {truth_results[job['id']]['error']}")
+        runs["jitter"], problem = add_spread(work, cases["jobs"], device, confine, python, nvml)
+        if problem:
+            return failed(problem)
+        results = json.loads((work / "candidate" / "results.json").read_text())["candidate"]
         jobs, failures = {}, []
         for job in cases["jobs"]:
             jid = job["id"]
@@ -594,6 +701,9 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
             problem = child_failure("truth", truth, work / "truth.log")
             if problem:
                 raise RuntimeError(problem)
+            jitter, problem = add_spread(work, cases["jobs"], device, confine, python, nvml)
+            if problem:
+                raise RuntimeError(problem)
             ref = run_child({"inputs": str(work / "inputs"), "out": str(work / "variants"), "renderer": "tetref",
                              "dtype": "float32", "device": device, "variants": variants,
                              "compare_to": str(work / "truth")},
@@ -608,7 +718,7 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
             if errors:
                 raise RuntimeError(f"the reference failed: {errors[:3]}")
             per_seed.append((metrics, {j["id"]: j["class"] for j in cases["jobs"]}))
-            report["seeds"].append({"seed": seed, "truth": truth, "variants": ref})
+            report["seeds"].append({"seed": seed, "truth": truth, "jitter": jitter, "variants": ref})
         finally:
             shutil.rmtree(work, ignore_errors=True)
     kinds = {v["name"]: v["kind"] for v in variants}
@@ -674,9 +784,25 @@ def calibrate(mesh: Path, train: Path, out: Path, seeds: int = 10, fitted: Path 
                 for q, ms in worst({jid: m}).items():
                     for k, v in ms.items():
                         row[f"{q}.{k}"] = max(row.get(f"{q}.{k}", 0.0), v)
+                for k in IMAGE_INFO:
+                    if k in m.get("image", {}):
+                        row[f"image.{k}"] = max(row.get(f"image.{k}", 0.0), m["image"][k])
+    # Per class, over the variants: the image's IMAGE_INFO at its largest, so the excess rule's effect (the raw
+    # metrics it replaced, the share it excused, where the spread bites) is on the record beside the maxima.
+    image_spread = {}
+    for metrics, classes in per_seed:
+        for name, jobs in metrics.items():
+            if kinds[name] != "variant":
+                continue
+            for jid, m in jobs.items():
+                row = image_spread.setdefault(classes[jid], {})
+                for k in IMAGE_INFO:
+                    if k in m.get("image", {}):
+                        row[k] = max(row.get(k, 0.0), m["image"][k])
     unceiled = [c for c in present if c not in CEILED]
     report.update(maxima=maxima, tolerances=tolerances, findings=findings, probes=probes, faults=faults,
-                  per_job=per_job, judged=judged_table(present),
+                  per_job=per_job, judged=judged_table(present), image_spread=image_spread,
+                  jitter={"ulps": JITTER_ULPS, "excess_k": EXCESS_K},
                   review=[f"{c}: no fixed ceiling; its tolerances are MARGIN x the measured maximum" for c in unceiled],
                   proposed={"gradcheck": {"tolerances": tolerances, "judged": judged_table(present), "rtol": RTOL,
                                           "atol": ATOL}})
