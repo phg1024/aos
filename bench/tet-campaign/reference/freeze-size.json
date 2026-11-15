@@ -70,14 +70,14 @@
    }
   },
   "ship": {
-   "mesh_sha256": null,
-   "tets": null,
-   "note": "decision 12 (2026-11-14): a scene of the render campaign, meshed and fitted at the frozen size and recipe; its mesh's sha256 and tet count are what its freeze fits record (gatefit --freeze), entered here before a freeze assembles"
+   "mesh_sha256": "9578deeb3e29df1c6d34d9806c876251c7aa6a0a618257c8a025d69c75c061a1",
+   "tets": 1341206,
+   "note": "decision 12 (2026-11-14): a scene of the render campaign, meshed and fitted at the frozen size and recipe; the mesh's sha256 and tet count from its freeze fits (set r1, 2026-11-15, 200,008 vertices)"
   },
   "drums": {
-   "mesh_sha256": null,
-   "tets": null,
-   "note": "decision 12 (2026-11-14): a scene of the render campaign, meshed and fitted at the frozen size and recipe; its mesh's sha256 and tet count are what its freeze fits record (gatefit --freeze), entered here before a freeze assembles"
+   "mesh_sha256": "6174deee3b34a89e3b60f3e36e01b33de072a5bc67854901d4afba8050363748",
+   "tets": 1337878,
+   "note": "decision 12 (2026-11-14): a scene of the render campaign, meshed and fitted at the frozen size and recipe; the mesh's sha256 and tet count from its freeze fits (set r1, 2026-11-15, 200,008 vertices)"
   }
  },
  "alternatives": [

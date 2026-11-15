@@ -498,17 +498,28 @@ class FreezeTest(Tmp):
         with self.assertRaisesRegex(ValueError, "not the frozen lego mesh"):
             gatefit.freeze("lego", mesh, self.base, self.base, self.base / "f", [0], [], "cpu", no_confinement([]),
                            str(self.stub))
-        # ship's and drums's entries are null until their freeze fits record the mesh (decision 12).
+        # Since set r1 (2026-11-15) ship's and drums's entries hold their meshes: another mesh is refused.
         sizes = json.loads((CAMPAIGN / "reference" / "freeze-size.json").read_text())["scenes"]
-        self.assertEqual([sizes[s]["mesh_sha256"] for s in ("ship", "drums")], [None, None])
-        record = gatefit.freeze("ship", mesh, self.base, self.base, self.base / "f", [], [], "cpu",
-                                no_confinement([]), str(self.stub), plan={"fits": [0], "short": []})
-        self.assertEqual(record["mesh_sha256"], tetmesh.load(mesh).meta["sha256"])
-        other = self.base / "other.npz"
-        tetmesh.save(tetmesh.build(40, seed=5), other)
-        with self.assertRaisesRegex(ValueError, "was measured on mesh"):  # the record pins it from then on
-            gatefit.freeze("ship", other, self.base, self.base, self.base / "f", [], [], "cpu", no_confinement([]),
+        self.assertEqual({s: (sizes[s]["mesh_sha256"][:12], sizes[s]["tets"]) for s in ("ship", "drums")},
+                         {"ship": ("9578deeb3e29", 1341206), "drums": ("6174deee3b34", 1337878)})
+        with self.assertRaisesRegex(ValueError, "not the frozen ship mesh"):
+            gatefit.freeze("ship", mesh, self.base, self.base, self.base / "f", [], [], "cpu", no_confinement([]),
                            str(self.stub), plan={"fits": [0], "short": []})
+        # A null entry (how ship and drums began, decision 12) is filled by the first freeze fits' record.
+        here = self.base / "here"
+        here.mkdir()
+        frozen_size = json.loads((CAMPAIGN / "reference" / "freeze-size.json").read_text())
+        frozen_size["scenes"]["ship"] = {"mesh_sha256": None, "tets": None}
+        (here / "freeze-size.json").write_text(json.dumps(frozen_size))
+        with mock.patch.object(gatefit, "HERE", here):
+            record = gatefit.freeze("ship", mesh, self.base, self.base, self.base / "f", [], [], "cpu",
+                                    no_confinement([]), str(self.stub), plan={"fits": [0], "short": []})
+            self.assertEqual(record["mesh_sha256"], tetmesh.load(mesh).meta["sha256"])
+            other = self.base / "other.npz"
+            tetmesh.save(tetmesh.build(40, seed=5), other)
+            with self.assertRaisesRegex(ValueError, "was measured on mesh"):  # the record pins it from then on
+                gatefit.freeze("ship", other, self.base, self.base, self.base / "f", [], [], "cpu",
+                               no_confinement([]), str(self.stub), plan={"fits": [0], "short": []})
 
     def test_threshold_rule(self):
         t = gatefit.thresholds([{"psnr": p, "ssim": 0.9} for p in (30.0, 30.6, 29.4)])
