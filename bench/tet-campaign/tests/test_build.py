@@ -73,7 +73,7 @@ def writable(root: Path) -> None:
 
 
 def no_confinement(calls: list):
-    def confine(read, out, gpu=None):
+    def confine(read, out, gpu=None, proc="self"):
         calls.append({"read": read, "out": out, "gpu": gpu})
         return None
     return confine
@@ -261,7 +261,7 @@ class BuildTest(Tmp):
         report, _ = self.run_build(self.candidate(), out=out)
         self.assertIn("exists", report["reason"])
 
-        def unavailable(read, out, gpu=None):
+        def unavailable(read, out, gpu=None, proc="self"):
             raise landlock.Unavailable("Landlock ABI 3; the child confinement needs 4 or later")
         report, _ = self.run_build(self.candidate("c3"), out=self.base / "o3", confine=unavailable,
                                    body="raise SystemExit('ran')\n")

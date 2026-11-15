@@ -271,28 +271,57 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(preflight_probe.matches(b"nvidia-smi\0--id=GPU-11111111-2222-3333-4444-555555555555"), [])
 
     @unittest.skipUnless(Path("/proc/self/cmdline").exists(), "no /proc here")
-    def test_scan_reads_cmdlines_and_reports_no_text(self):
-        report = preflight_probe.scan()
-        self.assertGreater(report["cmdlines_read"], 0)
+    def test_an_unconfined_scan_fails_and_reports_no_text(self):
+        report = preflight_probe.scan()  # unconfined, every cmdline is readable: what the confinement must stop
+        self.assertTrue(report["own_readable"])
+        self.assertGreater(report["others_cmdline_read"], 0)
+        self.assertFalse(report["passed"])
         self.assertNotIn("cmdline", json.dumps(report["matches"]))
 
-    def test_an_empty_scan_is_not_clean(self):
+    def test_a_scan_without_its_own_cmdline_is_not_clean(self):
         with tempfile.TemporaryDirectory() as tmp:
             report = preflight_probe.scan(tmp)
-            self.assertEqual(report["cmdlines_read"], 0)
+            self.assertEqual((report["own_readable"], report["others_cmdline_read"]), (False, 0))
             self.assertFalse(report["passed"])
 
-    def test_a_fake_proc(self):
+    def fake_proc(self, root: Path, refuse: bool) -> None:
+        (root / "self").mkdir()
+        (root / "self" / "cmdline").write_bytes(b"python3\0-I\0preflight_probe.py")
+        for pid, cmd in (("1", b"init"), (str(os.getppid()), b"python3\0preflight.py"), ("7", b"sleep\0600"),
+                         ("8", b"x\0--token=" + b"z" * 20)):
+            (root / pid).mkdir()
+            for name, data in (("cmdline", cmd), ("environ", b"A=1")):
+                (root / pid / name).write_bytes(data)
+                if refuse:
+                    (root / pid / name).chmod(0)
+
+    def test_a_fake_proc_that_reaches_others(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for pid, cmd in (("7", b"sleep\0600"), ("8", b"x\0--token=" + b"z" * 20)):
-                (Path(tmp) / pid).mkdir()
-                (Path(tmp) / pid / "cmdline").write_bytes(cmd)
-                (Path(tmp) / pid / "environ").write_bytes(b"A=1")
+            self.fake_proc(Path(tmp), refuse=False)
             report = preflight_probe.scan(tmp)
-            self.assertEqual(report["cmdlines_read"], 2)
+            self.assertEqual(report["others_cmdline_read"], 4)
             self.assertEqual(report["matches"], [{"pid": 8, "pattern": "key-or-token-value"}])
-            self.assertEqual(sorted(report["environ_read"]), [7, 8])  # readable here: a failure
+            self.assertEqual(len(report["environ_read"]), 4)  # readable here: a failure
             self.assertFalse(report["passed"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-0 file")
+    def test_a_fake_proc_confined_as_it_must_be(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_proc(root, refuse=True)
+            report = preflight_probe.scan(tmp)
+            self.assertEqual((report["own_readable"], report["others_cmdline_read"], report["named_refused"]),
+                             (True, 0, 2))
+            self.assertTrue(report["passed"])
+            (root / "self" / "cmdline").chmod(0)  # and its own cmdline refused too: not proof it ran confined
+            self.assertFalse(preflight_probe.scan(tmp)["passed"])
+            (root / "self" / "cmdline").chmod(0o644)
+            root.chmod(0o111)  # the listing refused: pid 1 and the parent are still tried by name
+            try:
+                report = preflight_probe.scan(tmp)
+            finally:
+                root.chmod(0o755)
+            self.assertEqual((report["listing_refused"], report["named_refused"], report["passed"]), (True, 2, True))
 
 
 if __name__ == "__main__":

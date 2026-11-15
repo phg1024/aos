@@ -157,7 +157,10 @@ def tail(path: Path) -> str:
 
 def confinement(out: Path, prefix: str = sys.prefix, confine=landlock.confine):
     """The build child's preexec: it reads the env, this directory and the copy, writes in work."""
-    return confine(read=[prefix, str(HERE), str((out / "src").resolve())], out=str((out / "work").resolve()))
+    # All of /proc: the compilers fork, and a fork's /proc/self is outside a child's own grant (landlock.py);
+    # they run no candidate code, and have no card or network.
+    return confine(read=[prefix, str(HERE), str((out / "src").resolve())], out=str((out / "work").resolve()),
+                   proc="all")
 
 
 def build(candidate: Path, out: Path, confine=landlock.confine, limit: float = TIME_LIMIT,

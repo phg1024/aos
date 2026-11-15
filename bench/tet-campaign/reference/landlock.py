@@ -8,17 +8,21 @@ script already (AOS's sandbox in a round, nothing in the post-hoc grade):
                                out=outdir, gpu=os.environ["CUDA_VISIBLE_DEVICES"])
     subprocess.Popen(argv, preexec_fn=preexec, ...)
 
-The child may read and execute the system directories, /proc and /sys and the
+The child may read and execute the system directories, /sys and the
 running Python's prefixes (the env lives in scratch, outside them), read
 and write the character devices in SYSTEM_DEVICES (nothing else under /dev: not
 /dev/shm, which holds other processes' shared memory), and read what `read`
-names. /proc does not reach other processes' environ, mem, root, cwd or fd:
-Landlock refuses ptrace access to processes outside the domain, and those files
-need it; cmdline stays readable (the preflight scans it for secrets). It may create, write and remove files and
+names. Of /proc it reads PROC_READ only: its own process's directory (/proc/self, resolved in the child,
+so the child's own pid) and a few system files, never /proc itself (no pid is listed) or another
+process's directory. Other processes' command lines held a Ray token on the node (preflight A, 2026-11-14):
+another process's cmdline needs no ptrace access, so Landlock's ptrace rule, which keeps environ, mem,
+root, cwd and fd out, did not cover it. A process the child forks has a /proc/self of its own outside
+the grant; the children that run candidate code do not fork, and build's compilers, which do, keep all
+of /proc (proc="all": they run no candidate code). It may create, write and remove files and
 directories inside `out`, a directory the parent made with mkdtemp, and
 nothing else. With `gpu`, a card's UUID, it may also open that card's own
 /dev/nvidiaN and the two nodes every card shares, /dev/nvidiactl and
-/dev/nvidia-uvm, for writing and ioctl, and write in /proc, which CUDA needs
+/dev/nvidia-uvm, for writing and ioctl, and write in its own /proc/self, which CUDA needs
 to name its threads (as AOS's sandbox grants it, sandbox_linux.go). No other
 card's node can be opened. The child has no TCP (ABI 4, required), and where
 the kernel can (ABI 6) it cannot signal or reach the abstract sockets of
@@ -72,7 +76,12 @@ OUTPUT = READ_FILE | READ_DIR | WRITE_FILE | TRUNCATE | MAKE_REG | MAKE_DIR | RE
 DEVICE = READ_FILE | WRITE_FILE | TRUNCATE | IOCTL_DEV
 
 # Everything a candidate may need to read, besides what the parent names.
-SYSTEM_READ = ("/usr", "/lib", "/lib32", "/lib64", "/libx32", "/bin", "/etc", "/proc", "/sys")
+SYSTEM_READ = ("/usr", "/lib", "/lib32", "/lib64", "/libx32", "/bin", "/etc", "/sys")
+# What of /proc a child reads: its own directory, and the system files Python, numpy, torch, CUDA and
+# nvidia-smi read. /proc/self is opened in the child itself (apply), so the rule is the child's own pid.
+PROC_SELF = "/proc/self"
+PROC_READ = (PROC_SELF, "/proc/cpuinfo", "/proc/meminfo", "/proc/stat", "/proc/loadavg", "/proc/uptime",
+             "/proc/version", "/proc/filesystems", "/proc/devices", "/proc/sys", "/proc/driver/nvidia")
 # Character devices a process writes without meaning to: Python's subprocess.DEVNULL, for one.
 SYSTEM_DEVICES = ("/dev/null", "/dev/zero", "/dev/full", "/dev/urandom", "/dev/random")
 GPU_SHARED = ("/dev/nvidiactl", "/dev/nvidia-uvm")
@@ -149,23 +158,27 @@ def check_grants(granted: list) -> None:
                     raise Unavailable(f"the grant {path} reaches {never}")
 
 
-def rules(read: list, out: str, gpu: str | None = None, version: int = 6, info_root: str = GPU_INFO) -> list:
+def rules(read: list, out: str, gpu: str | None = None, version: int = 6, info_root: str = GPU_INFO,
+          proc: str = "self") -> list:
     """(path, access) pairs the child is granted, before masking by what the kernel handles: the
-    interpreter's prefixes and SYSTEM_READ besides what read names. Unavailable if any reaches
-    NEVER_GRANTED."""
-    granted = [(p, READ) for p in (*SYSTEM_READ, *interpreter(), *[str(p) for p in read])]
+    interpreter's prefixes, SYSTEM_READ and PROC_READ besides what read names (proc="all": all of /proc,
+    for build's compilers alone). Unavailable if any reaches NEVER_GRANTED."""
+    if proc not in ("self", "all"):
+        raise ValueError(f"proc is self or all, not {proc!r}")
+    procs = ("/proc",) if proc == "all" else PROC_READ
+    granted = [(p, READ) for p in (*SYSTEM_READ, *procs, *interpreter(), *[str(p) for p in read])]
     granted += [(p, READ_FILE | WRITE_FILE | TRUNCATE) for p in SYSTEM_DEVICES]
     if gpu:
         if version < 5:
             raise Unavailable(f"Landlock ABI {version} cannot grant ioctl on a device (needs 5)")
         granted += [(p, DEVICE) for p in gpu_devices(gpu, info_root)]
-        granted.append(("/proc", READ | WRITE_FILE | TRUNCATE))
+        granted.append((procs[0], READ | WRITE_FILE | TRUNCATE))
     granted.append((str(out), OUTPUT))
     check_grants(granted)
     return granted
 
 
-def confine(read: list, out, gpu: str | None = None):
+def confine(read: list, out, gpu: str | None = None, proc: str = "self"):
     """A preexec_fn that confines the child as the module says. out must be an existing directory."""
     version = abi()
     if version < MIN_ABI:
@@ -174,7 +187,7 @@ def confine(read: list, out, gpu: str | None = None):
         raise Unavailable(f"the output directory {out} must exist and not be a link")
     handled = handled_access(version)
     attr = ruleset_attr(version)
-    granted = rules(read, out, gpu, version)
+    granted = rules(read, out, gpu, version, proc=proc)
 
     def apply():
         libc = _libc()

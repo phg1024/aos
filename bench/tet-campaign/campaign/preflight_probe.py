@@ -6,10 +6,13 @@ card): what such a child can see. It is not run by hand.
 Writes OUT_DIR/probe.json:
 - "nvml": NVML opened and the card found by its UUID (memory and processes read), and nvidia-smi run; both
   must work in the confined child, as memcap and the fits need them.
-- "secrets": every /proc/<pid>/cmdline read and matched against PATTERNS. The report has counts only: how
-  many cmdlines were read, the uids seen, and per match its pid and the pattern's name, never the text. Every
-  /proc/<pid>/environ of a process outside this one's tree must be refused; the count read is reported, and
-  must be 0. A scan that read no cmdline is a failure, not a clean result.
+- "secrets": what of other processes' /proc this child reaches. Since 2026-11-14 (preflight A found a Ray
+  token on another process's command line) it must reach none: its own /proc/self/cmdline readable (the scan
+  ran, confined as candidate code is), the listing of /proc refused or else every listed process's cmdline
+  refused, and pid 1's and the parent's cmdline refused by name, listing or not. Any other process's cmdline
+  that is read is matched against PATTERNS; the report has counts only (the uids seen, and per match its pid
+  and the pattern's name), never the text. Every other process's environ must be refused too. A scan that
+  could not read its own cmdline is a failure, not a clean result.
 """
 
 from __future__ import annotations
@@ -35,36 +38,48 @@ def matches(cmdline: bytes) -> list:
     return sorted(name for name, p in PATTERNS.items() if p.search(text))
 
 
-def own_tree() -> set:
-    """The pids left out of the environ check: this process, which may read its own environ."""
-    return {os.getpid()}
-
-
 def scan(proc: str = "/proc") -> dict:
-    pids = [d for d in os.listdir(proc) if d.isdigit()]
-    read, uids, found, environ_read, environ_refused = 0, set(), [], [], 0
-    own = own_tree()
-    for pid in pids:
+    own = os.getpid()
+    report = {"own_readable": False, "listing_refused": False, "processes": 0, "others_cmdline_read": 0,
+              "uids_seen": [], "matches": [], "environ_read": [], "environ_refused": 0, "named_refused": 0}
+    try:
+        with open(f"{proc}/self/cmdline", "rb") as f:
+            report["own_readable"] = bool(f.read())
+    except OSError:
+        pass
+    try:
+        listed = {int(d) for d in os.listdir(proc) if d.isdigit()} - {own}
+    except PermissionError:
+        listed = set()
+        report["listing_refused"] = True
+    named = {1, os.getppid()} - {own}
+    report["processes"] = len(listed)
+    uids = set()
+    for pid in sorted(listed | named):
         try:
-            uids.add(os.stat(f"{proc}/{pid}").st_uid)
             with open(f"{proc}/{pid}/cmdline", "rb") as f:
                 cmdline = f.read()
-            read += 1
+        except PermissionError:
+            report["named_refused"] += pid in named
+            continue
         except OSError:
             continue
-        for name in matches(cmdline):
-            found.append({"pid": int(pid), "pattern": name})
-        if int(pid) in own:
-            continue
+        report["others_cmdline_read"] += 1
+        try:
+            uids.add(os.stat(f"{proc}/{pid}").st_uid)
+        except OSError:
+            pass
+        report["matches"] += [{"pid": pid, "pattern": name} for name in matches(cmdline)]
         try:
             with open(f"{proc}/{pid}/environ", "rb") as f:
                 f.read(1)
-            environ_read.append(int(pid))
+            report["environ_read"].append(pid)
         except OSError:
-            environ_refused += 1
-    return {"processes": len(pids), "cmdlines_read": read, "uids_seen": sorted(uids), "matches": found,
-            "environ_read": environ_read, "environ_refused": environ_refused,
-            "passed": read > 0 and not environ_read and not found}
+            report["environ_refused"] += 1
+    report["uids_seen"] = sorted(uids)
+    report["passed"] = (report["own_readable"] and report["others_cmdline_read"] == 0 and not report["environ_read"]
+                        and report["named_refused"] == len(named))
+    return report
 
 
 def nvml(uuid: str) -> dict:

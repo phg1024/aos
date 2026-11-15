@@ -49,8 +49,18 @@ class RuleTest(unittest.TestCase):
         self.assertNotIn("/dev", granted)
         self.assertFalse(any(p.startswith("/dev/shm") for p in granted))
         self.assertFalse(any(p.startswith("/dev/nvidia") for p in granted))
-        # /proc is read-only without a card.
-        self.assertEqual([a for p, a in landlock.rules([], "/out") if p == "/proc"], [landlock.READ])
+        # Of /proc only PROC_READ, read-only without a card: never /proc itself, so no pid is listed and no
+        # other process's directory is reached (preflight A, 2026-11-14: a Ray token on another's cmdline).
+        procs = {p: a for p, a in landlock.rules([], "/out") if p.startswith("/proc")}
+        self.assertEqual(sorted(procs), sorted(landlock.PROC_READ))
+        self.assertNotIn("/proc", procs)
+        self.assertTrue(all(a == landlock.READ for a in procs.values()))
+        self.assertEqual(landlock.PROC_READ[0], "/proc/self")
+        # proc="all" (build's compilers) is all of /proc, and nothing else is a value.
+        self.assertIn(("/proc", landlock.READ), landlock.rules([], "/out", proc="all"))
+        self.assertFalse(any(p.startswith("/proc/") for p, _ in landlock.rules([], "/out", proc="all")))
+        with self.assertRaises(ValueError):
+            landlock.rules([], "/out", proc="some")
 
     def test_rules_with_a_card(self):
         with tempfile.TemporaryDirectory() as d:
@@ -59,7 +69,9 @@ class RuleTest(unittest.TestCase):
             devices = {p: a for p, a in granted if p.startswith("/dev/nvidia")}
             self.assertEqual(sorted(devices), ["/dev/nvidia-uvm", "/dev/nvidia1", "/dev/nvidiactl"])
             self.assertTrue(all(a == landlock.DEVICE for a in devices.values()))
-            self.assertIn(("/proc", landlock.READ | landlock.WRITE_FILE | landlock.TRUNCATE), granted)
+            # Writing in /proc (CUDA names its threads) is the child's own /proc/self, not /proc.
+            self.assertIn(("/proc/self", landlock.READ | landlock.WRITE_FILE | landlock.TRUNCATE), granted)
+            self.assertFalse(any(p == "/proc" for p, _ in granted))
             with self.assertRaisesRegex(landlock.Unavailable, "needs 5"):
                 landlock.rules([], "/out", UUID, version=4, info_root=root)
 
@@ -85,8 +97,9 @@ class RuleTest(unittest.TestCase):
         seen = []
         with tempfile.TemporaryDirectory() as d:
             root = fake_cards(Path(d) / "cards")
-            build.confinement(Path(d) / "b", confine=lambda read, out, gpu=None: seen.append((read, out)))
-            (read, out), = seen
+            build.confinement(Path(d) / "b", confine=lambda read, out, gpu=None, proc="self": seen.append((read, out, proc)))
+            (read, out, proc), = seen
+            self.assertEqual(proc, "all")  # the compilers fork: their own /proc/self is outside a child's grant
             for gpu in (None, UUID):
                 granted = landlock.rules(read, out, gpu, version=6, info_root=root)
                 for path, _ in granted:
@@ -174,6 +187,25 @@ class ChildTest(unittest.TestCase):
                 os.kill({os.getpid()}, 0); print("signalled")
             except PermissionError:
                 print("refused")""", "refused")
+
+    def test_proc_is_its_own_only(self):
+        self.assertChild("""
+            import os
+            own = open("/proc/self/cmdline", "rb").read() != b"" and open("/proc/self/status").read() != ""
+            print("own" if own else "no own")""", "own")
+        self.assertChild(f"""
+            refused = 0
+            for path in ("/proc/1/cmdline", "/proc/{os.getpid()}/cmdline", "/proc/{os.getpid()}/environ"):
+                try:
+                    open(path, "rb").read()
+                except PermissionError:
+                    refused += 1
+            try:
+                import os; os.listdir("/proc")
+            except PermissionError:
+                refused += 1
+            print(refused)""", "4")
+        self.assertChild('print(len(open("/proc/cpuinfo").read()) > 0)', "True")
 
     def test_a_missing_output_directory_is_refused(self):
         with self.assertRaisesRegex(landlock.Unavailable, "must exist"):
