@@ -223,10 +223,17 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(gradcheck.judge(m, wide, cls="degenerate"), [])
         self.assertEqual([f[:2] for f in gradcheck.judge(m, wide, cls="regular")], [("sh", "rel_l2")])
         img = gradcheck.compare_job(dict(good, image=good["image"] * 1.01), b)
-        self.assertEqual({f[:2] for f in gradcheck.judge(img, LOOSE, cls="degenerate")},
+        # Since gd-f4b its image by bad_fraction alone too: an exact in-plane, through-an-edge pixel is reported.
+        self.assertEqual({f[:2] for f in gradcheck.judge(img, LOOSE, cls="degenerate")}, {("image", "bad_fraction")})
+        one = good["image"].copy()
+        one[0, 0, 0] += 0.04  # one channel of 48, far off: max_abs and rel_l2 far past LOOSE's
+        m = gradcheck.compare_job(dict(good, image=one), b)
+        self.assertEqual(gradcheck.judge(m, dict(LOOSE, image=dict(LOOSE["image"], bad_fraction=0.03)),
+                                         cls="degenerate"), [])
+        self.assertEqual({f[:2] for f in gradcheck.judge(m, LOOSE, cls="regular")},
                          {("image", "rel_l2"), ("image", "max_abs"), ("image", "bad_fraction")})
         self.assertEqual(gradcheck.judged_table(["degenerate", "lego"]),
-                         {"degenerate": {"image": ["rel_l2", "max_abs", "bad_fraction"], "density": ["bad_fraction"],
+                         {"degenerate": {"image": ["bad_fraction"], "density": ["bad_fraction"],
                                          "sh": ["bad_fraction"], "density_train": ["rel_l2", "bad_fraction"],
                                          "sh_train": ["rel_l2", "bad_fraction"]},
                           "lego": {"image": ["rel_l2", "max_abs", "bad_fraction"], "density": ["rel_l2", "bad_fraction"],
@@ -259,13 +266,17 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(tol["sh"], {"rel_l2": 1e-2, "bad_fraction": 4e-3})
         self.assertEqual(len(findings), 1)
         self.assertIn("regular: the reference's own float32 sh.rel_l2 reaches 0.02, above the ceiling 0.01", findings[0])
-        # The degenerate class's own ceilings: its image's are tighter, and its gradients' rel_l2 (reported,
-        # not judged) has none.
+        # The degenerate class's own ceilings: bad_fraction only, image 1e-2 and gradients 1e-2; its image's
+        # rel_l2 and max_abs and its gradients' rel_l2 (reported, not judged) have none and are no findings.
         tol, findings = gradcheck.tolerances_from(maxima, "degenerate")
         self.assertEqual((tol["image"]["max_abs"], tol["image"]["rel_l2"], tol["sh"]["rel_l2"], tol["sh"]["bad_fraction"]),
-                         (1e-3, 4e-5, 8e-2, 4e-3))
-        self.assertEqual(findings, ["degenerate: the reference's own float32 image.max_abs reaches 0.005, "
-                                    "above the ceiling 0.001"])
+                         (2e-2, 4e-5, 8e-2, 4e-3))
+        self.assertEqual(findings, [])
+        tol, findings = gradcheck.tolerances_from({"image": {"rel_l2": 1e-3, "max_abs": 0.0388, "bad_fraction": 9.2e-4}},
+                                                  "degenerate")
+        self.assertEqual((tol["image"]["bad_fraction"], findings), (4 * 9.2e-4, []))  # gd-f4's seed-5 pixel
+        self.assertEqual(gradcheck.tolerances_from({"image": {"bad_fraction": 4e-3}}, "degenerate")[0]["image"],
+                         {"bad_fraction": 1e-2})  # capped at the class's ceiling
         # The fitted class: its gradient bad_fraction ceiling is 0.02 (gd-f3's 4.0e-3 keeps its 4x), and its
         # training gradients, reported but not judged, are neither capped nor findings.
         fitted = {"image": {"rel_l2": 1e-5, "max_abs": 5e-3, "bad_fraction": 0.0},
@@ -279,8 +290,7 @@ class MetricsTest(unittest.TestCase):
         lego = gradcheck.tolerances_from({"density_train": {"rel_l2": 0.5, "bad_fraction": 0.0158}}, "lego")[1]
         self.assertEqual(len(lego), 2)  # judged in lego: both are findings there
         self.assertEqual(gradcheck.CLASS_CEILINGS, {
-            "degenerate": {"image": {"rel_l2": 1e-4, "max_abs": 1e-3, "bad_fraction": 1e-3},
-                           "gradient": {"bad_fraction": 1e-2}},
+            "degenerate": {"image": {"bad_fraction": 1e-2}, "gradient": {"bad_fraction": 1e-2}},
             "fitted": {"image": {"rel_l2": 1e-3, "max_abs": 1e-2, "bad_fraction": 1e-2},
                        "gradient": {"rel_l2": 1e-2, "bad_fraction": 2e-2}}})
         self.assertEqual(gradcheck.CLASSES, ("regular", "degenerate", "lego", "fitted"))
@@ -300,6 +310,14 @@ class CasesTest(Tmp):
         self.assertGreater(np.log10(x).std(), 0.8)  # spread over the decades
         colors = spec.sh_color(p["sh"], np.array([0.0, 0.0, 1.0]))
         self.assertTrue((colors == 0).any())  # the clamp is reached
+
+    def test_the_opaque_case_reaches_its_optical_depths(self):
+        cases = gradcheck.write_cases(self.base / "in", 7, Path("unused"), Path("unused"), small_only=True)
+        job = next(j for j in cases["jobs"] if j["case"] == "opaque-400")
+        mesh = tetmesh.load(self.base / "in" / cases["meshes"][job["mesh"]])
+        h = np.cbrt(tetmesh.signed_volumes(mesh.vertices, mesh.tets).astype(np.float64))
+        x = spec.softplus(np.load(self.base / "in" / job["params"])["density"]) * h
+        self.assertTrue((x > 4.99).all() and (x < 10.01).all())  # 5 to 10 a tet since gd-f4b, not 30 to 60
 
     def test_the_centre_ray_passes_through_the_target(self):
         target = np.array([0.3, -0.2, 0.5])
@@ -578,8 +596,9 @@ class CalibrationTest(Tmp):
             self.assertAlmostEqual(report["tolerances"][cls]["image"]["rel_l2"], 1.2e-5)
             self.assertEqual(report["tolerances"][cls]["image"]["bad_fraction"], gradcheck.BAD_FRACTION_FLOOR)
             self.assertTrue(report["probes"]["stop-1e-4"][cls]["passes"])
-            self.assertFalse(report["probes"]["stop-1e-3"][cls]["passes"])
-            self.assertTrue(all(f[cls]["enough"] for f in report["faults"].values()))
+            # The stub's stop-1e-3 and faults move rel_l2 only, which the degenerate class reports, not judges.
+            self.assertEqual(report["probes"]["stop-1e-3"][cls]["passes"], cls == "degenerate")
+            self.assertEqual(all(f[cls]["enough"] for f in report["faults"].values()), cls == "regular")
             where = "per_metric" if cls == "regular" else "reported_metric"
             self.assertAlmostEqual(report["faults"]["fault-sign_flip"][cls][where]["sh.rel_l2"], 0.3 / 1.2e-5)
             per_seed = report["faults"]["fault-sign_flip"][cls]["per_seed"]
@@ -593,7 +612,8 @@ class CalibrationTest(Tmp):
         deg = report["faults"]["fault-sign_flip"]["degenerate"]
         self.assertNotIn("sh.rel_l2", deg["per_metric"])
         self.assertIn("sh.rel_l2", deg["reported_metric"])
-        self.assertNotIn(".rel_l2", deg["by"].replace("image.rel_l2", ""))
+        self.assertTrue(deg["by"].endswith(".bad_fraction"))
+        self.assertIn("image.rel_l2", report["probes"]["stop-1e-3"]["degenerate"]["reported_ratio"])
         self.assertEqual(report["judged"]["degenerate"]["sh"], ["bad_fraction"])
         self.assertEqual(report["proposed"]["gradcheck"]["judged"], report["judged"])
         self.assertEqual(report["review"], [])  # every class has its ceilings now
