@@ -19,7 +19,8 @@ A scene passes when every pose's image is right, its mean PSNR is at least the f
 and its worst at least psnr_worst_min (35 dB). The report holds per scene the PSNR, mean and worst, overall
 and per class, the prepare's seconds and the artifact's tet count, per-tet values and aux bytes. The check
 passes when every scene does. A child failure the parent reads as the infrastructure's (a foreign process on
-the card, a signal it did not send, the node check failing) is reported as "infrastructure".
+the card, a signal it did not send, the node check failing) is reported as "infrastructure". The check is a
+child subreaper, as bench is: a process a candidate's child leaves behind is killed and refuses the candidate.
 
 Exit status: 0 pass, 1 fail.
 """
@@ -241,6 +242,10 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
     refcommon.stderr_to_log(args.report)
+    # A child subreaper, as bench is (fitrun.subreaper): a process a candidate's child left behind, even one that
+    # called setsid, becomes this one's, so childrun and fitrun find it, kill it and refuse the candidate.
+    import fitrun
+    fitrun.subreaper()
     report = check(Path(args.candidate), Path(args.build), Path(args.frozen), args.scene, args.quick, args.seed,
                    args.device)
     refcommon.report_to(report, args.report)

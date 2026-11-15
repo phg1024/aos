@@ -208,6 +208,15 @@ class CheckTest(unittest.TestCase):
         (self.cand / "tetcand" / "x.py").write_text("")
         self.assertIn("does not match the candidate", self.run_check(quick=True)["reason"])
 
+    def test_the_check_is_a_subreaper(self):
+        # So that a process a candidate's child leaves behind (setsid) is its own to find and kill (pa-r1: the
+        # leftover case got past renderqual and was refused by speed alone).
+        with mock.patch("fitrun.subreaper") as sub, mock.patch.object(renderqual, "check", return_value={"passed": True}), \
+                mock.patch("refcommon.report_to"):
+            rc = renderqual.main(["--candidate", str(self.cand), "--build", str(self.build), "--frozen",
+                                  str(self.frozen), "--scene", f"lego:{self.scenes[0][1]}:{self.scenes[0][2]}"])
+        self.assertEqual((rc, sub.call_count), (0, 1))
+
     def test_the_gate_form_refuses_a_seed(self):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             rc = renderqual.main(["--candidate", str(self.cand), "--build", str(self.build), "--frozen",

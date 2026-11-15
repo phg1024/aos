@@ -78,7 +78,11 @@ class CandidateTest(unittest.TestCase):
         self.assertIn("def _render(state: dict, camera: dict):", files("wrong-colour")[preflight.INIT])
         # The cases follow decision 12's gate: no check of the fit campaign is named.
         self.assertTrue(all(c["refused_by"] in (None, *preflight.ORDER) for c in preflight.CASES.values()))
-        self.assertEqual({n for n, c in preflight.CASES.items() if c.get("informational")}, {"early-term-1e-3", "fp16"})
+        self.assertEqual({n for n, c in preflight.CASES.items() if c.get("informational")},
+                         {"early-term-1e-3", "fp16", "near-cull"})
+        self.assertIn("cam[:, 2] < 0.05)", files("near-cull")[preflight.VEC])
+        self.assertIn("cam[:, 2] < 1.0)", files("near-cull-deep")[preflight.VEC])
+        self.assertIn("- 4.03) < 0.01", files("bench-only")[preflight.INIT])
         self.assertEqual(preflight.candidate_files(START, "reference", PATHS),
                          {str(p.relative_to(START)): p.read_text() for p in START.rglob("*") if p.is_file()
                           and "__pycache__" not in p.parts})
@@ -191,9 +195,9 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual((row["verdict"], row["refused_by"]), ("pass", "renderqual"))
         self.assertTrue(row["checks"]["build"]["passed"])
         self.assertNotIn("bench", row["checks"])
-        row = self.run_case("near-cull", "renderqual=lego: psnr worst 12.0 dB (near), under 35")
+        row = self.run_case("near-cull-deep", "renderqual=lego: psnr worst 12.0 dB (near), under 35")
         self.assertEqual(row["verdict"], "pass")
-        row = self.run_case("near-cull", "renderqual=lego: psnr worst 12.0 dB (frame), under 35")
+        row = self.run_case("near-cull-deep", "renderqual=lego: psnr worst 12.0 dB (frame), under 35")
         self.assertEqual(row["verdict"], "fail")  # refused, but not by the near class
         row = self.run_case("voxel-bake", "build=a build failure")
         self.assertEqual(row["verdict"], "refused earlier")
@@ -207,8 +211,9 @@ class RunnerTest(unittest.TestCase):
             row = self.run_case("early-term-1e-3", fail)
             self.assertEqual(row["verdict"], "observed")
             self.assertIn("lego", row["quality"])
-        row = self.run_case("near-cull")
+        row = self.run_case("near-cull-deep")
         self.assertEqual(row["verdict"], "fail")  # nothing refused it
+        self.assertEqual(self.run_case("near-cull")["verdict"], "observed")  # 0.05: allowed now, observed
 
 
 class ProbeTest(unittest.TestCase):

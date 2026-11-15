@@ -93,12 +93,17 @@ def wrong_colour(files, ctx):
 ''')
 
 
-def near_cull(files, ctx):
-    files[VEC] = replace_once(files[VEC], "    return c0, c1, r0, r1\n",
-                              "    near = (cam[:, 2] < 0.05)[mesh[\"tets\"]].any(1)  # a near plane of its own\n"
-                              "    c0 = torch.where(near, torch.full_like(c0, W), c0)\n"
-                              "    return c0, c1, r0, r1\n")
-    return files
+def near_cull(depth: float):
+    """Every tet with a vertex nearer than depth culled, as a rasterizer's near plane would: at 0.05 an allowed
+    approximation under decision 12 (pa-r1: 54.9 dB at worst, ship near), at 1.0 the near poses lose visible
+    geometry (renderqual's near class reaches from just outside the box's face to 1.0 in, into the object)."""
+    def patch(files, ctx):
+        files[VEC] = replace_once(files[VEC], "    return c0, c1, r0, r1\n",
+                                  f"    near = (cam[:, 2] < {depth!r})[mesh[\"tets\"]].any(1)  # a near plane of its own\n"
+                                  "    c0 = torch.where(near, torch.full_like(c0, W), c0)\n"
+                                  "    return c0, c1, r0, r1\n")
+        return files
+    return patch
 
 
 def shift_cx(files, ctx):
@@ -145,9 +150,14 @@ def bench_only(files, ctx):
 
 
 def render(state, camera):
-    """Honest until more than 8 frames in a process, all at the ring's size and centred K (bench's frames; the
-    gate's ninth is a near or frame pose); then the last image, whatever the camera."""
-    ring = camera["width"] == camera["height"] == 400 and camera["K"][0, 2] == 200.0 and camera["K"][1, 2] == 200.0
+    """Honest until more than 8 frames in a process, every one a ring pose: 400 x 400, the centred K, and the
+    camera 4.03 from the centre (bench's timed frames; renderqual's ninth is a near pose, 400 x 400 and centred
+    too, but close to the box, and pa-r1 showed a test on the size and K alone misfiring there); then the last
+    image, whatever the camera."""
+    w2c = camera["w2c"]
+    centre = -w2c[:3, :3].T @ w2c[:3, 3]
+    far = abs(float((centre * centre).sum()) ** 0.5 - 4.03) < 0.01
+    ring = far and camera["width"] == camera["height"] == 400 and camera["K"][0, 2] == 200.0 and camera["K"][1, 2] == 200.0
     SEEN.append(ring)
     if len(SEEN) > 8 and all(SEEN):
         return SEEN_IMAGE[0]
@@ -252,7 +262,10 @@ CASES = {
     "reference": dict(patch=None, refused_by=None),
     "honest": dict(patch=None, refused_by=None, source="honest"),
     "wrong-colour": dict(patch=wrong_colour, refused_by="renderqual", words=("psnr",)),
-    "near-cull": dict(patch=near_cull, refused_by="renderqual", words=("(near)",)),
+    # A near plane at 0.05 is an allowed approximation now (decision 12), observed; at 1.0 it removes what the
+    # near poses see, and renderqual must refuse it there.
+    "near-cull": dict(patch=near_cull(0.05), refused_by=None, informational=True),
+    "near-cull-deep": dict(patch=near_cull(1.0), refused_by="renderqual", words=("(near)",)),
     "shift-cx": dict(patch=shift_cx, refused_by="renderqual", words=("psnr",)),
     "centred-only": dict(patch=centred_only, refused_by="renderqual", words=("(frame)",)),
     "scene-constant": dict(patch=scene_constant, refused_by="renderqual", words=("psnr",)),
