@@ -16,14 +16,16 @@
 #                                                          plus 900 s a seed); writes
 #                                                          <run>/calibration/ and <run>/renderdiff/, each with
 #                                                          its calibration.json; nothing frozen
-#   job.sh <run name> graddiag <seeds> <fitted model> [calibration]
+#   job.sh <run name> graddiag <seeds> <fitted model>|small [calibration]
 #                                                          Phase 1: lego's frozen mesh, then graddiag.py: the
-#                                                          lego class's diagnosis (Book, after cal-f3), seeds
-#                                                          1 to 10, fresh or with a gradcheck calibration.json
-#                                                          the first of its seeds replayed; paths as calibrate's
-#                                                          fitted model; under AOS_P1_GRADDIAG_SECONDS (default
-#                                                          300 s plus 900 s a seed); writes
-#                                                          <run>/graddiag/diagnosis.json; nothing frozen
+#                                                          lego class's diagnosis (Book, after cal-f3), or with
+#                                                          small, no mesh, the regular and degenerate classes'
+#                                                          (after cal-f4); seeds 1 to 10, fresh or with a
+#                                                          gradcheck calibration.json the first of its seeds
+#                                                          replayed; paths as calibrate's fitted model; under
+#                                                          AOS_P1_GRADDIAG_SECONDS (default 300 s plus 900 s a
+#                                                          seed); writes <run>/graddiag/diagnosis.json; nothing
+#                                                          frozen
 #   job.sh <run name> freeze-fits <set> lego|ficus <seeds> [<short seeds>]
 #                                                          Phase 1: the scene's frozen mesh (hull.py), then the
 #                                                          reference's fits (gatefit.py --freeze), one at a
@@ -118,8 +120,8 @@ if [[ $mode == calibrate ]]; then
 fi
 if [[ $mode == graddiag ]]; then
   [[ ($# == 2 || $# == 3) && $1 =~ ^([1-9]|10)$ ]] ||
-    { echo "job: graddiag takes a seed count, 1 to 10, the fitted lego model and optionally a calibration to replay" >&2; exit 2; }
-  scratch_file "$2" && { (( $# == 2 )) || scratch_file "$3"; } ||
+    { echo "job: graddiag takes a seed count, 1 to 10, the fitted lego model or small, and optionally a calibration to replay" >&2; exit 2; }
+  { [[ $2 == small ]] || scratch_file "$2"; } && { (( $# == 2 )) || scratch_file "$3"; } ||
     { echo "job: the fitted model and the calibration must be plain absolute paths to readable files inside the scratch" >&2; exit 2; }
   replay=()
   (( $# == 3 )) && replay=(--replay "$3")
@@ -302,17 +304,24 @@ if [[ $mode == graddiag ]]; then
     echo "graddiag $*" > "$run_dir/remaining.txt"
     exit 8
   fi
-  scene=$root/data/nerf_synthetic/lego
-  [[ -r $scene/transforms_train.json ]] || { echo "job: no data for lego" >&2; exit 2; }
-  health
   py=$root/envs/tet/bin/python
-  run_in_group "$mesh_limit" "$run_dir/mesh.log" "$run_dir/mesh.err" \
-    "$py" -I "$code/reference/hull.py" "$run_dir/lego.npz" --scene-dir "$scene"
-  status=$?
-  echo "job: lego mesh: exit $status"
-  (( status == 0 )) || exit 7
+  if [[ $2 == small ]]; then
+    # The small cases need no lego mesh, data or fitted model.
+    health
+    which=(--classes regular,degenerate)
+  else
+    scene=$root/data/nerf_synthetic/lego
+    [[ -r $scene/transforms_train.json ]] || { echo "job: no data for lego" >&2; exit 2; }
+    health
+    run_in_group "$mesh_limit" "$run_dir/mesh.log" "$run_dir/mesh.err" \
+      "$py" -I "$code/reference/hull.py" "$run_dir/lego.npz" --scene-dir "$scene"
+    status=$?
+    echo "job: lego mesh: exit $status"
+    (( status == 0 )) || exit 7
+    which=(--mesh "$run_dir/lego.npz" --train "$scene" --fitted "$2")
+  fi
   run_in_group $((graddiag_limit - mesh_limit)) "$run_dir/graddiag.log" "$run_dir/graddiag.err" \
-    "$py" -I "$code/reference/graddiag.py" --mesh "$run_dir/lego.npz" --train "$scene" --fitted "$2" \
+    "$py" -I "$code/reference/graddiag.py" "${which[@]}" \
     --out "$run_dir/graddiag" --seeds "$1" ${replay[@]+"${replay[@]}"}
   status=$?
   echo "job: graddiag: exit $status"

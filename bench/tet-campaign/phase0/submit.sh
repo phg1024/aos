@@ -17,9 +17,10 @@
 #                                            gradcheck's and renderdiff's calibrations on lego, one job
 #                                            (AOS_P1_CALIBRATE_SECONDS for both, by default 300 + 900 s a seed),
 #                                            with the fitted model (a plain absolute path in the scratch) if named
-#   submit.sh <run name> graddiag <seeds> <fitted model> [calibration]
-#                                            the lego class's diagnosis (graddiag.py), with a gradcheck calibration's
-#                                            seeds replayed if named (both plain absolute paths in the scratch);
+#   submit.sh <run name> graddiag <seeds> <fitted model>|small [calibration]
+#                                            the lego class's diagnosis (graddiag.py), or with small the regular and
+#                                            degenerate classes', with a gradcheck calibration's seeds replayed if
+#                                            named (both plain absolute paths in the scratch);
 #                                            AOS_P1_GRADDIAG_SECONDS, by default 300 + 900 s a seed
 # options are job.sh's (--size 400|800, --opacity-reset, and the recipe's choices), passed through.
 #   submit.sh <run name> build <tet|gsplat|lpips-weights> [--from-lock DIR]
@@ -123,9 +124,11 @@ case $mode in
       span=$(( calibrate_limit + 2 * kill_after + margin ))
     elif [[ $mode == graddiag ]]; then
       [[ ($# == 2 || $# == 3) && $1 =~ '^([1-9]|10)$' ]] ||
-        { echo "submit: graddiag takes a seed count, 1 to 10, the fitted lego model and optionally a calibration to replay" >&2; exit 2; }
+        { echo "submit: graddiag takes a seed count, 1 to 10, the fitted lego model or small, and optionally a calibration to replay" >&2; exit 2; }
       # The node's job.sh checks the files themselves; here, only their form and that they name the scratch.
-      for value in ${@:2}; do
+      paths=(${@:2})
+      [[ $2 == small ]] && paths=(${@:3})
+      for value in $paths; do
         [[ $value =~ '^/[A-Za-z0-9._/-]+$' && $value == $AOS_CH13_SCRATCH/* && ! $value =~ '(^|/)\.\.?(/|$)' ]] ||
           { echo "submit: the fitted model and the calibration must be plain absolute paths inside the scratch" >&2; exit 2; }
       done

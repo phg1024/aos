@@ -486,10 +486,12 @@ class CalibrationTest(Tmp):
         self.assertEqual(report["judged"]["degenerate"]["sh"], ["bad_fraction"])
         self.assertEqual(report["proposed"]["gradcheck"]["judged"], report["judged"])
         self.assertEqual(report["review"], [])  # every class has its ceilings now
-        # The degenerate jobs one by one: vertex-400 and face-400, two param sets each, per seed.
-        self.assertEqual(sorted(report["per_job"]), sorted(f"seed-{s}/{c}-0-{x}" for s in range(2)
-                                                            for c in ("face-400", "vertex-400") for x in "ab"))
+        # Every class's jobs one by one (22 small jobs a seed), so that a finding can be attributed.
+        self.assertEqual(len(report["per_job"]), 2 * 22)
+        self.assertTrue({f"seed-{s}/{c}-0-{x}" for s in range(2) for c in ("face-400", "vertex-400", "ring-40")
+                         for x in "ab"} <= set(report["per_job"]))
         self.assertAlmostEqual(report["per_job"]["seed-0/face-400-0-a"]["image.rel_l2"], 3e-6)
+        self.assertEqual(gradcheck.PER_JOB_CLASSES, gradcheck.CLASSES)
         saved = json.loads((self.base / "cal" / "calibration.json").read_text())
         self.assertEqual(saved["proposed"]["gradcheck"]["tolerances"], report["tolerances"])
         self.assertEqual(sorted(p.name for p in (self.base / "cal").iterdir()), ["calibration.json"])

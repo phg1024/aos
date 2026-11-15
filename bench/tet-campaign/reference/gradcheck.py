@@ -100,8 +100,9 @@ CLASS_CEILINGS = {"degenerate": {"image": {"rel_l2": 1e-4, "max_abs": 1e-3, "bad
                                  "gradient": {"bad_fraction": 1e-2}},
                   "fitted": {"image": CEILINGS["image"], "gradient": {"rel_l2": 1e-2, "bad_fraction": 2e-2}}}
 CEILED = ("regular", "degenerate", "lego", "fitted")
-# Reported job by job in the calibration, beside the class maxima.
-PER_JOB_CLASSES = ("degenerate",)
+# Reported job by job in the calibration, beside the class maxima: every class, so that any finding can be
+# attributed to its job (Book, after cal-f4's regular and degenerate image findings).
+PER_JOB_CLASSES = CLASSES
 FAULT_SEPARATION = 10.0
 VARIANTS = {"sort": ("key", "two"), "scan": ("float64", "float32"), "chunk_rows": (32, 64)}
 REPEATS = 3

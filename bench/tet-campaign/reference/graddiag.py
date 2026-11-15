@@ -1,10 +1,20 @@
-"""A diagnosis of gradcheck's lego class (Book, 2026-11-14, after cal-f3's finding that the reference's own
-float32 density_train.bad_fraction reached 0.0159 on lego): which param set and VARIANTS combination carry
-the error, and what the worst jobs' bad elements are like. Not a gate check; outside the measured set;
+"""A diagnosis of gradcheck's classes: which param set (or class) and VARIANTS combination carry the
+reference's own float32 error, and what the worst jobs' bad elements are like. First for lego (Book,
+2026-11-14, after cal-f3's lego density_train.bad_fraction of 0.0159), then for the small cases' regular and
+degenerate classes (after cal-f4's image findings there). Not a gate check; outside the measured set;
 nothing is frozen, and no tolerance or class is changed by it.
 
     python3 -I graddiag.py --mesh LEGO.npz --train DIR --fitted MODEL.npz --out DIR [--seeds 2]
         [--replay CALIBRATION.json] [--by density_train.bad_fraction] [--device cuda]
+    python3 -I graddiag.py --classes regular,degenerate --out DIR [--seeds 2] [--replay CALIBRATION.json]
+        [--device cuda]
+
+--classes picks the jobs: lego,fitted (the default: lego's three param sets, steps below) or any of
+regular and degenerate (the small cases, which need no lego mesh, data or fitted model; a replay gives
+the calibration's small cases whatever its fitted model, since write_cases draws them first). With the
+small classes, step 3 instead picks, per class and image metric, the variant run and job with the
+largest value, and the tables are per class rather than per set; each analysis's image section
+(analyse_image) is the one that matters there.
 
 Per seed (fresh, or with --replay the first --seeds of a gradcheck calibration's, measured on the same
 fitted model: write_cases draws every case from the seed, so the lego jobs come out as that
@@ -31,7 +41,12 @@ calibration's did):
   their tets' segments cross); at the segments of those tets, the float32 scan's and geometry's
   differences from float64, and for the training quantities the residual and flipped share; and the
   WORST_ROWS largest bad elements one by one; "worst": the analysis with the largest --by.
-The three causes Book named read off as: (a) a float32 scan over large optical depths: the bad tets deep
+analyse_image, per job: the image's rms and |b|; at the bad pixels, |b| over rms, the error in float32
+ulps of b, and per pixel whether the ray hits the mesh in each precision (a miss shows the background),
+its segment count change, the clamp margin of its tets, and how near (in float32 ulps of the coordinates)
+its ray runs along a face plane (graze) or passes an edge; each against every pixel's, with the
+WORST_ROWS largest bad channels one by one.
+The three causes Book named for lego read off as: (a) a float32 scan over large optical depths: the bad tets deep
 (optical_depth_before), the float32-scan variants worse than the float64 ones, a large scan difference
 at their segments; (b) the training loss near the optimum: only the fitted set and the train
 quantities, the bad tets crossing pixels whose L1 sign flips (residual below the float32 image error);
@@ -63,6 +78,12 @@ import tetmesh  # noqa: E402
 from tetref import spec  # noqa: E402
 
 SETS = {"a": "sampled-a", "b": "sampled-b", "c": "fitted"}
+LEGO_CLASSES = ("lego", "fitted")
+SMALL_CLASSES = ("regular", "degenerate")
+EPS32 = float(np.finfo(np.float32).eps)
+# A ray this many float32 ulps of the coordinates' scale from a face plane (or an edge) is one float32 and
+# float64 may put on either side.
+NEAR_PLANE_ULPS = 16
 TRAIN = ("density_train", "sh_train")
 GRADIENTS = ("density", "sh", "density_train", "sh_train")
 # A tet whose least occluded entry sees less than this transmittance counts as occluded: the stop-1e-4 probe's.
@@ -98,15 +119,21 @@ def diag_variants() -> list:
 
 # --- part 1: the per-set tables ---------------------------------------------------------------------------
 
+def group(jid: str) -> str:
+    """A job's row in the tables: lego's by param set (SETS), the small cases' by class."""
+    case = jid.rsplit("-", 2)[0]
+    return SETS[jid[-1]] if case == "lego" else gradcheck.case_class(case)
+
+
 def tables(per_seed: list) -> tuple:
-    """({set: {combination: {quantity: {metric: max}}}}, {set: {probe: ...}}) over seeds, views and repeats;
+    """({group: {combination: {quantity: {metric: max}}}}, {group: {probe: ...}}) over seeds, views and repeats;
     per_seed is each seed's metrics {variant run: {job id: {quantity: metrics}}}."""
     table, probes = {}, {}
     for metrics in per_seed:
         for name, jobs in metrics.items():
             into, key = (probes, name) if name in gradcheck.PROBES else (table, combo(name))
             for jid, m in jobs.items():
-                row = into.setdefault(SETS[jid[-1]], {}).setdefault(key, {})
+                row = into.setdefault(group(jid), {}).setdefault(key, {})
                 for q, qm in m.items():
                     if "error" in qm:
                         continue
@@ -135,6 +162,25 @@ def worst_jobs(metrics: dict, by: str) -> tuple:
         if v is not None and (jid[-1] not in picks or v > metrics[best[1]][picks[jid[-1]]][q][k]):
             picks[jid[-1]] = jid
     return best[1], best[0], picks
+
+
+def worst_image_jobs(metrics: dict, classes: tuple) -> list:
+    """Per class and image metric, the variant run and job with the largest value (none where it is 0):
+    [{"class", "metric", "variant", "job", "value"}]."""
+    picks = []
+    for cls in classes:
+        for k in gradcheck.METRICS["image"]:
+            best = None
+            for name, jobs in sorted(metrics.items()):
+                if name in gradcheck.PROBES:
+                    continue
+                for jid, m in sorted(jobs.items()):
+                    v = m.get("image", {}).get(k)
+                    if group(jid) == cls and v and (best is None or v > best[0]):
+                        best = (v, name, jid)
+            if best is not None:
+                picks.append({"class": cls, "metric": k, "variant": best[1], "job": best[2], "value": best[0]})
+    return picks
 
 
 # --- part 2: one job's bad elements --------------------------------------------------------------------------
@@ -183,6 +229,13 @@ def colour_before_clamp(sh: np.ndarray, centroids: np.ndarray, origin: np.ndarra
     x, y, z = view[:, 0:1], view[:, 1:2], view[:, 2:3]
     return (spec.SH_C0 * sh[:, 0] - spec.SH_C1 * y * sh[:, 1] + spec.SH_C1 * z * sh[:, 2]
             - spec.SH_C1 * x * sh[:, 3] + 0.5)
+
+
+def clamp_margins(params: dict, mesh, camera: dict) -> np.ndarray:
+    """[T]: each tet's smallest |colour| before the clamp at 0, at this camera."""
+    origin = np.linalg.inv(np.asarray(camera["w2c"], np.float64))[:3, 3]
+    centroids = mesh.vertices.astype(np.float64)[mesh.tets].mean(1)
+    return np.abs(colour_before_clamp(np.asarray(params["sh"], np.float64), centroids, origin)).min(1)
 
 
 def tet_columns(raw: dict, density: np.ndarray, margin: np.ndarray) -> dict:
@@ -258,11 +311,7 @@ def analyse_job(truth: dict, got: dict, target: np.ndarray | None, params: dict,
     raw the child's records."""
     n_tets = len(mesh.tets)
     width, height = int(camera["width"]), int(camera["height"])
-    w2c = np.asarray(camera["w2c"], np.float64)
-    origin = np.linalg.inv(w2c)[:3, 3]
-    centroids = mesh.vertices.astype(np.float64)[mesh.tets].mean(1)
-    margin = np.abs(colour_before_clamp(np.asarray(params["sh"], np.float64), centroids, origin)).min(1)
-    cols = tet_columns(raw, np.asarray(params["density"]), margin)
+    cols = tet_columns(raw, np.asarray(params["density"]), clamp_margins(params, mesh, camera))
     visible = np.nonzero(raw["f64_count"] > 0)[0]
     out = {"rerun": gradcheck.compare_job(got, truth), "tets": n_tets, "visible_tets": tet_table(
         cols, visible, raw["f64_flips"] if target is not None else None)}
@@ -290,6 +339,7 @@ def analyse_job(truth: dict, got: dict, target: np.ndarray | None, params: dict,
                "error_over_rms": {"bad": quantiles(np.abs(a[idx] - b[idx]) / rms if rms else [])}}
         if q == "image":
             row["pixel_grid"] = pixel_grid(idx // 3, width, height)
+            row["pixels"] = analyse_image(got[q], truth[q], raw)
             out[q] = row
             continue
         tet_of_element = element_tets(q, b.size, n_tets)
@@ -321,8 +371,46 @@ def analyse_job(truth: dict, got: dict, target: np.ndarray | None, params: dict,
     return out
 
 
-def marks(truth: dict, got: dict, target: np.ndarray | None, n_tets: int) -> dict:
-    """The child's marks for one job: the tets any gradient's bad elements lie in, and the flipped channels."""
+def analyse_image(a_img: np.ndarray, b_img: np.ndarray, raw: dict) -> dict:
+    """The image's bad channels against the truth b, pixel by pixel (the module docstring's analyse_image)."""
+    a, b = a_img.ravel(), b_img.ravel()
+    bad, rms, excess = bad_mask(a, b)
+    idx = np.nonzero(bad)[0]
+    ulps = np.abs(a.astype(np.float64) - b) / np.spacing(np.abs(b).astype(np.float32)).astype(np.float64)
+    c64, c32 = raw["f64_pix_count"], raw["f32_pix_count"]
+    cols = {"hit_f64": c64 > 0, "hit_f32": c32 > 0, "count_change": c32 - c64, "sum_tau_f64": raw["f64_pix_sum_tau"],
+            "clamp_margin": raw["f64_pix_margin"], "graze_ulps": raw["f64_pix_graze"] / EPS32,
+            "edge_ulps": raw["f64_pix_edge"] / EPS32}
+
+    def table(pix: np.ndarray) -> dict:
+        n = max(len(pix), 1)
+        hit = pix[cols["hit_f64"][pix]]
+        return {"pixels": int(len(pix)), "miss_f64_share": float((~cols["hit_f64"][pix]).sum() / n),
+                "hit_mismatch_share": float((cols["hit_f64"][pix] != cols["hit_f32"][pix]).sum() / n),
+                "count_changed_share": float((cols["count_change"][pix] != 0).sum() / n),
+                "count_change": quantiles(cols["count_change"][pix]),
+                "near_clamp_share": float((cols["clamp_margin"][hit] < NEAR_CLAMP).sum() / max(len(hit), 1)),
+                "near_plane_share": float((cols["graze_ulps"][hit] < NEAR_PLANE_ULPS).sum() / max(len(hit), 1)),
+                "near_edge_share": float((cols["edge_ulps"][hit] < NEAR_PLANE_ULPS).sum() / max(len(hit), 1)),
+                **{k: quantiles(cols[k][hit]) for k in ("sum_tau_f64", "clamp_margin", "graze_ulps", "edge_ulps")}}
+
+    bad_pix = np.unique(idx // 3)
+    width = a_img.shape[1]
+    rows = []
+    for e in idx[np.argsort(-excess[idx], kind="stable")][:WORST_ROWS]:
+        px = int(e // 3)
+        rows.append({"pixel": px, "row": px // width, "col": px % width, "channel": int(e % 3), "a": float(a[e]),
+                     "b": float(b[e]), "excess": finite(excess[e]), "ulps": finite(ulps[e]),
+                     **{k: (bool(v[px]) if v.dtype == bool else finite(v[px])) for k, v in cols.items()}})
+    return {"rms": rms, "b": quantiles(np.abs(b)), "bad_channels": int(len(idx)),
+            "b_over_rms_bad": quantiles(np.abs(b[idx]) / rms if rms else []),
+            "error_bad": quantiles(np.abs(a[idx] - b[idx])), "ulps_bad": quantiles(ulps[idx]),
+            "bad_pixels": table(bad_pix), "all_pixels": table(np.arange(len(c64))), "worst": rows}
+
+
+def marks(truth: dict, got: dict, target: np.ndarray | None, n_tets: int, margin: np.ndarray) -> dict:
+    """The child's marks for one job: the tets any gradient's bad elements lie in, the pixels with a bad
+    image channel, the flipped channels, and the tets' clamp margins."""
     tets = set()
     for q in GRADIENTS:
         if q in truth:
@@ -330,7 +418,10 @@ def marks(truth: dict, got: dict, target: np.ndarray | None, n_tets: int) -> dic
             tets.update(element_tets(q, truth[q].size, n_tets)[np.nonzero(bad)[0]].tolist())
     flips = (per_pixel(flipped(got["image"], truth["image"], target)) if target is not None else
              np.zeros(truth["image"].shape[0] * truth["image"].shape[1], np.int8))
-    return {"bad_tets": np.array(sorted(tets), np.int64), "flips": flips}
+    bad_pixels = np.unique(np.nonzero(bad_mask(np.asarray(got["image"]).ravel(),
+                                                np.asarray(truth["image"]).ravel())[0])[0] // 3)
+    return {"bad_tets": np.array(sorted(tets), np.int64), "bad_pixels": bad_pixels.astype(np.int64), "flips": flips,
+            "margin": np.asarray(margin, np.float64)}
 
 
 # --- the run ----------------------------------------------------------------------------------------------
@@ -340,9 +431,11 @@ def load_npz(path: Path) -> dict:
         return {k: z[k] for k in z.files}
 
 
-def replay_seeds(calibration: Path, fitted: Path, n: int) -> list:
+def replay_seeds(calibration: Path, fitted: Path | None, n: int) -> list:
+    """The first n seeds of a calibration; with lego's classes (fitted given), only from one measured on the same
+    fitted model, or its lego cases would not replay."""
     cal = json.loads(calibration.read_text())
-    if cal.get("fitted_sha256") != refcommon.file_sha256(fitted):
+    if fitted is not None and cal.get("fitted_sha256") != refcommon.file_sha256(fitted):
         raise ValueError(f"{calibration} was measured on fitted model {str(cal.get('fitted_sha256'))[:12]}, "
                          f"not {fitted}'s {refcommon.file_sha256(fitted)[:12]}: its cases would not replay")
     seeds = [s["seed"] for s in cal.get("seeds", [])]
@@ -351,26 +444,51 @@ def replay_seeds(calibration: Path, fitted: Path, n: int) -> list:
     return seeds[:n]
 
 
-def diagnose(mesh: Path, train: Path, fitted: Path, out: Path, seeds: int = 2, replay: Path | None = None,
-             by: str = DEFAULT_BY, device: str = "cuda", confine=landlock.confine, python: str = sys.executable,
-             nvml=None) -> dict:
+def picks_of(metrics: dict, lego: bool, by: str) -> list:
+    """The jobs to analyse: [{"variant", "job", and why: "set", "by_value", "variant_worst", "by_view" (lego) or
+    "class", "metric", "value" (the small classes, one per class and image metric, a pair picked twice
+    kept once with both reasons)}]."""
+    if lego:
+        q, k = by.split(".")
+        name, value, sets = worst_jobs(metrics, by)
+        by_view = {jid: m[q][k] for jid, m in metrics[name].items() if k in m.get(q, {})}
+        return [{"variant": name, "job": jid, "set": SETS[s], "by_value": metrics[name][jid][q][k],
+                 "variant_worst": value, "by_view": by_view} for s, jid in sorted(sets.items())]
+    out = {}
+    for p in worst_image_jobs(metrics, SMALL_CLASSES):
+        row = out.setdefault((p["variant"], p["job"]), {"variant": p["variant"], "job": p["job"], "reasons": []})
+        row["reasons"].append({k: p[k] for k in ("class", "metric", "value")})
+    return list(out.values())
+
+
+def diagnose(mesh: Path | None, train: Path | None, fitted: Path | None, out: Path, seeds: int = 2,
+             replay: Path | None = None, by: str = DEFAULT_BY, device: str = "cuda", confine=landlock.confine,
+             python: str = sys.executable, nvml=None, classes: tuple = LEGO_CLASSES) -> dict:
+    classes = tuple(classes)
+    lego = set(classes) <= set(LEGO_CLASSES)
+    if not classes or not (lego or set(classes) <= set(SMALL_CLASSES)):
+        raise ValueError(f"--classes is lego and fitted, or regular and degenerate, not {','.join(classes)}")
     q, k = by.split(".") if by.count(".") == 1 else (None, None)
     if q not in gradcheck.QUANTITIES or k not in gradcheck.metrics_for(q):
         raise ValueError(f"--by is quantity.metric of gradcheck's, not {by}")
     if out.exists():
         raise ValueError(f"{out} exists")
-    problem = gradcheck.lego_mesh_ok(mesh)
-    if problem:
-        raise ValueError(problem)
-    seed_list = (replay_seeds(replay, fitted, seeds) if replay is not None else
+    if lego:
+        if mesh is None or train is None or fitted is None:
+            raise ValueError("lego's classes need --mesh, --train and --fitted")
+        problem = gradcheck.lego_mesh_ok(mesh)
+        if problem:
+            raise ValueError(problem)
+    seed_list = (replay_seeds(replay, fitted if lego else None, seeds) if replay is not None else
                  [int.from_bytes(os.urandom(8), "little") >> 1 for _ in range(seeds)])
-    report = {"check": "gradcheck-lego-diagnosis", "by": by, "sets": SETS, "rtol": gradcheck.RTOL,
-              "atol": gradcheck.ATOL, "variants": gradcheck.VARIANTS, "repeats": gradcheck.REPEATS,
-              "fitted_sha256": refcommon.file_sha256(fitted), "seeds": seed_list,
+    report = {"check": "gradcheck-diagnosis", "classes": list(classes), "by": by if lego else None, "sets": SETS,
+              "rtol": gradcheck.RTOL, "atol": gradcheck.ATOL, "variants": gradcheck.VARIANTS,
+              "repeats": gradcheck.REPEATS, "fitted_sha256": refcommon.file_sha256(fitted) if lego else None,
+              "seeds": seed_list,
               "replay": ({"calibration": str(replay), "calibration_sha256": refcommon.file_sha256(replay)}
                          if replay is not None else None),
-              "occluded_below": OCCLUDED_BELOW, "near_clamp": NEAR_CLAMP, "children": [], "per_job": [],
-              "analyses": []}
+              "occluded_below": OCCLUDED_BELOW, "near_clamp": NEAR_CLAMP, "near_plane_ulps": NEAR_PLANE_ULPS,
+              "children": [], "per_job": [], "analyses": []}
     out.mkdir(parents=True)
     nvml = nvml if nvml is not None else gradcheck.open_nvml(device)
     variants = diag_variants()
@@ -389,10 +507,14 @@ def diagnose(mesh: Path, train: Path, fitted: Path, out: Path, seeds: int = 2, r
         try:
             work.mkdir()
             inputs = work / "inputs"
-            cases = gradcheck.write_cases(inputs, seed, mesh, train, False, fitted)
-            lego = [j for j in cases["jobs"] if j["case"] == "lego"]  # the fitted set's jobs are their own class
-            only = dict(cases, jobs=lego, cases=[c for c in cases["cases"] if c["name"] == "lego"],
-                        meshes={"lego": cases["meshes"]["lego"]})
+            cases = gradcheck.write_cases(inputs, seed, mesh, train, False, fitted, small_only=not lego)
+            if lego:  # the fitted set's jobs are their own class: lego's case, all three sets
+                jobs = [j for j in cases["jobs"] if j["case"] == "lego"]
+            else:
+                jobs = [j for j in cases["jobs"] if j["class"] in classes]
+            names = {j["case"] for j in jobs}
+            only = dict(cases, jobs=jobs, cases=[c for c in cases["cases"] if c["name"] in names],
+                        meshes={m: f for m, f in cases["meshes"].items() if m in {j["mesh"] for j in jobs}})
             (inputs / "cases.json").write_text(json.dumps(only) + "\n")
             base = {"inputs": str(inputs), "renderer": "tetref", "device": device}
             child(work, "truth", dict(base, dtype="float64",
@@ -401,56 +523,73 @@ def diagnose(mesh: Path, train: Path, fitted: Path, out: Path, seeds: int = 2, r
             child(work, "variants", dict(base, dtype="float32", variants=variants, compare_to=str(work / "truth")),
                   [inputs, work / "truth"], gradcheck.CALIBRATION_LIMIT)
             results = json.loads((work / "variants" / "results.json").read_text())
-            errors = [(v, j, r["error"]) for v, jobs in results.items() for j, r in jobs.items() if r["error"]]
+            errors = [(v, j, r["error"]) for v, jobs_ in results.items() for j, r in jobs_.items() if r["error"]]
             if errors:
                 raise RuntimeError(f"the reference failed: {errors[:3]}")
             metrics = json.loads((work / "variants" / "metrics.json").read_text())
-            for jobs in metrics.values():
-                for m in jobs.values():
+            for jobs_ in metrics.values():
+                for m in jobs_.values():
                     for qm in m.values():
                         qm.pop("dtype", None)
             report["per_job"].append(metrics)
-            name, value, picks = worst_jobs(metrics, by)
-            variant = next(v for v in variants if v["name"] == name)
-            picked = [j for j in lego if j["id"] in picks.values()]
+            picks = picks_of(metrics, lego, by)
+            if not picks:
+                continue
+            by_id = {j["id"]: j for j in jobs}
+            rerun = sorted({p["variant"] for p in picks})
+            picked = [j for j in jobs if j["id"] in {p["job"] for p in picks}]
             (inputs / "cases.json").write_text(json.dumps(dict(only, jobs=picked)) + "\n")
-            child(work, "rerun", dict(base, dtype="float32", variants=[variant]), [inputs], gradcheck.TIME_LIMIT)
-            lego_mesh = tetmesh.load(inputs / "meshes" / "lego.npz")
-            arrays = {}
+            child(work, "rerun", dict(base, dtype="float32", variants=[v for v in variants if v["name"] in rerun]),
+                  [inputs], gradcheck.TIME_LIMIT)
+            meshes = {m: tetmesh.load(inputs / f) for m, f in only["meshes"].items()}
+            arrays, entries = {}, []
             (inputs / "marks").mkdir()
-            for job in picked:
+            for i, p in enumerate(picks):
+                job, key = by_id[p["job"]], f"pick-{i}"
                 truth = load_npz(work / "truth" / "truth" / f"{job['id']}.npz")
-                got = load_npz(work / "rerun" / name / f"{job['id']}.npz")
+                got = load_npz(work / "rerun" / p["variant"] / f"{job['id']}.npz")
                 target = np.load(inputs / job["target"]) if job["target"] else None
-                np.savez(inputs / "marks" / f"{job['id']}.npz", **marks(truth, got, target, len(lego_mesh.tets)))
-                job["marks"] = f"marks/{job['id']}.npz"
-                arrays[job["id"]] = (truth, got, target)
-            child(work, "diag", {"inputs": str(inputs), "device": device, "mesh": "meshes/lego.npz",
-                                 "truth_chunk_rows": gradcheck.TRUTH_CHUNK_ROWS, "variant": variant, "jobs": picked},
+                params = load_npz(inputs / job["params"])
+                mesh_ = meshes[job["mesh"]]
+                np.savez(inputs / "marks" / f"{key}.npz",
+                         **marks(truth, got, target, len(mesh_.tets), clamp_margins(params, mesh_, job["camera"])))
+                entries.append(dict(job, id=key, marks=f"marks/{key}.npz",
+                                    variant=next(v for v in variants if v["name"] == p["variant"])))
+                arrays[key] = (truth, got, target, params, mesh_, job)
+            child(work, "diag", {"inputs": str(inputs), "device": device,
+                                 "truth_chunk_rows": gradcheck.TRUTH_CHUNK_ROWS,
+                                 "jobs": sorted(entries, key=lambda e: e["mesh"])},
                   [inputs], gradcheck.TIME_LIMIT, "graddiagchild.py")
-            for job in picked:
-                truth, got, target = arrays[job["id"]]
-                analysis = analyse_job(truth, got, target, load_npz(inputs / job["params"]), lego_mesh, job["camera"],
-                                       load_npz(work / "diag" / f"{job['id']}.npz"))
-                report["analyses"].append({
-                    "seed": seed, "seed_index": s, "variant": name, "variant_worst": value, "job": job["id"],
-                    "set": SETS[job["id"][-1]], "by_value": metrics[name][job["id"]][q][k],
-                    "by_view": {jid: m[q][k] for jid, m in metrics[name].items() if k in m.get(q, {})},
-                    **analysis})
+            for i, p in enumerate(picks):
+                truth, got, target, params, mesh_, job = arrays[f"pick-{i}"]
+                analysis = analyse_job(truth, got, target, params, mesh_, job["camera"],
+                                       load_npz(work / "diag" / f"pick-{i}.npz"))
+                report["analyses"].append({"seed": seed, "seed_index": s, "class": job["class"], **p, **analysis})
         finally:
             shutil.rmtree(work, ignore_errors=True)
     report["table"], report["probes"] = tables(report["per_job"])
-    report["worst"] = max(range(len(report["analyses"])), key=lambda i: report["analyses"][i]["by_value"],
-                          default=None)
+    analyses = report["analyses"]
+    if lego:
+        report["worst"] = max(range(len(analyses)), key=lambda i: analyses[i]["by_value"], default=None)
+    else:  # per class and image metric, the analysis with the largest value over the seeds
+        best = {}
+        for i, a in enumerate(analyses):
+            for r in a["reasons"]:
+                if (r["class"], r["metric"]) not in best or r["value"] > best[r["class"], r["metric"]][0]:
+                    best[r["class"], r["metric"]] = (r["value"], i)
+        report["worst"] = {}
+        for (cls, metric), (_, i) in sorted(best.items()):
+            report["worst"].setdefault(cls, {})[metric] = i
     (out / "diagnosis.json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
     return report
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--mesh", required=True)
-    ap.add_argument("--train", required=True)
-    ap.add_argument("--fitted", required=True)
+    ap.add_argument("--classes", default=",".join(LEGO_CLASSES))
+    ap.add_argument("--mesh")
+    ap.add_argument("--train")
+    ap.add_argument("--fitted")
     ap.add_argument("--out", required=True)
     ap.add_argument("--seeds", type=int, default=2)
     ap.add_argument("--replay")
@@ -459,9 +598,10 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if not 1 <= args.seeds <= 10:
         ap.error("--seeds is 1 to 10")
+    path = lambda v: Path(v) if v else None  # noqa: E731
     try:
-        report = diagnose(Path(args.mesh), Path(args.train), Path(args.fitted), Path(args.out), args.seeds,
-                          Path(args.replay) if args.replay else None, args.by, args.device)
+        report = diagnose(path(args.mesh), path(args.train), path(args.fitted), Path(args.out), args.seeds,
+                          path(args.replay), args.by, args.device, classes=tuple(args.classes.split(",")))
     except (ValueError, RuntimeError, OSError) as e:
         print(f"graddiag: {e}", file=sys.stderr)
         return 1

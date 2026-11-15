@@ -292,6 +292,16 @@ AOS_P1_GRADDIAG_SECONDS=600 NOW=2026-11-11T05:30:00-08:00 expect_job "a 10 min d
 expect_job "a failed diagnosis" 7 gd5 STUB_GRADDIAG_FAIL=1 -- graddiag 2 "$model"
 expect_job "a diagnosis after a failed mesh build" 7 gd6 STUB_MESH_FAIL=1 -- graddiag 2 "$model"
 outcome "job.sh: no diagnosis after a failed mesh build" "$(grep -q graddiag.py "$STUB_LOG/calls" && echo "it ran")"
+expect_job "the small classes' diagnosis" 0 gd7 -- graddiag 3 small "$cal"
+bad=
+grep -q "^tet graddiag.py .*RUN=$S/phase0/runs/gd7 ARCH=7.5 --classes regular,degenerate --out $S/phase0/runs/gd7/graddiag --seeds 3 --replay $cal\$" "$STUB_LOG/calls" || bad="no small diagnosis"
+grep -q "hull.py" "$STUB_LOG/calls" && bad="$bad; it built lego's mesh"
+outcome "job.sh: graddiag small runs the regular and degenerate classes, no mesh, the calibration replayed" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
+expect_job "the small classes' diagnosis, fresh seeds" 0 gd8 -- graddiag 1 small
+grep -q -- "--classes regular,degenerate --out $S/phase0/runs/gd8/graddiag --seeds 1\$" "$STUB_LOG/calls"
+outcome "job.sh: graddiag small without a calibration draws fresh seeds" "$([[ $? == 0 ]] || cat "$STUB_LOG/calls")"
+expect_job "graddiag small with a bad calibration" 2 gd9 -- graddiag 1 small "$T/outside.npz"
+expect_job "graddiag smaller" 2 gd10 -- graddiag 1 smaller
 expect_job "freeze fits" 0 ff1 -- freeze-fits f1 lego 0,1 0
 bad=
 grep -q "^tet hull.py .*RUN=$S/phase0/runs/ff1 ARCH=7.5 $S/phase0/runs/ff1/lego.npz --scene-dir $S/data/nerf_synthetic/lego\$" "$STUB_LOG/calls" || bad="no mesh build"
@@ -664,6 +674,14 @@ refuse_submit "graddiag with a model outside the scratch" 2 zsh "$campaign/phase
 refuse_submit "graddiag with a relative calibration" 2 zsh "$campaign/phase0/submit.sh" d6 graddiag 2 "$S/m.npz" c.json
 refuse_submit "graddiag with a .. in the calibration" 2 zsh "$campaign/phase0/submit.sh" d7 graddiag 2 "$S/m.npz" "$S/a/../c.json"
 refuse_submit "graddiag with four arguments" 2 zsh "$campaign/phase0/submit.sh" d8 graddiag 2 "$S/m.npz" "$S/c.json" x
+submit zsh "$campaign/phase0/submit.sh" d9 graddiag 10 small "$S/phase0/runs/cal-f4/calibration/calibration.json"
+[[ $(ray_args) == *"AOS_P1_GRADDIAG_SECONDS=9300 $S/code/phase0/job.sh d9 graddiag 10 small $S/phase0/runs/cal-f4/calibration/calibration.json "* ]]
+outcome "submit.sh graddiag small: the word and the calibration passed through" "$([[ $? == 0 ]] || ray_args)"
+submit zsh "$campaign/phase0/submit.sh" d10 graddiag 1 small
+[[ $(ray_args) == *"$S/code/phase0/job.sh d10 graddiag 1 small "* ]]
+outcome "submit.sh graddiag small without a calibration" "$([[ $? == 0 ]] || ray_args)"
+refuse_submit "graddiag small with a calibration outside the scratch" 2 zsh "$campaign/phase0/submit.sh" d11 graddiag 1 small /etc/c.json
+refuse_submit "graddiag small twice" 2 zsh "$campaign/phase0/submit.sh" d12 graddiag 1 small small
 submit zsh "$campaign/phase0/submit.sh" fz1 freeze-fits f1 lego 0,1,2,3,4,5,6,7,8,9 0,1,2,3,4,5,6,7,8,9
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-freeze-fits-fz1 "* ]] || bad="submission id"
