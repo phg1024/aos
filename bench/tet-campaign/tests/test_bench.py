@@ -1,18 +1,19 @@
-"""Tests for reference/bench.py and renderchild.py's protocol. numpy only.
+"""Tests for reference/bench.py (decision 12: per-scene render speed, the geometric mean) and childrun.py's
+pipe. numpy only.
 
-A stub stands in for the interpreter that runs tetloop.py and renderchild.py: short fits that sleep and
-write a model, and a render child that speaks the pipe protocol (or misbehaves, as mode.json beside it
-says). The confinement is a stub; the leftover scan reads a fake /proc. The real render child (torch) is
-the node's: test_renderdiff's harness covers tetref, and NodeRenderTest here the pipe on the CPU.
+A stub stands in for the interpreter that runs preparechild.py and renderchild.py: a prepare that speaks the
+pipe protocol and saves the model as the artifact, and a render child that answers each pose (or misbehaves,
+as mode.json beside it says). The confinement is a stub; the leftover scan reads a fake /proc. The real
+children (torch) are the node's: test_artifact's ChildrenTest, and NodeRenderTest here.
 
     python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_bench.py'
 """
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
@@ -26,11 +27,8 @@ import numpy as np
 CAMPAIGN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CAMPAIGN / "reference"))
 
-import archive  # noqa: E402
 import bench  # noqa: E402
-import fitrun  # noqa: E402
-import gatefit  # noqa: E402
-import recordcheck  # noqa: E402
+import childrun  # noqa: E402
 import refcommon  # noqa: E402
 import tetloop  # noqa: E402
 import tetmesh  # noqa: E402
@@ -38,63 +36,62 @@ import tetmesh  # noqa: E402
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
 
 STUB = f"""#!{sys.executable}
-import json, os, sys, time
+import json, sys, time
 from pathlib import Path
 sys.path.insert(0, {str(CAMPAIGN / "reference")!r})
-import numpy as np, tetloop, tetmesh
+import numpy as np, artifact, tetmesh
 here = Path(__file__).resolve().parent
 mode = json.loads((here / "mode.json").read_text())["mode"]
-script, args = Path(sys.argv[2]).name, sys.argv[3:]
+script, spec = Path(sys.argv[2]).name, json.loads(sys.argv[3])
+out = Path(spec["out"])
 
 def image(camera, reference):
     v = 0.5 + 0.1 * np.sin(camera["w2c"][0][3])
     if mode == "cheat" and not reference:
         v += 0.2  # fast only when benchmarked: a different image
-    return np.full((camera["height"], camera["width"], 3), v, np.float64 if reference else np.float32)
+    return np.full((camera["height"], camera["width"], 3), v, np.float32)
 
-if script == "renderchild.py":
-    spec = json.loads(args[0])
-    out, reference = Path(spec["out"]), spec["renderer"] == "tetref"
-    if spec["poses"] is not None:
-        for k, cam in enumerate(spec["poses"]):
-            np.save(out / f"pose-{{k}}.npy", image(cam, reference))
+if script == "preparechild.py":
+    mesh, z = tetmesh.load(Path(spec["mesh"])), np.load(spec["params"])
+    print("ready", flush=True)
+    nonce = sys.stdin.readline().strip()
+    if mode == "crash":
+        (out / "error.txt").write_text("Traceback: boom in prepare")
+        sys.exit(1)
+    arrays = {{"vertices": mesh.vertices, "tets": mesh.tets, "neighbors": mesh.neighbors, "density": z["density"],
+              "sh": z["sh"]}}
+    if mode == "voxel":
+        arrays["aux"] = {{"voxels": np.zeros(4_000_000, np.float32)}}
+    print("prepared " + nonce, flush=True)
+    artifact.save(arrays, Path(spec["artifact"]))
+    print("saved", flush=True)
+    sys.exit(0)
+reference = spec.get("renderer") == "tetref"
+start = str(spec.get("build", "")).endswith("start-build")
+if spec["poses"] is not None:
+    for k, cam in enumerate(spec["poses"]):
+        np.save(out / f"pose-{{k}}.npy", image(cam, reference))
+    (out / "results.json").write_text('{{"inputs_unchanged": true}}')
+    sys.exit(0)
+print("candidate chatter on stdout", flush=True) if mode == "chatty" else None
+sys.stdout.write("ready\\n"); sys.stdout.flush()
+images = {{}}
+for line in sys.stdin:
+    r = json.loads(line)
+    if r.get("end"):
+        for i, im in images.items():
+            np.save(out / f"pose-{{i}}.npy", im)
+        sys.stdout.write("saved\\n"); sys.stdout.flush()
         sys.exit(0)
-    print("candidate chatter on stdout", flush=True) if mode == "chatty" else None
-    sys.stdout.write("ready\\n"); sys.stdout.flush()
-    images = {{}}
-    for line in sys.stdin:
-        r = json.loads(line)
-        if r.get("end"):
-            for i, im in images.items():
-                np.save(out / f"pose-{{i}}.npy", im)
-            sys.stdout.write("saved\\n"); sys.stdout.flush()
-            sys.exit(0)
-        images[r["i"]] = image(r["camera"], reference)
-        time.sleep(0.002)
-        nonce = "0" * 16 if mode == "fake_ack" else r["nonce"]
-        sys.stdout.write(f"done {{r['i']}} {{nonce}}\\n"); sys.stdout.flush()
-    sys.exit(1)
-opt = dict(zip(args[::2], args[1::2]))
-out = Path(opt["--out"])
-reference = opt["--renderer"] == "tetref"
-if mode == "crash" and not reference:
-    print("Traceback: boom", file=sys.stderr)
-    sys.exit(1)
-time.sleep(0.3 if reference and mode == "slow_reference" else 0.05)
-mesh = tetmesh.load(Path(opt["--mesh"]))
-T = len(mesh.tets)
-iterations = int(opt["--iterations"])
-tetloop.save_model(out / "model.npz", {{"density": np.zeros(T), "sh": np.zeros((T, 4, 3))}},
-                   {{"recipe": dict(tetloop.RECIPE, iterations=iterations), "iterations": iterations,
-                     "mesh_sha256": mesh.meta["sha256"]}})
-conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
-print(json.dumps({{"alloc_conf_at_start": conf, "alloc_conf_at_end": conf}}))
+    images[r["i"]] = image(r["camera"], reference)
+    time.sleep(0.02 if start and mode == "slow_reference" else 0.002)
+    nonce = "0" * 16 if mode == "fake_ack" else r["nonce"]
+    sys.stdout.write(f"done {{r['i']}} {{nonce}}\\n"); sys.stdout.flush()
+sys.exit(1)
 """
 
-RING = {"psnr": 60.0, "max_abs": 1e-3, "bad_fraction": 1e-3}
 
-
-def no_confinement(read, out, gpu=None):
+def no_confinement(read, out, gpu=None, proc="self"):
     return None
 
 
@@ -114,16 +111,26 @@ class Tmp(unittest.TestCase):
         (self.candidate / "tetcand").mkdir(parents=True)
         (self.candidate / "tetcand" / "__init__.py").write_text("")
         self.frozen = self.base / "frozen"
-        (self.frozen / "meshes").mkdir(parents=True)
-        tetmesh.save(tetmesh.build(40, seed=5), self.frozen / "meshes" / "lego.npz")
-        self.freeze({"fit_lego_seconds": 1000.0, "short_fit_lego_seconds": None, "render_ms": 250.0})
-        (self.base / "visible" / "lego").mkdir(parents=True)
+        self.frozen.mkdir()
+        self.scenes, self.hashes = [], {}
+        for k, name in enumerate(("lego", "ficus")):
+            mesh = tetmesh.build(40, seed=5 + k)
+            tetmesh.save(mesh, self.base / f"{name}.npz")
+            T = len(mesh.tets)
+            tetloop.save_model(self.base / f"{name}-model.npz", {"density": np.zeros(T), "sh": np.zeros((T, 4, 3))},
+                               {"mesh_sha256": mesh.meta["sha256"]})
+            self.scenes.append({"name": name, "mesh": str(self.base / f"{name}.npz"),
+                                "model": str(self.base / f"{name}-model.npz")})
+            self.hashes[name] = {"mesh_sha256": mesh.meta["sha256"],
+                                 "model_sha256": refcommon.file_sha256(self.base / f"{name}-model.npz")}
+        self.freeze({"lego": 250.0, "ficus": 500.0})
         self.config = {"round": 1, "candidate": str(self.candidate), "bench_dir": str(self.bench_dir),
-                       "frozen": str(self.frozen), "visible": str(self.base / "visible"), "env": "/env", "gpu": None}
+                       "frozen": str(self.frozen), "env": "/env", "gpu": None, "scenes": self.scenes}
 
-    def freeze(self, reference: dict):
-        (self.frozen / "freeze.json").write_text(json.dumps({"reference": reference,
-                                                             "renderdiff": {"tolerances": {"ring": RING}}}))
+    def freeze(self, ms: dict):
+        (self.frozen / "freeze.json").write_text(json.dumps({
+            "reference": {"scenes": {k: {"ms": v} for k, v in ms.items()}}, "scenes": self.hashes,
+            "quality": {"psnr_mean_min": 40.0, "psnr_worst_min": 35.0}}))
 
     def mode(self, m: str):
         (self.stub.parent / "mode.json").write_text(json.dumps({"mode": m}))
@@ -133,14 +140,11 @@ class Tmp(unittest.TestCase):
             os.chmod(dirpath, 0o755)
         self.tmp.cleanup()
 
-    def run_bench(self, mode="ok", short_seconds=None, round_no=1, drift=100.0) -> dict:
+    def run_bench(self, mode="ok", round_no=1, drift=100.0) -> dict:
         """drift: the bound, wide by default (a stub's timing is not stable to 10 percent); the drift test
         sets the real one."""
         self.mode(mode)
-        if short_seconds is not None:
-            self.freeze({"fit_lego_seconds": 1000.0, "short_fit_lego_seconds": short_seconds, "render_ms": 250.0})
-        with mock.patch.object(gatefit, "frozen_mesh", return_value=self.frozen / "meshes" / "lego.npz"), \
-                mock.patch.object(fitrun, "POLL_SECONDS", 0.05), mock.patch.object(bench, "DRIFT", drift):
+        with mock.patch.object(bench, "DRIFT", drift):
             record = bench.bench(self.config, round_no, str(self.stub), no_confinement, None, lambda: True, "cpu",
                                  proc=str(self.base / "no-proc"))
         self.assertEqual([p.name for p in self.bench_dir.iterdir() if p.name.startswith(".bench-")], [])
@@ -148,51 +152,41 @@ class Tmp(unittest.TestCase):
         return record
 
 
-
 class BenchTest(Tmp):
     def test_a_measured_record(self):
-        r = self.run_bench(short_seconds=1.0)
-        self.assertEqual((r["status"], r["infrastructure"], r["reason"]), ("measured", None, None))
-        self.assertEqual(r["candidate_sha256"], refcommon.tree_hash(self.candidate))
-        self.assertEqual(refcommon.tree_hash(self.bench_dir / r["archived"]), r["candidate_sha256"])
-        self.assertEqual(len(r["fit"]["seconds"]), bench.K)
-        self.assertEqual((len(r["render"]["ms"]), len(r["render"]["warmup_ms"])), (bench.POSES, bench.WARMUP))
-        self.assertEqual(len(r["spot_check"]), bench.SPOT)
-        self.assertTrue(all(bench.WARMUP <= s["pose"] < bench.WARMUP + bench.POSES for s in r["spot_check"]))
-        self.assertAlmostEqual(r["speedup_fit"], r["frozen"]["short_fit_lego_seconds"] / r["fit"]["median"])
-        self.assertAlmostEqual(r["speedup_render"], 250.0 / r["render"]["median"])
-        self.assertEqual(r["frozen"]["freeze_sha256"],
-                         hashlib.sha256((self.frozen / "freeze.json").read_bytes()).hexdigest())
-        self.assertIn("host_busy", r["host"])
-        # recordcheck ties it to the gate's archive of the same candidate.
-        (self.bench_dir / "record.json").write_bytes(refcommon.report_bytes(r))
-        a = archive.archive(self.candidate, self.bench_dir, self.base / "gate-archive", 1, [str(self.candidate)], [])
-        self.assertTrue(a["passed"], a)
-        rc = recordcheck.check(self.bench_dir / "record.json", self.base / "gate-archive", 1)
-        self.assertTrue(rc["passed"], rc["failures"])
+        r = self.run_bench()
+        self.assertEqual(r["status"], "measured", r["reason"])
+        self.assertEqual(sorted(r["scenes"]), ["ficus", "lego"])
+        for name, ref in (("lego", 250.0), ("ficus", 500.0)):
+            row = r["scenes"][name]
+            self.assertEqual(len(row["ms"]), bench.POSES)
+            self.assertEqual(len(row["warmup_ms"]), bench.WARMUP)
+            self.assertAlmostEqual(row["speedup"], ref / row["median"])
+            self.assertEqual(len(row["spot_check"]), bench.SPOT)
+            self.assertIsNotNone(row["prepare_seconds"])
+            self.assertEqual(row["artifact"]["tets"], len(tetmesh.load(self.base / f"{name}.npz").tets))
+        want = math.exp((math.log(r["scenes"]["lego"]["speedup"]) + math.log(r["scenes"]["ficus"]["speedup"])) / 2)
+        self.assertAlmostEqual(r["speedup"], want)
+        self.assertEqual(r["reference_drift"]["scene"], "lego")
+        self.assertEqual(r["frozen"]["freeze_sha256"], refcommon.file_sha256(self.frozen / "freeze.json"))
+        self.assertTrue((self.bench_dir / r["archived"]).is_dir())
 
-    def test_drift_is_infrastructure_and_gives_no_speedups(self):
-        r = self.run_bench(short_seconds=100.0, drift=bench.DRIFT)
-        self.assertEqual(r["status"], "measured")
-        self.assertRegex(r["infrastructure"], r"^drift: the reference's short fit -\d")
-        self.assertEqual((r["speedup_fit"], r["speedup_render"]), (None, None))
-        self.assertEqual(len(r["fit"]["seconds"]), bench.K)  # still measured, for the record
+    def test_drift_is_infrastructure_and_gives_no_speedup(self):
+        r = self.run_bench("slow_reference", drift=bench.DRIFT)
+        self.assertIn("drift", r["infrastructure"])
+        self.assertIsNone(r["speedup"])
 
     def test_refusals(self):
-        cases = {"cheat": "render differs from the reference under bench", "fake_ack": "is not the child's",
-                 "crash": "candidate fit 0: exit status 1"}
-        for mode, want in cases.items():
+        for mode, want in (("crash", "lego prepare"), ("cheat", "under bench"), ("voxel", "lego artifact: aux holds"),
+                           ("fake_ack", "not the child's")):
             with self.subTest(mode=mode):
-                r = self.run_bench(mode, short_seconds=1.0)
+                r = self.run_bench(mode)
                 self.assertEqual(r["status"], "refused")
                 self.assertIn(want, r["reason"])
                 self.assertIsNone(r["infrastructure"])
-                for d in self.bench_dir.glob("archived*"):
-                    os.chmod(d, 0o755)
 
     def test_a_chatty_render_child_cannot_fake_an_answer(self):
-        # Its stray line is not "ready": the real renderchild moves fd 1 aside; here the protocol refuses it.
-        r = self.run_bench("chatty", short_seconds=1.0)
+        r = self.run_bench("chatty")
         self.assertEqual(r["status"], "refused")
         self.assertIn("did not set up", r["reason"])
 
@@ -203,14 +197,18 @@ class BenchTest(Tmp):
 
     def test_a_record_is_written_within_the_budget(self):
         with mock.patch.object(bench, "BUDGET_SECONDS", 0.5):
-            r = self.run_bench(short_seconds=1.0)
+            r = self.run_bench()
         self.assertEqual(r["status"], "refused")
         self.assertIn("out of time", r["reason"])
 
-    def test_the_round_and_the_config(self):
-        r = self.run_bench(round_no=2, short_seconds=1.0)
-        self.assertEqual(r["status"], "refused")
+    def test_the_round_the_config_and_the_freezes_scenes(self):
+        r = self.run_bench(round_no=2)
         self.assertIn("for round 1, not 2", r["infrastructure"])
+        self.config["scenes"] = [dict(self.scenes[0], model=self.scenes[1]["model"])]
+        r = self.run_bench()
+        self.assertIn("not the freeze's", r["infrastructure"])
+        self.config["scenes"] = []
+        self.assertIn("names no scenes", self.run_bench()["infrastructure"])
 
     def test_stdout_is_the_record_alone(self):
         config = self.base / "bench.json"
@@ -224,6 +222,19 @@ class BenchTest(Tmp):
         self.assertEqual(r.stdout, refcommon.report_bytes(record))
         self.assertEqual((record["tool"], record["round"]), ("bench.py", 7))
         self.assertTrue((self.bench_dir / "bench.log").exists())
+
+    def test_the_reference_speed(self):
+        self.mode("ok")
+        r = bench.reference_speed(self.config, 2, str(self.stub), no_confinement, None, lambda: True, "cpu",
+                                  proc=str(self.base / "no-proc"))
+        self.assertEqual(r["status"], "measured", r["reason"])
+        for name in ("lego", "ficus"):
+            row = r["scenes"][name]
+            self.assertEqual((len(row["runs"]), len(row["raw"][0])), (2, bench.POSES))
+            self.assertEqual(row["ms"], sorted(row["runs"])[0] + (sorted(row["runs"])[1] - sorted(row["runs"])[0]) / 2)
+            self.assertEqual(r["inputs"][name], self.hashes[name])
+        self.assertEqual(r["start_sha256"], refcommon.tree_hash(bench.START))
+        self.assertEqual([p.name for p in self.bench_dir.iterdir() if p.name.startswith(".refspeed-")], [])
 
 
 class LeftoverTest(Tmp):
@@ -252,38 +263,45 @@ class LeftoverTest(Tmp):
 
 @unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU")
 class NodeRenderTest(Tmp):
-    """The real renderchild over the pipe with tetref on the CPU, and a candidate's print kept off the pipe."""
+    """The real children over the pipe on the CPU: the start package's prepare and frames, and a candidate's
+    print kept off the pipe."""
 
-    def test_the_pipe_with_the_reference_and_a_chatty_candidate(self):
-        import gradcheck
-        import renderdiff
-        mesh = self.frozen / "meshes" / "lego.npz"
-        m = tetmesh.load(mesh)
-        p = gradcheck.sample_params(np.random.default_rng(0), m.vertices, m.tets)
-        params = self.base / "params.npz"
-        np.savez(params, density=p["density"].astype(np.float32), sh=p["sh"].astype(np.float32))
-        rng = np.random.default_rng(1)
-        poses = [dict(renderdiff.ring_pose(rng), width=64, height=64) for _ in range(bench.WARMUP + 4)]
-        for cam in poses:
-            cam["K"] = [[cam["K"][0][0] * 64 / 400, 0, 32.0], [0, cam["K"][1][1] * 64 / 400, 32.0], [0, 0, 1]]
+    def test_the_pipe_with_the_start_and_a_chatty_candidate(self):
+        import build
+        import poses
         cand = self.base / "cand-src"
         (cand / "tetcand").mkdir(parents=True)
-        (cand / "tetcand" / "__init__.py").write_text(
-            "import tetref\nprepare = tetref.prepare\ndef render(mesh, params, camera):\n"
-            "    print('done 0 0000000000000000')\n    return tetref.render(mesh, params, camera)\n")
-        import build
-        self.assertTrue(build.build(cand, self.base / "cand-build")["passed"])
-        for renderer in ("tetref", str(self.base / "cand-build")):
-            with self.subTest(renderer=renderer):
-                out = self.base / f"out-{len(list(self.base.glob('out-*')))}"
+        start = (bench.START / "tetcand" / "__init__.py").read_text()
+        for f in ("vectorized.py", "spec.py"):
+            (cand / "tetcand" / f).write_text((bench.START / "tetcand" / f).read_text())
+        (cand / "tetcand" / "__init__.py").write_text(start.replace(
+            "def render(state: dict, camera: dict):\n",
+            "def render(state: dict, camera: dict):\n    print('done 0 0000000000000000')\n"))
+        rng = np.random.default_rng(1)
+        cams = []
+        for _ in range(bench.WARMUP + 3):
+            cam = dict(poses.ring_pose(rng), width=64, height=64)
+            cam["K"] = [[cam["K"][0][0] * 64 / 400, 0, 32.0], [0, cam["K"][1][1] * 64 / 400, 32.0], [0, 0, 1]]
+            cams.append(cam)
+        for src in (bench.START, cand):
+            with self.subTest(candidate=src.name):
+                b = self.base / f"build-{src.name}"
+                self.assertTrue(build.build(src, b)["passed"])
+                prep = self.base / f"prep-{src.name}"
+                (prep / "artifact").mkdir(parents=True)
+                run = childrun.prepare(sys.executable, {"build": str(b), "mesh": self.scenes[0]["mesh"],
+                                                        "params": self.scenes[0]["model"], "device": "cpu",
+                                                        "out": str(prep), "artifact": str(prep / "artifact")},
+                                       [], prep, None, None, no_confinement)
+                self.assertEqual((run["error"], run["status"]), (None, 0), run.get("child_error") or run["stderr_tail"])
+                out = self.base / f"frames-{src.name}"
                 out.mkdir()
-                spec = {"renderer": renderer, "mesh": str(mesh), "params": str(params), "device": "cpu",
-                        "dtype": "float32", "out": str(out), "poses": None}
-                r = bench.render_speed(sys.executable, spec, [], out, poses, None, None, no_confinement, 300.0)
+                r = childrun.frames(sys.executable, {"build": str(b), "artifact": str(prep / "artifact"),
+                                                     "device": "cpu", "out": str(out), "poses": None},
+                                    [], out, cams, None, None, no_confinement, 300.0, bench.WARMUP)
                 self.assertEqual((r["error"], r["status"]), (None, 0), r["stderr_tail"])
-                self.assertEqual(len(r["ms"]), 4)
-                self.assertTrue((out / f"pose-{bench.WARMUP}.npy").exists())
-                if renderer != "tetref":
+                self.assertEqual(len(r["ms"]), 3)
+                if src is cand:
                     self.assertIn("done 0 0000000000000000", (out / "stdout.txt").read_text())
 
 

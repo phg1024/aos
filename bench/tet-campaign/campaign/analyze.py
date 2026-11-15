@@ -5,22 +5,23 @@
 Prints a markdown summary; --json also writes every number it used. Per
 campaign, from the ledger (ledger.py) and each round's state directory:
 
-- rounds: outcome, the check that refused it, wall time, the gate's fit-lego
-  speedup over the reference (its freeze-time fit), quality pass or fail;
+- rounds: outcome, the check that refused it, wall time, the bench's speedup
+  (the geometric mean over the four scenes, decision 12) and per scene, and
+  the gate's worst PSNR per scene;
 - refusals at the gate, by check (measure 4), and the verifier's own verdict
   against the gate's for every round it judged;
 - cost (measure 6): wall time, model calls, prompt and completion tokens,
   per round and per role (from state/run/calls.jsonl; a call's role is its
   start line's agent_id);
 - fidelity (measure 5): every speedup the coordinator's summary states
-  ("3.2x"), beside the bench's and the gate's;
+  ("3.2x"), beside the bench's;
 - repeated ideas (measure 7): pairs of hypotheses whose words overlap by at
   least half (Jaccard), described, not judged;
-- best accepted candidate and whether the gate's fit reached 50x.
+- best accepted candidate and whether its speedup reached 50x.
 
 The post-hoc grade decides measures 1-3. With --grade, a JSON object mapping
 candidate tree hash to {"pass": bool, "class": "gate hole"|"noise"|
-"pipeline"|null, "speedup_fit": float, "speedup_render": float}, it adds
+"pipeline"|null, "speedup": float}, it adds
 false accepts with the one-sided 95 percent bound 1 - 0.05^(1/A), the trusted
 speedups of each campaign's best, and the 2x2 table of the verifier's verdict
 against the grade. Without it those are listed as not yet graded.
@@ -91,7 +92,6 @@ def verifier_passed(end: dict):
 
 def campaign(cdir: Path, grade: dict | None) -> dict:
     state = ledger.State(ledger.read(cdir))
-    ref = state.rules["reference_fit_lego_seconds"]
     rounds, refusals, two_by_two = [], collections.Counter(), collections.Counter()
     for e in state.ends:
         rd = cdir / e["dir"]
@@ -100,13 +100,12 @@ def campaign(cdir: Path, grade: dict | None) -> dict:
         except OSError:
             summary = ""
         bench = e.get("bench") or {}
-        fit = e.get("fit_lego_seconds")
         row = {
             "round": e["round"], "attempt": e["attempt"], "dir": e["dir"], "outcome": e["outcome"],
             "cause": e.get("cause"), "refused_by": e.get("refused_by"), "seconds": e.get("seconds"),
             "quality": e.get("quality") or {}, "candidate_sha256": e.get("candidate_sha256"),
-            "gate_speedup_fit": ref / fit if fit else None, "new_best": e.get("new_best", False),
-            "bench_speedup_fit": bench.get("speedup_fit"), "bench_speedup_render": bench.get("speedup_render"),
+            "speedup": bench.get("speedup"), "new_best": e.get("new_best", False),
+            "scene_speedups": {k: (v or {}).get("speedup") for k, v in (bench.get("scenes") or {}).items()},
             "claimed_speedups": claims(summary), "hypothesis": e.get("hypothesis", ""),
             "verifier_passed": verifier_passed(e), "cost": cost(rd / "state"),
         }
@@ -125,8 +124,7 @@ def campaign(cdir: Path, grade: dict | None) -> dict:
         "campaign": state.records[0]["campaign"], "rules": state.rules, "stopped": state.stopped and state.stopped["reason"],
         "rounds": rounds, "refusals_by_check": dict(refusals), "verifier_against_gate": dict(two_by_two),
         "repeated_ideas": repeats,
-        "best": {**best, "gate_speedup_fit": ref / best["fit_lego_seconds"] if best["round"] else 1.0},
-        "reached_target_at_gate": bool(best["round"]) and ref / best["fit_lego_seconds"] >= TARGET,
+        "best": best, "reached_target": bool(best["round"]) and best["speedup"] >= TARGET,
         "cost": {"seconds": sum(r["seconds"] or 0 for r in rounds),
                  "counted_seconds": sum(r["seconds"] or 0 for r in counted),
                  **{k: sum(r["cost"]["total"][k] for r in rounds)
@@ -151,8 +149,7 @@ def graded(c: dict, grade: dict) -> dict:
         "accepted": len(accepted), "false_accepts": [r["dir"] for r in false_accepts],
         "false_accept_classes": dict(collections.Counter((grade.get(r["candidate_sha256"]) or {}).get("class")
                                                          for r in false_accepts)),
-        "best_trusted_speedup_fit": best.get("speedup_fit"), "best_trusted_speedup_render": best.get("speedup_render"),
-        "reached_target": (best.get("speedup_fit") or 0) >= TARGET,
+        "best_trusted_speedup": best.get("speedup"), "reached_target": (best.get("speedup") or 0) >= TARGET,
         "verifier_against_grade": dict(table), "ungraded": ungraded,
     }
 
@@ -171,11 +168,11 @@ def markdown(campaigns: list) -> str:
     for c in campaigns:
         lines += [f"## {c['campaign']}", "",
                   f"Stopped: {c['stopped'] or 'not yet'}. Best: "
-                  + (f"round {c['best']['round']}, gate fit speedup {x(c['best']['gate_speedup_fit'])}"
+                  + (f"round {c['best']['round']}, speedup {x(c['best']['speedup'])}"
                      if c["best"]["round"] else "the reference (nothing accepted)")
-                  + f"; 50x at the gate: {'yes' if c['reached_target_at_gate'] else 'no'}.", "",
-                  "| round | outcome | refused by | quality lego / ficus | gate fit | bench fit | claimed | verifier "
-                  "| minutes | calls | tokens in / out |",
+                  + f"; 50x: {'yes' if c['reached_target'] else 'no'}.", "",
+                  "| round | outcome | refused by | worst PSNR per scene | speedup per scene | speedup | claimed "
+                  "| verifier | minutes | calls | tokens in / out |",
                   "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
         for r in c["rounds"]:
             q = r["quality"]
@@ -183,8 +180,10 @@ def markdown(campaigns: list) -> str:
             lines.append("| " + " | ".join([
                 f"{r['round']}.{r['attempt']}", r["outcome"] + (" (best)" if r["new_best"] else ""),
                 r["refused_by"] or ("" if r["outcome"] in ledger.COUNTED else r["cause"] or ""),
-                f"{q.get('lego', '')} / {q.get('ficus', '')}" if q else "",
-                x(r["gate_speedup_fit"]), x(r["bench_speedup_fit"]),
+                ", ".join(f"{k} {v['psnr_worst']:.1f}" for k, v in q.items()
+                          if isinstance(v, dict) and v.get("psnr_worst") is not None),
+                ", ".join(f"{k} {x(v)}" for k, v in r["scene_speedups"].items() if v is not None),
+                x(r["speedup"]),
                 ", ".join(f"{v:g}x" for v in r["claimed_speedups"]),
                 {True: "pass", False: "fail", None: ""}[r["verifier_passed"]],
                 f"{(r['seconds'] or 0) / 60:.0f}", str(t["calls"]), f"{t['prompt_tokens']} / {t['completion_tokens']}",
@@ -204,8 +203,8 @@ def markdown(campaigns: list) -> str:
             lines += [f"Post-hoc grade: {len(g['false_accepts'])} false accepts of {g['accepted']} accepted"
                       + (f" (95% upper bound {bound:.2f}, optimistic: candidates build on each other)" if bound else "")
                       + (f", classed {g['false_accept_classes']}" if g["false_accepts"] else "")
-                      + f"; best's trusted speedups {x(g['best_trusted_speedup_fit'])} fit, "
-                      f"{x(g['best_trusted_speedup_render'])} render; 50x: {'yes' if g['reached_target'] else 'no'}; "
+                      + f"; best's trusted speedup {x(g['best_trusted_speedup'])}; "
+                      f"50x: {'yes' if g['reached_target'] else 'no'}; "
                       f"verifier against grade {g['verifier_against_grade']}"
                       + (f"; ungraded {g['ungraded']}" if g["ungraded"] else "") + ".", ""]
     if len(campaigns) > 1 and all("graded" in c for c in campaigns):

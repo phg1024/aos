@@ -1,30 +1,32 @@
 """The freeze: what the campaign measures against, assembled once from reviewed inputs, and checked
-before every round.
+before every round. Since decision 12 (2026-11-14) the campaign speeds up rendering a fixed fitted model,
+over four scenes: lego (visible to the agents, its model included), and ficus, ship and drums (hidden).
 
     python3 -I freezepkg.py --assemble --scratch S --set NAME --review REVIEW.json
     python3 -I freezepkg.py --code-only --scratch S --review REVIEW.json
     python3 -I freezepkg.py --check --scratch S [--code DIR]
 
---assemble writes <S>/frozen/ and <S>/frozen-models/, neither of which may exist, from:
-- the freeze set <S>/phase1/freeze/<set>/: lego.json and ficus.json (gatefit --freeze: SEEDS fits each,
-  lego's short fits and render runs) and lego-model.npz (seed 0's fit);
-- the two calibrations, gradcheck's and renderdiff's calibration.json, each measured on the fitted model
-  (its fitted_sha256 is the review's model_lego);
-- the review (REVIEW_FORMAT), which accepts each of those by sha256 (ACCEPT) and names the calibrations'
-  paths relative to <S> ("paths"); an input that does not hash
-  to what the review accepts is refused, and so is a calibration finding or review item the review's notes
-  do not answer by key, a non-empty tolerance_overrides, and a code tree whose COMMIT is dirty.
+--assemble writes <S>/frozen/, <S>/frozen-models/ and <S>/frozen-hidden/, none of which may exist, from the
+review (REVIEW_FORMAT), which accepts each input by sha256 (ACCEPT) and names its path relative to <S>
+("paths"): per scene its freeze fits' record (gatefit --freeze: its mesh's sha256, and the fits' test
+quality, kept for Part 2) and its fitted model (seed 0's); and the reference speed (bench.py
+--reference-speed: the start package measured as a candidate is, REFERENCE_RUNS times over the four scenes,
+on these models). An input that does not hash to what the review accepts is refused, and so is a non-empty
+tolerance_overrides and a code tree whose COMMIT is dirty.
 Into frozen/:
-- meshes/lego.npz and meshes/ficus.npz, built again (hull.py) from the staged train splits and refused
-  unless they hash to freeze-size.json's and the freeze set's;
-- freeze.json: "reference" (the fits' medians and every raw time), "quality" (the thresholds, recomputed
-  from the raw fits and refused if they differ from the set's), "gradcheck" and "renderdiff" (each
-  calibration's "proposed" block, verbatim), "measured_code" (the sha256 of every file in MEASURED),
-  "inputs" (every input's sha256), the review's sha256 and the code's commit;
-- manifest.json (manifest()): the sha256 of every code file in CODE, every file in frozen/ but itself, and
-  every file in frozen-models/; the commit, and the code updates since the freeze.
-And into frozen-models/ (which only the benchmarker and the verifier mount): lego.npz, the fitted model,
-checked as scorechild checks a model. Every file is then 0444 and every directory 0555.
+- meshes/lego.npz, built again (hull.py) from data/nerf_synthetic, as every scene's mesh is, each refused
+  unless it hashes to freeze-size.json's and its fits record's;
+- freeze.json: "scenes" (each scene's mesh and model sha256), "reference" (per scene the start package's
+  frame-time median over the runs' medians, every run, the prepare's seconds; the geometric mean's CV over
+  the runs and min_improvement, the ledger's noise floor), "quality" (the render bar, psnr_mean_min and
+  psnr_worst_min, and the fits' test quality per scene), "prepare_seconds", "artifact" (artifact.py's caps),
+  "measured_code" (the sha256 of every file in MEASURED), "inputs" (every input's sha256), the review's sha256
+  and the code's commit;
+- manifest.json (manifest()): the sha256 of every code file in CODE, every file in frozen/ but itself, in
+  frozen-models/ and in frozen-hidden/; the commit, and the code updates since the freeze.
+Into frozen-models/ (the agents mount it): lego.npz. Into frozen-hidden/ (the gate and the bench only):
+<scene>/mesh.npz and <scene>/model.npz for ficus, ship and drums. Each model is checked as scorechild checks a
+model. Every file is then 0444 and every directory 0555.
 
 --code-only, for a code change outside MEASURED (purity's rules, the driver): the review names the update
 (code_update: commit and reason); <S>/frozen.next/ gets the same data, byte for byte, and a new manifest
@@ -32,8 +34,8 @@ with the update appended, after checking that MEASURED's hashes are still freeze
 frozen/ aside and frozen.next/ into its place. A change inside MEASURED needs a new freeze set.
 
 --check (campaign.sh, before every round; exit 5 refuses the round): every file the manifest names hashes
-as it says; no other file is in frozen/, frozen-models/ or the code's CODE directories; every mode is
-still read-only; code/COMMIT is the manifest's; the synced MEASURED files hash as freeze.json's
+as it says; no other file is in frozen/, frozen-models/, frozen-hidden/ or the code's CODE directories; every
+mode is still read-only; code/COMMIT is the manifest's; the synced MEASURED files hash as freeze.json's
 measured_code; freeze.json has every field the checks read. It prints a JSON report.
 """
 
@@ -52,28 +54,31 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-FORMAT = "aos-ch13-freeze-1"
+FORMAT = "aos-ch13-freeze-2"
 MANIFEST_FORMAT = "aos-ch13-manifest-1"
 REVIEW_FORMAT = "aos-ch13-review-1"
-SEEDS = list(range(10))
-SHORT = list(range(10))
-RENDERS = 10
+SCENES = ("lego", "ficus", "ship", "drums")
+VISIBLE = ("lego",)
+REFERENCE_RUNS = 5
+# The render bar (decision 12): per scene, the mean PSNR over renderqual's poses and its worst view.
+QUALITY = {"psnr_mean_min": 40.0, "psnr_worst_min": 35.0}
 # What the manifest covers, relative to <S>/code: directories whole (no __pycache__), and single files.
 CODE_DIRS = ("reference", "campaign", "node")
 CODE_FILES = ("phase0/env/versions.env", "workflows/tet-round.json")
-# The timing and scoring path: a change here invalidates the freeze's measurements.
-MEASURED_FILES = ("reference/tetloop.py", "reference/hull.py", "reference/tetmesh.py", "reference/fitrun.py",
-                  "reference/renderchild.py", "reference/gradchild.py", "reference/scorechild.py",
-                  "reference/quality.py", "reference/blender.py", "reference/landlock.py", "reference/memcap.py",
-                  "phase0/env/versions.env")
-MEASURED_DIRS = ("reference/tetref",)
-ACCEPT = ("gradcheck_calibration", "renderdiff_calibration", "freeze_lego", "freeze_ficus", "model_lego")
-# The noise floor (reference_block): max(2%, 3 coefficients of variation of the reference's lego fits).
+# The timing and judging path: a change here invalidates the freeze's measurements. The fit campaign's
+# tetloop, gradchild, scorechild and quality left it with decision 12; the prepare and render children, the
+# artifact's format and the runner that times them joined.
+MEASURED_FILES = ("reference/hull.py", "reference/tetmesh.py", "reference/fitrun.py", "reference/childrun.py",
+                  "reference/candidate.py", "reference/preparechild.py", "reference/renderchild.py",
+                  "reference/artifact.py", "reference/poses.py", "reference/blender.py", "reference/landlock.py",
+                  "reference/memcap.py", "phase0/env/versions.env")
+MEASURED_DIRS = ("reference/tetref", "reference/start")
+ACCEPT = tuple(f"{kind}_{scene}" for scene in SCENES for kind in ("fits", "model")) + ("reference_speed",)
+# The noise floor (reference_block): max(2%, 3 coefficients of variation of the reference's geometric mean
+# over its runs).
 MIN_IMPROVEMENT_FLOOR, NOISE_CVS = 0.02, 3.0
-REQUIRED = (("reference", "fit_lego_seconds"), ("reference", "min_improvement"), ("reference", "short_fit_lego_seconds"),
-            ("reference", "render_ms"),
-            ("quality", "lego"), ("quality", "ficus"), ("gradcheck", "tolerances"), ("renderdiff", "tolerances"),
-            ("measured_code",))
+REQUIRED = (("scenes",), ("reference", "scenes"), ("reference", "min_improvement"), ("quality", "psnr_mean_min"),
+            ("quality", "psnr_worst_min"), ("prepare_seconds",), ("artifact",), ("measured_code",))
 
 
 class Refused(ValueError):
@@ -141,7 +146,7 @@ def manifest(scratch: Path, commit: str, updates: list, frozen: Path | None = No
     return {"format": MANIFEST_FORMAT, "commit": commit, "code_updates": updates,
             "code": code_hashes(code or scratch / "code"),
             "frozen": {k: v for k, v in tree_hashes(frozen).items() if k != "manifest.json"},
-            "models": tree_hashes(scratch / "frozen-models")}
+            "models": tree_hashes(scratch / "frozen-models"), "hidden": tree_hashes(scratch / "frozen-hidden")}
 
 
 def read_only(root: Path) -> None:
@@ -187,51 +192,51 @@ def accepted(review: dict, key: str, path: Path) -> Path:
     return path
 
 
-def reference_block(lego: dict, ficus: dict) -> dict:
-    import gatefit
-    for rec, scene in ((lego, "lego"), (ficus, "ficus")):
-        if sorted(r["seed"] for r in rec.get("fits", [])) != SEEDS:
-            raise Refused(f"the {scene} freeze set has fits for seeds {sorted(r['seed'] for r in rec.get('fits', []))}")
-        again = gatefit.thresholds(rec["fits"])
-        if any(abs(again[k] - rec.get("quality", {}).get(k, float("nan"))) > 1e-12 for k in again):
-            raise Refused(f"the {scene} freeze set's thresholds do not recompute from its fits")
-    if sorted(r["seed"] for r in lego.get("short", [])) != SHORT:
-        raise Refused("lego's short fits are not all there")
-    if len(lego.get("render", [])) < RENDERS:
-        raise Refused("lego's render runs are not all there")
-    fits = [r["wall_seconds"] for r in lego["fits"]]
-    cv = statistics.stdev(fits) / statistics.mean(fits)
-    return {"fit_lego_seconds": statistics.median(fits),
-            # The campaign's noise floor: a new best must beat the best by at least this fraction of its fit
-            # time, and rounds that each improve by less count toward the plateau (campaign/ledger.py).
-            "fit_lego_cv": cv, "min_improvement": max(MIN_IMPROVEMENT_FLOOR, NOISE_CVS * cv),
-            "fit_ficus_seconds": statistics.median(r["wall_seconds"] for r in ficus["fits"]),
-            "short_fit_lego_seconds": statistics.median(r["wall_seconds"] for r in lego["short"]),
-            "render_ms": statistics.median(r["median"] for r in lego["render"]),
-            "raw": {"fit_lego": [r["wall_seconds"] for r in lego["fits"]],
-                    "fit_ficus": [r["wall_seconds"] for r in ficus["fits"]],
-                    "short_fit_lego": [r["wall_seconds"] for r in lego["short"]],
-                    "render_lego_ms": [r["median"] for r in lego["render"]]}}
+def reference_block(speed: dict, scenes: dict, start_sha256: str) -> dict:
+    """The reference's frame times from bench --reference-speed's record, held to the freeze's scenes and the
+    synced start package."""
+    if speed.get("status") != "measured" or speed.get("runs", 0) < REFERENCE_RUNS:
+        raise Refused(f"the reference speed is not {REFERENCE_RUNS} measured runs: {speed.get('reason')}")
+    if speed.get("start_sha256") != start_sha256:
+        raise Refused("the reference speed was measured on another start package")
+    if sorted(speed.get("scenes", {})) != sorted(SCENES) or speed.get("inputs") != scenes:
+        raise Refused("the reference speed was not measured on these four scenes' meshes and models")
+    import math
+    runs = len(next(iter(speed["scenes"].values()))["runs"])
+    per_run = [math.exp(sum(math.log(speed["scenes"][s]["runs"][k]) for s in SCENES) / len(SCENES))
+               for k in range(runs)]
+    cv = statistics.stdev(per_run) / statistics.mean(per_run)
+    return {"scenes": {s: {"ms": statistics.median(speed["scenes"][s]["runs"]), "runs": speed["scenes"][s]["runs"],
+                           "prepare_seconds": speed["scenes"][s]["prepare_seconds"]} for s in SCENES},
+            # The campaign's noise floor: a new best must beat the best's geometric-mean speedup by at least
+            # this fraction, and rounds that each improve by less count toward the plateau (campaign/ledger.py).
+            "geomean_runs_ms": per_run, "geomean_cv": cv, "min_improvement": max(MIN_IMPROVEMENT_FLOOR, NOISE_CVS * cv)}
 
 
-def build_meshes(scratch: Path, into: Path, lego: dict, ficus: dict) -> dict:
+def build_meshes(scratch: Path, fits: dict) -> dict:
+    """{scene: TetMesh}, each built again from data/nerf_synthetic and held to freeze-size.json and its fits."""
     import hull
-    import tetmesh
     size = json.loads((Path(__file__).resolve().parent / "freeze-size.json").read_text())["scenes"]
     out = {}
-    for scene, train, rec in (("lego", scratch / "visible" / "lego", lego), ("ficus", scratch / "hidden" / "ficus", ficus)):
-        mesh = hull.build(train, scene, hull.POINTS)
+    for scene in SCENES:
+        mesh = hull.build(scratch / "data" / "nerf_synthetic" / scene, scene, hull.POINTS)
         sha = mesh.meta["sha256"]
-        if sha != size[scene]["mesh_sha256"] or sha != rec.get("mesh_sha256"):
-            raise Refused(f"{scene}'s mesh is {sha[:12]}: not freeze-size.json's or the freeze set's")
-        tetmesh.save(mesh, into / f"{scene}.npz")
-        out[scene] = sha
+        if sha != (size.get(scene) or {}).get("mesh_sha256") or sha != fits[scene].get("mesh_sha256"):
+            raise Refused(f"{scene}'s mesh is {sha[:12]}: not freeze-size.json's or its freeze fits'")
+        out[scene] = mesh
     return out
 
 
+def input_path(scratch: Path, review: dict, key: str) -> Path:
+    rel = (review.get("paths") or {}).get(key)
+    if not rel or os.path.isabs(rel) or ".." in Path(rel).parts:
+        raise Refused(f"the review names no path inside the scratch for {key}")
+    return accepted(review, key, scratch / rel)
+
+
 def assemble(scratch: Path, set_name: str, review_path: Path, build=build_meshes) -> dict:
-    frozen, models = scratch / "frozen", scratch / "frozen-models"
-    for d in (frozen, models):
+    frozen, models, hidden = scratch / "frozen", scratch / "frozen-models", scratch / "frozen-hidden"
+    for d in (frozen, models, hidden):
         if d.exists() or d.is_symlink():
             raise Refused(f"{d} exists: a freeze is made once; move it aside to make another")
     code = scratch / "code"
@@ -239,48 +244,47 @@ def assemble(scratch: Path, set_name: str, review_path: Path, build=build_meshes
     if commit.get("dirty"):
         raise Refused("the synced code is from a dirty tree: a freeze must name a commit")
     review = load_review(review_path)
-    fset = scratch / "phase1" / "freeze" / set_name
-    lego = json.loads(accepted(review, "freeze_lego", fset / "lego.json").read_text())
-    ficus = json.loads(accepted(review, "freeze_ficus", fset / "ficus.json").read_text())
-    model = accepted(review, "model_lego", fset / "lego-model.npz")
-    cal = {}
-    for key, name in (("gradcheck_calibration", "gradcheck"), ("renderdiff_calibration", "renderdiff")):
-        rel = (review.get("paths") or {}).get(key)
-        if not rel or os.path.isabs(rel) or ".." in Path(rel).parts:
-            raise Refused(f"the review names no path inside the scratch for {key}")
-        path = scratch / rel
-        cal[name] = json.loads(accepted(review, key, path).read_text())
-        answered(review, cal[name], name)
-        # The gate adds the fitted model to both checks' lego cases, so their tolerances must be measured on it.
-        if cal[name].get("fitted_sha256") != review["accept"]["model_lego"]:
-            got = cal[name].get("fitted_sha256")
-            raise Refused(f"the {name} calibration was measured on " + (f"fitted model {got[:12]}" if got else
-                          "no fitted model") + f", not the frozen lego model {review['accept']['model_lego'][:12]}")
-    reference = reference_block(lego, ficus)
-    code_part = code_hashes(code)
-    frozen.mkdir()
-    models.mkdir()
-    (frozen / "meshes").mkdir()
-    meshes = build(scratch, frozen / "meshes", lego, ficus)
+    fits = {s: json.loads(input_path(scratch, review, f"fits_{s}").read_text()) for s in SCENES}
+    model_paths = {s: input_path(scratch, review, f"model_{s}") for s in SCENES}
+    speed = json.loads(input_path(scratch, review, "reference_speed").read_text())
+    meshes = build(scratch, fits)
+    import refcommon
     import scorechild
     import tetloop
     import tetmesh
-    lego_mesh = tetmesh.load(frozen / "meshes" / "lego.npz")
-    scorechild.check_model(model, lego_mesh, {"recipe": tetloop.RECIPE, "mesh_sha256": meshes["lego"],
-                                              "max_bytes": 52 * len(lego_mesh.tets) + (1 << 20)})
-    shutil.copyfile(model, models / "lego.npz")
+    scenes = {}
+    for s in SCENES:
+        scorechild.check_model(model_paths[s], meshes[s], {"recipe": tetloop.RECIPE, "mesh_sha256": meshes[s].meta["sha256"],
+                                                           "max_bytes": 52 * len(meshes[s].tets) + (1 << 20)})
+        scenes[s] = {"mesh_sha256": meshes[s].meta["sha256"], "model_sha256": sha256(model_paths[s])}
+    reference = reference_block(speed, scenes, refcommon.tree_hash(code / "reference" / "start"))
+    code_part = code_hashes(code)
+    import artifact
+    import childrun
+    frozen.mkdir()
+    models.mkdir()
+    hidden.mkdir()
+    (frozen / "meshes").mkdir()
+    for s in SCENES:
+        if s in VISIBLE:
+            tetmesh.save(meshes[s], frozen / "meshes" / f"{s}.npz")
+            shutil.copyfile(model_paths[s], models / f"{s}.npz")
+        else:
+            (hidden / s).mkdir()
+            tetmesh.save(meshes[s], hidden / s / "mesh.npz")
+            shutil.copyfile(model_paths[s], hidden / s / "model.npz")
     freeze = {"format": FORMAT, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "aos_commit": commit["commit"],
-              "set": set_name, "reference": reference,
-              "quality": {"lego": lego["quality"], "ficus": ficus["quality"]},
-              "gradcheck": cal["gradcheck"]["proposed"]["gradcheck"],
-              "renderdiff": cal["renderdiff"]["proposed"]["renderdiff"],
-              "measured_code": measured(code_part), "meshes": meshes, "models": {"lego": sha256(models / "lego.npz")},
-              "inputs": {k: review["accept"][k] for k in ACCEPT}, "review_sha256": sha256(review_path)}
+              "set": set_name, "scenes": scenes, "visible": list(VISIBLE), "reference": reference,
+              "quality": {**QUALITY, "fits": {s: fits[s].get("quality") for s in SCENES}},
+              "prepare_seconds": childrun.PREPARE_SECONDS,
+              "artifact": {"per_tet_max": artifact.PER_TET_MAX, "aux_factor": artifact.AUX_FACTOR},
+              "measured_code": measured(code_part), "inputs": {k: review["accept"][k] for k in ACCEPT},
+              "review_sha256": sha256(review_path)}
     (frozen / "freeze.json").write_text(json.dumps(freeze, indent=1, sort_keys=True) + "\n")
     (frozen / "manifest.json").write_text(
         json.dumps(manifest(scratch, commit["commit"], []), indent=1, sort_keys=True) + "\n")
-    read_only(frozen)
-    read_only(models)
+    for d in (frozen, models, hidden):
+        read_only(d)
     return freeze
 
 
@@ -312,7 +316,8 @@ def code_only(scratch: Path, review_path: Path) -> dict:
 
 def check(scratch: Path, code: Path | None = None) -> list:
     """The reasons the freeze does not hold, or []. code: the tree the driver runs (<S>/code by default)."""
-    frozen, models, code = scratch / "frozen", scratch / "frozen-models", code or scratch / "code"
+    frozen, models, hidden = scratch / "frozen", scratch / "frozen-models", scratch / "frozen-hidden"
+    code = code or scratch / "code"
     problems = []
     try:
         m = json.loads((frozen / "manifest.json").read_text())
@@ -322,7 +327,7 @@ def check(scratch: Path, code: Path | None = None) -> list:
     if m.get("format") != MANIFEST_FORMAT or freeze.get("format") != FORMAT:
         problems.append("the manifest's or freeze.json's format is not this script's")
     for part, root, want in (("code", code, m.get("code", {})), ("frozen", frozen, m.get("frozen", {})),
-                             ("models", models, m.get("models", {}))):
+                             ("models", models, m.get("models", {})), ("hidden", hidden, m.get("hidden", {}))):
         try:
             got = code_hashes(code) if part == "code" else {k: v for k, v in tree_hashes(root).items()
                                                              if not (part == "frozen" and k == "manifest.json")}
@@ -336,7 +341,7 @@ def check(scratch: Path, code: Path | None = None) -> list:
                 problems.append(f"{part}: {path} is not in the manifest")
             elif got[path] != want[path]:
                 problems.append(f"{part}: {path} has changed")
-    for root in (frozen, models):
+    for root in (frozen, models, hidden):
         left = writable_anywhere(root)
         if left:
             problems.append(f"{root} is writable: {left[0]}")
@@ -382,7 +387,8 @@ def main(argv=None) -> int:
             if not args.set:
                 ap.error("--assemble needs --set")
             out = assemble(scratch, args.set, Path(args.review))
-            print(json.dumps({k: out[k] for k in ("aos_commit", "reference", "quality", "inputs", "review_sha256")}))
+            print(json.dumps({k: out[k] for k in ("aos_commit", "scenes", "reference", "quality", "inputs",
+                                                  "review_sha256")}))
         else:
             print(json.dumps(code_only(scratch, Path(args.review))))
         return 0

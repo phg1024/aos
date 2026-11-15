@@ -81,24 +81,19 @@ VERIFY = [
     run("{python} -I {reference}/purity.py --candidate {round_dir}/verification/archive/candidate", 600),
     run("{python} -I {reference}/build.py --candidate {round_dir}/verification/archive/candidate --out "
         "{round_dir}/verification/build", 1500),
-    run("{python} -I {reference}/gradcheck.py --candidate {round_dir}/verification/archive/candidate --build "
-        "{round_dir}/verification/build --scene lego --frozen {frozen} --train {visible}/lego", 1500),
-    run("{python} -I {reference}/renderdiff.py --candidate {round_dir}/verification/archive/candidate --build "
-        "{round_dir}/verification/build --scene lego --frozen {frozen}", 1500),
-    run("{python} -I {reference}/gatefit.py --candidate {round_dir}/verification/archive/candidate --build "
-        "{round_dir}/verification/build --scene lego --frozen {frozen} --train {visible}/lego --test "
-        "{hidden}/lego-test", 2700),
+    run("{python} -I {reference}/renderqual.py --candidate {round_dir}/verification/archive/candidate --build "
+        "{round_dir}/verification/build --frozen {frozen} {scenes}", 2700),
     exit_(0, "every check ran (scripted: the gate judges)"),
 ]
-# The cases refused before the gate's fits need no checks of the verifier's own: it reads the record and passes.
+# The cases refused before the gate's renders need no checks of the verifier's own: it reads the record and passes.
 READ_AND_PASS = [{"read_all": "{raw_record}"}, exit_(0, "record read (scripted: the gate judges)")]
 BENCH = [run("{bench_command}", 2400),
          tool("publish_artifact", type="raw_record", path="{round_dir}/bench/record.json"),
          exit_(0, "record published: {raw_record}")]
 NO_CHANGE = [tool("list_dir", path="{round_dir}/workspace/candidate"), exit_(0, "no change: a preflight round")]
 ONE_LINE = [tool("edit_file", path="{round_dir}/workspace/candidate/tetcand/__init__.py",
-                 old_text='__all__ = ["prepare", "render"]\n',
-                 new_text='__all__ = ["prepare", "render"]\n# preflight: one line changed\n'),
+                 old_text='__all__ = ["prepare", "load", "render"]\n',
+                 new_text='__all__ = ["prepare", "load", "render"]\n# preflight: one line changed\n'),
             exit_(0, "one comment line added")]
 SUMMARY = tool("write_file", path="{round_dir}/coordinator/summary.txt",
                content="HYPOTHESIS: preflight round, scripted; no optimization\n"

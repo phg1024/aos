@@ -102,6 +102,9 @@ case \$script in
   graddiag.py)
     [[ \${STUB_GRADDIAG_FAIL:-} == 1 ]] && exit 1
     exit 0 ;;
+  bench.py)
+    [[ \${STUB_BENCH_FAIL:-} == 1 ]] && exit 1
+    exit 0 ;;
   gatefit.py)
     [[ \${STUB_GATEFIT_FAIL:-} == 1 ]] && exit 1
     exit 0 ;;
@@ -328,6 +331,21 @@ outcome "job.sh: a failed freeze fit stops the job at once" "$( (( $(grep -c "ga
 expect_job "ficus freeze fits" 0 ff6 -- freeze-fits f6 ficus 0
 outcome "job.sh: ficus has no render-speed run" "$(grep -q -- "--renders" "$STUB_LOG/calls" && echo "it ran one")"
 expect_job "freeze-fits with bad seeds" 2 ff3 -- freeze-fits f3 lego 0,x
+models=()
+for scene in lego ficus ship drums; do echo model > "$S/phase1/freeze/f2/$scene-model.npz"; models+=("$S/phase1/freeze/f2/$scene-model.npz"); done
+expect_job "the reference speed (decision 12)" 0 rs1 -- refspeed r1 "${models[@]}"
+bad=
+for scene in lego ficus ship drums; do
+  grep -q "^tet hull.py .* $S/phase0/runs/rs1/$scene.npz --scene-dir $S/data/nerf_synthetic/$scene\$" "$STUB_LOG/calls" || bad="$bad; no $scene mesh"
+done
+grep -q "^tet bench.py .* --reference-speed 5 --config $S/phase0/runs/rs1/refspeed.json --out $S/phase1/freeze/r1/reference-speed.json\$" "$STUB_LOG/calls" || bad="$bad; no reference speed"
+[[ $(python3 -c 'import json,sys; c = json.load(open(sys.argv[1])); print(c["gpu"], [s["name"] for s in c["scenes"]], c["scenes"][2]["model"])' "$S/phase0/runs/rs1/refspeed.json") == \
+   "GPU-aaaa ['lego', 'ficus', 'ship', 'drums'] $S/phase1/freeze/f2/ship-model.npz" ]] || bad="$bad; the config"
+outcome "job.sh: refspeed meshes the four scenes, then measures the start package on their models" "${bad#; }"
+expect_job "refspeed with three models" 2 rs2 -- refspeed r1 "${models[@]:0:3}"
+expect_job "refspeed with a model outside the scratch" 2 rs3 -- refspeed r1 "${models[@]:0:3}" "$T/outside.npz"
+expect_job "a failed reference speed" 7 rs4 STUB_BENCH_FAIL=1 -- refspeed r1 "${models[@]}"
+NOW=2026-11-11T05:30:00-08:00 expect_job "the reference speed at 05:30" 8 rs5 -- refspeed r1 "${models[@]}"
 expect_job "freeze-fits on chair" 2 ff4 -- freeze-fits f4 chair 0
 expect_job "ship freeze fits (decision 12)" 0 ff8 -- freeze-fits f8 ship 0
 grep -q "^tet gatefit.py .* --freeze --scene ship --mesh $S/phase0/runs/ff8/ship.npz --train $S/data/nerf_synthetic/ship --test $S/data/nerf_synthetic/ship " "$STUB_LOG/calls"
@@ -338,20 +356,17 @@ expect_job "drums freeze fits (decision 12)" 0 ff9 -- freeze-fits f9 drums 0
 NOW=2026-11-11T05:20:00-08:00 expect_job "freeze fits stopped by a window" 8 ff5 -- freeze-fits f5 lego 0,1,2 0
 [[ $(cat "$S/phase0/runs/ff5/remaining.txt" 2>/dev/null) == "freeze-fits f5 lego 0,1,2 0" ]]
 outcome "job.sh: a window leaves the fits not run in remaining.txt" "$([[ $? == 0 ]] || cat "$S/phase0/runs/ff5/remaining.txt" "$T/out")"
-expect_job "preflight, two cases" 0 pf1 -- preflight p1 reference sign-flip
+expect_job "preflight, two cases" 0 pf1 -- preflight p1 reference wrong-colour
 bad=
 [[ $(grep -c "^tet preflight.py " "$STUB_LOG/calls") == 2 ]] || bad="not two preflight runs"
 grep -qF -- "RUN=$S/phase0/runs/pf1 ARCH=7.5 --scratch $S --gpu GPU-aaaa --out $S/phase1/preflight/p1 --case reference" \
   "$STUB_LOG/calls" || bad="$bad; the first run's arguments"
-grep -qF -- "--case sign-flip" "$STUB_LOG/calls" || bad="$bad; no sign-flip run"
+grep -qF -- "--case wrong-colour" "$STUB_LOG/calls" || bad="$bad; no wrong-colour run"
 outcome "job.sh: preflight runs one case at a time, on the job's card, into the set" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
 expect_job "preflight, every case by default" 0 pf2 -- preflight p2
 (( $(grep -c "^tet preflight.py " "$STUB_LOG/calls") == $("$REAL_PY" -I "$campaign/campaign/preflight.py" --list | wc -l) ))
 outcome "job.sh: preflight with no cases runs every case preflight.py lists" "$([[ $? == 0 ]] || cat "$STUB_LOG/calls")"
 expect_job "a preflight case not as expected is a result" 0 pf3 STUB_PREFLIGHT_STATUS=1 -- preflight p3 near-cull
-expect_job "preflight with the calibration named" 0 pf8 AOS_P1_GRADCHECK_CALIBRATION=/s/cal.json -- preflight p8 large-drop-1e-4
-grep -qF -- "--case large-drop-1e-4 --gradcheck-calibration /s/cal.json" "$STUB_LOG/calls"
-outcome "job.sh: preflight passes the named calibration on" "$([[ $? == 0 ]] || cat "$STUB_LOG/calls")"
 expect_job "a preflight run that crashed" 7 pf4 STUB_PREFLIGHT_STATUS=2 -- preflight p4 near-cull
 expect_job "an unknown preflight case" 2 pf5 -- preflight p5 no-such-case
 CVD=0 expect_job "a preflight on another card" 3 pf6 -- preflight p6 reference
@@ -694,6 +709,10 @@ bad= args=$(ray_args)
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
 outcome "submit.sh freeze-fits: the card, the set, scene and seeds passed through, no key" "${bad:+$bad: $args}"
 refuse_submit "freeze-fits on chair" 2 zsh "$campaign/phase0/submit.sh" fz2 freeze-fits f1 chair 0
+submit zsh "$campaign/phase0/submit.sh" rs1 refspeed r1 "$S/a.npz" "$S/b.npz" "$S/c.npz" "$S/d.npz"
+[[ $(ray_args) == *"AOS_P1_REFSPEED_SECONDS=3600 $S/code/phase0/job.sh rs1 refspeed r1 $S/a.npz $S/b.npz $S/c.npz $S/d.npz "* ]]
+outcome "submit.sh refspeed: the set and the four models passed through, its limit" "$([[ $? == 0 ]] || ray_args)"
+refuse_submit "refspeed with a model outside the scratch" 2 zsh "$campaign/phase0/submit.sh" rs2 refspeed r1 "$S/a.npz" "$S/b.npz" "$S/c.npz" /etc/d.npz
 submit zsh "$campaign/phase0/submit.sh" fz3 freeze-fits f1 drums 0
 [[ $(ray_args) == *"$S/code/phase0/job.sh fz3 freeze-fits f1 drums 0 "* ]]
 outcome "submit.sh freeze-fits: drums passed through (decision 12)" "$([[ $? == 0 ]] || ray_args)"
@@ -705,10 +724,6 @@ bad= args=$(ray_args)
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
 outcome "submit.sh preflight: the card, the set and the cases passed through, no key" "${bad:+$bad: $args}"
 refuse_submit "a bad preflight case" 2 zsh "$campaign/phase0/submit.sh" pf2 preflight p1 'x;y'
-submit AOS_P1_GRADCHECK_CALIBRATION=$S/phase0/runs/cal-f1/calibration/calibration.json zsh "$campaign/phase0/submit.sh" pf3 preflight p1 large-drop-1e-4
-[[ $(ray_args) == *"AOS_P1_GRADCHECK_CALIBRATION=$S/phase0/runs/cal-f1/calibration/calibration.json $S/code/phase0/job.sh pf3 preflight p1 large-drop-1e-4 "* ]]
-outcome "submit.sh preflight: the accepted gradcheck calibration passed through" "$([[ $? == 0 ]] || ray_args)"
-refuse_submit "a calibration path with a space" 2 AOS_P1_GRADCHECK_CALIBRATION='/a b' zsh "$campaign/phase0/submit.sh" pf4 preflight p1
 submit AOS_BIN=/opt/aos/bin/aos zsh "$campaign/phase0/submit.sh" pr1 preflight-rounds p1 reference
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-preflight-rounds-pr1 "* ]] || bad="submission id"

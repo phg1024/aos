@@ -1,9 +1,9 @@
 """Tests for reference/freezepkg.py: the freeze assembled from reviewed inputs only, and its check.
 
 A scratch is built here: a synced code tree (as sync.sh lays it out, COMMIT included), a freeze set (lego and
-ficus, ten fits each, lego's short fits and render runs, and the seed-0 model), two calibrations and a review
-that accepts each by hash. The meshes' build (hull.py on the staged data) is replaced by a stub that writes a
-small mesh whose hash the freeze set names. numpy only.
+ficus from set f2, ship and drums from r1: each scene's fits record and seed-0 model), the reference speed (bench
+--reference-speed's record) and a review that accepts each by hash. The meshes' build (hull.py on the data) is
+replaced by a stub that returns small meshes whose hashes the fits records name. numpy only.
 
     python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_freezepkg.py'
 """
@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -29,13 +30,11 @@ import gatefit  # noqa: E402
 import tetloop  # noqa: E402
 import tetmesh  # noqa: E402
 
-MESH = tetmesh.build(40, seed=7)
+MESHES = {scene: tetmesh.build(40, seed=7 + k) for k, scene in enumerate(freezepkg.SCENES)}
 
 
-def stub_meshes(scratch, into, lego, ficus):
-    for scene in ("lego", "ficus"):
-        tetmesh.save(MESH, into / f"{scene}.npz")
-    return {"lego": MESH.meta["sha256"], "ficus": MESH.meta["sha256"]}
+def stub_meshes(scratch, fits):
+    return dict(MESHES)
 
 
 class Scratch(unittest.TestCase):
@@ -48,50 +47,47 @@ class Scratch(unittest.TestCase):
             shutil.copytree(CAMPAIGN / d, code / d, ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copy(refcommon.workflow_template(CAMPAIGN), code / "workflows")
         self.commit("a" * 40, False)
-        fset = S / "phase1" / "freeze" / "f1"
-        fset.mkdir(parents=True)
-        for scene in ("lego", "ficus"):
-            fits = [{"seed": s, "wall_seconds": 1000.0 + s, "psnr": 26.3 + 0.01 * s, "ssim": 0.914} for s in range(10)]
-            rec = {"scene": scene, "mesh_sha256": MESH.meta["sha256"], "fits": fits, "quality": gatefit.thresholds(fits),
-                   "short": [], "render": []}
-            if scene == "lego":
-                rec["short"] = [{"seed": s, "wall_seconds": 200.0 + s} for s in range(10)]
-                rec["render"] = [{"median": 240.0 + s} for s in range(10)]
-            (fset / f"{scene}.json").write_text(json.dumps(rec))
-        T = len(MESH.tets)
-        tetloop.save_model(fset / "lego-model.npz", {"density": np.zeros(T), "sh": np.zeros((T, 4, 3))},
-                           {"recipe": tetloop.RECIPE, "iterations": 2500, "mesh_sha256": MESH.meta["sha256"]})
-        self.cal = {}
-        for name, block in (("gradcheck", {"gradcheck": {"tolerances": {"regular": {"image": {"rel_l2": 1e-4}}},
-                                                        "judged": {}, "rtol": 1e-3, "atol": 1e-4}}),
-                            ("renderdiff", {"renderdiff": {"tolerances": {"ring": {"psnr": 60.0}}, "bad_level": 1 / 255}})):
-            path = S / "phase0" / "runs" / "cal" / name / "calibration.json"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"proposed": block, "findings": [], "review": [],
-                                        "fitted_sha256": freezepkg.sha256(fset / "lego-model.npz")}))
-            self.cal[name] = path
+        self.paths = {}
+        for scene, mesh in MESHES.items():
+            fset = S / "phase1" / "freeze" / ("f2" if scene in ("lego", "ficus") else "r1")
+            fset.mkdir(parents=True, exist_ok=True)
+            fits = [{"seed": s, "wall_seconds": 1000.0 + s, "psnr": 26.3 + 0.01 * s, "ssim": 0.914} for s in range(3)]
+            (fset / f"{scene}.json").write_text(json.dumps({"scene": scene, "mesh_sha256": mesh.meta["sha256"],
+                                                            "fits": fits, "quality": gatefit.thresholds(fits)}))
+            T = len(mesh.tets)
+            tetloop.save_model(fset / f"{scene}-model.npz", {"density": np.zeros(T), "sh": np.zeros((T, 4, 3))},
+                               {"recipe": tetloop.RECIPE, "iterations": 2500, "mesh_sha256": mesh.meta["sha256"]})
+            self.paths[f"fits_{scene}"] = fset / f"{scene}.json"
+            self.paths[f"model_{scene}"] = fset / f"{scene}-model.npz"
+        self.write_speed()
         self.write_review()
+
+    def write_speed(self, **over):
+        runs = {s: [100.0 * (k + 1) + r for r in range(5)] for k, s in enumerate(freezepkg.SCENES)}
+        speed = {"tool": "bench.py --reference-speed", "runs": 5, "status": "measured",
+                 "start_sha256": refcommon.tree_hash(self.S / "code" / "reference" / "start"),
+                 "inputs": {s: {"mesh_sha256": MESHES[s].meta["sha256"],
+                                "model_sha256": freezepkg.sha256(self.paths[f"model_{s}"])} for s in freezepkg.SCENES},
+                 "scenes": {s: {"runs": runs[s], "prepare_seconds": [0.5] * 5, "raw": []} for s in freezepkg.SCENES}}
+        speed.update(over)
+        path = self.S / "phase1" / "freeze" / "r1" / "reference-speed.json"
+        path.write_text(json.dumps(speed))
+        self.paths["reference_speed"] = path
 
     def commit(self, sha: str, dirty: bool):
         (self.S / "code" / "COMMIT").write_text(json.dumps({"commit": sha, "dirty": dirty}))
 
     def write_review(self, **over):
-        fset = self.S / "phase1" / "freeze" / "f1"
         review = {"format": freezepkg.REVIEW_FORMAT, "reviewer": "Book", "date": "2026-11-14",
-                  "accept": {"gradcheck_calibration": freezepkg.sha256(self.cal["gradcheck"]),
-                             "renderdiff_calibration": freezepkg.sha256(self.cal["renderdiff"]),
-                             "freeze_lego": freezepkg.sha256(fset / "lego.json"),
-                             "freeze_ficus": freezepkg.sha256(fset / "ficus.json"),
-                             "model_lego": freezepkg.sha256(fset / "lego-model.npz")},
-                  "paths": {k: str(p.relative_to(self.S)) for k, p in (("gradcheck_calibration", self.cal["gradcheck"]),
-                                                                       ("renderdiff_calibration", self.cal["renderdiff"]))},
+                  "accept": {k: freezepkg.sha256(p) for k, p in self.paths.items()},
+                  "paths": {k: str(p.relative_to(self.S)) for k, p in self.paths.items()},
                   "notes": {}, "tolerance_overrides": {}}
         review.update(over)
         self.review = self.S / "review.json"
         self.review.write_text(json.dumps(review))
 
     def assemble(self):
-        return freezepkg.assemble(self.S, "f1", self.review, build=stub_meshes)
+        return freezepkg.assemble(self.S, "r1", self.review, build=stub_meshes)
 
     def tearDown(self):
         for dirpath, _, filenames in os.walk(self.tmp.name):
@@ -103,58 +99,46 @@ class AssembleTest(Scratch):
     def test_a_freeze_from_reviewed_inputs(self):
         freeze = self.assemble()
         frozen = self.S / "frozen"
-        self.assertEqual(sorted(freezepkg.files_under(frozen)), ["freeze.json", "manifest.json", "meshes/ficus.npz",
-                                                                  "meshes/lego.npz"])
-        self.assertEqual(freezepkg.files_under(self.S / "frozen-models"), ["lego.npz"])
+        self.assertEqual(sorted(freezepkg.files_under(frozen)), ["freeze.json", "manifest.json", "meshes/lego.npz"])
+        self.assertEqual(freezepkg.files_under(self.S / "frozen-models"), ["lego.npz"])  # the visible scene's
+        self.assertEqual(freezepkg.files_under(self.S / "frozen-hidden"),
+                         [f"{s}/{f}" for s in ("drums", "ficus", "ship") for f in ("mesh.npz", "model.npz")])
         saved = json.loads((frozen / "freeze.json").read_text())
-        self.assertEqual(saved["gradcheck"], json.loads(self.cal["gradcheck"].read_text())["proposed"]["gradcheck"])
-        self.assertEqual(saved["renderdiff"], json.loads(self.cal["renderdiff"].read_text())["proposed"]["renderdiff"])
-        self.assertEqual(saved["reference"]["fit_lego_seconds"], 1004.5)
-        self.assertEqual(saved["reference"]["short_fit_lego_seconds"], 204.5)
-        # The noise floor: the fits 1000..1009 s vary by 0.3%, so the 2% floor holds, not 3 CVs.
-        import statistics
-        fits = [1000.0 + s for s in range(10)]
-        self.assertAlmostEqual(saved["reference"]["fit_lego_cv"], statistics.stdev(fits) / statistics.mean(fits))
-        self.assertEqual(saved["reference"]["min_improvement"], 0.02)
-        self.assertEqual(saved["reference"]["render_ms"], 244.5)
+        self.assertEqual(saved["scenes"]["ship"], {"mesh_sha256": MESHES["ship"].meta["sha256"],
+                                                   "model_sha256": freezepkg.sha256(self.paths["model_ship"])})
+        self.assertEqual(saved["reference"]["scenes"]["lego"]["ms"], 102.0)  # the median of the runs' medians
+        self.assertEqual(saved["reference"]["scenes"]["drums"]["ms"], 402.0)
+        # The noise floor: the runs' geometric means vary by about 1%, so the 2% floor holds, not 3 CVs.
+        self.assertLess(saved["reference"]["geomean_cv"], 0.02 / 3 + 0.01)
+        self.assertEqual(saved["reference"]["min_improvement"], max(0.02, 3 * saved["reference"]["geomean_cv"]))
+        self.assertEqual((saved["quality"]["psnr_mean_min"], saved["quality"]["psnr_worst_min"]), (40.0, 35.0))
+        self.assertIn("psnr_min", saved["quality"]["fits"]["ship"])  # the fits' test quality, for Part 2
+        self.assertEqual(saved["prepare_seconds"], 60.0)
         self.assertEqual((saved["aos_commit"], saved["review_sha256"]), ("a" * 40, freezepkg.sha256(self.review)))
-        self.assertIn("reference/tetref/vectorized.py", saved["measured_code"])
-        self.assertNotIn("reference/purity.py", saved["measured_code"])
-        self.assertEqual(freezepkg.writable_anywhere(frozen) + freezepkg.writable_anywhere(self.S / "frozen-models"), [])
+        for f in ("reference/renderchild.py", "reference/preparechild.py", "reference/artifact.py",
+                  "reference/tetref/vectorized.py", "reference/start/tetcand/__init__.py"):
+            self.assertIn(f, saved["measured_code"])
+        for f in ("reference/purity.py", "reference/tetloop.py", "reference/gradchild.py", "reference/bench.py"):
+            self.assertNotIn(f, saved["measured_code"])
+        for d in ("frozen", "frozen-models", "frozen-hidden"):
+            self.assertEqual(freezepkg.writable_anywhere(self.S / d), [])
         self.assertEqual(freezepkg.check(self.S), [])
         self.assertEqual(freeze["inputs"]["model_lego"], json.loads(self.review.read_text())["accept"]["model_lego"])
 
     def test_refusals(self):
-        def fset():  # each case gets a fresh scratch (setUp), so the path is looked up when used
-            return self.S / "phase1" / "freeze" / "f1"
-
-        def edit_record(scene, **fields):
-            path = fset() / f"{scene}.json"
+        def fits(scene, **fields):
+            path = self.paths[f"fits_{scene}"]
             path.write_text(json.dumps(dict(json.loads(path.read_text()), **fields)))
-            self.write_review()  # reviewed as changed: what is refused is the content itself
-
-        def fitted(name, sha):
-            path = self.cal[name]
-            path.write_text(json.dumps(dict(json.loads(path.read_text()), fitted_sha256=sha)))
-            self.write_review()  # reviewed as it is: the calibration itself is what is refused
-
-        def unanswered():
-            self.cal["gradcheck"].write_text(json.dumps({"proposed": {}, "review": [],
-                                                         "findings": ["regular: sh.rel_l2 reaches 0.02"]}))
             self.write_review()
 
         cases = [
-            ("hashes to", lambda: (fset() / "lego.json").write_text((fset() / "lego.json").read_text() + " ")),
-            ("no decision in the review's notes", unanswered),
+            ("hashes to", lambda: self.paths["fits_lego"].write_text(self.paths["fits_lego"].read_text() + " ")),
             ("tolerance_overrides must be {}", lambda: self.write_review(tolerance_overrides={"x": 1})),
             ("dirty tree", lambda: self.commit("a" * 40, True)),
-            ("fits for seeds", lambda: edit_record("ficus", fits=[{"seed": 0, "wall_seconds": 1, "psnr": 1, "ssim": 1}])),
-            ("do not recompute", lambda: edit_record("lego", quality={"psnr_min": 99.0})),
-            ("no path inside the scratch", lambda: self.write_review(paths={"gradcheck_calibration": "/etc/x",
-                                                                           "renderdiff_calibration": "x"})),
-            ("gradcheck calibration was measured on no fitted model", lambda: fitted("gradcheck", None)),
-            ("renderdiff calibration was measured on fitted model 0123456789ab, not the frozen lego model",
-             lambda: fitted("renderdiff", "0123456789ab" + "0" * 52)),
+            ("no path inside the scratch", lambda: self.write_review(paths={"fits_lego": "/etc/x"})),
+            ("not 5 measured runs", lambda: (self.write_speed(runs=3), self.write_review())),
+            ("another start package", lambda: (self.write_speed(start_sha256="0" * 64), self.write_review())),
+            ("these four scenes", lambda: (self.write_speed(inputs={}), self.write_review())),
         ]
         for want, setup in cases:
             with self.subTest(want=want):
@@ -164,14 +148,18 @@ class AssembleTest(Scratch):
                 with self.assertRaisesRegex(ValueError, want):
                     self.assemble()
 
+    def test_the_meshes_are_held_to_the_size_freeze_and_the_fits(self):
+        with mock.patch.object(freezepkg, "SCENES", ("lego",)):
+            fits = {"lego": {"mesh_sha256": "0" * 64}}
+            with mock.patch("hull.build", return_value=MESHES["lego"]):
+                with self.assertRaisesRegex(ValueError, "not freeze-size.json's"):
+                    freezepkg.build_meshes(self.S, fits)
+
     def test_a_model_not_of_the_frozen_recipe(self):
-        fset = self.S / "phase1" / "freeze" / "f1"
-        T = len(MESH.tets)
-        tetloop.save_model(fset / "lego-model.npz", {"density": np.zeros(T), "sh": np.zeros((T, 4, 3))},
-                           {"recipe": dict(tetloop.RECIPE, iterations=10), "mesh_sha256": MESH.meta["sha256"]})
-        for path in self.cal.values():  # calibrated on this model too: what is refused is the model itself
-            path.write_text(json.dumps(dict(json.loads(path.read_text()),
-                                            fitted_sha256=freezepkg.sha256(fset / "lego-model.npz"))))
+        T = len(MESHES["ship"].tets)
+        tetloop.save_model(self.paths["model_ship"], {"density": np.zeros(T), "sh": np.zeros((T, 4, 3))},
+                           {"recipe": dict(tetloop.RECIPE, iterations=10), "mesh_sha256": MESHES["ship"].meta["sha256"]})
+        self.write_speed()
         self.write_review()
         with self.assertRaisesRegex(ValueError, "frozen recipe"):
             self.assemble()
@@ -198,9 +186,10 @@ class CheckTest(Scratch):
             "reference/extra.py is not in the manifest": lambda: (self.S / "code" / "reference" / "extra.py").write_text(""),
             "meshes/lego.npz has changed": lambda: self.edit(self.S / "frozen" / "meshes" / "lego.npz", b"x"),
             "lego.npz has changed": lambda: self.edit(self.S / "frozen-models" / "lego.npz", b"x"),
+            "ship/model.npz has changed": lambda: self.edit(self.S / "frozen-hidden" / "ship" / "model.npz", b"x"),
             "is writable": lambda: os.chmod(self.S / "frozen" / "freeze.json", 0o644),
             "code/COMMIT is not the manifest's": lambda: self.commit("b" * 40, False),
-            "the synced measured code": lambda: (self.S / "code" / "reference" / "tetloop.py").write_text("# x\n"),
+            "the synced measured code": lambda: (self.S / "code" / "reference" / "renderchild.py").write_text("# x\n"),
         }
         for want, change in cases.items():
             with self.subTest(want=want):
@@ -214,10 +203,10 @@ class CheckTest(Scratch):
     def test_a_missing_field(self):
         path = self.S / "frozen" / "freeze.json"
         freeze = json.loads(path.read_text())
-        del freeze["reference"]["render_ms"]
+        del freeze["reference"]["min_improvement"]
         self.edit(path, json.dumps(freeze).encode())
         problems = freezepkg.check(self.S)
-        self.assertIn("freeze.json has no reference.render_ms", problems)
+        self.assertIn("freeze.json has no reference.min_improvement", problems)
 
     def test_the_cli_exit_status(self):
         self.assertEqual(freezepkg.main(["--check", "--scratch", str(self.S)]), 0)
@@ -238,7 +227,7 @@ class CodeOnlyTest(Scratch):
         out = freezepkg.code_only(self.S, self.review)
         nxt = self.S / "frozen.next"
         self.assertEqual(Path(out["into"]), nxt)
-        for rel in ("freeze.json", "meshes/lego.npz", "meshes/ficus.npz"):
+        for rel in ("freeze.json", "meshes/lego.npz"):
             self.assertEqual(freezepkg.sha256(nxt / rel), freezepkg.sha256(self.S / "frozen" / rel), rel)
         m = json.loads((nxt / "manifest.json").read_text())
         self.assertEqual((m["commit"], m["code_updates"][0]["reason"]), ("c" * 40, "purity: a new banned name"))
@@ -249,7 +238,7 @@ class CodeOnlyTest(Scratch):
         self.assertEqual(freezepkg.check(self.S), [])
 
     def test_a_change_in_the_measured_code_needs_a_new_freeze(self):
-        (self.S / "code" / "reference" / "tetloop.py").write_text("# changed\n")
+        (self.S / "code" / "reference" / "renderchild.py").write_text("# changed\n")
         self.commit("c" * 40, False)
         self.write_review(code_update={"commit": "c" * 40, "reason": "x"})
         with self.assertRaisesRegex(ValueError, "measured code changed"):

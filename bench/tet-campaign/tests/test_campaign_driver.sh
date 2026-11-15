@@ -40,14 +40,16 @@ import freezepkg
 (S / "code" / "COMMIT").write_text(json.dumps({"commit": "a" * 40, "dirty": False}))
 (S / "frozen-models" / "lego.npz").write_bytes(b"model")
 code = freezepkg.code_hashes(S / "code")
-tol = {"tolerances": {"regular": {}}}
-freeze = {"format": freezepkg.FORMAT, "reference": {"fit_lego_seconds": 900.0, "short_fit_lego_seconds": 180.0,
-          "render_ms": 250.0, "min_improvement": 0.03}, "quality": {"lego": {}, "ficus": {}}, "gradcheck": tol, "renderdiff": tol,
+(S / "frozen-hidden").mkdir(exist_ok=True)
+freeze = {"format": freezepkg.FORMAT, "scenes": {s: {} for s in freezepkg.SCENES},
+          "reference": {"scenes": {s: {"ms": 250.0} for s in freezepkg.SCENES}, "min_improvement": 0.03},
+          "quality": dict(freezepkg.QUALITY), "prepare_seconds": 60.0, "artifact": {},
           "measured_code": freezepkg.measured(code)}
 (S / "frozen" / "freeze.json").write_text(json.dumps(freeze))
 (S / "frozen" / "manifest.json").write_text(json.dumps(freezepkg.manifest(S, "a" * 40, [])))
 freezepkg.read_only(S / "frozen")
 freezepkg.read_only(S / "frozen-models")
+freezepkg.read_only(S / "frozen-hidden")
 PY
 echo '{"stages": {}}' > "$S/staged.json"
 echo 'def render(mesh, params, camera): ...' > "$S/start/renderer/__init__.py"
@@ -110,7 +112,8 @@ shutil.copytree(cand, os.path.join(rd, "bench", "measured"))
 round_no = int(os.path.basename(rd).split("-")[0])
 with open(os.path.join(rd, "bench", "record.json"), "w") as f:
     json.dump({"tool": "bench.py", "status": "measured", "round": round_no, "candidate_sha256": measured,
-               "archived": "measured", "speedup_fit": 2.0, "speedup_render": 3.0}, f)
+               "archived": "measured", "speedup": float(os.environ.get("STUB_SPEEDUP", "2.0")),
+               "scenes": {"lego": {"speedup": 2.5}}}, f)
 scopes = [os.path.join(rd, "bench"), cand]
 sys.path.insert(0, ref)
 import workhash
@@ -138,10 +141,10 @@ if mode == "swap":
         f.write("# swapped after the archive\n")
 gate_check("recordcheck", [f"{ref}/recordcheck.py", "--record", os.path.join(rd, "bench", "record.json"),
                            "--archive", os.path.join(gate, "archive"), "--round", str(round_no)])
-fit = float(os.environ.get("STUB_FIT", "450"))
-for name in ("purity", "build", "gradcheck", "renderdiff", "fit-lego", "fit-ficus"):
-    passed = not (mode == "refuse" and name == "fit-ficus")
-    report = {"fit": {"wall_seconds": fit}, "quality": {"pass": passed}} if name.startswith("fit-") else {"ok": True}
+for name in ("purity", "build", "renderqual"):
+    passed = not (mode == "refuse" and name == "renderqual")
+    report = {"scenes": {"ship": {"passed": passed, "psnr": {"mean": 50.0, "worst": 30.0 if not passed else 45.0}}}} \
+        if name == "renderqual" else {"ok": True}
     data = refcommon.report_bytes(report)
     with open(os.path.join(gate, f"{name}.json"), "wb") as f:
         f.write(data)
@@ -270,8 +273,8 @@ done
 drive STUB_AOS=refuse -- c1 1
 seed=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readlines()[-1])["seed"])' "$T/aos.log")
 if (( status == 0 )) && [[ $(field c1 round_end 1 outcome) == refused && $seed == "$sha" &&
-  $(field c1 round_start 1 candidate_sha256) == "$sha" && $(field c1 round_end 1 refused_by) == "gate check fit-ficus" ]]; then
-  ok "round 2 starts from the best and is refused by fit-ficus"
+  $(field c1 round_start 1 candidate_sha256) == "$sha" && $(field c1 round_end 1 refused_by) == "gate check renderqual" ]]; then
+  ok "round 2 starts from the best and is refused by renderqual"
 else bad "round 2" "exit $status, seed $seed, best $sha"; fi
 
 # 2. Two more refusals: three in a row stop the campaign, and the job says so with exit 0.
@@ -284,7 +287,7 @@ drive STUB_AOS=accept -- c1 1
 (( status == 0 )) && [[ $(ends c1) == 4 ]] && ok "a stopped campaign runs nothing more" || bad "stopped stays stopped" "exit $status"
 python3 -I "$pkg/campaign/analyze.py" "$S/campaigns/c1" --json "$T/analysis.json" > "$T/out" 2>&1
 status=$?
-(( status == 0 )) && grep -q '| 1.1 | accepted (best) |' "$T/out" && grep -q 'gate check fit-ficus' "$T/out" &&
+(( status == 0 )) && grep -q '| 1.1 | accepted (best) |' "$T/out" && grep -q 'gate check renderqual' "$T/out" &&
   ok "analyze reads what the driver left" || bad "analyze" "exit $status"
 
 # 3. A run that dies leaves no verdict: infrastructure, rerun as attempt 2 of the same round.

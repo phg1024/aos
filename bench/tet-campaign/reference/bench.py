@@ -1,12 +1,13 @@
-"""The trusted benchmark: the candidate's speed, for the agents. Run by the benchmarker, in the form the
-instrument rules accept:
+"""The trusted benchmark: the candidate's render speed on every scene's fitted model (decision 12), for the
+agents. Run by the benchmarker, in the form the instrument rules accept:
 
     python3 -I /abs/reference/bench.py --round=N > record.json
+    python3 -I /abs/reference/bench.py --reference-speed K --config CONFIG.json --out OUT.json   # the freeze's
 
 Its configuration comes only from AOS_TET_BENCH_CONFIG, the driver's read-only trusted/bench.json (round,
-candidate, bench_dir, frozen, visible, env, gpu), never from an agent. This process alone writes stdout,
-once, the record; every child writes to files of its own, so no candidate code can write a byte of it.
-stderr goes to <bench_dir>/bench.log.
+candidate, bench_dir, frozen, env, gpu, and "scenes": [{"name", "mesh", "model"}]), never from an agent. This
+process alone writes stdout, once, the record; every child writes to files of its own, so no candidate code
+can write a byte of it. stderr goes to <bench_dir>/bench.log.
 
 In order:
 1. refusals before anything runs (infrastructure): the config, its round, its card; a leftover process
@@ -15,18 +16,23 @@ In order:
 2. the archive: the candidate is copied to <bench_dir>/archived (refcommon.copy_candidate) and refused if
    the copy's hash differs from the source's; the record names that copy and its hash, and recordcheck ties
    the record to it. Everything after reads the copy: build.build in this run's own work directory.
-3. the fits (fitrun.fit, a fifth of the iterations on lego's train split, each a whole confined process
-   timed by this one): one reference fit, then K candidate fits. The reference is only the drift check,
-   against frozen/freeze.json's reference short_fit_lego_seconds: beyond DRIFT, infrastructure.
-4. render speed: renderchild.py with the candidate, on the frozen fitted model (or a sampled one before
-   the freeze); poses are drawn now and fed over a pipe one at a time, WARMUP untimed and POSES timed, each
-   from its line to the child's answer. Then two of the timed poses, chosen now at random, are rendered by
-   the reference in float64 and compared with renderdiff's ring tolerances: a candidate fast only when
-   benchmarked is refused.
-5. the record: medians and every raw time, speedups against freeze.json's reference values only (never the
-   round's own reference fit), freeze.json's sha256 and the values used.
+3. per scene, in the config's order: the scene's mesh and model must be the freeze's; the candidate's
+   prepare (childrun.prepare, PREPARE_SECONDS at most, reported, not frame time) and its artifact checked
+   (artifact.check: the reference's mesh); then its frames over the pipe (childrun.frames): ring poses at
+   400 x 400 drawn now (poses.ring_pose), WARMUP untimed and POSES timed, each from its line to the child's
+   answer; then SPOT of the timed poses, chosen now at random, rendered by the reference (tetref, float32,
+   no_grad, the original model), each at least the freeze's psnr_worst_min against it: a candidate fast
+   only when benchmarked is refused. The scene's speedup is the freeze's reference frame time over the
+   median.
+4. the drift check: the reference itself (reference/start, the round-1 start, built here) on the first
+   scene, its median against the freeze's: beyond DRIFT, infrastructure.
+5. the record: per scene the frame times (median and every raw time), the speedup, the prepare's seconds and
+   the artifact's tet count, per-tet values and aux bytes; "speedup", the geometric mean over the scenes,
+   which the campaign's 50x is judged on; freeze.json's sha256 and the values used.
 status is "measured" or "refused" (with the reason); "infrastructure" (or null) says the round must be rerun.
-Exit status 0 once a record is written.
+--reference-speed measures the freeze's reference (the start package, as any candidate is measured) K times
+over the config's scenes, without the spot check or the drift check, into OUT. Exit status 0 once a record
+is written.
 """
 
 from __future__ import annotations
@@ -34,14 +40,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import random
 import secrets
-import select
 import shutil
-import signal
 import statistics
-import subprocess
 import sys
 import tempfile
 import time
@@ -51,24 +55,25 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import artifact  # noqa: E402
+import childrun  # noqa: E402
 import fitrun  # noqa: E402
 import landlock  # noqa: E402
 import memcap  # noqa: E402
+import poses as posegen  # noqa: E402
 import refcommon  # noqa: E402
-import tetloop  # noqa: E402
+import tetmesh  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-K = 5
-SHORT_ITERATIONS = tetloop.RECIPE["iterations"] // 5
 DRIFT = 0.10
-WARMUP, POSES, SPOT = 3, 24, 2
-BUILD_LIMIT, FIT_LIMIT, RENDER_LIMIT = 900.0, 600.0, 300.0
+WARMUP, POSES, SPOT = 3, 24, 3
+BUILD_LIMIT, RENDER_LIMIT = 900.0, 300.0
 # The benchmarker's run allows make_workflow.BENCH_RUN_SECONDS (2,400); each step gets the less of its own
 # limit and what is left of this, so a record is always written in time.
 BUDGET_SECONDS = 2280.0
 MIN_STEP_SECONDS = 30.0
-RESPONSE_SECONDS = 60.0
 JOB_CPUS, JOB_MEMORY_BYTES = 8, 16 << 30  # what Ray gives the job (submit.sh)
+START = HERE / "start"
 
 
 class Refused(Exception):
@@ -163,120 +168,134 @@ def free_name(parent: Path, stem: str) -> Path:
     raise Refused(f"no free name for {stem} in {parent}")
 
 
-# --- render speed over the pipe -----------------------------------------------------------------------
-
-def read_line(stream, deadline: float) -> str:
-    """One line from a child's pipe, or "" at its end; Infrastructure past the deadline."""
-    buf = b""
-    fd = stream.fileno()
-    while not buf.endswith(b"\n"):
-        left = deadline - time.monotonic()
-        if left <= 0 or not select.select([fd], [], [], left)[0]:
-            raise TimeoutError("no answer from the render child")
-        chunk = os.read(fd, 1)
-        if not chunk:
-            return buf.decode(errors="replace")
-        buf += chunk
-    return buf.decode(errors="replace").rstrip("\n")
-
-
-def render_speed(python: str, spec: dict, read: list, out: Path, poses: list, gpu, nvml, confine,
-                 limit: float = RENDER_LIMIT) -> dict:
-    """{"warmup_ms", "ms", "seconds", "nvml", "status", "error"}: the child set up, then each pose timed
-    from its line to the child's answer, which must carry the pose's nonce."""
-    preexec = confine(read=[str(p) for p in read], out=str(out), gpu=gpu)
-    err = open(out / "stderr.txt", "xb")
-    proc = subprocess.Popen([python, "-I", str(HERE / "renderchild.py"), json.dumps(spec)],
-                            env=fitrun.child_env(out, tetloop.ALLOC_CONF), stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=err, preexec_fn=preexec, start_new_session=True,
-                            cwd=str(out))
-    result = {"warmup_ms": [], "ms": [], "error": None, "killed_by_parent": None}
-    start = time.monotonic()
-    deadline = start + limit
-
-    def kill(why):
-        if result["killed_by_parent"] is None:
-            result["killed_by_parent"] = why
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-    watch = None
-    if nvml is not None and gpu:
-        card = nvml.card(gpu)
-        watch = memcap.Watch(lambda: nvml.processes(card), root_pid=proc.pid, limit_mib=fitrun.LIMIT_MIB,
-                             on_over=lambda: kill("memcap"))
-        watch.__enter__()
-    try:
-        if read_line(proc.stdout, deadline) != "ready":
-            raise RuntimeError("the render child did not set up")
-        for i, camera in enumerate(poses):
-            nonce = secrets.token_hex(8)
-            line = json.dumps({"i": i, "nonce": nonce, "camera": camera}) + "\n"
-            t0 = time.monotonic()
-            proc.stdin.write(line.encode())
-            proc.stdin.flush()
-            answer = read_line(proc.stdout, min(deadline, time.monotonic() + RESPONSE_SECONDS))
-            ms = (time.monotonic() - t0) * 1000
-            if answer != f"done {i} {nonce}":
-                raise RuntimeError(f"pose {i}: the answer {answer[:60]!r} is not the child's")
-            (result["warmup_ms"] if i < WARMUP else result["ms"]).append(round(ms, 3))
-        proc.stdin.write(b'{"end": true}\n')
-        proc.stdin.flush()
-        if read_line(proc.stdout, deadline) != "saved":
-            raise RuntimeError("the render child did not save its images")
-        proc.stdin.close()
-        result["status"] = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
-    except (TimeoutError, RuntimeError, OSError, subprocess.TimeoutExpired, ValueError) as e:
-        result["error"] = f"{type(e).__name__}: {e}"
-        kill(result["killed_by_parent"] or "error")
-        result["status"] = proc.wait()
-    finally:
-        if watch is not None:
-            watch.__exit__(None, None, None)
-            result["nvml"] = watch.result()
-        err.close()
-    result["seconds"] = round(time.monotonic() - start, 3)
-    left = fitrun.descendants()
-    for pid in left:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    result["leftovers"] = sorted(left)
-    result["stderr_tail"] = (out / "stderr.txt").read_bytes()[-2000:].decode("utf-8", "replace")
-    return result
-
-
-def batch_render(python: str, spec: dict, read: list, out: Path, gpu, nvml, confine, health,
-                 limit: float = RENDER_LIMIT) -> tuple:
-    """(kind, reason) of renderchild's batch mode (the reference's spot-check renders)."""
-    run = fitrun.run([python, "-I", str(HERE / "renderchild.py"), json.dumps(spec)], read, out, gpu, limit,
-                     nvml, confine, tetloop.ALLOC_CONF)
-    return fitrun.classify(run, health)
-
-
 # --- the bench ----------------------------------------------------------------------------------------
 
 def frozen_values(frozen: Path) -> dict:
     data = (frozen / "freeze.json").read_bytes()
     freeze = json.loads(data)
-    ref = freeze["reference"]
     return {"freeze_sha256": hashlib.sha256(data).hexdigest(),
-            "fit_lego_seconds": float(ref["fit_lego_seconds"]),
-            "short_fit_lego_seconds": float(ref["short_fit_lego_seconds"]), "render_ms": float(ref["render_ms"]),
-            "ring_tolerances": freeze["renderdiff"]["tolerances"]["ring"]}
+            "reference_ms": {k: float(v["ms"]) for k, v in freeze["reference"]["scenes"].items()},
+            "scenes": freeze["scenes"], "psnr_worst_min": float(freeze["quality"]["psnr_worst_min"])}
+
+
+def geomean(values: list) -> float:
+    return math.exp(sum(math.log(v) for v in values) / len(values))
+
+
+def psnr(a: np.ndarray, b: np.ndarray) -> float:
+    d = np.clip(a.astype(np.float64), 0, 1) - np.clip(b.astype(np.float64), 0, 1)
+    mse = float((d ** 2).mean())
+    return 300.0 if mse == 0 else min(-10 * math.log10(mse), 300.0)
+
+
+def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Path, gpu, nvml, confine, health,
+                within, device: str, rng, spot_min: float | None) -> dict:
+    """One scene's prepare, frames and (with spot_min) spot check: {"prepare_seconds", "artifact", "ms",
+    "warmup_ms", "median", "spot_check"}. Raises Refused or Infrastructure."""
+    name, mesh_path, model_path = scene["name"], Path(scene["mesh"]).resolve(), Path(scene["model"]).resolve()
+    mesh = tetmesh.load(mesh_path)
+    if mesh.meta["sha256"] != want.get("mesh_sha256") or refcommon.file_sha256(model_path) != want.get("model_sha256"):
+        raise Infrastructure(f"{name}: the configured mesh or model is not the freeze's")
+    out = {}
+    prep = work / f"{name}-prepare"
+    prep.mkdir()
+    (prep / "artifact").mkdir()
+    run = childrun.prepare(python, {"build": str(build_dir), "mesh": str(mesh_path), "params": str(model_path),
+                                    "device": device, "out": str(prep), "artifact": str(prep / "artifact")},
+                           [HERE, build_dir, mesh_path, model_path], prep, gpu, nvml, confine)
+    out["prepare_seconds"] = run.get("prepare_seconds")
+    kind, why = childrun.classify(run, health)
+    if kind == "infrastructure":
+        raise Infrastructure(f"{name} prepare: {why}")
+    if kind != "ok":
+        raise Refused(f"{name} prepare: {why}")
+    check = artifact.check(prep / "artifact", want["mesh_sha256"])
+    out["artifact"] = {k: check.get(k) for k in ("tets", "per_tet_values", "aux_bytes", "aux_cap")}
+    if not check["passed"]:
+        raise Refused(f"{name} artifact: {check['reason']}")
+    cams = [posegen.ring_pose(rng) for _ in range(WARMUP + POSES)]
+    rout = work / f"{name}-frames"
+    rout.mkdir()
+    spec = {"build": str(build_dir), "artifact": str(prep / "artifact"), "device": device, "out": str(rout),
+            "poses": None}
+    r = childrun.frames(python, spec, [HERE, build_dir, prep / "artifact"], rout, cams, gpu, nvml, confine,
+                        within(RENDER_LIMIT), WARMUP)
+    out.update(ms=r["ms"], warmup_ms=r["warmup_ms"], setup_seconds=r.get("setup_seconds"), median=None)
+    kind, why = childrun.classify(r, health)
+    if kind == "infrastructure":
+        raise Infrastructure(f"{name} frames: {why}")
+    if kind != "ok":
+        raise Refused(f"{name} frames: {why}")
+    out["median"] = statistics.median(r["ms"])
+    if spot_min is None:
+        return out
+    spot = sorted(rng.sample(range(WARMUP, WARMUP + POSES), SPOT))
+    sout = work / f"{name}-spot"
+    sout.mkdir()
+    sspec = {"renderer": "tetref", "mesh": str(mesh_path), "params": str(model_path), "dtype": "float32",
+             "device": device, "out": str(sout), "poses": [cams[i] for i in spot]}
+    kind, why = childrun.batch(python, sspec, [HERE, mesh_path, model_path], sout, gpu, nvml, confine, health,
+                               within(RENDER_LIMIT))
+    if kind != "ok":
+        raise Infrastructure(f"{name}: the reference's spot-check render: {why}")
+    out["spot_check"] = []
+    for k, i in enumerate(spot):
+        try:
+            got = np.load(rout / f"pose-{i}.npy", allow_pickle=False)
+        except (OSError, ValueError):
+            raise Refused(f"{name}: no image for pose {i} under bench") from None
+        want_img = np.load(sout / f"pose-{k}.npy", allow_pickle=False)
+        if got.shape != want_img.shape or got.dtype != np.float32 or not np.isfinite(got).all():
+            raise Refused(f"{name}: pose {i} under bench is {got.dtype} {list(got.shape)}, not the reference's")
+        value = psnr(got, want_img)
+        out["spot_check"].append({"pose": i, "psnr": value})
+        if value < spot_min:
+            raise Refused(f"render differs from the reference under bench ({name}, pose {i}): psnr {value:.2f} dB, "
+                          f"under {spot_min:g}")
+    return out
+
+
+def preflight(config: dict, round_no: int | None, device: str, nvml, proc: str, record: dict) -> tuple:
+    """The refusals before anything runs; (bench_dir, frozen, gpu, nvml)."""
+    if round_no is not None and config.get("round") != round_no:
+        raise Infrastructure(f"the bench config is for round {config.get('round')}, not {round_no}")
+    bench_dir, frozen = Path(config["bench_dir"]), Path(config.get("frozen", ""))
+    gpu = config.get("gpu") if device == "cuda" else None
+    if device == "cuda" and os.environ.get("CUDA_VISIBLE_DEVICES") != gpu:
+        raise Infrastructure("CUDA_VISIBLE_DEVICES is not the config's card")
+    if not config.get("scenes"):
+        raise Infrastructure("the bench config names no scenes")
+    left = leftovers(bench_dir.parent, bench_dir, proc)
+    if left:
+        raise Infrastructure(f"leftover process {left[0][0]} ({left[0][1]})"
+                             + (f" and {len(left) - 1} more" if len(left) > 1 else ""))
+    if nvml is None and device == "cuda":
+        nvml = memcap.Nvml()
+    if nvml is not None and gpu:
+        card = nvml.card(gpu)
+        on_card = nvml.processes(card)
+        if on_card:
+            raise Infrastructure(f"card busy: compute process {[p for p, _ in on_card]}")
+        record["card"] = nvml.snapshot(card)
+    record["host"] = host()
+    return bench_dir, frozen, gpu, nvml
+
+
+def node_healthy() -> bool:
+    import subprocess
+    try:
+        return subprocess.run(["bash", str(HERE.parent / "node" / "health.sh")], capture_output=True,
+                              timeout=120).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def bench(config: dict, round_no: int, python: str = sys.executable, confine=landlock.confine, nvml=None,
           health=None, device: str = "cuda", proc: str = "/proc", rng=None) -> dict:
-    import gatefit
-    import renderdiff
-    health = health or gatefit.node_healthy
+    health = health or node_healthy
     rng = rng or random.Random(secrets.randbits(64))
     record = {"tool": "bench.py", "round": round_no, "status": "refused", "reason": None, "infrastructure": None,
-              "candidate_sha256": None, "archived": None, "speedup_fit": None, "speedup_render": None}
+              "candidate_sha256": None, "archived": None, "speedup": None, "scenes": {}}
     work = None
     deadline = time.monotonic() + BUDGET_SECONDS
 
@@ -286,27 +305,9 @@ def bench(config: dict, round_no: int, python: str = sys.executable, confine=lan
             raise Refused(f"out of time: the bench's {BUDGET_SECONDS:.0f} s ran out")
         return min(limit, left)
     try:
-        if config.get("round") != round_no:
-            raise Infrastructure(f"the bench config is for round {config.get('round')}, not {round_no}")
-        bench_dir, frozen = Path(config["bench_dir"]), Path(config["frozen"])
-        candidate, train = Path(config["candidate"]), Path(config["visible"]) / "lego"
-        gpu = config.get("gpu") if device == "cuda" else None
-        if device == "cuda" and os.environ.get("CUDA_VISIBLE_DEVICES") != gpu:
-            raise Infrastructure("CUDA_VISIBLE_DEVICES is not the config's card")
-        record["frozen"] = frozen_values(frozen)
-        left = leftovers(bench_dir.parent, bench_dir, proc)
-        if left:
-            raise Infrastructure(f"leftover process {left[0][0]} ({left[0][1]})"
-                                 + (f" and {len(left) - 1} more" if len(left) > 1 else ""))
-        if nvml is None and device == "cuda":
-            nvml = memcap.Nvml()
-        if nvml is not None and gpu:
-            card = nvml.card(gpu)
-            on_card = nvml.processes(card)
-            if on_card:
-                raise Infrastructure(f"card busy: compute process {[p for p, _ in on_card]}")
-            record["card"] = nvml.snapshot(card)
-        record["host"] = host()
+        bench_dir, frozen, gpu, nvml = preflight(config, round_no, device, nvml, proc, record)
+        record["frozen"] = values = frozen_values(frozen)
+        candidate = Path(config["candidate"])
         # The archive: the copy is what is built, timed and named.
         before = refcommon.tree_hash(candidate)
         archived = free_name(bench_dir, "archived")
@@ -320,81 +321,31 @@ def bench(config: dict, round_no: int, python: str = sys.executable, confine=lan
         record["build"] = {k: b.get(k) for k in ("passed", "reason", "seconds", "extensions", "landlock_abi")}
         if not b["passed"]:
             raise Refused(f"build: {b['reason']}")
-        mesh = gatefit.frozen_mesh(frozen, "lego")
-
-        def short_fit(name: str, renderer: str, extra_read: list) -> dict:
-            out = work / name
-            out.mkdir()
-            argv = [python, "-I", str(HERE / "tetloop.py"), "--scene-dir", str(train.resolve()), "--mesh",
-                    str(mesh.resolve()), "--out", str(out), "--renderer", renderer, "--device", device,
-                    "--iterations", str(SHORT_ITERATIONS)]
-            return fitrun.fit(argv, [HERE, train.resolve(), mesh.resolve(), *extra_read], out, gpu, nvml, confine,
-                              health, within(FIT_LIMIT), tetloop.RECIPE["checkpoint_every"], tetloop.ALLOC_CONF)
-
-        ref = short_fit("reference", "tetref", [])
-        if ref["kind"] != "ok":
-            raise Infrastructure(f"the reference's short fit: {ref['reason']}")
-        drift = ref["wall_seconds"] / record["frozen"]["short_fit_lego_seconds"] - 1
-        record["reference_fit"] = {"seconds": ref["wall_seconds"], "freeze_seconds": record["frozen"]["short_fit_lego_seconds"],
-                                   "drift": drift}
+        speedups = []
+        for scene in config["scenes"]:
+            name = scene["name"]
+            if name not in values["reference_ms"] or name not in values["scenes"]:
+                raise Infrastructure(f"the freeze has no reference for {name}")
+            row = scene_speed(python, (work / "build").resolve(), scene, values["scenes"][name], work, gpu, nvml,
+                              confine, health, within, device, rng, values["psnr_worst_min"])
+            row["speedup"] = values["reference_ms"][name] / row["median"]
+            record["scenes"][name] = row
+            speedups.append(row["speedup"])
+        # The drift check: the reference itself, built here as any candidate is, on the first scene.
+        s = build.build(START, work / "start-build", confine=confine, limit=within(BUILD_LIMIT), python=python)
+        if not s["passed"]:
+            raise Infrastructure(f"the reference's build: {s['reason']}")
+        first = config["scenes"][0]
+        (work / "drift").mkdir()
+        ref = scene_speed(python, (work / "start-build").resolve(), first, values["scenes"][first["name"]],
+                          work / "drift", gpu, nvml, confine, health, within, device, rng, None)
+        drift = ref["median"] / values["reference_ms"][first["name"]] - 1
+        record["reference_drift"] = {"scene": first["name"], "median": ref["median"],
+                                     "freeze_ms": values["reference_ms"][first["name"]], "drift": drift}
         if abs(drift) > DRIFT:
-            record["infrastructure"] = f"drift: the reference's short fit {drift:+.1%} from the freeze's"
-        times = []
-        record["fit"] = {"seconds": times, "median": None}
-        for k in range(K):
-            f = short_fit(f"candidate-{k}", str((work / "build").resolve()), [(work / "build").resolve()])
-            if f["kind"] == "infrastructure":
-                raise Infrastructure(f"candidate fit {k}: {f['reason']}")
-            if f["kind"] != "ok":
-                raise Refused(f"candidate fit {k}: {f['reason']}")
-            times.append(f["wall_seconds"])
-        record["fit"]["median"] = statistics.median(times)
-        # Render speed, then the spot-check of two of the timed poses against the reference.
-        params = refcommon.frozen_model(frozen, "lego")
-        if not params.exists():
-            import gradcheck
-            import tetmesh
-            m = tetmesh.load(mesh)
-            sample = gradcheck.sample_params(np.random.default_rng(0), m.vertices, m.tets)
-            params = work / "params.npz"
-            np.savez(params, density=sample["density"].astype(np.float32), sh=sample["sh"].astype(np.float32))
-        nprng = np.random.default_rng(rng.getrandbits(64))
-        poses = [renderdiff.ring_pose(nprng) for _ in range(WARMUP + POSES)]
-        rout = work / "render"
-        rout.mkdir()
-        spec = {"renderer": str((work / "build").resolve()), "mesh": str(mesh.resolve()), "params": str(params.resolve()),
-                "device": device, "dtype": "float32", "out": str(rout), "poses": None}
-        r = render_speed(python, spec, [HERE, (work / "build").resolve(), mesh.resolve(), params.resolve()], rout, poses,
-                         gpu, nvml, confine, within(RENDER_LIMIT))
-        record["render"] = {"ms": r["ms"], "warmup_ms": r["warmup_ms"], "median": None, "nvml": r.get("nvml")}
-        if (r.get("nvml") or {}).get("foreign"):
-            raise Infrastructure(f"card busy during the render test: {r['nvml']['foreign']}")
-        if r["killed_by_parent"] == "memcap":
-            raise Refused(f"render: memcap: over {fitrun.LIMIT_MIB} MiB")
-        if r["error"] or r["status"] != 0 or r["leftovers"]:
-            raise Refused(f"render: {r['error'] or ('leftover process' if r['leftovers'] else 'exit status ' + str(r['status']))}"
-                          f" {r['stderr_tail'][-300:]}")
-        record["render"]["median"] = statistics.median(r["ms"])
-        spot = sorted(rng.sample(range(WARMUP, WARMUP + POSES), SPOT))
-        sout = work / "spot"
-        sout.mkdir()
-        sspec = dict(spec, renderer="tetref", dtype="float64", out=str(sout), poses=[poses[i] for i in spot])
-        kind, why = batch_render(python, sspec, [HERE, mesh.resolve(), params.resolve()], sout, gpu, nvml, confine, health,
-                                 within(RENDER_LIMIT))
-        if kind != "ok":
-            raise Infrastructure(f"the reference's spot-check render: {why}")
-        tol = record["frozen"]["ring_tolerances"]
-        record["spot_check"] = []
-        for k, i in enumerate(spot):
-            got = np.load(rout / f"pose-{i}.npy", allow_pickle=False)
-            want = np.load(sout / f"pose-{k}.npy", allow_pickle=False)
-            m = renderdiff.compare_job({"image": got}, {"image": want})
-            record["spot_check"].append({"pose": i, **{k2: v for k2, v in m["image"].items()}})
-            if renderdiff.judge(m, tol):
-                raise Refused(f"render differs from the reference under bench (pose {i}): {renderdiff.judge(m, tol)[0]}")
+            record["infrastructure"] = f"drift: the reference's frames on {first['name']} {drift:+.1%} from the freeze's"
         if not record["infrastructure"]:
-            record["speedup_fit"] = record["frozen"]["short_fit_lego_seconds"] / record["fit"]["median"]
-            record["speedup_render"] = record["frozen"]["render_ms"] / record["render"]["median"]
+            record["speedup"] = geomean(speedups)
         record["status"] = "measured"
     except Infrastructure as e:
         record["infrastructure"] = str(e)
@@ -410,11 +361,74 @@ def bench(config: dict, round_no: int, python: str = sys.executable, confine=lan
     return record
 
 
+def reference_speed(config: dict, runs: int, python: str = sys.executable, confine=landlock.confine, nvml=None,
+                    health=None, device: str = "cuda", proc: str = "/proc", rng=None) -> dict:
+    """The freeze's reference frame times: the start package, built and measured as a candidate is, runs
+    times over the config's scenes. {"scenes": {name: {"ms": median of the runs' medians, "runs": [...],
+    "prepare_seconds": [...]}}, "status"}."""
+    health = health or node_healthy
+    rng = rng or random.Random(secrets.randbits(64))
+    record = {"tool": "bench.py --reference-speed", "runs": runs, "status": "refused", "reason": None,
+              "infrastructure": None, "scenes": {}}
+    work = None
+    try:
+        bench_dir, _, gpu, nvml = preflight(config, None, device, nvml, proc, record)
+        # Before the freeze: the scenes' own hashes, recorded, which the freeze holds its inputs to.
+        scenes = {}
+        for scene in config["scenes"]:
+            scenes[scene["name"]] = {"mesh_sha256": tetmesh.load(Path(scene["mesh"])).meta["sha256"],
+                                     "model_sha256": refcommon.file_sha256(Path(scene["model"]))}
+        record["inputs"] = scenes
+        work = Path(tempfile.mkdtemp(prefix=".refspeed-", dir=bench_dir))
+        import build
+        b = build.build(START, work / "build", confine=confine, python=python)
+        if not b["passed"]:
+            raise Infrastructure(f"the reference's build: {b['reason']}")
+        record["start_sha256"] = refcommon.tree_hash(START)
+        for k in range(runs):
+            for scene in config["scenes"]:
+                name = scene["name"]
+                run_dir = work / f"run-{k}"
+                run_dir.mkdir(exist_ok=True)
+                row = scene_speed(python, (work / "build").resolve(), scene, scenes[name], run_dir, gpu, nvml, confine,
+                                  health, lambda limit: limit, device, rng, None)
+                r = record["scenes"].setdefault(name, {"runs": [], "prepare_seconds": [], "raw": []})
+                r["runs"].append(row["median"])
+                r["raw"].append(row["ms"])
+                r["prepare_seconds"].append(row["prepare_seconds"])
+        for r in record["scenes"].values():
+            r["ms"] = statistics.median(r["runs"])
+            r["cv"] = statistics.pstdev(r["runs"]) / statistics.mean(r["runs"]) if len(r["runs"]) > 1 else 0.0
+        record["status"] = "measured"
+    except Infrastructure as e:
+        record["infrastructure"] = record["reason"] = str(e)
+    except Refused as e:
+        record["reason"] = str(e)
+    except Exception as e:  # noqa: BLE001 - recorded
+        record["infrastructure"] = record["reason"] = f"{type(e).__name__}: {e}"
+    finally:
+        if work is not None:
+            remove(work)
+    return record
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--round", type=int, required=True)
+    ap.add_argument("--round", type=int)
+    ap.add_argument("--reference-speed", type=int)
+    ap.add_argument("--config")
+    ap.add_argument("--out")
     args = ap.parse_args(argv)
     fitrun.subreaper()
+    if args.reference_speed is not None:
+        if not (args.config and args.out) or args.round is not None or args.reference_speed < 1:
+            ap.error("--reference-speed K takes --config and --out, and no --round")
+        config = json.loads(Path(args.config).read_text())
+        record = reference_speed(config, args.reference_speed)
+        Path(args.out).write_bytes(refcommon.report_bytes(record))
+        return 0 if record["status"] == "measured" else 1
+    if args.round is None:
+        ap.error("--round is needed")
     record = {"tool": "bench.py", "round": args.round, "status": "refused", "infrastructure": None}
     path = os.environ.get("AOS_TET_BENCH_CONFIG")
     try:

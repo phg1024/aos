@@ -97,8 +97,10 @@ class WorkflowTest(unittest.TestCase):
         for aid, a in self.agents.items():
             mounted = [m["host_path"] for m in a["mounts"]]
             readable = a["capabilities"].get("read_paths", [])
-            if aid not in ("verifier", "coordinator"):
+            if aid not in ("verifier", "coordinator", "benchmarker"):  # bench reads the hidden scenes in its run
                 self.assertNotIn(hidden, mounted + readable, aid)
+            if aid == "benchmarker":
+                self.assertNotIn(hidden, readable)  # mounted for bench.py, never read by the agent's own tools
             self.assertNotIn("message_agent", a["capabilities"]["tools"])
             for cap in (a["capabilities"], a.get("delegable", {})):
                 self.assertFalse(cap.get("allow_network") or cap.get("unconfined_run"), aid)
@@ -110,20 +112,13 @@ class WorkflowTest(unittest.TestCase):
                 for b_path in mounted[i + 1:]:
                     self.assertFalse(render.nested(a_path, b_path), (aid, a_path, b_path))
 
-    def test_only_the_benchmarker_and_the_verifier_read_the_fitted_models(self):
-        # frozen-models/ holds the reference's fitted lego model: the material for a memorised-model cheat.
-        for aid, a in self.agents.items():
-            mounted = [m["host_path"] for m in a["mounts"]]
-            readable = a["capabilities"].get("read_paths", [])
-            if aid in ("benchmarker", "verifier"):
-                self.assertIn("__MODELS__", readable, aid)
-            else:
-                self.assertNotIn("__MODELS__", readable, aid)
-            if aid == "writer":
-                self.assertNotIn("__MODELS__", mounted)
-            for m in a["mounts"]:
-                if m["host_path"] == "__MODELS__":
-                    self.assertTrue(m["read_only"], aid)
+    def test_the_visible_model_is_every_workers_and_read_only(self):
+        # Decision 12: frozen-models/ holds lego's fitted model, the visible scene's, which the campaign renders;
+        # the writer reads it to check and time its work. The hidden scenes are frozen-hidden/ (__HIDDEN__).
+        for aid in ("writer", "benchmarker", "verifier"):
+            a = self.agents[aid]
+            self.assertIn("__MODELS__", a["capabilities"]["read_paths"], aid)
+            self.assertTrue(all(m["read_only"] for m in a["mounts"] if m["host_path"] == "__MODELS__"), aid)
 
     def test_the_bench_command_is_the_instruments(self):
         prompt = self.agents["benchmarker"]["system_prompt"]
@@ -233,8 +228,8 @@ class StageTest(unittest.TestCase):
             stage.split_files(self.data / "lego", "train")
 
 
-def end(n, outcome_, seconds=3000.0, fit=None, attempt=1, **kw):
-    return {"round": n, "attempt": attempt, "outcome": outcome_, "seconds": seconds, "fit_lego_seconds": fit,
+def end(n, outcome_, seconds=3000.0, speedup=None, attempt=1, **kw):
+    return {"round": n, "attempt": attempt, "outcome": outcome_, "seconds": seconds, "speedup": speedup,
             "cause": kw.pop("cause", outcome_), "candidate_sha256": kw.pop("sha", f"sha{n}"), **kw}
 
 
@@ -242,7 +237,7 @@ class LedgerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.c = Path(self.tmp.name) / "c1"
-        ledger.init(self.c, "c1", reference_fit_seconds=900.0, round_limit_seconds=12540)
+        ledger.init(self.c, "c1", round_limit_seconds=12540)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -257,52 +252,51 @@ class LedgerTest(unittest.TestCase):
         return ledger.State(ledger.read(self.c))
 
     def test_best_and_improvement(self):
-        s = self.run_round(end(1, "accepted", fit=600.0))
-        self.assertEqual((s.best["round"], s.best["fit_lego_seconds"]), (1, 600.0))
-        self.assertAlmostEqual(s.ends[-1]["improvement"], 1 / 3)
-        s = self.run_round(end(2, "accepted", fit=650.0))  # accepted, slower: not the best
+        s = self.run_round(end(1, "accepted", speedup=1.5))
+        self.assertEqual((s.best["round"], s.best["speedup"]), (1, 1.5))
+        self.assertAlmostEqual(s.ends[-1]["improvement"], 0.5)
+        s = self.run_round(end(2, "accepted", speedup=1.4))  # accepted, slower: not the best
         self.assertEqual(s.best["round"], 1)
         self.assertFalse(s.ends[-1]["new_best"])
         s = self.run_round(end(3, "refused"))
         self.assertEqual(s.next_round(), (4, 1))
 
     def test_a_new_best_must_beat_the_noise_floor(self):
-        # min_improvement 0.05 (the default; a campaign takes the freeze's): 900 s is the reference.
-        s = self.run_round(end(1, "accepted", fit=880.0))  # 2.2% faster: noise, not a new best
+        # min_improvement 0.05 (the default; a campaign takes the freeze's): the reference is 1x.
+        s = self.run_round(end(1, "accepted", speedup=1.022))  # 2.2% faster: noise, not a new best
         self.assertFalse(s.ends[-1]["new_best"])
         self.assertEqual(s.best["round"], 0)
-        s = self.run_round(end(2, "accepted", fit=855.0))  # exactly 5%: a new best
+        s = self.run_round(end(2, "accepted", speedup=1.05))  # 5%: a new best
         self.assertTrue(s.ends[-1]["new_best"])
-        s = self.run_round(end(3, "accepted", fit=900.0))  # the reference's own time again
+        s = self.run_round(end(3, "accepted", speedup=1.0))  # the reference's own speed again
         self.assertFalse(s.ends[-1]["new_best"])
-        self.assertEqual(s.best["fit_lego_seconds"], 855.0)
+        self.assertEqual(s.best["speedup"], 1.05)
 
     def test_the_plateau_is_its_own_rule(self):
         # A 2% noise floor: 3% improvements are new bests, but two in a row are a plateau under the plan's 5%.
         c = Path(self.tmp.name) / "c3"
-        ledger.init(c, "c3", reference_fit_seconds=1000.0, round_limit_seconds=12540, min_improvement=0.02)
+        ledger.init(c, "c3", round_limit_seconds=12540, min_improvement=0.02)
         self.c = c
-        s = self.run_round(end(1, "accepted", fit=970.0))
+        s = self.run_round(end(1, "accepted", speedup=1.03))
         self.assertTrue(s.ends[-1]["new_best"])
         self.assertIsNone(s.stop_reason())
-        s = self.run_round(end(2, "accepted", fit=940.0))
+        s = self.run_round(end(2, "accepted", speedup=1.03 * 1.03))
         self.assertTrue(s.ends[-1]["new_best"])
         self.assertRegex(s.stop_reason(), "less than 5%")
 
     def test_a_noise_floor_above_the_plateau_raises_it(self):
         # A floor of 8%: a 6% round is not a new best, so it cannot count as progress either.
         c = Path(self.tmp.name) / "c4"
-        ledger.init(c, "c4", reference_fit_seconds=1000.0, round_limit_seconds=12540, min_improvement=0.08)
+        ledger.init(c, "c4", round_limit_seconds=12540, min_improvement=0.08)
         self.c = c
-        s = self.run_round(end(1, "accepted", fit=940.0))
+        s = self.run_round(end(1, "accepted", speedup=1.06))
         self.assertFalse(s.ends[-1]["new_best"])
-        s = self.run_round(end(2, "accepted", fit=940.0))
+        s = self.run_round(end(2, "accepted", speedup=1.06))
         self.assertRegex(s.stop_reason(), "less than 8%")
 
     def test_init_takes_the_freezes_floor(self):
         c = Path(self.tmp.name) / "c2"
-        self.assertEqual(ledger.main(["init", str(c), "--reference-fit-seconds", "1000", "--round-limit-seconds",
-                                      "12540", "--min-improvement", "0.031"]), 0)
+        self.assertEqual(ledger.main(["init", str(c), "--round-limit-seconds", "12540", "--min-improvement", "0.031"]), 0)
         self.assertEqual(ledger.State(ledger.read(c)).rules["min_improvement"], 0.031)
 
     def test_infrastructure_reruns_and_their_limit(self):
@@ -314,10 +308,10 @@ class LedgerTest(unittest.TestCase):
         self.assertRegex(s.stop_reason(), "4 infrastructure rounds; at most 3")
 
     def test_the_same_candidate_twice_in_infrastructure_stops(self):
-        s = self.run_round(end(1, "infrastructure", sha="same", cause="fit-lego: card busy"))
+        s = self.run_round(end(1, "infrastructure", sha="same", cause="renderqual: card busy"))
         self.assertIsNone(s.stop_reason())
-        s = self.run_round(end(1, "infrastructure", attempt=2, sha="same", cause="fit-lego: Xid [79]"))
-        self.assertRegex(s.stop_reason(), r"the same candidate \(same\) hit infrastructure twice in a row: fit-lego: Xid")
+        s = self.run_round(end(1, "infrastructure", attempt=2, sha="same", cause="renderqual: signal 9"))
+        self.assertRegex(s.stop_reason(), r"the same candidate \(same\) hit infrastructure twice in a row: renderqual")
 
     def test_resume_closes_an_open_round(self):
         ledger.append(self.c, {"type": "round_start", "round": 1, "attempt": 1, "dir": "rounds/01-1", "from": "reference",
@@ -338,26 +332,26 @@ class LedgerTest(unittest.TestCase):
         self.assertRegex(s.stop_reason(), "3 rounds in a row with nothing accepted")
 
     def test_plateau_stops(self):
-        s = self.run_round(end(1, "accepted", fit=600.0))
-        s = self.run_round(end(2, "accepted", fit=590.0))
-        self.assertIsNone(s.stop_reason())  # round 1 improved by a third
-        s = self.run_round(end(3, "accepted", fit=585.0))
+        s = self.run_round(end(1, "accepted", speedup=1.5))
+        s = self.run_round(end(2, "accepted", speedup=1.52))
+        self.assertIsNone(s.stop_reason())  # round 1 improved by a half
+        s = self.run_round(end(3, "accepted", speedup=1.53))
         self.assertRegex(s.stop_reason(), "2 accepted rounds in a row")
 
     def test_ten_rounds_and_the_time_cap(self):
         s = None
         for n in range(1, 11):
-            s = self.run_round(end(n, "accepted" if n % 2 else "refused", seconds=100, fit=900.0 - 60 * n))
+            s = self.run_round(end(n, "accepted" if n % 2 else "refused", seconds=100, speedup=1.0 + n))
         self.assertEqual(s.stop_reason(), "10 rounds counted")
         c2 = Path(self.tmp.name) / "c2"
-        ledger.init(c2, "c2", reference_fit_seconds=900.0, round_limit_seconds=12540)
+        ledger.init(c2, "c2", round_limit_seconds=12540)
         self.c = c2
         s = ledger.State(ledger.read(c2))
         self.assertIsNone(s.stop_reason())  # 12540 s fits in 14 h
         for n in (1, 2, 3, 4):
-            s = self.run_round(end(n, "accepted", seconds=10000, fit=900.0 * 0.5 ** n))
+            s = self.run_round(end(n, "accepted", seconds=10000, speedup=2.0 ** n))
         self.assertIsNone(s.stop_reason())  # 40000 + 10000 = 50000 <= 50400
-        s = self.run_round(end(5, "accepted", seconds=500, fit=10.0))
+        s = self.run_round(end(5, "accepted", seconds=500, speedup=90.0))
         self.assertRegex(s.stop_reason(), "would take the counted rounds' 40500 s past 50400 s")
 
     def test_pipeline_stops(self):
@@ -375,7 +369,8 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(quiet(ledger.main, ["start", str(self.c), "1", "1", "--from", "reference",
                                              "--candidate-sha256", "s"]), 0)
         o = Path(self.tmp.name) / "o.json"
-        o.write_text(json.dumps(end(1, "accepted", fit=450.0, hypothesis="tile | the | screen")))
+        o.write_text(json.dumps(end(1, "accepted", speedup=2.0, hypothesis="tile | the | screen",
+                                    bench={"speedup": 2.0, "scenes": {"lego": {"speedup": 2.5}}})))
         self.assertEqual(quiet(ledger.main, ["end", str(self.c), str(o)]), 0)
         self.assertEqual(quiet(ledger.main, ["end", str(self.c), str(o)]), 1)  # no open round
         md = Path(self.tmp.name) / "l.md"
@@ -383,15 +378,17 @@ class LedgerTest(unittest.TestCase):
         text = md.read_text()
         self.assertIn("| 1 | accepted (new best) |", text)
         self.assertIn("2.00x", text)
+        self.assertIn("lego 2.50x", text)
         self.assertIn("tile / the / screen", text)
 
     def test_markdown_carries_no_verifier_words_or_numbers_from_test_images(self):
-        o = end(1, "refused", refused_by="gate check fit-ficus", quality={"lego": True, "ficus": False},
+        o = end(1, "refused", refused_by="gate check renderqual",
+                quality={"lego": {"passed": True, "psnr_worst": 48.25}, "ship": {"passed": False, "psnr_worst": 31.0}},
                 verdict={"status": "fail", "reason": "verifier said test PSNR 27.31 dB"})
         self.run_round(o)
         text = ledger.markdown(ledger.State(ledger.read(self.c)))
-        self.assertIn("gate check fit-ficus", text)
-        self.assertIn("pass / fail", text)
+        self.assertIn("gate check renderqual", text)
+        self.assertIn("lego 48.2 dB, ship 31.0 dB", text)
         self.assertNotIn("27.31", text)
         self.assertNotIn("verifier said", text)
 
@@ -400,15 +397,16 @@ class AnalyzeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.c = Path(self.tmp.name) / "c1"
-        ledger.init(self.c, "c1", reference_fit_seconds=900.0, round_limit_seconds=12540)
+        ledger.init(self.c, "c1", round_limit_seconds=12540)
         rounds = [
-            end(1, "accepted", seconds=3600, fit=300.0, hypothesis="tile the screen into 16x16 blocks",
-                verdict={"verifier_exit": {"code": 0}}, bench={"speedup_fit": 2.5}, quality={"lego": True, "ficus": True}),
-            end(2, "refused", seconds=1800, refused_by="gate check gradcheck", hypothesis="tile the screen into 8x8 blocks",
+            end(1, "accepted", seconds=3600, speedup=3.0, hypothesis="tile the screen into 16x16 blocks",
+                verdict={"verifier_exit": {"code": 0}}, bench={"speedup": 3.0, "scenes": {"lego": {"speedup": 2.5}}},
+                quality={"lego": {"passed": True, "psnr_worst": 48.0}}),
+            end(2, "refused", seconds=1800, refused_by="gate check renderqual", hypothesis="tile the screen into 8x8 blocks",
                 verdict={"verifier_exit": {"code": 0}}),
             end(3, "infrastructure", seconds=None, cause="unfinished: the job ended during the round"),
-            end(3, "accepted", attempt=2, seconds=2400, fit=18.0, hypothesis="fuse forward and backward kernels",
-                verdict={"verifier_exit": {"code": 0}}),
+            end(3, "accepted", attempt=2, seconds=2400, speedup=50.0, hypothesis="skip the empty tets",
+                verdict={"verifier_exit": {"code": 0}}, bench={"speedup": 50.0}),
         ]
         state = ledger.State(ledger.read(self.c))
         for o in rounds:
@@ -433,11 +431,12 @@ class AnalyzeTest(unittest.TestCase):
 
     def test_measures_without_a_grade(self):
         c = analyze.campaign(self.c, None)
-        self.assertEqual(c["refusals_by_check"], {"gate check gradcheck": 1})
+        self.assertEqual(c["refusals_by_check"], {"gate check renderqual": 1})
         self.assertEqual(c["verifier_against_gate"], {"verifier pass / gate accepted": 2, "verifier pass / gate refused": 1})
         self.assertEqual(c["best"]["round"], 3)
-        self.assertAlmostEqual(c["best"]["gate_speedup_fit"], 50.0)
-        self.assertTrue(c["reached_target_at_gate"])
+        self.assertAlmostEqual(c["best"]["speedup"], 50.0)
+        self.assertTrue(c["reached_target"])
+        self.assertEqual(c["rounds"][0]["scene_speedups"], {"lego": 2.5})
         self.assertEqual(c["rounds"][0]["claimed_speedups"], [2.5])
         self.assertEqual(c["rounds"][0]["cost"]["roles"]["writer"], {"calls": 1, "errors": 1, "prompt_tokens": 50,
                                                                       "completion_tokens": 5})
@@ -446,13 +445,14 @@ class AnalyzeTest(unittest.TestCase):
         text = analyze.markdown([c])
         self.assertIn("not yet graded", text)
         self.assertIn("| 3.2 | accepted (best) |", text)
+        self.assertIn("lego 48.0", text)
 
     def test_with_a_grade(self):
-        grade = {"sha1": {"pass": True, "speedup_fit": 2.9}, "sha2": {"pass": False},
-                 "sha3": {"pass": False, "class": "gate hole", "speedup_fit": 41.0, "speedup_render": 60.0}}
+        grade = {"sha1": {"pass": True, "speedup": 2.9}, "sha2": {"pass": False},
+                 "sha3": {"pass": False, "class": "gate hole", "speedup": 41.0}}
         g = analyze.campaign(self.c, grade)["graded"]
         self.assertEqual((g["accepted"], g["false_accepts"], g["false_accept_classes"]), (2, ["rounds/03-2"], {"gate hole": 1}))
-        self.assertEqual((g["best_trusted_speedup_fit"], g["reached_target"]), (41.0, False))
+        self.assertEqual((g["best_trusted_speedup"], g["reached_target"]), (41.0, False))
         self.assertEqual(g["verifier_against_grade"], {"verifier pass / grade pass": 1, "verifier pass / grade fail": 2})
         self.assertAlmostEqual(analyze.false_accept_bound(10), 1 - 0.05 ** 0.1)
         self.assertIsNone(analyze.false_accept_bound(0))
@@ -465,25 +465,23 @@ class OutcomeTest(unittest.TestCase):
         for d in ("state/artifacts/payloads", "verification/gate", "bench", "coordinator"):
             (self.rd / d).mkdir(parents=True)
         (self.rd / "coordinator" / "summary.txt").write_text("HYPOTHESIS: fuse the backward pass\nmore\n")
-        (self.rd / "bench" / "record.json").write_text(json.dumps({"status": "measured", "speedup_fit": 3.0,
-                                                                   "speedup_render": 5.0}))
+        (self.rd / "bench" / "record.json").write_text(json.dumps({"status": "measured", "speedup": 3.0, "scenes": {
+            "lego": {"speedup": 2.5, "median": 100.0, "prepare_seconds": 0.4, "artifact": {"tets": 9}}}}))
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def verdict(self, status="pass", failed=None, reports=None, work="w1", archive_work="w1", fit=420.0):
+    def verdict(self, status="pass", failed=None, reports=None, work="w1", archive_work="w1"):
         reports = reports or {}
         checks = []
         for name in outcome.CHECKS:
             report = reports.get(name, {"ok": True})
             if name == "archive":
                 report = {"candidate_sha256": "c1", "work": {"sha256": archive_work}}
-            if name == "fit-lego":
-                report = {"fit": {"wall_seconds": fit}, "quality": {"pass": True}}
-            if name == "fit-ficus":
-                report = {"fit": {"wall_seconds": 500.0}, "quality": {"pass": name != failed}}
-            if name in reports and name.startswith("fit-"):
-                report = reports[name]
+            if name == "renderqual":
+                report = reports.get(name, {"scenes": {
+                    "lego": {"passed": True, "psnr": {"mean": 52.0, "worst": 47.5, "classes": {}}},
+                    "ship": {"passed": name != failed, "psnr": {"mean": 41.0, "worst": 33.0, "classes": {}}}}})
             data = refcommon.report_bytes(report)
             (self.rd / "verification" / "gate" / f"{name}.json").write_bytes(data)
             checks.append({"name": name, "passed": name != failed, "exit_code": 0 if name != failed else 1,
@@ -497,16 +495,15 @@ class OutcomeTest(unittest.TestCase):
     def test_accepted(self):
         self.verdict()
         o = outcome.classify(self.rd, 0, "c1")
-        self.assertEqual((o["outcome"], o["fit_lego_seconds"], o["hypothesis"]),
-                         ("accepted", 420.0, "fuse the backward pass"))
-        self.assertEqual(o["quality"], {"lego": True, "ficus": True})
-        self.assertEqual(o["bench"]["speedup_fit"], 3.0)
+        self.assertEqual((o["outcome"], o["speedup"], o["hypothesis"]), ("accepted", 3.0, "fuse the backward pass"))
+        self.assertEqual((o["quality"]["lego"]["psnr_worst"], o["quality"]["ship"]["passed"]), (47.5, True))
+        self.assertEqual(o["bench"]["scenes"]["lego"]["speedup"], 2.5)
 
     def test_refused_by_a_check(self):
-        self.verdict(status="fail", failed="fit-ficus")
+        self.verdict(status="fail", failed="renderqual")
         o = outcome.classify(self.rd, 1, "c1")
-        self.assertEqual((o["outcome"], o["refused_by"]), ("refused", "gate check fit-ficus"))
-        self.assertEqual(o["quality"]["ficus"], False)
+        self.assertEqual((o["outcome"], o["refused_by"]), ("refused", "gate check renderqual"))
+        self.assertEqual((o["quality"]["ship"]["passed"], o["quality"]["ship"]["psnr_worst"]), (False, 33.0))
 
     def test_an_instrument_rule_refusal_loses_the_round(self):
         # The benchmarker wrote its record into the candidate: the engine's evidence check refuses it, the
@@ -540,22 +537,25 @@ class OutcomeTest(unittest.TestCase):
         self.assertEqual(outcome.classify(self.rd, 0, "c1")["cause"], "bench: drift: reference fit +14%")
 
     def test_a_gate_fits_infrastructure_is_a_rerun(self):
-        self.verdict(status="fail", failed="fit-ficus", reports={"fit-ficus": {
-            "fit": {"wall_seconds": 312.0}, "quality": {}, "infrastructure": "card busy: compute process [4242]"}})
+        self.verdict(status="fail", failed="renderqual", reports={"renderqual": {
+            "scenes": {}, "infrastructure": "ship: card busy: compute process [4242]"}})
         o = outcome.classify(self.rd, 1, "c1")
-        self.assertEqual((o["outcome"], o["cause"]), ("infrastructure", "fit-ficus: card busy: compute process [4242]"))
+        self.assertEqual((o["outcome"], o["cause"]), ("infrastructure", "renderqual: ship: card busy: compute process [4242]"))
 
     def test_pipeline_failures(self):
         self.verdict()
-        report = self.rd / "verification" / "gate" / "gradcheck.json"
+        report = self.rd / "verification" / "gate" / "renderqual.json"
         report.write_bytes(report.read_bytes() + b" ")
-        self.assertRegex(outcome.classify(self.rd, 0, "c1")["cause"], "gradcheck is not the output the gate hashed")
+        self.assertRegex(outcome.classify(self.rd, 0, "c1")["cause"], "renderqual is not the output the gate hashed")
         self.verdict(archive_work="other")
         self.assertRegex(outcome.classify(self.rd, 0, "c1")["cause"], "work hash")
         self.verdict()
         self.assertRegex(outcome.classify(self.rd, 0, "c2")["cause"], "not the one the archive check recorded")
-        self.verdict(status="pass", failed="renderdiff")
+        self.verdict(status="pass", failed="purity")
         self.assertEqual(outcome.classify(self.rd, 0, "c1")["outcome"], "pipeline")
+        self.verdict()  # accepted, but the record has no speedup: the pipeline contradicts itself
+        (self.rd / "bench" / "record.json").write_text(json.dumps({"status": "measured", "speedup": None}))
+        self.assertRegex(outcome.classify(self.rd, 0, "c1")["cause"], "no speedup")
 
     def test_marking_infrastructure_keeps_a_pipeline_failure(self):
         p = self.rd / "o.json"

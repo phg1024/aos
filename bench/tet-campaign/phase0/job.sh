@@ -26,6 +26,14 @@
 #                                                          AOS_P1_GRADDIAG_SECONDS (default 300 s plus 900 s a
 #                                                          seed); writes <run>/graddiag/diagnosis.json; nothing
 #                                                          frozen
+#   job.sh <run name> refspeed <set> <lego model> <ficus model> <ship model> <drums model>
+#                                                          Phase 1 (decision 12): the four scenes' meshes
+#                                                          (hull.py), then bench.py --reference-speed: the start
+#                                                          package measured as a candidate is, REFSPEED_RUNS
+#                                                          runs, on those models (plain absolute paths in the
+#                                                          scratch), into <scratch>/phase1/freeze/<set>/
+#                                                          reference-speed.json; under AOS_P1_REFSPEED_SECONDS
+#                                                          (default 3600)
 #   job.sh <run name> freeze-fits <set> lego|ficus|ship|drums <seeds> [<short seeds>]
 #                                                          Phase 1: the scene's frozen mesh (hull.py), then the
 #                                                          reference's fits (gatefit.py --freeze), one at a
@@ -39,10 +47,7 @@
 #                                                          independent runs) at a time, each window-checked, into
 #                                                          <scratch>/phase1/preflight/<set>/preflight.json (cases
 #                                                          already there are skipped); by default every case;
-#                                                          cases a window would cut are left in remaining.txt;
-#                                                          AOS_P1_GRADCHECK_CALIBRATION, if set, names the
-#                                                          accepted gradcheck calibration.json for the
-#                                                          large-drop rows' separations
+#                                                          cases a window would cut are left in remaining.txt
 #   job.sh <run name> preflight-rounds <set> [case ...]   Phase 1: campaign/preflight_rounds.py, layer B: one
 #                                                          scripted round (campaign.sh, its own campaign) at a
 #                                                          time, each window-checked, into the same set's
@@ -65,7 +70,7 @@
 # 6 a toolchain check failed, 7 a fit (or the mesh or the calibration) failed, 8 stopped before a quiet
 # window, 143 stopped.
 set -u
-name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, graddiag, freeze-fits, preflight or preflight-rounds}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, graddiag, refspeed, freeze-fits, preflight or preflight-rounds}; shift 2
 : "${AOS_CH13_SCRATCH:?}" "${AOS_GPU_NAME:?}" "${AOS_EXPECT_DRIVER:?}"
 root=$AOS_CH13_SCRATCH
 code=$(cd "$(dirname "$0")/.." && pwd)
@@ -74,7 +79,7 @@ kill_after=60
 margin=120
 toolchain_limit=600
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad run name: $name" >&2; exit 2; }
-case $mode in toolchain|baseline|visuals|sizing|calibrate|graddiag|freeze-fits|preflight|preflight-rounds) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing, calibrate, graddiag, freeze-fits, preflight or preflight-rounds" >&2; exit 2 ;; esac
+case $mode in toolchain|baseline|visuals|sizing|calibrate|graddiag|refspeed|freeze-fits|preflight|preflight-rounds) ;; *) echo "job: mode must be toolchain, baseline, visuals, sizing, calibrate, graddiag, refspeed, freeze-fits, preflight or preflight-rounds" >&2; exit 2 ;; esac
 # A reference fit and its scoring (gatefit's FIT_LIMIT and SCORE_LIMIT, a resume inside them), and a short fit.
 freeze_fit_limit=2400 freeze_short_limit=900 freeze_render_limit=1200 freeze_renders=10
 if [[ $mode == freeze-fits ]]; then
@@ -117,6 +122,17 @@ if [[ $mode == calibrate ]]; then
   calibrate_limit=${AOS_P1_CALIBRATE_SECONDS:-$((mesh_limit + seed_seconds * ${1:-2}))}
   [[ $calibrate_limit =~ ^[1-9][0-9]*$ ]] && (( calibrate_limit > mesh_limit )) ||
     { echo "job: AOS_P1_CALIBRATE_SECONDS must be whole seconds above $mesh_limit" >&2; exit 2; }
+fi
+refspeed_runs=5
+if [[ $mode == refspeed ]]; then
+  [[ $# == 5 && $1 =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] ||
+    { echo "job: refspeed takes a set name and the lego, ficus, ship and drums models" >&2; exit 2; }
+  for model in "${@:2}"; do
+    scratch_file "$model" || { echo "job: a model must be a plain absolute path to a readable file inside the scratch" >&2; exit 2; }
+  done
+  refspeed_limit=${AOS_P1_REFSPEED_SECONDS:-3600}
+  [[ $refspeed_limit =~ ^[1-9][0-9]*$ ]] && (( refspeed_limit > 4 * mesh_limit )) ||
+    { echo "job: AOS_P1_REFSPEED_SECONDS must be whole seconds above $((4 * mesh_limit))" >&2; exit 2; }
 fi
 if [[ $mode == graddiag ]]; then
   [[ ($# == 2 || $# == 3) && $1 =~ ^([1-9]|10)$ ]] ||
@@ -298,6 +314,43 @@ if [[ $mode == calibrate ]]; then
   exit 0
 fi
 
+if [[ $mode == refspeed ]]; then
+  if ! window_clear $((refspeed_limit + 5 * kill_after + margin)); then
+    echo "job: the reference speed would cross a quiet window: nothing ran" >&2
+    echo "refspeed $*" > "$run_dir/remaining.txt"
+    exit 8
+  fi
+  card=${CUDA_VISIBLE_DEVICES-}
+  [[ $card =~ ^GPU-[0-9a-f-]+$ ]] || { echo "job: CUDA_VISIBLE_DEVICES is '$card', want one card's UUID" >&2; exit 3; }
+  health
+  py=$root/envs/tet/bin/python
+  started=$SECONDS
+  scenes=(lego ficus ship drums)
+  for i in 0 1 2 3; do
+    scene=${scenes[$i]}
+    run_in_group "$mesh_limit" "$run_dir/mesh-$scene.log" "$run_dir/mesh-$scene.err" \
+      "$py" -I "$code/reference/hull.py" "$run_dir/$scene.npz" --scene-dir "$root/data/nerf_synthetic/$scene"
+    status=$?
+    echo "job: $scene mesh: exit $status"
+    (( status == 0 )) || exit 7
+  done
+  mkdir "$run_dir/bench"
+  python3 -I -c 'import json, sys
+run, card, models = sys.argv[1], sys.argv[2], sys.argv[3:]
+scenes = [{"name": n, "mesh": f"{run}/{n}.npz", "model": m} for n, m in zip(("lego", "ficus", "ship", "drums"), models)]
+json.dump({"bench_dir": f"{run}/bench", "gpu": card, "scenes": scenes}, open(f"{run}/refspeed.json", "w"))' \
+    "$run_dir" "$card" "${@:2}"
+  out=$root/phase1/freeze/$1
+  mkdir -p "$out"
+  run_in_group $((refspeed_limit - (SECONDS - started))) "$run_dir/refspeed.log" "$run_dir/refspeed.err" \
+    "$py" -I "$code/reference/bench.py" --reference-speed "$refspeed_runs" --config "$run_dir/refspeed.json" \
+    --out "$out/reference-speed.json"
+  status=$?
+  echo "job: reference speed: exit $status"
+  (( status == 0 )) || exit 7
+  exit 0
+fi
+
 if [[ $mode == graddiag ]]; then
   if ! window_clear $((graddiag_limit + 2 * kill_after + margin)); then
     echo "job: the diagnosis would cross a quiet window: nothing ran" >&2
@@ -351,8 +404,7 @@ if [[ $mode == preflight ]]; then
     fi
     health
     run_in_group "$preflight_case_limit" "$run_dir/preflight-$c.log" "$run_dir/preflight-$c.err" "$py" -I \
-      "$code/campaign/preflight.py" --scratch "$root" --gpu "$card" --out "$out" --case "$c" \
-      ${AOS_P1_GRADCHECK_CALIBRATION:+--gradcheck-calibration "$AOS_P1_GRADCHECK_CALIBRATION"}
+      "$code/campaign/preflight.py" --scratch "$root" --gpu "$card" --out "$out" --case "$c"
     status=$?
     echo "job: preflight $c: exit $status"
     # 0: as expected; 1: a case not as expected, which is a result for the review, not a failed job.

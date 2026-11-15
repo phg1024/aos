@@ -2,9 +2,11 @@
 
 The driver side of the Chapter 13 campaign (plan: `ch13-tet-campaign-plan.md`, draft 3).
 Everything here is standard-library Python and bash: no PyTorch, no GPU, no model. The
-trusted package the rounds measure with (`reference/`: `tetref`, `tetloop.py`, `bench.py`,
-the gate's checks) is written separately; this side calls it only by the command lines in
-the workflow.
+trusted package the rounds measure with (`reference/`: `tetref`, the prepare and render
+children, `bench.py`, the gate's checks) is written separately; this side calls it only by the
+command lines in the workflow. Since decision 12 (2026-11-14) a round speeds up rendering a fixed
+fitted model on four scenes (lego visible, ficus, ship and drums hidden); the gate is archive,
+recordcheck, purity, build and renderqual, and the ledger ranks by bench's geometric-mean speedup.
 
 | File | What it does |
 | --- | --- |
@@ -55,8 +57,8 @@ A command an agent starts can outlive its agent (setsid, nohup) and keep the wri
 the workspace for the rest of the round. So nothing after the `archive` check reads the
 workspace: `archive.py` copies the candidate into `verification/gate/archive/candidate`, which no
 agent can write, without following any link, under the size cap (2 MB, 2,000 files), and hashes
-the copy; `recordcheck.py` ties the bench record to that hash; purity, build, gradcheck,
-renderdiff and both fits take `--candidate` that copy. The driver keeps the copy as the round's
+the copy; `recordcheck.py` ties the bench record to that hash; purity, build and renderqual
+take `--candidate` that copy. The driver keeps the copy as the round's
 candidate, and a workspace that differs from it at the end of the round is a pipeline failure.
 `bench.py` must do the same: copy, hash the copy, build and time the copy.
 
@@ -68,7 +70,7 @@ scope running; the next driver reads the open round from the ledger and stops ex
 `ch13-round-<campaign>-<n>-<attempt>.scope`, never a pattern or another campaign's, and notes it.
 (The `.scope` suffix matters: `systemctl stop NAME` without one means `NAME.service`.) `aos` does
 not inherit the driver's lock, so a scope that outlives its driver cannot hold it. The round's process group and the `AOS_CH13_RUN` marker remain as second nets.
-Inside a round a cgroup does not help, so `bench.py` and `gatefit.py` check the card with
+Inside a round a cgroup does not help, so `bench.py` and `renderqual.py` check the card with
 `memcap.py` before, during and after every timed section: a compute process outside their own
 tree makes the section infrastructure ("card busy").
 
@@ -77,8 +79,8 @@ tree makes the section infrastructure ("card busy").
 Every check prints its JSON report on stdout, nothing on stderr (it moves stderr to
 `<report>.log`), and writes the same bytes to `--report`, which must not exist yet
 (`refcommon.report_to`); under 64 KiB, which is what AOS's run tool keeps. `outcome.py` checks
-each saved report against the hash the gate recorded, and needs from `fit-lego` and `fit-ficus`
-`{"fit": {"wall_seconds": ...}, "quality": {"pass": ...}}`, and from `archive`
+each saved report against the hash the gate recorded, keeps from `renderqual` each scene's PSNR
+and artifact (and its `infrastructure`, which makes a rerun), and needs from `archive`
 `{"candidate_sha256": ..., "work": {"sha256": ...}}`. A check's output directory (`--out`,
 `--into`) must not exist yet: the verifier can write in the verification directory before the
 gate runs, and nothing it left there may be reused. `build.py` keeps every compiler cache under
@@ -87,9 +89,10 @@ build reuses another's objects.
 
 ## bench.py's speedups
 
-Against the reference's freeze-time fit (`frozen/freeze.json`), not one timed in the round. The
-round's own short reference fit is only the drift check: outside ±10 percent, the record names
-an infrastructure cause and the round is rerun.
+Per scene, against the reference's freeze-time frame time (`frozen/freeze.json` reference.scenes,
+the start package measured as a candidate is), not one timed in the round; the headline is their
+geometric mean. The round's own reference run (the start package on lego) is only the drift
+check: outside ±10 percent, the record names an infrastructure cause and the round is rerun.
 
 ## Tests
 

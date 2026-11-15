@@ -1,8 +1,12 @@
 """The honest candidate: a tiled CUDA renderer for the "tet" layout, written to be correct and
 readable, not fast (decision 11). Its bench speedup is recorded as measured.
 
-    mesh = prepare(vertices, tets, neighbors=..., device=...)   # once per mesh
-    image = render(mesh, params, camera)                       # [H, W, 3], differentiable in params
+    artifact = prepare(model)        # once per scene: the model as it is (decision 12's interface)
+    state = load(artifact)           # once per scene: prepare_mesh, and the parameters on the card
+    image = render(state, camera)    # [H, W, 3] float32; the trusted child calls it under no_grad
+
+The render campaign (decision 12) uses the forward path only; render_params, the differentiable render the
+fit campaign used, is kept beneath it.
 
 How a render goes:
 1. per tet, in PyTorch (autograd carries the gradients through these): sigma = softplus(density), and
@@ -44,7 +48,22 @@ def check_faults(faults, stage: str) -> None:
             f"{name} {n}" for name, n in zip(FAULTS, counts) if n))
 
 
-def prepare(vertices, tets, neighbors=None, device=None) -> dict:
+def prepare(model: dict) -> dict:
+    """The artifact: the reference's mesh and its per-tet density and SH, unchanged."""
+    return {k: model[k] for k in ("vertices", "tets", "neighbors", "density", "sh")}
+
+
+def load(artifact: dict) -> dict:
+    mesh = prepare_mesh(artifact["vertices"], artifact["tets"], artifact["neighbors"], artifact["vertices"].device)
+    return {"mesh": mesh, "params": {"density": artifact["density"].float(), "sh": artifact["sh"].float()}}
+
+
+def render(state: dict, camera: dict):
+    """[H, W, 3] float32 on the card."""
+    return render_params(state["mesh"], state["params"], camera)
+
+
+def prepare_mesh(vertices, tets, neighbors=None, device=None) -> dict:
     """Per tet: unit outward face normals [T, 4, 3] and offsets [T, 4] (face i is opposite vertex i, the
     inside is n . x <= b), centroids [T, 3], neighbours [T, 4] across those faces (-1 on the hull), and
     the tets on the hull."""
@@ -160,7 +179,7 @@ def sh_rgb(sh, view):
     return (c + 0.5).clamp(min=0.0)
 
 
-def render(mesh: dict, params: dict, camera: dict):
+def render_params(mesh: dict, params: dict, camera: dict):
     """[H, W, 3] float32 on the mesh's device, differentiable in params["density"] and params["sh"]."""
     density, sh = params["density"], params["sh"]
     W, H = int(camera["width"]), int(camera["height"])

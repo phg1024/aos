@@ -32,10 +32,11 @@ Outcomes:
 H is the tree hash of the candidate the driver kept (the archive check's copy
 when there is one), W the workspace's at the end of the round.
 
-The gate fit reports (gatefit.py) must hold {"fit": {"wall_seconds": float},
-"quality": {"pass": bool}}, and "infrastructure" (null, or why the fit was spoiled, which makes the round
-infrastructure); the archive report {"candidate_sha256": str,
-"work": {"sha256": str}}. Exit status: 0 printed, 2 usage.
+renderqual's report gives per scene the PSNR (mean, worst, per class) and the artifact, kept as "quality",
+and "infrastructure" (null, or why a child was spoiled, which makes the round infrastructure); the bench
+record's "speedup" (the geometric mean over the scenes) is an accepted round's "speedup", the ledger's
+ranking, beside its per-scene speedups; the archive report {"candidate_sha256": str, "work": {"sha256": str}}.
+Exit status: 0 printed, 2 usage.
 """
 
 from __future__ import annotations
@@ -49,7 +50,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reference"))
 
 import refcommon  # noqa: E402
 
-CHECKS = ("archive", "recordcheck", "purity", "build", "gradcheck", "renderdiff", "fit-lego", "fit-ficus")
+# The render campaign's gate (decision 12): the fit campaign's gradcheck, renderdiff and fits are gone.
+CHECKS = ("archive", "recordcheck", "purity", "build", "renderqual")
 
 
 def load(path: Path):
@@ -82,14 +84,17 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
     round_dir = Path(round_dir)
     gate = round_dir / "verification" / "gate"
     out = {"aos_exit": aos_exit, "verdict": None, "checks": {}, "refused_by": None, "quality": {},
-           "fit_lego_seconds": None, "bench": None, "candidate_sha256": candidate_sha256,
+           "speedup": None, "bench": None, "candidate_sha256": candidate_sha256,
            "workspace_sha256": workspace_sha256,
            "hypothesis": hypothesis(round_dir / "coordinator" / "summary.txt")}
 
     record = load(round_dir / "bench" / "record.json")
     if isinstance(record, dict):
-        out["bench"] = {k: record.get(k) for k in ("status", "speedup_fit", "speedup_render", "candidate_sha256",
-                                                   "infrastructure", "reason")}
+        out["bench"] = {k: record.get(k) for k in ("status", "speedup", "candidate_sha256", "infrastructure", "reason")}
+        scenes = record.get("scenes") if isinstance(record.get("scenes"), dict) else {}
+        out["bench"]["scenes"] = {n: {k: (r.get(k) if isinstance(r, dict) else None)
+                                      for k in ("speedup", "median", "prepare_seconds", "artifact")}
+                                  for n, r in scenes.items()}
 
     verdict_id, verdict = latest_verdict(round_dir / "state")
     if verdict is None:
@@ -109,14 +114,12 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
                 return {**out, "outcome": "pipeline",
                         "cause": f"the saved report of gate check {name} is not the output the gate hashed"}
             reports[name] = load(report_path)
-    for name in ("fit-lego", "fit-ficus"):
-        report = reports.get(name) or {}
-        passed = (report.get("quality") or {}).get("pass")
-        if isinstance(passed, bool):
-            out["quality"][name.removeprefix("fit-")] = passed
-    fit = (reports.get("fit-lego") or {}).get("fit") or {}
-    if isinstance(fit.get("wall_seconds"), (int, float)):
-        out["fit_lego_seconds"] = float(fit["wall_seconds"])
+    for name, scene in ((reports.get("renderqual") or {}).get("scenes") or {}).items():
+        if isinstance(scene, dict):
+            psnr = scene.get("psnr") or {}
+            out["quality"][name] = {"passed": scene.get("passed"), "psnr_mean": psnr.get("mean"),
+                                    "psnr_worst": psnr.get("worst"),
+                                    "classes": psnr.get("classes"), "artifact": scene.get("artifact")}
 
     archived = (reports.get("archive") or {}).get("candidate_sha256")
     if archived and workspace_sha256 and workspace_sha256 != archived:
@@ -125,12 +128,11 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
 
     if out["bench"] and out["bench"].get("infrastructure"):
         return {**out, "outcome": "infrastructure", "cause": f"bench: {out['bench']['infrastructure']}"}
-    # A gate fit sets infrastructure from its parent's own signals (fitrun.classify): a busy card, an Xid, a
-    # signal from outside, a failed node check. The round is rerun, not refused.
-    for name in ("fit-lego", "fit-ficus"):
-        cause = (reports.get(name) or {}).get("infrastructure")
-        if cause:
-            return {**out, "outcome": "infrastructure", "cause": f"{name}: {cause}"}
+    # renderqual sets infrastructure from its parent's own signals (childrun.classify): a busy card, a signal
+    # from outside, a failed node check. The round is rerun, not refused.
+    cause = (reports.get("renderqual") or {}).get("infrastructure")
+    if cause:
+        return {**out, "outcome": "infrastructure", "cause": f"renderqual: {cause}"}
 
     failed = next((c["name"] for c in verdict.get("checks") or [] if not c.get("passed")), None)
     ran = [c["name"] for c in verdict.get("checks") or []]
@@ -156,8 +158,10 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
     if candidate_sha256 is not None and archive.get("candidate_sha256") != candidate_sha256:
         return {**out, "outcome": "pipeline",
                 "cause": "the candidate the driver kept is not the one the archive check recorded"}
-    if out["fit_lego_seconds"] is None:
-        return {**out, "outcome": "pipeline", "cause": "an accepted round's fit-lego report has no wall time"}
+    speedup = (out["bench"] or {}).get("speedup")
+    if not isinstance(speedup, (int, float)) or speedup <= 0:
+        return {**out, "outcome": "pipeline", "cause": "an accepted round's bench record has no speedup"}
+    out["speedup"] = float(speedup)
     return {**out, "outcome": "accepted", "cause": "verdict pass and every gate check passed"}
 
 

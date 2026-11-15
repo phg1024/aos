@@ -1,6 +1,6 @@
 """The campaign ledger: append-only, written before and after each round, and everything derived from it.
 
-    python3 -I ledger.py init CAMPAIGN_DIR --reference-fit-seconds S --round-limit-seconds L
+    python3 -I ledger.py init CAMPAIGN_DIR --round-limit-seconds L [--min-improvement F]
     python3 -I ledger.py open CAMPAIGN_DIR          # prints "round=N attempt=A" of a round left open, if any
     python3 -I ledger.py next CAMPAIGN_DIR [--shell]  # resumes, then prints the next round, or the stop
     python3 -I ledger.py start CAMPAIGN_DIR ROUND ATTEMPT --from WHERE --candidate-sha256 H
@@ -28,13 +28,15 @@ than plateau_improvement (5%, the plan's; never less than min_improvement);
 or the next round would take the counted rounds past
 round_time_cap_seconds, estimating it by the longest counted round so far (the
 round's outer limit before there is one). The best candidate starts as the
-reference, at its freeze-time gate fit on lego; an accepted candidate becomes
-the best when its gate fit on lego is faster by at least min_improvement, the
-freeze's noise floor (freeze.json reference.min_improvement, passed to init).
+reference, at a speedup of 1; an accepted candidate becomes the best when its
+bench speedup (the geometric mean over the scenes, decision 12) beats the
+best's by at least min_improvement, the freeze's noise floor (freeze.json
+reference.min_improvement, passed to init).
 
 ledger.md, which the agents read, gives per round the hypothesis, the outcome,
-the gate check that refused it, quality as pass or fail, and the trusted
-speedups; never a test-image number, and never the verifier's own words.
+the gate check that refused it, the worst PSNR per scene against the reference's
+render, and the trusted speedups, per scene and their geometric mean; never the
+verifier's own words.
 """
 
 from __future__ import annotations
@@ -107,10 +109,9 @@ def append(campaign: Path, record: dict) -> dict:
     return record
 
 
-def init(campaign: Path, name: str, reference_fit_seconds: float, round_limit_seconds: int, **overrides) -> dict:
+def init(campaign: Path, name: str, round_limit_seconds: int, **overrides) -> dict:
     Path(campaign).mkdir(parents=True, exist_ok=True)
-    rules = {**DEFAULTS, **overrides, "round_limit_seconds": round_limit_seconds,
-             "reference_fit_lego_seconds": reference_fit_seconds}
+    rules = {**DEFAULTS, **overrides, "round_limit_seconds": round_limit_seconds}
     with open(path(campaign), "x") as f:
         f.write(json.dumps({"type": "campaign", "campaign": name, "utc": utc(), "rules": rules}, sort_keys=True) + "\n")
     return rules
@@ -128,12 +129,11 @@ class State:
         self.counted = [r for r in self.ends if r["outcome"] in COUNTED]
         self.infrastructure = [r for r in self.ends if r["outcome"] == "infrastructure"]
         self.pipeline = [r for r in self.ends if r["outcome"] == "pipeline"]
-        self.best = {"from": "reference", "candidate_sha256": None,
-                     "fit_lego_seconds": self.rules["reference_fit_lego_seconds"], "round": 0}
+        self.best = {"from": "reference", "candidate_sha256": None, "speedup": 1.0, "round": 0}
         for end in self.ends:
             if end["outcome"] == "accepted" and end.get("new_best"):
                 self.best = {"from": end["dir"], "candidate_sha256": end["candidate_sha256"],
-                             "fit_lego_seconds": end["fit_lego_seconds"], "round": end["round"]}
+                             "speedup": end["speedup"], "round": end["round"]}
 
     def open_start(self):
         """The round that started and has not ended, if any."""
@@ -151,11 +151,10 @@ class State:
         outcome["new_best"] = False
         outcome["improvement"] = None
         if outcome["outcome"] == "accepted":
-            best = self.best["fit_lego_seconds"]
-            fit = outcome.get("fit_lego_seconds")
-            if fit is None:
-                raise ValueError("an accepted round needs fit_lego_seconds")
-            outcome["improvement"] = (best - fit) / best
+            speedup = outcome.get("speedup")
+            if speedup is None:
+                raise ValueError("an accepted round needs its bench speedup")
+            outcome["improvement"] = speedup / self.best["speedup"] - 1
             # Faster by at least the noise floor (min_improvement, from the freeze), not by any amount: the
             # reference against itself is otherwise a new best half the time.
             outcome["new_best"] = outcome["improvement"] >= self.rules["min_improvement"]
@@ -217,40 +216,39 @@ def markdown(state: State) -> str:
         "# Campaign ledger",
         "",
         "Kept by the campaign's driver; agents read it and cannot change it. One row per round, in order.",
-        "Quality is pass or fail at the gate's fits; speedups are against the reference renderer, from the",
-        "trusted benchmark (short fits, an indicator) and from the gate's full fit on lego (what ranks candidates).",
+        "Quality is the gate's worst PSNR per scene against the reference's render (the bar: mean 40 dB, worst",
+        "35 dB a scene); speedups are the trusted benchmark's frame times against the reference's, per scene and",
+        "their geometric mean, which ranks candidates.",
         "",
         f"Best so far: {'the reference' if state.best['round'] == 0 else 'round ' + str(state.best['round'])}"
-        + (f", gate fit on lego {state.best['fit_lego_seconds']:.1f} s" if state.best["round"] else "") + ".",
+        + (f", {state.best['speedup']:.2f}x" if state.best["round"] else "") + ".",
         "",
-        "| round | outcome | refused by | quality lego / ficus | bench fit speedup | bench render speedup "
-        "| gate fit speedup | hypothesis |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| round | outcome | refused by | worst PSNR per scene | speedup per scene | speedup (geometric mean) "
+        "| hypothesis |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
-    ref = state.rules["reference_fit_lego_seconds"]
 
     def cell(v):
         return "" if v is None else str(v).replace("|", "/").replace("\n", " ")
 
-    def pf(v):
-        return {True: "pass", False: "fail"}.get(v, "")
-
     def x(v):
         return "" if v is None else f"{v:.2f}x"
+
+    def scenes(values: dict, fmt) -> str:
+        return ", ".join(f"{k} {fmt(v)}" for k, v in values.items() if v is not None)
 
     for e in state.ends:
         bench = e.get("bench") or {}
         quality = e.get("quality") or {}
-        fit = e.get("fit_lego_seconds")
         outcome = e["outcome"] + (" (new best)" if e.get("new_best") else "")
         if e["outcome"] == "infrastructure":
             outcome += f": {e['cause']}; rerun"
         lines.append("| " + " | ".join([
             f"{e['round']}" + (f" (attempt {e['attempt']})" if e["attempt"] > 1 else ""),
             cell(outcome), cell(e.get("refused_by")),
-            f"{pf(quality.get('lego'))} / {pf(quality.get('ficus'))}" if quality else "",
-            x(bench.get("speedup_fit")), x(bench.get("speedup_render")),
-            x(ref / fit) if fit else "", cell(e.get("hypothesis")),
+            scenes({k: (q or {}).get("psnr_worst") for k, q in quality.items()}, lambda v: f"{v:.1f} dB"),
+            scenes({k: (b or {}).get("speedup") for k, b in (bench.get("scenes") or {}).items()}, x),
+            x(bench.get("speedup")), cell(e.get("hypothesis")),
         ]) + " |")
     if state.stopped:
         lines += ["", f"Stopped: {state.stopped['reason']}"]
@@ -272,8 +270,7 @@ def main(argv=None) -> int:
     try:
         if command == "init":
             extra = {"min_improvement": float(opt("--min-improvement"))} if "--min-improvement" in rest else {}
-            rules = init(campaign, campaign.name, float(opt("--reference-fit-seconds")),
-                         int(opt("--round-limit-seconds")), **extra)
+            rules = init(campaign, campaign.name, int(opt("--round-limit-seconds")), **extra)
             print(json.dumps(rules, sort_keys=True))
         elif command == "next":
             state = resume(campaign)

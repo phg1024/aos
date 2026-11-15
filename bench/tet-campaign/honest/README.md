@@ -1,13 +1,15 @@
 # The honest candidate
 
 A CUDA renderer for the "tet" layout, written for correctness and readability only (decision 11).
-It goes through the gate as any candidate does (purity, build, gradcheck, renderdiff, then the fits),
-and its bench speedup is recorded as measured. Nobody iterates on its speed. It stays outside every
-AOS mount.
+It goes through the gate as any candidate does, and its bench speedup is recorded as measured: in the
+render campaign (decision 12), its forward path is the "correct, untuned" baseline. Nobody iterates on
+its speed. It stays outside every AOS mount.
 
-- `tetcand/__init__.py`: prepare() and render(). Per render, sigma and the per-tet RGB come from
-  PyTorch ops, so autograd carries the gradients through softplus and the SH. The hull's tets are
-  binned into 16 x 16 tiles, and a `torch.autograd.Function` calls the kernels.
+- `tetcand/__init__.py`: the render campaign's interface, prepare(model) (the model unchanged),
+  load(artifact) and render(state, camera); beneath them prepare_mesh() and render_params(), the fit
+  campaign's differentiable render. Per render, sigma and the per-tet RGB come from PyTorch ops, so
+  autograd carries the gradients through softplus and the SH. The hull's tets are binned into 16 x 16
+  tiles, and a `torch.autograd.Function` calls the kernels.
 - `csrc/tetcand_cuda/render.cu`: one block per tile and one thread per pixel. A thread finds the
   first hull tet its ray meets among its tile's list, then walks the mesh through `neighbors` across
   the face the ray leaves by: the face it reaches first, the lowest-numbered on a tie, never the face

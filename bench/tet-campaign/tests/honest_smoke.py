@@ -36,7 +36,10 @@ def steps_per_second(renderer, mesh, scene: Path, steps: int) -> dict:
     images = torch.as_tensor(train.images, device="cuda").float() / 255.0
     torch.cuda.reset_peak_memory_stats()
     t_prepare = time.perf_counter()
-    prepared = renderer.prepare(torch.as_tensor(mesh.vertices, device="cuda"),
+    # The fit campaign's interface: the honest candidate's prepare_mesh and render_params since decision 12.
+    prepare, render = (renderer.prepare, renderer.render) if renderer.__name__ == "tetref" else (
+        renderer.prepare_mesh, renderer.render_params)
+    prepared = prepare(torch.as_tensor(mesh.vertices, device="cuda"),
                                 torch.as_tensor(mesh.tets, dtype=torch.long, device="cuda"),
                                 neighbors=torch.as_tensor(mesh.neighbors, dtype=torch.long, device="cuda"),
                                 device="cuda")
@@ -51,7 +54,7 @@ def steps_per_second(renderer, mesh, scene: Path, steps: int) -> dict:
         i = it % len(train.names)
         torch.cuda.synchronize()
         start = time.perf_counter()
-        img = renderer.render(prepared, tetloop.render_params(params, "tet"), tetloop.camera(train, i))
+        img = render(prepared, tetloop.render_params(params, "tet"), tetloop.camera(train, i))
         loss = (1.0 - lam) * (img - images[i]).abs().mean() + lam * (1.0 - tetloop.ssim_torch(img, images[i]))
         optimizer.zero_grad(set_to_none=True)
         loss.backward()

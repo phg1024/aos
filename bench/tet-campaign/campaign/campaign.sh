@@ -27,8 +27,8 @@
 # Waiting is never done here: a round that would cross a window is not started, and the job ends
 # (exit 8) for eval to resubmit after it. The model's settings are the plan's, set here.
 #
-# Environment: AOS_CH13_SCRATCH (code in <scratch>/code, the env in envs/tet, frozen/, visible/,
-# hidden/, staged.json), AOS_BIN (aos, absolute), AOS_GPU_NAME and AOS_EXPECT_DRIVER (as health.sh),
+# Environment: AOS_CH13_SCRATCH (code in <scratch>/code, the env in envs/tet, frozen/, frozen-models/, visible/,
+# frozen-hidden/, staged.json), AOS_BIN (aos, absolute), AOS_GPU_NAME and AOS_EXPECT_DRIVER (as health.sh),
 # AOS_LLM_BASE_URL, AOS_LLM_MODEL, and AOS_TET_MODE: live (the default) needs AOS_LLM_KEY_FILE, the
 # key alone in a file of mode 600, which is read here and given only to aos (whose sandbox keeps it
 # from every command); scripted runs a scripted model for the preflight, with no key and no identity
@@ -54,7 +54,9 @@ template=${AOS_TET_TEMPLATE:-$code/workflows/tet-round.json}
 start=${AOS_TET_START:-$ref/start}
 env_dir=$root/envs/tet
 py=$env_dir/bin/python3
-frozen=$root/frozen models=$root/frozen-models visible=$root/visible hidden=$root/hidden
+# The freeze's (decision 12): lego's mesh in frozen/meshes and its model in frozen-models/, which the agents
+# read; ficus, ship and drums in frozen-hidden/<scene>/{mesh,model}.npz, which only the gate and the bench do.
+frozen=$root/frozen models=$root/frozen-models visible=$root/visible hidden=$root/frozen-hidden
 campaign=$root/campaigns/$name
 budget=3600 kill_after=60
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "campaign: bad campaign name: $name" >&2; exit 2; }
@@ -143,11 +145,9 @@ card=${CUDA_VISIBLE_DEVICES-}
 limit=${AOS_TET_ROUND_LIMIT:-$(python3 -I "$camp/make_workflow.py" --limit)} || exit 5
 [[ $limit =~ ^[1-9][0-9]*$ ]] || { echo "campaign: bad round limit: $limit" >&2; exit 5; }
 if [[ ! -e $campaign/ledger.jsonl ]]; then
-  ref_fit=$(python3 -I -c 'import json, sys; print(float(json.load(open(sys.argv[1]))["reference"]["fit_lego_seconds"]))' \
-    "$frozen/freeze.json") || { echo "campaign: $frozen/freeze.json has no reference.fit_lego_seconds" >&2; exit 5; }
   min_improvement=$(python3 -I -c 'import json, sys; print(float(json.load(open(sys.argv[1]))["reference"]["min_improvement"]))' \
     "$frozen/freeze.json") || { echo "campaign: $frozen/freeze.json has no reference.min_improvement" >&2; exit 5; }
-  ledger init "$campaign" --reference-fit-seconds "$ref_fit" --round-limit-seconds "$limit" \
+  ledger init "$campaign" --round-limit-seconds "$limit" \
     --min-improvement "$min_improvement" > /dev/null || exit 5
 fi
 
@@ -247,9 +247,13 @@ while (( done_rounds < rounds )); do
   mkdir -p "$round_dir"/{workspace,bench,verification/gate,ledger,trusted,coordinator,state} || exit 5
   seed_sha=$(seed "$round_dir/workspace/candidate" "$best_from" "$best_sha256") || exit 5
   ledger markdown "$campaign" "$round_dir/ledger/ledger.md" || exit 5
-  printf '{"round": %d, "candidate": "%s", "bench_dir": "%s", "frozen": "%s", "visible": "%s", "env": "%s", "gpu": "%s"}\n' \
-    "$n" "$round_dir/workspace/candidate" "$round_dir/bench" "$frozen" "$visible" "$env_dir" "$card" \
-    > "$round_dir/trusted/bench.json" || exit 5
+  python3 -I -c 'import json, sys
+n, cand, bench, frozen, models, hidden, env, card = sys.argv[1:]
+scenes = [{"name": "lego", "mesh": f"{frozen}/meshes/lego.npz", "model": f"{models}/lego.npz"}]
+scenes += [{"name": s, "mesh": f"{hidden}/{s}/mesh.npz", "model": f"{hidden}/{s}/model.npz"} for s in ("ficus", "ship", "drums")]
+print(json.dumps({"round": int(n), "candidate": cand, "bench_dir": bench, "frozen": frozen, "env": env, "gpu": card,
+                  "scenes": scenes}))' "$n" "$round_dir/workspace/candidate" "$round_dir/bench" "$frozen" "$models" "$hidden" \
+    "$env_dir" "$card" > "$round_dir/trusted/bench.json" || exit 5
   # The aos binary this round runs: its sha256, and the commit ship-aos.sh built it from.
   python3 -I "$camp/aosbin.py" "$AOS_BIN" > "$round_dir/trusted/aos.json" || exit 5
   chmod -R a-w "$round_dir/ledger" "$round_dir/trusted"

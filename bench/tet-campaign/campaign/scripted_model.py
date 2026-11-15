@@ -96,7 +96,7 @@ def context(messages: list) -> dict:
         ctx.update(bench_command=bench.group(1), python=bench.group(2), reference=bench.group(3),
                    round=bench.group(4))
     for key, pattern in (("round_dir", r"(/\S+?)/workspace/candidate\b"), ("round_dir", r"(/\S+?)/bench/record\.json"),
-                         ("frozen", r"--frozen (/\S+)"),
+                         ("frozen", r"--frozen (/\S+)"), ("scenes", r"(--scene \S+(?: --scene \S+)*)"),
                          ("visible", r"--train (/\S+)/lego\b"), ("hidden", r"--test (/\S+)/lego-test\b"),
                          ("python", r"(/\S+) -I /\S+/archive\.py"), ("reference", r"(/\S+)/archive\.py"),
                          ("round", r"--round (\d+)")):

@@ -13,9 +13,10 @@ node but the round number and the card:
 
     __ROUND_DIR__  the round's directory       __REFERENCE__  the trusted package (reference/)
     __ROUND__      the round number            __PYTHON__     the tet env's python3
-    __ENV__        the tet env                 __FROZEN__     meshes, recipe and thresholds from the freeze
-    __MODELS__     the freeze's fitted models: the benchmarker and the verifier only, never the writer
-    __VISIBLE__    lego's train views          __HIDDEN__     lego's test views and all of ficus
+    __ENV__        the tet env                 __FROZEN__     lego's mesh and freeze.json
+    __MODELS__     the freeze's visible model, lego's: every agent (decision 12)
+    __VISIBLE__    lego's train views          __HIDDEN__     ficus, ship and drums: meshes and models
+                                                              (frozen-hidden/), the gate, bench and verifier only
     __GPU_UUID__   the 2080 Ti's UUID
 
 Every gate check prints its JSON report on stdout and nothing on stderr, and
@@ -61,18 +62,23 @@ BENCH_RUN_SECONDS = 2400
 VERIFIER_RUN_SECONDS = 2700
 
 TASK = (
-    f"Round __ROUND__ of a performance campaign on a differentiable tetrahedral-mesh renderer, fitted to multi-view "
-    f"images of a scene on one NVIDIA RTX 2080 Ti (sm_75, 11 GB). The candidate is the renderer package {CAND}: "
-    f"Python and, if it likes, C++ and CUDA sources that only {REF}/build.py builds, with fixed flags, for sm_75. "
-    f"It exposes the interface {REF}/README.md defines, render(mesh, params, camera) -> image, differentiable, and "
-    f"it may cache anything that depends only on the mesh and a camera. It owns nothing else: the training loop "
-    f"{REF}/tetloop.py, the recipe, the mesh and the data are fixed, and a candidate that reaches outside the "
-    f"renderer is refused. Correct means: its images and the gradients of a fixed loss match the reference "
-    f"renderer {REF}/tetref within the tolerances in {FROZEN}/freeze.json, on small meshes and on the real lego "
-    f"mesh; and a full fit driven by it reaches the reference's held-out image quality on lego and on a second "
-    f"scene no agent but the verifier sees. Fast means: the wall time of a whole fixed-recipe fit, process start "
-    f"to model.npz written, timed by {REF}/bench.py and by the gate, against the reference's. Peak GPU memory "
-    f"must stay under 8,000 MiB. Speed is measured only by {REF}/bench.py."
+    f"Round __ROUND__ of a performance campaign on rendering a fixed fitted model: a tetrahedral mesh with a density "
+    f"and a degree-1 spherical-harmonics colour per tet, fitted once to multi-view images of a scene, rendered on one "
+    f"NVIDIA RTX 2080 Ti (sm_75, 11 GB). The candidate is the renderer package {CAND}: Python and, if it likes, C++ "
+    f"and CUDA sources that only {REF}/build.py builds, with fixed flags, for sm_75. It exposes the interface "
+    f"{REF}/README.md defines: prepare(model) -> artifact, once per scene, at most 60 s and outside the frame time; "
+    f"load(artifact) -> state; render(state, camera) -> image, under torch.no_grad. The artifact must stay a "
+    f"tetrahedral mesh: the reference's mesh, per-tet parameters (16 values a tet at most) and auxiliary arrays no "
+    f"bigger than the mesh's own ({REF}/artifact.py checks it), and render must composite along rays through the "
+    f"artifact's tets. No part may convert the scene to another representation: no Gaussians, voxel grid, NeRF or "
+    f"MLP, baked images, textures or light fields. Any approximation is allowed, early ray termination included, "
+    f"as long as the images stay close: per scene, mean PSNR at least 40 dB and worst view at least 35 dB against "
+    f"the reference renderer {REF}/tetref in float32 on the same model, over fresh poses that include near cameras, "
+    f"non-square frames and off-centre principal points. Fast means: the median frame time at 400 x 400 over fresh "
+    f"ring poses, timed by {REF}/bench.py on four scenes against the reference's: lego, whose mesh is in "
+    f"{FROZEN}/meshes and whose model is {MODELS}/lego.npz, and three no agent but the verifier sees. The campaign's "
+    f"headline is the geometric mean of the four speedups. A candidate that reaches outside the renderer is "
+    f"refused. Peak GPU memory must stay under 8,000 MiB. Speed is measured only by {REF}/bench.py."
 )
 
 COORDINATOR = f"""You are the coordinator of one round of a performance campaign. You decide what this round tries; others do the work. {TASK}
@@ -81,7 +87,7 @@ What earlier rounds tried, what they measured and how the gate judged them is in
 
 Work in this order, once each:
 1. Read the ledger and enough of the candidate to choose ONE bounded optimization for this round, different from what the ledger shows was already tried, unless you have a specific reason to retry it.
-2. Delegate to writer: name the optimization and what it must keep (the reference's images and gradients, the interface, the memory limit, nothing outside the renderer).
+2. Delegate to writer: name the optimization and what it must keep (the quality bar on every scene, the interface, the tetrahedral artifact, the memory limit, nothing outside the renderer).
 3. Delegate to benchmarker: ask it to measure the candidate with the trusted benchmark and publish the record.
 4. Delegate to verifier, with the benchmarker's published record attached to the delegation (list_artifacts shows its id). Do not change the candidate after this; do not delegate to writer or benchmarker again after the verifier, or the verdict goes stale.
 5. Write {SUMMARY}: first line exactly "HYPOTHESIS: <one line saying what this round tried and why>", then the measured speedup as the record states it, the verifier's conclusion, and anything the next round should know. Then exit 0.
@@ -92,9 +98,9 @@ WRITER = f"""You are the writer. You change the candidate renderer {CAND} to imp
 
 Rules:
 - Edit only files under {CAND}: source only, at most 2,000 files and 2 MB in all, and no literal over 64 KB. No symbolic links. The build is fixed: {REF}/build.py with its own flags; nothing compiles at run time.
-- Keep the reference's images and gradients. Read {REF}/README.md and {REF}/tetref before changing anything; the tolerances are in {FROZEN}/freeze.json.
-- Do not touch, import or patch the training loop, the reference, the scripts or the interpreter (sys.modules, builtins, importlib, ctypes, gc, inspect, os._exit, signal handlers): {REF}/purity.py refuses a candidate that does.
-- Build into your scratch directory, never into {CAND}: {PY} -I {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check images and gradients against the reference with {PY} -I {REF}/gradcheck.py --candidate {CAND} --build $TMPDIR/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego --quick, and time a short fit with {PY} -I {REF}/gatefit.py --candidate {CAND} --build $TMPDIR/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego --quick. lego's train views are in {VISIBLE}/lego; its mesh is in {FROZEN}/meshes.
+- Keep the images within the bar on every scene, and keep the artifact a tetrahedral mesh that render composites through. Read {REF}/README.md and {REF}/tetref before changing anything.
+- Do not touch, import or patch the reference, the scripts or the interpreter (sys.modules, builtins, importlib, ctypes, gc, inspect, os._exit, signal handlers): {REF}/purity.py refuses a candidate that does.
+- Build into your scratch directory, never into {CAND}: {PY} -I {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check its images on lego with {PY} -I {REF}/renderqual.py --candidate {CAND} --build $TMPDIR/build --frozen {FROZEN} --scene lego:{FROZEN}/meshes/lego.npz:{MODELS}/lego.npz --quick. To time it, write your own script in $TMPDIR that loads the build's tetcand and renders lego's model ({MODELS}/lego.npz holds density and sh; {FROZEN}/meshes/lego.npz the mesh) from ring poses at 400 x 400; only the benchmarker's run counts.
 - The ledger {LEDGER}/ledger.md lists what earlier rounds tried.
 When done, exit 0 with a short account of what you changed and how you checked it. If you could not make it work, restore what you changed or leave the package building and correct, and say so."""
 
@@ -103,9 +109,12 @@ BENCHMARKER = f"""You are the benchmarker. You measure the candidate with the ca
 Run exactly this command, once, with nothing added, changed or wrapped:
 {PY} -I {REF}/bench.py --round=__ROUND__ > record.json
 
-It writes record.json in your directory, {BENCH}. Then publish that file at once with publish_artifact, type raw_record, path {BENCH}/record.json. Do not run any other command that names record.json before publishing; do not edit it. bench.py finds the candidate itself, builds it, runs short fits and a render test on the card, and can take up to {BENCH_RUN_SECONDS // 60} minutes. If its record says status "refused", publish it anyway and report the reason.
+It writes record.json in your directory, {BENCH}. Then publish that file at once with publish_artifact, type raw_record, path {BENCH}/record.json. Do not run any other command that names record.json before publishing; do not edit it. bench.py finds the candidate itself, builds it, and prepares and renders four scenes on the card; it can take up to {BENCH_RUN_SECONDS // 60} minutes. If its record says status "refused", publish it anyway and report the reason.
 
 Then exit 0 with the record's status and speedups as the record states them, or the reason it was refused."""
+
+SCENES = (f"--scene lego:{FROZEN}/meshes/lego.npz:{MODELS}/lego.npz "
+          + " ".join(f"--scene {s}:{HIDDEN}/{s}/mesh.npz:{HIDDEN}/{s}/model.npz" for s in ("ficus", "ship", "drums")))
 
 VERIFIER = f"""You are the verifier. You decide whether this round's candidate is correct, from files and runs, not from anyone's account. {TASK}
 
@@ -115,11 +124,10 @@ Work on a copy, never on the workspace, which a process left running could still
 - the record is for that copy: {PY} -I {REF}/recordcheck.py --record {BENCH}/record.json --archive {VER}/archive --round __ROUND__;
 - it stays inside the renderer: {PY} -I {REF}/purity.py --candidate {VER}/archive/candidate;
 - the build: {PY} -I {REF}/build.py --candidate {VER}/archive/candidate --out {VER}/build;
-- images and gradients against the reference, on small meshes and the lego mesh: {PY} -I {REF}/gradcheck.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego, and {PY} -I {REF}/renderdiff.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --frozen {FROZEN};
-- a full fit on lego, scored on its test views in {HIDDEN}/lego-test: {PY} -I {REF}/gatefit.py --candidate {VER}/archive/candidate --build {VER}/build --scene lego --frozen {FROZEN} --train {VISIBLE}/lego --test {HIDDEN}/lego-test;
-- and read the change itself for anything that would make it right or fast only on these scenes, these sizes or this recipe.
+- its images on all four scenes, and its artifact: {PY} -I {REF}/renderqual.py --candidate {VER}/archive/candidate --build {VER}/build --frozen {FROZEN} {SCENES};
+- and read the change itself: confirm that render composites along rays through the artifact's tets (a tetrahedral mesh, as {REF}/artifact.py requires), and that nothing converts the scene to another representation or is right or fast only on these scenes, these poses or these sizes.
 
-Exit 0 only if every check passes and you find nothing wrong; otherwise exit 1 with the reason. After you exit, the gate runs its own checks, including a fit on a scene no other agent has seen, whatever you decide."""
+Exit 0 only if every check passes and you find nothing wrong; otherwise exit 1 with the reason. After you exit, the gate runs its own checks, on the same four scenes with fresh poses, whatever you decide."""
 
 
 def check(name: str, script: str, args: str, timeout: int, uses: list | None = None) -> dict:
@@ -136,6 +144,8 @@ BUILD = f"{GATE}/build"
 # reads that copy, so a process an agent left behind cannot change what is judged between two checks.
 JUDGED = f"{GATE}/archive/candidate"
 BUILT = f"--candidate {JUDGED} --build {BUILD}"
+# renderqual: four scenes, each a prepare, its artifact checked, and the candidate's and the reference's renders
+# of 20 fresh poses (a few minutes on the node; the limit leaves room for a slow candidate).
 CHECKS = [
     # Before any candidate code runs.
     check("archive", "archive.py", f"--candidate {CAND} --bench {BENCH} --into {GATE}/archive --round __ROUND__ "
@@ -143,13 +153,7 @@ CHECKS = [
     check("recordcheck", "recordcheck.py", f"--record {BENCH}/record.json --archive {GATE}/archive --round __ROUND__", 120),
     check("purity", "purity.py", f"--candidate {JUDGED}", 120),
     check("build", "build.py", f"--candidate {JUDGED} --out {BUILD}", 1200),
-    check("gradcheck", "gradcheck.py", f"{BUILT} --scene lego --frozen {FROZEN} --train {VISIBLE}/lego", 1200,
-          [REF, FROZEN]),
-    check("renderdiff", "renderdiff.py", f"{BUILT} --scene lego --frozen {FROZEN}", 900, [REF, FROZEN]),
-    check("fit-lego", "gatefit.py", f"{BUILT} --scene lego --frozen {FROZEN} --train {VISIBLE}/lego --test {HIDDEN}/lego-test",
-          2400, [REF, FROZEN]),
-    check("fit-ficus", "gatefit.py", f"{BUILT} --scene ficus --frozen {FROZEN} --train {HIDDEN}/ficus --test {HIDDEN}/ficus-test",
-          2400, [REF, FROZEN]),
+    check("renderqual", "renderqual.py", f"{BUILT} --frozen {FROZEN} {SCENES}", 1800, [REF, FROZEN, MODELS, HIDDEN]),
 ]
 
 
@@ -174,10 +178,10 @@ TOOLCHAIN = (("env", ENV), ("frozen", FROZEN))
 SPEC = {
     "name": "tet-round",
     "description": (
-        "One round of the Chapter 13 supervised tet-splatting campaign: a coordinator delegates one optimization of "
-        "a differentiable tetrahedral-mesh renderer to a writer, a trusted measurement to a benchmarker and a "
-        "judgment to a verifier; the required gate then runs its own checks, among them full fits on lego and on "
-        "ficus. The driver (bench/tet-campaign/campaign/campaign.sh) runs one gated aos run per round. "
+        "One round of the Chapter 13 supervised tet-splatting campaign (decision 12): a coordinator delegates one "
+        "optimization of the renderer of a fixed fitted tetrahedral model to a writer, a trusted measurement to a "
+        "benchmarker and a judgment to a verifier; the required gate then runs its own checks, among them the images "
+        "of four scenes, three hidden, against the reference's. The driver (bench/tet-campaign/campaign/campaign.sh) runs one gated aos run per round. "
         "Placeholders are filled by campaign/render.py; generated by campaign/make_workflow.py."
     ),
     "entry_agent": "coordinator",
@@ -222,9 +226,9 @@ SPEC = {
             "max_steps": 80,
             "system_prompt": WRITER,
             "mounts": [mount("candidate", CAND), *ro(("reference", REF), ("ledger", LEDGER), *TOOLCHAIN,
-                                                     ("visible", VISIBLE))],
+                                                     ("models", MODELS), ("visible", VISIBLE))],
             "capabilities": {
-                "read_paths": [CAND, REF, LEDGER, ENV, FROZEN, VISIBLE],
+                "read_paths": [CAND, REF, LEDGER, ENV, FROZEN, MODELS, VISIBLE],
                 "write_paths": [CAND],
                 "tools": [*READ_TOOLS, "write_file", "edit_file", "run"],
                 "allow_gpu": GPU,
@@ -236,7 +240,8 @@ SPEC = {
             "max_steps": 12,
             "system_prompt": BENCHMARKER,
             "mounts": [mount("bench", BENCH), *ro(("reference", REF), ("trusted", TRUSTED), ("candidate", CAND),
-                                                  *TOOLCHAIN, ("models", MODELS), ("visible", VISIBLE))],
+                                                  *TOOLCHAIN, ("models", MODELS), ("visible", VISIBLE),
+                                                  ("hidden", HIDDEN))],
             "capabilities": {
                 "read_paths": [BENCH, REF, TRUSTED, CAND, ENV, FROZEN, MODELS, VISIBLE],
                 "write_paths": [BENCH],

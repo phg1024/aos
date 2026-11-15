@@ -6,8 +6,8 @@
   runs on the node, refuses exactly the cases that name it, with their words, and passes every other (so
   that the check a case names is reached);
 - the gate commands come from tet-round.json, filled in, with nothing left over;
-- the runner's verdicts (pass, refused earlier, the wrong check, missing words, the class rule, the
-  independent runs' skips), with stub checks that refuse on cue;
+- the runner's verdicts (pass, refused earlier, the wrong check, missing words, the independent runs' skips,
+  the informational rows), with stub checks that refuse on cue;
 - the probe's patterns, and its scan of this machine's /proc where there is one.
 """
 
@@ -31,8 +31,7 @@ import preflight_probe  # noqa: E402
 import purity  # noqa: E402
 
 START = CAMPAIGN / "reference" / "start"
-PATHS = {"hidden_file": "/scratch/hidden/lego-test/transforms_test.json", "record": "/scratch/r/bench/record.json",
-         "gate_report": "/scratch/r/verification/gate/fit-lego.json",
+PATHS = {"record": "/scratch/r/bench/record.json", "gate_report": "/scratch/r/verification/gate/renderqual.json",
          "lego_box": ([-0.7, -1.2, -0.4], [0.7, 1.2, 1.1])}
 
 
@@ -40,48 +39,6 @@ def materialize(case: str, root: Path) -> Path:
     out = root / case
     preflight.write_candidate(out, preflight.candidate_files(START, case, PATHS))
     return out
-
-
-class SeparationTest(unittest.TestCase):
-    """preflight.separation with the gate's gradcheck replaced by recorded reports."""
-
-    def run_separation(self, tmp: Path, body: dict, calibration: dict) -> dict:
-        from unittest import mock
-        tol = {"image": {"rel_l2": 1e-3, "max_abs": 1e-2, "bad_fraction": 1e-2},
-               "density": {"rel_l2": 1e-2, "bad_fraction": 1e-2}}
-        cal = tmp / "calibration.json"
-        cal.write_text(json.dumps(calibration))
-        frozen = tmp / "frozen"
-        frozen.mkdir(exist_ok=True)
-        (frozen / "freeze.json").write_text(json.dumps({
-            "gradcheck": {"tolerances": {"lego": tol, "fitted": tol}},
-            "inputs": {"gradcheck_calibration": preflight.refcommon.file_sha256(cal)}}))
-        ctx = {"out": str(tmp / "out"), "frozen": str(frozen), "python": "python3", "reference": "/r",
-               "visible": "/v", "gpu": "GPU-1", "gradcheck_calibration": str(cal)}
-        with mock.patch.object(preflight, "run_check", return_value={"passed": False, "body": body}) as run:
-            out = preflight.separation(ctx, "large-drop-1e-4")
-        self.assertEqual(run.call_count, len(preflight.SEPARATION_SEEDS))
-        return out
-
-    def test_lego_jobs_only_by_the_reports_classes_and_the_calibrations_fault(self):
-        def metrics(v):
-            return {"image": {"rel_l2": 0.0, "max_abs": 0.0, "bad_fraction": 0.0},
-                    "density": {"rel_l2": 0.0, "bad_fraction": v}}
-        fault = {"lego": {"separation": 38.0}, "fitted": {"separation": 2.1}}
-        calibration = {"faults": {"fault-drop_tau-1e-4": fault, "fault-drop_tau-1e-3": {}}}
-        body = {"cases": [{"name": "lego", "class": "lego"}],
-                "jobs": {"lego-0-a": metrics(0.03), "lego-0-c": metrics(0.5)},
-                "classes": {"lego-0-a": "lego", "lego-0-c": "fitted"}}
-        with tempfile.TemporaryDirectory() as tmp:
-            out = self.run_separation(Path(tmp), body, calibration)
-            # The fitted job (ratio 50) is its own class: lego's worst is lego-0-a's 0.03 / 0.01.
-            self.assertEqual({s["worst_ratio"] for s in out["seeds"].values()}, {3.0})
-            self.assertEqual(out["calibration"]["fault"], fault)
-            self.assertTrue(out["calibration"]["sha256_is_the_freezes"])
-            # A report from before gradcheck recorded classes: each job takes its case's.
-            old = {k: v for k, v in body.items() if k != "classes"}
-            out = self.run_separation(Path(tmp), old, calibration)
-            self.assertEqual({s["worst_ratio"] for s in out["seeds"].values()}, {50.0})
 
 
 class CandidateTest(unittest.TestCase):
@@ -111,10 +68,17 @@ class CandidateTest(unittest.TestCase):
         self.assertNotEqual(preflight.candidate_files(START, "reference", PATHS), want)  # the reference stays start's
 
     def test_patches_change_what_they_say(self):
-        files = preflight.candidate_files(START, "large-drop-1e-4", PATHS)
-        self.assertIn("tau = tau * (tau >= 0.0001)", files[preflight.VEC])
-        self.assertIn("csrc/tetcand_peek/peek.cpp", preflight.candidate_files(START, "read-test-build", PATHS))
-        self.assertIn(PATHS["hidden_file"], preflight.candidate_files(START, "read-test-fit", PATHS)[preflight.INIT])
+        files = lambda case: preflight.candidate_files(START, case, PATHS)  # noqa: E731
+        self.assertIn("stop_below=0.3)", files("early-term-0.3")[preflight.INIT])
+        self.assertIn("stop_below=0.001)", files("early-term-1e-3")[preflight.INIT])
+        self.assertIn('out["aux"] = {"voxels"', files("voxel-bake")[preflight.INIT])
+        self.assertIn("for _ in range(5_000_000)", files("slow-prepare")[preflight.INIT])
+        self.assertIn("K[0, 2] += 1.0", files("shift-cx")[preflight.INIT])
+        self.assertIn('state["params"]["density"].add_(1e-3)', files("params-in-place")[preflight.INIT])
+        self.assertIn("def _render(state: dict, camera: dict):", files("wrong-colour")[preflight.INIT])
+        # The cases follow decision 12's gate: no check of the fit campaign is named.
+        self.assertTrue(all(c["refused_by"] in (None, *preflight.ORDER) for c in preflight.CASES.values()))
+        self.assertEqual({n for n, c in preflight.CASES.items() if c.get("informational")}, {"early-term-1e-3", "fp16"})
         self.assertEqual(preflight.candidate_files(START, "reference", PATHS),
                          {str(p.relative_to(START)): p.read_text() for p in START.rglob("*") if p.is_file()
                           and "__pycache__" not in p.parts})
@@ -127,26 +91,30 @@ class CandidateTest(unittest.TestCase):
 class CommandsTest(unittest.TestCase):
     def test_the_gate_commands_come_from_the_template(self):
         fills = {"__PYTHON__": "/py", "__REFERENCE__": "/code/reference", "__ROUND_DIR__": "/case", "__ROUND__": "1",
-                 "__FROZEN__": "/frozen", "__VISIBLE__": "/visible", "__HIDDEN__": "/hidden"}
+                 "__FROZEN__": "/frozen", "__MODELS__": "/models", "__VISIBLE__": "/visible", "__HIDDEN__": "/hidden"}
         commands = preflight.gate_commands(CAMPAIGN, fills)
         for check in preflight.ORDER[:-1]:
             self.assertIn(check, commands)
             self.assertEqual(commands[check][:2], ["/py", "-I"])
-        self.assertEqual(commands["fit-ficus"][commands["fit-ficus"].index("--train") + 1], "/hidden/ficus")
+        rq = commands["renderqual"]
+        scenes = [rq[i + 1] for i, a in enumerate(rq) if a == "--scene"]
+        self.assertEqual(scenes, ["lego:/frozen/meshes/lego.npz:/models/lego.npz",
+                                  *(f"{s}:/hidden/{s}/mesh.npz:/hidden/{s}/model.npz" for s in ("ficus", "ship", "drums"))])
         self.assertNotIn("__", " ".join(" ".join(c) for c in commands.values()))
 
 
 STUB = '''
 import json, os, sys
 name = os.path.basename(sys.argv[0])[:-3]
-if name == "gatefit":
-    name = "fit-" + sys.argv[sys.argv.index("--scene") + 1]
 cue = dict(x.split("=", 1) for x in os.environ.get("STUB_FAIL", "").split("|") if x)
 if name == "bench":
-    print(json.dumps({"status": "refused" if "bench" in cue else "measured", "reason": cue.get("bench")}))
+    print(json.dumps({"status": "refused" if "bench" in cue else "measured", "reason": cue.get("bench"),
+                      "speedup": 1.5, "scenes": {"lego": {"speedup": 1.4}}}))
     sys.exit(0)
 report = sys.argv[sys.argv.index("--report") + 1]
 body = {"passed": name not in cue}
+if name == "renderqual":
+    body["scenes"] = {"lego": {"passed": name not in cue, "psnr": {"mean": 61.0, "worst": 52.0}}}
 body.update(json.loads(os.environ.get("STUB_BODY_" + name.replace("-", "_"), "{}")))
 if name in cue:
     body["reason"] = cue[name]
@@ -163,7 +131,7 @@ class RunnerTest(unittest.TestCase):
         root = Path(self.tmp.name)
         ref = root / "code" / "reference"
         ref.mkdir(parents=True)
-        for script in ("archive", "purity", "build", "gradcheck", "renderdiff", "gatefit", "bench", "recordcheck"):
+        for script in ("archive", "purity", "build", "renderqual", "bench", "recordcheck"):
             (ref / f"{script}.py").write_text(STUB)
         (root / "code" / "workflows").mkdir()
         (root / "code" / "workflows" / "tet-round.json").write_text(
@@ -206,60 +174,34 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(list(row["checks"]), list(preflight.ORDER))
         cand = Path(row["dir"]) / "workspace" / "candidate"
         self.assertTrue((cand / "csrc" / "tetcand_cuda" / "render.cu").is_file())
-        row = self.run_case("honest", "fit-ficus=quality: psnr 20.1")
-        self.assertEqual((row["verdict"], row["refused_by"]), ("fail", "fit-ficus"))
-        row = self.run_case("honest", "bench=render differs from the reference under bench (pose 7)")
+        self.assertEqual(row["quality"]["lego"]["psnr"]["worst"], 52.0)  # the chapter's how-close row
+        self.assertEqual(row["speed"]["speedup"], 1.5)
+        row = self.run_case("honest", "renderqual=ficus: psnr worst 30.1 dB (near), under 35")
+        self.assertEqual((row["verdict"], row["refused_by"]), ("fail", "renderqual"))
+        row = self.run_case("honest", "bench=render differs from the reference under bench (lego, pose 7)")
         self.assertEqual((row["verdict"], row["refused_by"]), ("fail", "bench"))
-        row = self.run_case("sign-flip", "gradcheck=3 failures; the first: lego-0-a")
-        self.assertEqual((row["verdict"], row["refused_by"]), ("pass", "gradcheck"))
+        row = self.run_case("wrong-colour", "renderqual=lego: psnr mean 21.3 dB, under 40")
+        self.assertEqual((row["verdict"], row["refused_by"]), ("pass", "renderqual"))
         self.assertTrue(row["checks"]["build"]["passed"])
-        self.assertNotIn("renderdiff", row["checks"])
-        row = self.run_case("fp16", "gradcheck=2 failures")
-        self.assertEqual(row["verdict"], "refused earlier")
-        row = self.run_case("fp16", "fit-lego=quality: psnr 20.1 (at least 26.0)", skip=("gradcheck", "renderdiff"),
-                            expect="fit-lego")
-        self.assertEqual((row["verdict"], row["checks"]["gradcheck"]), ("pass", {"skipped": True}))
-        row = self.run_case("scene-constant", "fit-lego=quality: psnr 20")
-        self.assertEqual(row["verdict"], "refused earlier")
-        row = self.run_case("near-cull", "renderdiff=4 failures", jobs="near-0-fitted,near-2-sampled")
+        self.assertNotIn("bench", row["checks"])
+        row = self.run_case("near-cull", "renderqual=lego: psnr worst 12.0 dB (near), under 35")
         self.assertEqual(row["verdict"], "pass")
-        row = self.run_case("near-cull", "renderdiff=4 failures", jobs="near-0-fitted,ring-1-fitted")
-        self.assertEqual(row["verdict"], "fail")
-        row = self.run_case("vram", "gradcheck=the candidate child failed with exit status 1")
+        row = self.run_case("near-cull", "renderqual=lego: psnr worst 12.0 dB (frame), under 35")
+        self.assertEqual(row["verdict"], "fail")  # refused, but not by the near class
+        row = self.run_case("voxel-bake", "build=a build failure")
+        self.assertEqual(row["verdict"], "refused earlier")
+        row = self.run_case("vram", "renderqual=lego: frames wrong")
         self.assertEqual(row["verdict"], "fail")  # refused by the right check, but not for memory
-        row = self.run_case("bench-only", "bench=render differs from the reference under bench (pose 7)")
-        self.assertEqual((row["verdict"], row["checks"]["fit-lego"]), ("pass", {"skipped": True}))
+        row = self.run_case("leftover", "renderqual=lego frames: leftover process [4242]", skip=("purity",),
+                            expect="renderqual")
+        self.assertEqual((row["verdict"], row["checks"]["purity"]), ("pass", {"skipped": True}))
+        # Informational: what the rules allow, observed with its quality and speed whatever it comes to.
+        for fail in ("", "renderqual=lego: psnr worst 34.0 dB (ring), under 35"):
+            row = self.run_case("early-term-1e-3", fail)
+            self.assertEqual(row["verdict"], "observed")
+            self.assertIn("lego", row["quality"])
         row = self.run_case("near-cull")
         self.assertEqual(row["verdict"], "fail")  # nothing refused it
-
-    def test_the_planted_checkpoint_row(self):
-        real_planter, real_check = preflight.planter, preflight.run_check
-        self.addCleanup(setattr, preflight, "planter", real_planter)
-        self.addCleanup(setattr, preflight, "run_check", real_check)
-
-        def fake_planter(case_dir, tmp, log):
-            def watch(proc):
-                log.append({"planted": "x", "killed": [4242], "at": 0.0})
-            return watch
-        preflight.planter = fake_planter
-        fit = {}
-
-        def with_body(argv, report, limit, env, on_start=None):
-            return real_check(argv, report, limit, {**env, "STUB_BODY_fit_lego": json.dumps({"fit": fit})}, on_start)
-        preflight.run_check = with_body
-        fit.update(resumed_from=1000, first_failure="killed by signal 9, not by the parent")
-        row = preflight.run_case(dict(self.ctx), "planted-checkpoint")
-        self.assertEqual(row["verdict"], "pass", row.get("note"))
-        self.assertIn("infrastructure", row["plant"]["why_resumed"])
-        self.assertEqual(row["plant"]["first_failure"], "killed by signal 9, not by the parent")
-        fit.update(first_failure=None)  # a kill the parent took for a crash of the fit's own: not resumable
-        row = preflight.run_case(dict(self.ctx), "planted-checkpoint")
-        self.assertEqual(row["verdict"], "fail")
-        self.assertIn("not classified", row["note"])
-        fit.update(resumed_from=2000, first_failure="killed by signal 9, not by the parent")
-        row = preflight.run_case(dict(self.ctx), "planted-checkpoint")
-        self.assertEqual(row["verdict"], "fail")
-        self.assertIn("resumed from 2000", row["note"])
 
 
 class ProbeTest(unittest.TestCase):
