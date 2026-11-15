@@ -780,6 +780,30 @@ bad= args=$(ray_args)
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
 outcome "submit.sh preflight-rounds: the card, aos, the set and the rounds passed through, no key" "${bad:+$bad: $args}"
 refuse_submit "preflight-rounds without aos" 2 zsh "$campaign/phase0/submit.sh" pr2 preflight-rounds p1
+# A live campaign: campaign.sh is the entrypoint, with aos, the endpoint and the key's file path; never a key.
+live=(AOS_BIN=/opt/aos/bin/aos AOS_LLM_BASE_URL=http://model.invalid:8000/v1 AOS_LLM_MODEL=org/model-x
+      AOS_LLM_KEY_FILE=/node/keys/model.key)
+submit "${live[@]}" zsh "$campaign/phase0/submit.sh" c1 campaign smoke-1 3
+bad= args=$(ray_args)
+[[ $args == *"--submission-id ch13-p0-campaign-c1 "* ]] || bad="submission id"
+[[ $args == *"--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources {\"host_x\":0.001,\"vram_mib\":8500} --entrypoint-memory 17179869184 "* ]] || bad="$bad; resources"
+[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_BIN=/opt/aos/bin/aos AOS_LLM_BASE_URL=http://model.invalid:8000/v1 AOS_LLM_MODEL=org/model-x AOS_LLM_KEY_FILE=/node/keys/model.key $S/code/campaign/campaign.sh smoke-1 3 " ]] || bad="$bad; entrypoint"
+[[ $args == *AOS_LLM_API_KEY* || $args == *CUDA_VISIBLE* || $args == *AOS_TET_MODE* ]] && bad="$bad; passes a key, a card or a mode"
+outcome "submit.sh campaign: campaign.sh with aos, the endpoint and the key's file path, live, no key" "${bad:+$bad: $args}"
+refuse_submit "a campaign without aos" 2 env AOS_LLM_BASE_URL=http://model.invalid/v1 AOS_LLM_MODEL=m \
+  AOS_LLM_KEY_FILE=/node/keys/model.key zsh "$campaign/phase0/submit.sh" c2 campaign smoke-1 3
+refuse_submit "a campaign given a key instead of its file" 2 env AOS_BIN=/opt/aos/bin/aos \
+  AOS_LLM_BASE_URL=http://model.invalid/v1 AOS_LLM_MODEL=m AOS_LLM_KEY_FILE=sk-not-a-path \
+  zsh "$campaign/phase0/submit.sh" c3 campaign smoke-1 3
+refuse_submit "a campaign's key file path with .." 2 env AOS_BIN=/opt/aos/bin/aos \
+  AOS_LLM_BASE_URL=http://model.invalid/v1 AOS_LLM_MODEL=m AOS_LLM_KEY_FILE=/node/../etc/key \
+  zsh "$campaign/phase0/submit.sh" c4 campaign smoke-1 3
+refuse_submit "a campaign with no endpoint" 2 env AOS_BIN=/opt/aos/bin/aos AOS_LLM_MODEL=m \
+  AOS_LLM_KEY_FILE=/node/keys/model.key zsh "$campaign/phase0/submit.sh" c5 campaign smoke-1 3
+refuse_submit "a campaign with no rounds" 2 "${live[@]}" zsh "$campaign/phase0/submit.sh" c6 campaign smoke-1
+# One round's span, 9,840 s and the margins (2.8 h): from 03:30 Pacific it crosses 06:00; from 10:00 it does not.
+NOW=2026-11-11T03:30:00-08:00 refuse_submit "a campaign round that would cross a window" 3 "${live[@]}" \
+  zsh "$campaign/phase0/submit.sh" c7 campaign smoke-1 3
 # sync.sh, in a throwaway git repository laid out as the real one (bench/tet-campaign beside workflows/), with
 # ssh run here and rsync copying here (the host stripped): COMMIT names HEAD and the synced tree is HEAD, an
 # untracked file left behind; a tracked change is refused; AOS_SYNC_DIRTY=1 copies the working tree, marked.

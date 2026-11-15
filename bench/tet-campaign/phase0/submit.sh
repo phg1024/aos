@@ -13,6 +13,11 @@
 #   submit.sh <run name> preflight-rounds <set> [case ...]   the preflight's layer B: scripted rounds through
 #                                            campaign.sh, with AOS_BIN (absolute) passed on and no key; the job
 #                                            checks each round against the windows
+#   submit.sh <run name> campaign <campaign name> <rounds>   a live campaign (campaign/campaign.sh) as the entrypoint,
+#                                            this job's rounds, against AOS_LLM_BASE_URL and AOS_LLM_MODEL, with
+#                                            AOS_BIN and AOS_LLM_KEY_FILE (each the plain absolute path of a file on
+#                                            the node; the key itself is never passed) passed on; the driver checks
+#                                            each round against the windows, so the span checked here is one round
 #   submit.sh <run name> calibrate [seeds [fitted model]]
 #                                            gradcheck's and renderdiff's calibrations on lego, one job
 #                                            (AOS_P1_CALIBRATE_SECONDS for both, by default 300 + 900 s a seed),
@@ -38,10 +43,11 @@
 # it, since Ray's memory monitor kills workers near full). Each entrypoint is exec'd by Ray directly,
 # so each must be executable in git (a test checks). A job whose worst-case span, started now, would cross a quiet
 # window is refused here (node/windows.py). Everything about the cluster comes from the environment;
-# nothing passed to the job is a key, and Phase 0 calls no model. Every value passed is one shell word
+# nothing passed to the job is a key. Only campaign calls a model, and it passes the key's file path, never
+# the key. Every value passed is one shell word
 # (spaces in the card's name as underscores), because Ray runs the entrypoint as one command line.
 set -e
-name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, graddiag, refspeed, freeze-fits, preflight, preflight-rounds, build or data}; shift 2
+name=${1:?run name}; mode=${2:?toolchain, baseline, visuals, sizing, calibrate, graddiag, refspeed, freeze-fits, preflight, preflight-rounds, campaign, build or data}; shift 2
 : ${AOS_RAY:?the ray command}; : ${AOS_RAY_ADDRESS:?}; : ${AOS_RAY_RESOURCES:?entrypoint resources are required}
 : ${AOS_CH13_SCRATCH:?}
 memory=${AOS_RAY_MEMORY:-17179869184}
@@ -164,6 +170,30 @@ case $mode in
       ${refspeed_limit:+AOS_P1_REFSPEED_SECONDS=$refspeed_limit}
       ${aos_bin:+AOS_BIN=$aos_bin}
       $AOS_CH13_SCRATCH/code/phase0/job.sh $name $mode $@) ;;
+  campaign)
+    : ${AOS_GPU_NAME:?}; : ${AOS_EXPECT_DRIVER:?}
+    [[ $# == 2 && $1 =~ '^[a-z0-9][a-z0-9-]{0,40}$' && $2 =~ '^[1-9][0-9]?$' ]] ||
+      { echo "submit: campaign takes a campaign name and this job's rounds (1 to 99)" >&2; exit 2; }
+    for value in $AOS_GPU_NAME $AOS_EXPECT_DRIVER; do
+      [[ $value =~ '^[A-Za-z0-9._/:-]+$' ]] || { echo "submit: not one plain word: $value" >&2; exit 2; }
+    done
+    [[ ${AOS_BIN:-} =~ '^/[A-Za-z0-9._/-]+$' ]] ||
+      { echo "submit: campaign needs AOS_BIN, the plain absolute path of aos on the node" >&2; exit 2; }
+    # The key file's path on the node, never a key: campaign.sh reads it (mode 600, the user's) and gives the
+    # key to aos alone.
+    [[ ${AOS_LLM_KEY_FILE:-} =~ '^/[A-Za-z0-9._/-]+$' && ! ${AOS_LLM_KEY_FILE:-} =~ '(^|/)\.\.?(/|$)' ]] ||
+      { echo "submit: campaign needs AOS_LLM_KEY_FILE, the plain absolute path of the key's file on the node (not a key)" >&2; exit 2; }
+    [[ ${AOS_LLM_BASE_URL:-} =~ '^https?://[A-Za-z0-9._:/-]+$' ]] ||
+      { echo "submit: campaign needs AOS_LLM_BASE_URL, a plain http(s) URL" >&2; exit 2; }
+    [[ ${AOS_LLM_MODEL:-} =~ '^[A-Za-z0-9._:/-]+$' ]] || { echo "submit: campaign needs AOS_LLM_MODEL, one plain word" >&2; exit 2; }
+    # Must match campaign.sh: one round's outer limit (make_workflow.py --limit) and kill-after.
+    round_limit=$(python3 -I $campaign/campaign/make_workflow.py --limit) ||
+      { echo "submit: make_workflow.py --limit failed" >&2; exit 2; }
+    span=$(( round_limit + kill_after + margin ))
+    resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES)
+    entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_GPU_NAME=$AOS_GPU_NAME AOS_EXPECT_DRIVER=$AOS_EXPECT_DRIVER
+      AOS_BIN=$AOS_BIN AOS_LLM_BASE_URL=$AOS_LLM_BASE_URL AOS_LLM_MODEL=$AOS_LLM_MODEL
+      AOS_LLM_KEY_FILE=$AOS_LLM_KEY_FILE $AOS_CH13_SCRATCH/code/campaign/campaign.sh $@) ;;
   build)
     [[ ${1:-} == (tet|gsplat|lpips-weights) ]] || { echo "submit: build tet, gsplat or lpips-weights" >&2; exit 2; }
     span=$(( build_limit + kill_after + margin ))
@@ -190,7 +220,7 @@ case $mode in
     resources=(--entrypoint-num-cpus 2 --entrypoint-resources $host_only)
     entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_DATASTORE=$AOS_DATASTORE
       $AOS_CH13_SCRATCH/code/phase0/data/data_job.sh $name $@) ;;
-  *) echo "submit: mode must be toolchain, baseline, visuals, sizing, calibrate, graddiag, refspeed, freeze-fits, preflight, preflight-rounds, build or data" >&2; exit 2 ;;
+  *) echo "submit: mode must be toolchain, baseline, visuals, sizing, calibrate, graddiag, refspeed, freeze-fits, preflight, preflight-rounds, campaign, build or data" >&2; exit 2 ;;
 esac
 # windows.py prints the planned start on stderr and the seconds to wait, last, on stdout.
 planned=$(python3 -I $campaign/node/windows.py --seconds $span ${AOS_P0_NOW:+--now} ${AOS_P0_NOW:-} 2>&1) ||
