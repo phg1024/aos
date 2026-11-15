@@ -4,7 +4,7 @@
 #   submit.sh <run name> baseline [options] [scene:seed ...]
 #   submit.sh <run name> visuals [options] [scene:seed ...]   baseline fits with --visuals, by default lego:0 ficus:0
 #   submit.sh <run name> sizing smoke|grid-1|grid-2|hull-a|hull-b|color-a|equal-tet|equal-corner         Phase 1's sizing on lego (AOS_P1_SIZING_SECONDS, 3600)
-#   submit.sh <run name> freeze-fits <set> lego|ficus <seeds> [<short seeds>]   the reference's freeze fits; the job
+#   submit.sh <run name> freeze-fits <set> lego|ficus|ship|drums <seeds> [<short seeds>]   the reference's freeze fits; the job
 #                                            checks each fit against the windows, so the span checked here is the
 #                                            mesh and the first fit
 #   submit.sh <run name> preflight <set> [case ...]   the preflight (campaign/preflight.py) on the card; the job
@@ -83,9 +83,9 @@ case $mode in
       [[ $sizing_limit =~ '^[1-9][0-9]*$' ]] || { echo "submit: AOS_P1_SIZING_SECONDS must be whole seconds" >&2; exit 2; }
       span=$(( sizing_limit + kill_after + margin ))
     elif [[ $mode == freeze-fits ]]; then
-      [[ ($# == 3 || $# == 4) && $1 =~ '^[a-z0-9][a-z0-9-]{0,30}$' && $2 == (lego|ficus) && $3 =~ '^[0-9]+(,[0-9]+)*$' &&
+      [[ ($# == 3 || $# == 4) && $1 =~ '^[a-z0-9][a-z0-9-]{0,30}$' && $2 == (lego|ficus|ship|drums) && $3 =~ '^[0-9]+(,[0-9]+)*$' &&
          ${4:-0} =~ '^[0-9]+(,[0-9]+)*$' ]] ||
-        { echo "submit: freeze-fits takes a set name, lego or ficus, seeds (0,1,...) and optionally short-fit seeds" >&2; exit 2; }
+        { echo "submit: freeze-fits takes a set name, lego, ficus, ship or drums, seeds (0,1,...) and optionally short-fit seeds" >&2; exit 2; }
       # Must match job.sh: the mesh's 300 s and one reference fit's 2,400 s.
       span=$(( 300 + 2400 + 2 * kill_after + margin ))
     elif [[ $mode == preflight-rounds ]]; then

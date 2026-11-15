@@ -68,6 +68,16 @@
     "loop_seconds": 908,
     "basis": "hits.py at the frozen size on the node, 10 train views each: lego's measured time per iteration, less the 0.091 s fixed part, scaled by ficus's mean hit segments over lego's"
    }
+  },
+  "ship": {
+   "mesh_sha256": null,
+   "tets": null,
+   "note": "decision 12 (2026-11-14): a scene of the render campaign, meshed and fitted at the frozen size and recipe; its mesh's sha256 and tet count are what its freeze fits record (gatefit --freeze), entered here before a freeze assembles"
+  },
+  "drums": {
+   "mesh_sha256": null,
+   "tets": null,
+   "note": "decision 12 (2026-11-14): a scene of the render campaign, meshed and fitted at the frozen size and recipe; its mesh's sha256 and tet count are what its freeze fits record (gatefit --freeze), entered here before a freeze assembles"
   }
  },
  "alternatives": [

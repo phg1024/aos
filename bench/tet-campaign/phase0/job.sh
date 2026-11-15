@@ -26,7 +26,7 @@
 #                                                          AOS_P1_GRADDIAG_SECONDS (default 300 s plus 900 s a
 #                                                          seed); writes <run>/graddiag/diagnosis.json; nothing
 #                                                          frozen
-#   job.sh <run name> freeze-fits <set> lego|ficus <seeds> [<short seeds>]
+#   job.sh <run name> freeze-fits <set> lego|ficus|ship|drums <seeds> [<short seeds>]
 #                                                          Phase 1: the scene's frozen mesh (hull.py), then the
 #                                                          reference's fits (gatefit.py --freeze), one at a
 #                                                          time, each window-checked, into
@@ -78,9 +78,9 @@ case $mode in toolchain|baseline|visuals|sizing|calibrate|graddiag|freeze-fits|p
 # A reference fit and its scoring (gatefit's FIT_LIMIT and SCORE_LIMIT, a resume inside them), and a short fit.
 freeze_fit_limit=2400 freeze_short_limit=900 freeze_render_limit=1200 freeze_renders=10
 if [[ $mode == freeze-fits ]]; then
-  [[ ($# == 3 || $# == 4) && $1 =~ ^[a-z0-9][a-z0-9-]{0,30}$ && $2 =~ ^(lego|ficus)$ && $3 =~ ^[0-9]+(,[0-9]+)*$ &&
+  [[ ($# == 3 || $# == 4) && $1 =~ ^[a-z0-9][a-z0-9-]{0,30}$ && $2 =~ ^(lego|ficus|ship|drums)$ && $3 =~ ^[0-9]+(,[0-9]+)*$ &&
      ${4:-0} =~ ^[0-9]+(,[0-9]+)*$ ]] ||
-    { echo "job: freeze-fits takes a set name, lego or ficus, seeds (0,1,...) and optionally short-fit seeds" >&2; exit 2; }
+    { echo "job: freeze-fits takes a set name, lego, ficus, ship or drums, seeds (0,1,...) and optionally short-fit seeds" >&2; exit 2; }
 fi
 # One preflight case: its whole gate (build, gradcheck, renderdiff, both fits, bench) and its independent runs.
 preflight_case_limit=7200

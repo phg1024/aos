@@ -328,7 +328,11 @@ outcome "job.sh: a failed freeze fit stops the job at once" "$( (( $(grep -c "ga
 expect_job "ficus freeze fits" 0 ff6 -- freeze-fits f6 ficus 0
 outcome "job.sh: ficus has no render-speed run" "$(grep -q -- "--renders" "$STUB_LOG/calls" && echo "it ran one")"
 expect_job "freeze-fits with bad seeds" 2 ff3 -- freeze-fits f3 lego 0,x
-expect_job "freeze-fits on ship" 2 ff4 -- freeze-fits f4 ship 0
+expect_job "freeze-fits on chair" 2 ff4 -- freeze-fits f4 chair 0
+expect_job "ship freeze fits (decision 12)" 0 ff8 -- freeze-fits f8 ship 0
+grep -q "^tet gatefit.py .* --freeze --scene ship --mesh $S/phase0/runs/ff8/ship.npz --train $S/data/nerf_synthetic/ship --test $S/data/nerf_synthetic/ship " "$STUB_LOG/calls"
+outcome "job.sh: freeze-fits fits ship on its own mesh and data" "$([[ $? == 0 ]] || cat "$STUB_LOG/calls")"
+expect_job "drums freeze fits (decision 12)" 0 ff9 -- freeze-fits f9 drums 0
 # 05:20 leaves 40 min before 06:00, less than one fit's 2,580 s (the stub's clock does not move, so every
 # fit sees 05:20: the first is not started, and all of the work is left).
 NOW=2026-11-11T05:20:00-08:00 expect_job "freeze fits stopped by a window" 8 ff5 -- freeze-fits f5 lego 0,1,2 0
@@ -689,7 +693,10 @@ bad= args=$(ray_args)
 [[ $args == *"$S/code/phase0/job.sh fz1 freeze-fits f1 lego 0,1,2,3,4,5,6,7,8,9 0,1,2,3,4,5,6,7,8,9 "* ]] || bad="$bad; entrypoint"
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
 outcome "submit.sh freeze-fits: the card, the set, scene and seeds passed through, no key" "${bad:+$bad: $args}"
-refuse_submit "freeze-fits on ship" 2 zsh "$campaign/phase0/submit.sh" fz2 freeze-fits f1 ship 0
+refuse_submit "freeze-fits on chair" 2 zsh "$campaign/phase0/submit.sh" fz2 freeze-fits f1 chair 0
+submit zsh "$campaign/phase0/submit.sh" fz3 freeze-fits f1 drums 0
+[[ $(ray_args) == *"$S/code/phase0/job.sh fz3 freeze-fits f1 drums 0 "* ]]
+outcome "submit.sh freeze-fits: drums passed through (decision 12)" "$([[ $? == 0 ]] || ray_args)"
 submit zsh "$campaign/phase0/submit.sh" pf1 preflight p1 reference fp16
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-preflight-pf1 "* ]] || bad="submission id"

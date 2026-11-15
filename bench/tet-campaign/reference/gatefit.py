@@ -4,7 +4,7 @@ process, scored by the reference on images the candidate never sees.
     python3 -I gatefit.py --candidate DIR --build DIR --scene lego|ficus --frozen DIR --train DIR --test DIR
         [--device cuda] [--report OUT.json]
     python3 -I gatefit.py --candidate DIR --build DIR --scene lego --frozen DIR --train DIR --quick
-    python3 -I gatefit.py --freeze --scene lego|ficus --mesh MESH.npz --train DIR --test DIR --out DIR
+    python3 -I gatefit.py --freeze --scene lego|ficus|ship|drums --mesh MESH.npz --train DIR --test DIR --out DIR
         [--seeds 0,1,...] [--short 0,1,...] [--plan-seeds 0,1,... --plan-short 0,1,...] [--renders K]
         [--device cuda]
 
@@ -226,7 +226,9 @@ def freeze(scene: str, mesh: Path, train: Path, test: Path, out: Path, seeds: li
     Raises Failed, the record saved, when a run fails for a reason that is not infrastructure."""
     sha = tetmesh.load(mesh).meta["sha256"]
     want = json.loads((HERE / "freeze-size.json").read_text())["scenes"][scene]["mesh_sha256"]
-    if check_mesh and sha != want:
+    # ship's and drums's entries are null until their first freeze fits record the mesh (decision 12): the record
+    # pins it, and freezepkg holds the entry entered from it to the rebuilt mesh.
+    if check_mesh and want is not None and sha != want:
         raise ValueError(f"{mesh} is mesh {sha[:12]}, not the frozen {scene} mesh {want[:12]}")
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"{scene}.json"
@@ -344,7 +346,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--candidate")
     ap.add_argument("--build")
-    ap.add_argument("--scene", choices=("lego", "ficus"), required=True)
+    ap.add_argument("--scene", choices=("lego", "ficus", "ship", "drums"), required=True)
     ap.add_argument("--frozen")
     ap.add_argument("--train", required=True)
     ap.add_argument("--test")
