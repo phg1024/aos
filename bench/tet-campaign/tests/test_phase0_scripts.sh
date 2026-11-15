@@ -112,6 +112,29 @@ case \$script in
     exit \${STUB_PREFLIGHT_STATUS:-0} ;;
   preflight_rounds.py)
     echo "AOS_BIN=\${AOS_BIN-} KEY=\${AOS_LLM_KEY_FILE-}" >> "\$STUB_LOG/rounds-env"
+    # STUB_ROUNDS_HEALTH: the node check from inside the job's group, as campaign.sh makes it, with a
+    # process of this run beside it (as the scripted model is). Started here, after job.sh's own check:
+    # "earlier", a live group of another run, recorded; "other", a process with another run's marker;
+    # "setsid", one of this run's that left the session. Their pids go to extra.pid.
+    if [[ -n \${STUB_ROUNDS_HEALTH:-} ]]; then
+      sleep 30 < /dev/null > /dev/null 2>&1 &
+      case \$STUB_ROUNDS_HEALTH in
+        earlier)
+          mkdir -p "\$AOS_CH13_RUNS/earlier"
+          set -m
+          env AOS_CH13_RUN="\$AOS_CH13_RUNS/earlier" sleep 30 < /dev/null > /dev/null 2>&1 &
+          set +m
+          echo \$! > "\$AOS_CH13_RUNS/earlier/fit.pgid"
+          echo \$! > "\$STUB_LOG/extra.pid" ;;
+        other)
+          env AOS_CH13_RUN=/elsewhere sleep 30 < /dev/null > /dev/null 2>&1 &
+          echo \$! > "\$STUB_LOG/extra.pid" ;;
+        setsid)
+          setsid bash -c 'echo \$\$ > "\$STUB_LOG/extra.pid"; exec sleep 30' < /dev/null > /dev/null 2>&1 &
+          for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -s \$STUB_LOG/extra.pid ]] && break; sleep 0.2; done ;;
+      esac
+      bash "$S/code/node/health.sh" > "\$STUB_LOG/rounds-health" 2>&1 || exit 2
+    fi
     exit \${STUB_ROUNDS_STATUS:-0} ;;
   toolchain_check.py)
     echo '{"passed": true}'
@@ -387,6 +410,31 @@ expect_job "a preflight round stopped by the driver's window check" 8 pr5 AOS_BI
 [[ $(cat "$S/phase0/runs/pr5/remaining.txt" 2>/dev/null) == "preflight-rounds p5 reference stale" ]]
 outcome "job.sh: a round the driver stopped for a window is left in remaining.txt, with the rest" "$([[ $? == 0 ]] || cat "$S/phase0/runs/pr5/remaining.txt" "$T/out")"
 NOW=2026-11-11T05:20:00-08:00 expect_job "preflight-rounds stopped by a window" 8 pr6 AOS_BIN=/bin/sh -- preflight-rounds p6 reference
+# pb-r1b: the node check inside the job's group (campaign.sh's, under preflight_rounds.py) took the job's own
+# group and processes, which carry its AOS_CH13_RUN, for an earlier run's. They are the caller's own run.
+expect_job "the node check inside a preflight round passes: its own group and run are not leftovers" 0 pr7 \
+  AOS_BIN=/bin/sh STUB_ROUNDS_HEALTH=1 -- preflight-rounds p7 reference
+outcome "health.sh inside the round says ok" "$(grep -q '^health=ok' "$STUB_LOG/rounds-health" || cat "$STUB_LOG/rounds-health")"
+# Still leftovers from inside a round: another run's live group, recorded; with /proc, a process with
+# another run's marker, and one of this run's that left its session (setsid).
+inside_leftover() {
+  local kind=$1 name=$2 extra
+  rm -f "$STUB_LOG/extra.pid"
+  expect_job "the node check inside a preflight round finds $3" 7 "$name" \
+    AOS_BIN=/bin/sh STUB_ROUNDS_HEALTH="$kind" -- preflight-rounds "p-$name" reference
+  extra=$(cat "$STUB_LOG/extra.pid" 2>/dev/null)
+  outcome "health.sh inside the round names it ($kind)" \
+    "$([[ -n $extra ]] && grep -q "processes from an earlier run survive:.* $extra" "$STUB_LOG/rounds-health" || cat "$STUB_LOG/rounds-health")"
+  [[ -n $extra ]] && { kill -KILL -- "-$extra" 2>/dev/null; kill -KILL "$extra" 2>/dev/null; }
+  rm -f "$S/phase0/runs/earlier/fit.pgid"
+}
+inside_leftover earlier pr8 "an earlier run's recorded group"
+if (( HAVE_PROC )) && command -v setsid > /dev/null; then
+  inside_leftover other pr9 "another run's marked process"
+  inside_leftover setsid pr10 "this run's process in another session"
+else
+  skip "health.sh inside a round: another run's marked process, and this run's in another session (need /proc and setsid)"
+fi
 expect_job "a scene with no data" 2 b5 -- baseline lego:0 lego
 mv "$S/torch-home/hub/checkpoints/vgg16-397923af.pth" "$T/vgg"
 expect_job "no LPIPS backbone" 2 b6 -- baseline lego:0
