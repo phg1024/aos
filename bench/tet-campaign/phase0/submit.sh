@@ -183,8 +183,9 @@ case $mode in
     # key to aos alone.
     [[ ${AOS_LLM_KEY_FILE:-} =~ '^/[A-Za-z0-9._/-]+$' && ! ${AOS_LLM_KEY_FILE:-} =~ '(^|/)\.\.?(/|$)' ]] ||
       { echo "submit: campaign needs AOS_LLM_KEY_FILE, the plain absolute path of the key's file on the node (not a key)" >&2; exit 2; }
-    [[ ${AOS_LLM_BASE_URL:-} =~ '^https?://[A-Za-z0-9._:/-]+$' ]] ||
-      { echo "submit: campaign needs AOS_LLM_BASE_URL, a plain http(s) URL" >&2; exit 2; }
+    # AOS adds /v1/chat/completions to the base (and identity.py /v1/models), so the base has no /v1.
+    [[ ${AOS_LLM_BASE_URL:-} =~ '^https?://[A-Za-z0-9._:/-]+$' && ! ${AOS_LLM_BASE_URL%/} =~ '/v1$' ]] ||
+      { echo "submit: campaign needs AOS_LLM_BASE_URL, a plain http(s) URL without /v1 (aos adds /v1/chat/completions)" >&2; exit 2; }
     [[ ${AOS_LLM_MODEL:-} =~ '^[A-Za-z0-9._:/-]+$' ]] || { echo "submit: campaign needs AOS_LLM_MODEL, one plain word" >&2; exit 2; }
     # Must match campaign.sh: one round's outer limit (make_workflow.py --limit) and kill-after.
     round_limit=$(python3 -I $campaign/campaign/make_workflow.py --limit) ||

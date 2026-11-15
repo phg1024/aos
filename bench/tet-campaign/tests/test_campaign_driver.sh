@@ -192,7 +192,7 @@ STUB
 chmod +x "$T/bin/"* "$T/aos" "$S/envs/tet/bin/python3"
 
 base_env=(AOS_CH13_SCRATCH="$S" AOS_BIN="$T/aos" AOS_GPU_NAME=2080_Ti AOS_EXPECT_DRIVER=595.99.02
-  AOS_LLM_BASE_URL=http://127.0.0.1:9/v1 AOS_LLM_MODEL=scripted AOS_TET_MODE=scripted AOS_TET_START="$S/start"
+  AOS_LLM_BASE_URL=http://127.0.0.1:9 AOS_LLM_MODEL=scripted AOS_TET_MODE=scripted AOS_TET_START="$S/start"
   AOS_P0_EXTRA_PATH="$T/bin" AOS_P0_NOW=2026-11-11T12:00:00-08:00 CUDA_VISIBLE_DEVICES=$UUID
   STUB_REF="$S/code/reference" STUB_LOG="$T/aos.log" STUB_SYSTEMD="$T/systemd.log" STUB_ACTIVE="$T/active-units")
 # drive [VAR=value ...] -- campaign [rounds]: runs the driver; its status is in $status.
@@ -344,6 +344,8 @@ python3 -c '
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path != "/v1/models":  # where the base AOS takes, without /v1, serves them
+            self.send_response(404); self.end_headers(); return
         body = open(sys.argv[2], "rb").read()
         self.send_response(200); self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
@@ -355,7 +357,7 @@ for _ in $(seq 1 50); do [[ -s $port_file ]] && break; sleep 0.1; done
 key=$T/key
 printf 'sk-test-campaign-key\n' > "$key"
 chmod 600 "$key"
-live=(AOS_TET_MODE=live AOS_LLM_KEY_FILE="$key" AOS_LLM_BASE_URL="http://127.0.0.1:$(cat "$port_file")/v1" AOS_LLM_MODEL=m1)
+live=(AOS_TET_MODE=live AOS_LLM_KEY_FILE="$key" AOS_LLM_BASE_URL="http://127.0.0.1:$(cat "$port_file")" AOS_LLM_MODEL=m1)
 drive "${live[@]}" STUB_AOS=accept -- c5 1
 log=$(tail -1 "$T/aos.log")
 if (( status == 0 )) && [[ $log == *'"key": "sk-test-campaign-key"'* ]] &&

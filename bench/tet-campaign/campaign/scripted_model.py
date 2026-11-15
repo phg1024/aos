@@ -15,8 +15,12 @@ end of the role's script is exit 1 ("script exhausted"): a mis-scripted round fa
 
 A script is {role: [action, ...]}, and may also hold "<role>@<MARKER>" keys: a process whose transcript
 holds MARKER (the coordinator puts one in a delegation's goal) plays that list instead, so a writer delegated
-a second time can do something else. Each action as AOS takes it ({"type": "tool_call", "tool_call": {...}},
-"delegate", "exit", ...), with placeholders filled from the request alone, never from a file:
+a second time can do something else. Each action as a live model writes it, in the envelope AOS's system
+prompt asks for ({"type": "tool", "tool_call": {"name": ..., "args": {...}}}, "delegate", "exit", ...): the
+reply is the message content, which AOS parses as it parses any model's (internal/agentflow/backend.go,
+parseAction). An unknown type is read as the name of a tool (normalizeGenericAction's default case), so
+"tool_call" as a type is a call of a tool named tool_call, which no agent may make (pb-r1c). Placeholders
+are filled from the request alone, never from a file:
 - {python}, {reference}, {round}: from the bench command the benchmarker's and verifier's prompts spell
   out ("<python> -I <reference>/bench.py --round=<n> > record.json"); {bench_command} is that line;
 - {round_dir}: from "<round_dir>/workspace/candidate", or the benchmarker's "<round_dir>/bench/record.json";
@@ -169,7 +173,7 @@ class Script:
                 args = {"id": fill(spec["read_all"], ctx)}
                 if last == step:
                     args["offset"] = next_offset(messages)
-                action = {"type": "tool_call", "tool_call": {"name": "read_artifact", "args": args}}
+                action = {"type": "tool", "tool_call": {"name": "read_artifact", "args": args}}
             else:
                 action = fill(spec, ctx)
         except Unfillable as e:
@@ -178,6 +182,12 @@ class Script:
 
     def reply(self, messages: list) -> str:
         return json.dumps({"action": self.action(messages)})
+
+
+def since_reply(messages: list) -> list:
+    """The contents of the messages after the last assistant message, oldest first, each cut to 4,000 characters."""
+    at = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1)
+    return [str(m.get("content") or "")[:4000] for m in messages[at + 1:]]
 
 
 def completion(content: str) -> dict:
@@ -225,10 +235,11 @@ def handler_for(script: Script, log: list):
                 self.send(400, b'{"error": "bad request"}')
                 return
             content = script.reply(messages)
-            # With the reply, what the agent's last action came back with (its tool result), for the preflight's
-            # cases that judge what an agent could reach.
+            # With the reply, what the agent's last action came back with, for the preflight's cases that judge
+            # what an agent could reach: every message after its last reply (the tool result, and the runtime's
+            # notes after it, such as the budget line), each in full up to 4,000 characters.
             log.append({"role": json.loads(content)["action"].get("notes"), "at": time.time(),
-                        "previous": str(messages[-1].get("content") or "")[-4000:] if messages else ""})
+                        "since": since_reply(messages)})
             if request.get("stream"):
                 body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks(content)) + "data: [DONE]\n\n"
                 self.send(200, body.encode(), "text/event-stream")
@@ -239,7 +250,7 @@ def handler_for(script: Script, log: list):
 
 def serve(script: dict, host: str = HOST, port: int = 0) -> ThreadingHTTPServer:
     """A server on 127.0.0.1 (the only host it takes), not yet serving; server.log lists the replies, each with
-    the request's last message (the result of the agent's previous action)."""
+    the messages since the agent's previous reply (since_reply: the result of its previous action)."""
     if host != HOST:
         raise ValueError(f"the scripted model binds {HOST} only, not {host!r}")
     log = []

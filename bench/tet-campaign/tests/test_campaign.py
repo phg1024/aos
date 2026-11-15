@@ -595,6 +595,7 @@ class IdentityTest(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 test.auth = self.headers.get("Authorization")
+                test.path = self.path
                 body = json.dumps(test.served).encode()
                 self.send_response(200)
                 self.end_headers()
@@ -605,7 +606,7 @@ class IdentityTest(unittest.TestCase):
 
         self.server = HTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
+        self.url = f"http://127.0.0.1:{self.server.server_port}"  # AOS's base, without /v1
         self.tmp = tempfile.TemporaryDirectory()
         self.key = Path(self.tmp.name) / "key"
         self.key.write_text("sk-test-not-a-real-key\n")
@@ -626,11 +627,18 @@ class IdentityTest(unittest.TestCase):
     def test_recorded_same_changed(self):
         self.assertEqual(self.call(), (0, "identity=recorded\n"))
         self.assertEqual(self.auth, "Bearer sk-test-not-a-real-key")
+        self.assertEqual(self.path, "/v1/models")  # where AOS's base serves them (it adds /v1/chat/completions)
         type(self).served = {"data": [{"id": "m1", "created": 2, "root": "/models/m1", "max_model_len": 262144}]}
         self.assertEqual(self.call(), (0, "identity=same\n"))
         type(self).served = {"data": [{"id": "m1", "created": 2, "root": "/models/m2", "max_model_len": 262144}]}
         self.assertEqual(self.call()[0], 1)
         self.assertEqual(self.call("m9")[0], 3)
+
+    def test_a_base_ending_in_v1_is_refused(self):
+        self.url += "/v1/"
+        status, out = self.call()
+        self.assertEqual(status, 3)
+        self.assertIn("without /v1", out)
 
     def test_a_key_file_others_can_read_is_refused(self):
         self.key.chmod(0o644)

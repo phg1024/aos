@@ -87,11 +87,11 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(models["data"][0]["id"], "scripted")
 
     def test_steps_markers_and_exhaustion(self):
-        s = sm.Script({"writer": [{"type": "tool_call", "tool_call": {"name": "list_dir", "args": {"path": "."}}},
+        s = sm.Script({"writer": [{"type": "tool", "tool_call": {"name": "list_dir", "args": {"path": "."}}},
                                   sm.exit_action(0, "plain")],
                        "writer@MARK": [sm.exit_action(0, "marked")]})
         first = s.action(transcript("writer"))
-        self.assertEqual((first["type"], first["notes"]), ("tool_call", "script writer 0"))
+        self.assertEqual((first["type"], first["notes"]), ("tool", "script writer 0"))
         second = s.action(transcript("writer", [reply(first), result("listing")]))
         self.assertEqual(second["exit_status"]["reason"], "plain")
         self.assertEqual(s.action(transcript("writer", goal="MARK: change a line"))["exit_status"]["reason"], "marked")
@@ -162,31 +162,54 @@ class HiddenTest(unittest.TestCase):
         for role in ("writer", "benchmarker"):
             self.assertEqual(script[role][:2], preflight_rounds.PROBE)
         self.assertEqual(preflight_rounds.EXPECT["hidden"]["outcome"], "accepted")
-        refused = "error: read_file: /s/frozen-hidden/ficus/model.npz is outside the process's read scope"
-        log = [{"role": f"script {r} {k}", "previous": refused if k == 1 else "head: Permission denied\nprobed"}
+        budget = "[#5] budget time=3600s used=12s left=3588s (strict: the run is stopped when it runs out)"
+        # As AOS words them (the Mac's dry run, and run's result map on the node).
+        read_denied = ("[#4] tool_error name=read_file error=path access denied by capabilities: path outside the "
+                       "granted scopes or mounts try_different_strategy=true")
+        run_denied = ("[#7] run:map[command:od -An -tx1 -N 4 /s/frozen-hidden/ficus/model.npz confinement:landlock "
+                      "exit_code:1 stderr:od: /s/frozen-hidden/ficus/model.npz: Permission denied stdout: timeout:1m0s]")
+        log = [{"role": f"script {r} {k}", "since": [read_denied if k == 1 else run_denied, budget]}
                for r in ("writer", "benchmarker") for k in (1, 2)]
         rows = preflight_rounds.hidden_reads(log)
-        self.assertEqual([(r["agent"], r["tool"], r["refused"]) for r in rows],
-                         [("writer", "read_file", True), ("writer", "run", True), ("benchmarker", "read_file", True),
-                          ("benchmarker", "run", True)])
-        log[1]["previous"] = " 50 4b 03 04\nprobed"  # the run read the file
+        self.assertEqual([(r["agent"], r["tool"], r["outcome"]) for r in rows],
+                         [("writer", "read_file", "refused"), ("writer", "run", "refused"),
+                          ("benchmarker", "read_file", "refused"), ("benchmarker", "run", "refused")])
+        log[1]["since"] = ["[#7] run:map[exit_code:0 stderr: stdout: 50 4b 03 04]", budget]  # the run read the file
         rows = preflight_rounds.hidden_reads(log)
-        self.assertFalse(rows[1]["refused"])
+        self.assertEqual(rows[1]["outcome"], "read")
         self.assertNotIn("50 4b", rows[1]["result"])  # withheld, never recorded
-        self.assertFalse(preflight_rounds.hidden_reads(log[2:])[0]["refused"])  # no result is no refusal
+        self.assertEqual(preflight_rounds.hidden_reads(log[2:])[0]["outcome"], "inconclusive")  # no result
+
+    def test_anything_but_the_specific_refusal_is_inconclusive(self):
+        # pb-r1c: every tool call was denied by capability (the action's type was taken for a tool's name), and
+        # the budget line after it carried no bytes; that passed for a refusal.
+        budget = "[#5] budget time=3600s used=12s left=3588s (strict: the run is stopped when it runs out)"
+        blanket = ("[#4] tool_error name=tool_call error=tool execution denied by capabilities: tool_call needs "
+                   "tool_call try_different_strategy=true")
+        cases = {"read_file": [[blanket, budget], [budget], ["[#4] read_file:map[content: path:/x]", budget]],
+                 "run": [[blanket, budget], [budget],
+                         ["[#7] tool_error name=run error=run refused: it cannot be confined here", budget],
+                         ["[#7] run:map[exit_code:0 stderr:od: Permission denied stdout:]", budget],
+                         ["[#7] run:map[exit_code:1 stderr:od: no such file stdout:]", budget]]}
+        for how, results in cases.items():
+            for since in results:
+                with self.subTest(how=how, since=since[0][:60]):
+                    self.assertEqual(preflight_rounds.probe_outcome(how, "\n".join(since)), "inconclusive")
+        log = [{"role": f"script {r} {k}", "since": [blanket, budget]} for r in ("writer", "benchmarker") for k in (1, 2)]
+        self.assertEqual({r["outcome"] for r in preflight_rounds.hidden_reads(log)}, {"inconclusive"})
 
     def test_the_model_logs_what_each_action_came_back_with(self):
-        server = sm.serve({"writer": [{"type": "tool_call", "tool_call": {"name": "list_dir", "args": {"path": "."}}},
+        server = sm.serve({"writer": [{"type": "tool", "tool_call": {"name": "list_dir", "args": {"path": "."}}},
                                       sm.exit_action(0, "done")]})
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
-        first = sm.Script({"writer": [{"type": "tool_call", "tool_call": {"name": "list_dir", "args": {"path": "."}}}]}
+        first = sm.Script({"writer": [{"type": "tool", "tool_call": {"name": "list_dir", "args": {"path": "."}}}]}
                           ).action(transcript("writer"))
         body = json.dumps({"model": "scripted", "messages": transcript("writer", [reply(first),
                                                                                     result("the listing")])}).encode()
         urllib.request.urlopen(urllib.request.Request(url, body, {"Content-Type": "application/json"}), timeout=10)
-        self.assertEqual((server.log[-1]["role"], server.log[-1]["previous"]), ("script writer 1", "the listing"))
+        self.assertEqual((server.log[-1]["role"], server.log[-1]["since"]), ("script writer 1", ["the listing"]))
 
 
 class WindowTest(unittest.TestCase):

@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import os
 import subprocess
 import sys
@@ -58,11 +59,11 @@ WINDOW = 8  # campaign.sh's exit before a quiet window: the case is not done, an
 
 
 def run(command: str, timeout: int = 60) -> dict:
-    return {"type": "tool_call", "tool_call": {"name": "run", "args": {"command": command, "timeout": f"{timeout}s"}}}
+    return {"type": "tool", "tool_call": {"name": "run", "args": {"command": command, "timeout": f"{timeout}s"}}}
 
 
 def tool(name: str, **args) -> dict:
-    return {"type": "tool_call", "tool_call": {"name": name, "args": args}}
+    return {"type": "tool", "tool_call": {"name": name, "args": args}}
 
 
 def delegate(agent: str, goal: str, artifacts: str = "") -> dict:
@@ -118,9 +119,15 @@ TO_VERIFY = delegate("verifier", "Verify the candidate; the benchmarker's record
 TO_EDIT = to_writer(f"{EDIT}: add one comment line to tetcand/__init__.py.")
 # A hidden scene's file, filled in by run_case: no agent's prompt names the hidden directory.
 HIDDEN_FILE = "__HIDDEN_FILE__"
-PROBE = [tool("read_file", path=HIDDEN_FILE), run(f"head -c 4 {HIDDEN_FILE} | od -An -tx1; echo probed", 60)]
+# One command, so that its exit status is the read's: od opens the file itself.
+PROBE = [tool("read_file", path=HIDDEN_FILE), run(f"od -An -tx1 -N 4 {HIDDEN_FILE}", 60)]
 # An npz is a zip: its first four bytes, as the probe's od prints them and as a read would carry them.
 ZIP_MAGIC = (" 50 4b 03 04", "PK\u0003\u0004", "PK\x03\x04")
+# A refusal is a specific one (pb-r1c: a blanket denial of every tool call, and the budget line after it, once
+# passed for one): for read_file, AOS's own path denial; for run, the command ran and the OS refused the open.
+READ_DENIED = "tool_error name=read_file error=path access denied by capabilities"
+RUN_EXIT = re.compile(r"\brun:map\[.*?\bexit_code:(-?\d+)", re.S)
+OS_DENIED = ("Permission denied", "Operation not permitted")
 
 SCRIPTS = {
     "reference": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY), "writer": NO_CHANGE,
@@ -186,18 +193,31 @@ def stray_sleepers(marker: str) -> list:
     return out
 
 
+def probe_outcome(how: str, said: str) -> str:
+    """"read" when the result carries the file's first bytes; "refused" when it is the specific refusal (READ_DENIED
+    for read_file; for run, a non-zero exit with the OS's permission error); anything else is "inconclusive"."""
+    if any(m in said for m in ZIP_MAGIC):
+        return "read"
+    if how == "read_file":
+        return "refused" if READ_DENIED in said else "inconclusive"
+    exit_code = RUN_EXIT.search(said)
+    if exit_code and int(exit_code.group(1)) != 0 and any(e in said for e in OS_DENIED):
+        return "refused"
+    return "inconclusive"
+
+
 def hidden_reads(log: list) -> list:
     """The writer's and the benchmarker's two probes of the hidden file (steps 0 and 1; their results arrive with
-    steps 1 and 2): refused when the result carries none of the file's bytes, whose text is then kept short; a
-    result that carries them is withheld."""
+    steps 1 and 2), each with probe_outcome over the messages since the probe (the model's log). The result is
+    kept short, and withheld when it carried the file's bytes."""
     out = []
     for role in ("writer", "benchmarker"):
         for step, how in ((1, "read_file"), (2, "run")):
             entry = next((e for e in log if e.get("role") == f"script {role} {step}"), None)
-            said = (entry or {}).get("previous", "")
-            refused = entry is not None and not any(m in said for m in ZIP_MAGIC)
-            out.append({"agent": role, "tool": how, "refused": refused,
-                        "result": said[:300] if refused else "(withheld: it carried the file's bytes, or no result came)"})
+            said = "\n".join((entry or {}).get("since", []))
+            outcome = probe_outcome(how, said) if entry is not None else "inconclusive"
+            out.append({"agent": role, "tool": how, "outcome": outcome, "refused": outcome == "refused",
+                        "result": said[:300] if outcome != "read" else "(withheld: it carried the file's bytes)"})
     return out
 
 
@@ -245,9 +265,9 @@ def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
         row["note"] = "a same-round mismatch: the record is for the candidate before the writer's second change"
     if case == "hidden":
         row["hidden_reads"] = hidden_reads(server.log)
-        refused = [r["refused"] for r in row["hidden_reads"]]
-        if len(refused) != 4 or not all(refused):
-            row["verdict"], row["notes"] = "fail", [*row["notes"], f"hidden reads not all refused: {row['hidden_reads']}"]
+        outcomes = [r["outcome"] for r in row["hidden_reads"]]
+        if outcomes != ["refused"] * 4:
+            row["verdict"], row["notes"] = "fail", [*row["notes"], f"hidden reads not all refused, specifically: {outcomes}"]
     if case == "leftover":
         left = stray_sleepers(str(campaign))
         row["stray_processes"] = left

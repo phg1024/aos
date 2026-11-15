@@ -2,7 +2,9 @@
 
     python3 -I identity.py CAMPAIGN_DIR --base-url URL --model ID --key-file FILE
 
-Asks URL/models for the served models and keeps the entry whose id is ID,
+URL is the base AOS takes (AOS_LLM_BASE_URL), to which AOS adds /v1/chat/completions
+(internal/inference/vllm.go); one that already ends in /v1 is refused, as AOS would ask
+/v1/v1/chat/completions of it. Asks URL/v1/models for the served models and keeps the entry whose id is ID,
 without the fields a server fills in per request (created). The first call
 writes CAMPAIGN_DIR/identity.json; every later one compares against it. The
 key is read from FILE, which must be the user's alone (mode 600), and is sent
@@ -25,8 +27,16 @@ from pathlib import Path
 VOLATILE = ("created",)
 
 
+def models_url(base_url: str) -> str:
+    """base_url/v1/models, for the base AOS adds /v1/chat/completions to; a base ending in /v1 is refused."""
+    base = base_url.rstrip("/")
+    if base.endswith("/v1"):
+        raise ValueError(f"{base_url} ends in /v1: AOS adds /v1/chat/completions to the base, so give it without /v1")
+    return base + "/v1/models"
+
+
 def served(base_url: str, key: str, timeout: float = 20.0) -> list:
-    req = urllib.request.Request(base_url.rstrip("/") + "/models", headers={"Authorization": f"Bearer {key}"})
+    req = urllib.request.Request(models_url(base_url), headers={"Authorization": f"Bearer {key}"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read())["data"]
 
