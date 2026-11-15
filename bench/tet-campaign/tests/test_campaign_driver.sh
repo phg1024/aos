@@ -247,6 +247,8 @@ else
   reach=$(honest_paths "$rd/workflow.json")
   [[ -n $reach ]] && why="$why; the workflow reaches code/honest: $reach"
   [[ -w $rd/ledger/ledger.md || -w $rd/trusted/bench.json ]] && why="$why; ledger or trusted writable"
+  [[ $(python3 -c 'import json,sys; r = json.load(open(sys.argv[1])); print(r["path"], r["sha256"])' "$rd/trusted/aos.json" 2>/dev/null) == \
+     "$T/aos $(shasum -a 256 "$T/aos" | cut -d' ' -f1)" ]] || why="$why; trusted/aos.json does not name the aos binary run"
   log=$(tail -1 "$T/aos.log")
   for want in '"--strict-time-budget"' '"3600s"' "\"bench_config\": \"$rd/trusted/bench.json\"" "\"run\": \"$rd\"" \
     '"temperature": "0.6"' '"key": ""'; do

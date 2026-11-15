@@ -250,6 +250,8 @@ while (( done_rounds < rounds )); do
   printf '{"round": %d, "candidate": "%s", "bench_dir": "%s", "frozen": "%s", "visible": "%s", "env": "%s", "gpu": "%s"}\n' \
     "$n" "$round_dir/workspace/candidate" "$round_dir/bench" "$frozen" "$visible" "$env_dir" "$card" \
     > "$round_dir/trusted/bench.json" || exit 5
+  # The aos binary this round runs: its sha256, and the commit ship-aos.sh built it from.
+  python3 -I "$camp/aosbin.py" "$AOS_BIN" > "$round_dir/trusted/aos.json" || exit 5
   chmod -R a-w "$round_dir/ledger" "$round_dir/trusted"
   python3 -I "$camp/render.py" "$template" "$round_dir" --round "$n" --reference "$ref" --python "$py" \
     --env "$env_dir" --frozen "$frozen" --models "$models" --visible "$visible" --hidden "$hidden" --gpu "$card" \

@@ -10,7 +10,8 @@ round from reference/start (one that campaign.sh stopped before a quiet window, 
 resumed by its ledger in the next job; this then exits 8 too); the scripts are built here (SCRIPTS) and written beside the result. Each case
 names what the driver must make of it, as outcome.py and the ledger record it (EXPECT), and its row in
 <out>/preflight.json (layer "B", beside layer A's rows) holds every round_end the ledger recorded, the stop
-reason, the driver's exit and the verdict.
+reason, the driver's exit, the verdict, and the aos binary it ran (aosbin.record: its sha256, and the commit
+ship-aos.sh built it from).
 
 The cases:
 - reference: the writer changes nothing, the benchmarker runs bench and publishes its record, the
@@ -44,6 +45,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import aosbin  # noqa: E402
 import scripted_model  # noqa: E402
 
 EDIT = "PREFLIGHT-EDIT"
@@ -210,7 +212,8 @@ def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
            "seconds": round(time.monotonic() - start, 1), "expected": {k: list(v) if isinstance(v, tuple) else v
                                                                        for k, v in EXPECT[case].items()},
            "round_ends": ends, "stop": stop, "replies": len(server.log), "verdict": verdict, "notes": notes,
-           "script": str(script), "log": str(log)}
+           "script": str(script), "log": str(log),
+           "aos": aosbin.record(env["AOS_BIN"]) if env.get("AOS_BIN") else None}
     if case == "instrument":
         row["note"] = "the benchmarker's command named <round_dir>/workspace/candidate/tetcand/__init__.py"
     if case == "mismatch":
