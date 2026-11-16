@@ -177,6 +177,8 @@ func (r *Runtime) readDenied(path string, req Request) error {
 	switch {
 	case r.protected(path):
 		return pathDenied{DeniedProtected}
+	case r.inOwnScratch(path, req.PID):
+		return nil
 	case !r.evaluator.CanRead(path, req.Mounts, req.CapabilitySet):
 		return pathDenied{DeniedOutside}
 	}
@@ -188,12 +190,26 @@ func (r *Runtime) writeDenied(path string, req Request) error {
 	switch {
 	case r.protected(path):
 		return pathDenied{DeniedProtected}
+	case r.inOwnScratch(path, req.PID):
+		return nil
 	case capability.InReadOnlyMount(path, req.Mounts):
 		return pathDenied{DeniedReadOnly}
 	case !r.evaluator.CanWrite(path, req.Mounts, req.CapabilitySet):
 		return pathDenied{DeniedOutside}
 	}
 	return nil
+}
+
+// inOwnScratch reports whether path lies in pid's own scratch directory, once
+// a run has made it. Its runs already read and write there (runPolicy's Temp),
+// so the file tools may too: a script written there with write_file is one a
+// run could have written itself. Another process's scratch stays closed.
+func (r *Runtime) inOwnScratch(path, pid string) bool {
+	root := r.Scratch()
+	if root == "" || pid == "" {
+		return false
+	}
+	return capability.Within(capability.ResolvePath(filepath.Join(root, scratchName(pid))), capability.ResolvePath(path))
 }
 
 // protected reports whether path is, or lies inside, a protected path.

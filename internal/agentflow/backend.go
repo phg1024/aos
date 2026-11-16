@@ -978,15 +978,23 @@ const (
 // shape and, if none reads it, to the repair call.
 func parseActionShape(raw string, checks bool) (runtime.GenerateResult, string, bool) {
 	var nested runtime.GenerateResult
-	if err := json.Unmarshal([]byte(raw), &nested); err == nil && actionUsable(nested.Action) {
+	nestedOK := json.Unmarshal([]byte(raw), &nested) == nil && actionUsable(nested.Action)
+	// A tool call with no args may carry them beside its name ("tool_call":{"name":"run","command":"..."}),
+	// which the nested shape drops and the generic one reads (smoke-1: "run requires command"); it is read
+	// as generic, and as nested only if that finds nothing.
+	argless := nestedOK && nested.Action.Type == "tool" && len(nested.Action.ToolCall.Args) == 0
+	if nestedOK && !argless {
 		return nested, ShapeNested, true
 	}
 
 	var generic map[string]any
 	if err := json.Unmarshal([]byte(raw), &generic); err == nil {
-		if normalized, ok := normalizeGenericAction(generic); ok {
+		if normalized, ok := normalizeGenericAction(generic); ok && (!argless || normalized.Action.ToolCall != nil && len(normalized.Action.ToolCall.Args) > 0) {
 			return normalized, ShapeGeneric, true
 		}
+	}
+	if argless {
+		return nested, ShapeNested, true
 	}
 
 	var flat struct {

@@ -83,6 +83,20 @@ func (r *Runtime) Scratch() string {
 	return r.ScratchRoot
 }
 
+// scratchName is pid's directory name under the scratch root.
+func scratchName(pid string) string {
+	name := strings.Map(func(c rune) rune {
+		if c == '/' || c == '\\' || c == '.' || c == 0 {
+			return '_'
+		}
+		return c
+	}, pid)
+	if name == "" {
+		name = "anonymous"
+	}
+	return name
+}
+
 // scratchDir is pid's own writable directory for run, kept across its
 // calls (so build caches stay warm) and shared with no other process.
 func (r *Runtime) scratchDir(pid string) (string, error) {
@@ -95,16 +109,7 @@ func (r *Runtime) scratchDir(pid string) (string, error) {
 		}
 		r.ScratchRoot = root
 	}
-	name := strings.Map(func(c rune) rune {
-		if c == '/' || c == '\\' || c == '.' || c == 0 {
-			return '_'
-		}
-		return c
-	}, pid)
-	if name == "" {
-		name = "anonymous"
-	}
-	dir := filepath.Join(r.ScratchRoot, name)
+	dir := filepath.Join(r.ScratchRoot, scratchName(pid))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}

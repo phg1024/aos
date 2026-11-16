@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -191,17 +192,50 @@ func (r *AgentRuntime) workingMemoryChain(id string) ([]WorkingMemory, error) {
 	return chain, nil
 }
 
+// evidenceNote is a trailing note on one cited item, "56 (A/B)".
+var evidenceNote = regexp.MustCompile(`\s*\([^()]*\)$`)
+
+// evidenceItems splits evidence into the items it cites. Items are separated
+// by commas or semicolons; each may be written as the history shows it, in
+// brackets ("[#151]"), with a trailing note in parentheses ("46-47
+// (renderqual)"), and several message numbers may share an item separated by
+// spaces ("[#151] [#157]"). Anything else stays one item, for checkEvidence to
+// resolve or refuse. (smoke-1: agents wrote these forms several times a round,
+// and each cost a step.)
+func evidenceItems(evidence string) []string {
+	var items []string
+	for _, part := range strings.FieldsFunc(evidence, func(c rune) bool { return c == ',' || c == ';' }) {
+		part = strings.TrimSpace(evidenceNote.ReplaceAllString(strings.TrimSpace(part), ""))
+		part = strings.TrimSpace(strings.NewReplacer("[", " ", "]", " ").Replace(part))
+		if part == "" {
+			continue
+		}
+		// Before messageRange, which joins the fields: "#1 #2" would read as 12.
+		if fields := strings.Fields(part); len(fields) > 1 && allMessageRanges(fields) {
+			items = append(items, fields...)
+			continue
+		}
+		items = append(items, part)
+	}
+	return items
+}
+
+func allMessageRanges(fields []string) bool {
+	for _, field := range fields {
+		if _, _, _, ok := messageRange(field); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // checkEvidence refuses evidence that does not resolve: a message range
 // outside the caller's numbered history, or an artifact that does not exist
 // or is another process's memory or checkpoint. Message numbers may be
 // written as the history shows them (#12) and are stored canonically.
 func (r *AgentRuntime) checkEvidence(pid string, session Session, evidence string) (string, error) {
 	var parts []string
-	for _, part := range strings.Split(evidence, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
+	for _, part := range evidenceItems(evidence) {
 		if from, to, canonical, ok := messageRange(part); ok {
 			last := numberMessages(session).NextSeq
 			if from < 1 || to < from || to > last {
@@ -213,7 +247,7 @@ func (r *AgentRuntime) checkEvidence(pid string, session Session, evidence strin
 		parts = append(parts, part)
 		record, err := r.Artifacts.Metadata(part)
 		if err != nil {
-			return "", fmt.Errorf("evidence %q is neither message numbers (%s) nor an artifact: %w", part, evidenceForms, err)
+			return "", fmt.Errorf("evidence %q is neither message numbers (%s) nor an artifact: %w; evidence lists only these, separated by commas, and what they show goes in content", part, evidenceForms, err)
 		}
 		switch record.Type {
 		case "memory_segment", "checkpoint", "working_memory":

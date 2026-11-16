@@ -165,3 +165,52 @@ func TestAllowGPUIsOffByDefaultAndFailsClosed(t *testing.T) {
 		t.Fatal("the command ran")
 	}
 }
+
+// smoke-1: a writer's runs worked in its scratch directory, but write_file there was refused. The file tools may
+// read and write the process's own scratch directory, as its runs do; not another process's, and not before a
+// run has made the scratch root.
+func TestFileToolsReachTheProcessesOwnScratch(t *testing.T) {
+	r := NewRuntime()
+	ws := t.TempDir()
+	set := capability.Set{Tools: []string{"write_file", "read_file", "edit_file"}, ReadPaths: []string{ws}, WritePaths: []string{ws}}
+	mounts := []capability.Mount{{Name: "ws", HostPath: ws}}
+	call := func(tool, pid, path string, args map[string]string) (Result, error) {
+		a := map[string]string{"path": path}
+		for k, v := range args {
+			a[k] = v
+		}
+		return r.Execute(Request{Tool: tool, Args: a, PID: pid, Mounts: mounts, CapabilitySet: set})
+	}
+	early := filepath.Join(t.TempDir(), "pid-1", "probe.py")
+	if _, err := call("write_file", "pid-1", early, map[string]string{"content": "x"}); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("no scratch root yet, so nothing outside the grants: %v", err)
+	}
+	r.ScratchRoot = t.TempDir()
+	mine, err := r.scratchDir("pid-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := r.scratchDir("pid-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(mine, "sub", "probe.py")
+	if _, err := call("write_file", "pid-1", probe, map[string]string{"content": "print(1)\n"}); err != nil {
+		t.Fatalf("write_file in its own scratch: %v", err)
+	}
+	if _, err := call("edit_file", "pid-1", probe, map[string]string{"old_text": "1", "new_text": "2"}); err != nil {
+		t.Fatalf("edit_file in its own scratch: %v", err)
+	}
+	if got, err := call("read_file", "pid-1", probe, nil); err != nil || got.Output["content"] != "print(2)\n" {
+		t.Fatalf("read_file in its own scratch: %+v, %v", got, err)
+	}
+	if _, err := call("write_file", "pid-1", filepath.Join(theirs, "x.py"), map[string]string{"content": "x"}); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("another process's scratch: %v", err)
+	}
+	if _, err := call("read_file", "pid-2", probe, nil); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("pid-2 reading pid-1's scratch: %v", err)
+	}
+	if _, err := call("write_file", "pid-1", filepath.Join(r.ScratchRoot, "beside.py"), map[string]string{"content": "x"}); !errors.Is(err, ErrPathDenied) {
+		t.Fatalf("the scratch root itself, outside any process's directory: %v", err)
+	}
+}

@@ -150,6 +150,33 @@ func TestUpdateMemoryValidatesEvidence(t *testing.T) {
 	}
 }
 
+// smoke-1: agents cited messages as the history shows them ("[#151] [#157]"),
+// with notes ("46-47 (renderqual)") or semicolons, and each refusal cost a
+// step. Those forms are read; prose alone is still refused, saying where it
+// goes.
+func TestUpdateMemoryReadsEvidenceAsAgentsWriteIt(t *testing.T) {
+	k, store, process := newMemoryFixture(t)
+	agent := &runtime.AgentRuntime{Kernel: k, Artifacts: store, Tools: tools.NewRuntime(), MaxSteps: 20}
+	results, errs := memoryRun(t, agent, process.PID,
+		setMemory("decisions", "a", "ok", "[#1] [#2]"),
+		setMemory("decisions", "b", "ok", "1 (the plan), 2 (a run)"),
+		setMemory("decisions", "c", "ok", "#1; msg 2"),
+		setMemory("decisions", "d", "bad", "task spec"),
+	)
+	if len(results) != 3 || len(errs) != 1 {
+		t.Fatalf("expected 3 accepted and 1 refused, got %d and %v", len(results), errs)
+	}
+	if !strings.Contains(errs[0].Error(), "goes in content") {
+		t.Fatalf("the refusal should say where prose goes: %v", errs[0])
+	}
+	memory := readMemory(t, store, results[2].Output["artifact_id"])
+	for key, want := range map[string]string{"a": "1, 2", "b": "1, 2", "c": "1, 2"} {
+		if entry, _ := memory.Entry("decisions", key); entry.Evidence != want {
+			t.Fatalf("%s: evidence %q, want %q", key, entry.Evidence, want)
+		}
+	}
+}
+
 // The snapshot marks decisions and rejections that cite no evidence, and
 // only those.
 func TestSnapshotMarksEntriesWithoutEvidence(t *testing.T) {
