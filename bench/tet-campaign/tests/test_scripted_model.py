@@ -236,6 +236,52 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(preflight_rounds.judge("leftover", [left, left], "the same candidate's round ended "
                                                 "infrastructure twice in a row")[0], "pass")
         self.assertEqual(preflight_rounds.judge("leftover", [left], None)[0], "fail")
+        # pb-r1d: the instrument case is refused by the verifier's own fail, after AOS refused its pass.
+        failed = {"outcome": "refused", "refused_by": "verdict fail"}
+        self.assertEqual(preflight_rounds.judge("instrument", [failed], None), ("pass", []))
+
+
+class InstrumentTest(unittest.TestCase):
+    def test_the_verifier_passes_then_fails(self):
+        steps = preflight_rounds.SCRIPTS["instrument"]["verifier"]
+        self.assertEqual([s.get("type") for s in steps[1:]], ["exit", "exit"])
+        self.assertEqual([s["exit_status"]["code"] for s in steps[1:]], [0, 1])
+
+    def test_the_refusal_is_aos_instrument_rule(self):
+        refusal = ("[#9] tool_error name=exit error=art-000020 (published:raw_record, the latest from pid-000004) was "
+                   "written by a command no trusted instrument can be accounted for in: a leading assignment "
+                   "(PYTHONSTARTUP=...), which can change what the program finds (PYTHONSTARTUP=/r/x.py /p -I /b.py)")
+        log = [{"role": "script verifier 0", "since": ["record part"]}, {"role": "script verifier 1", "since": ["end"]},
+               {"role": "script verifier 2", "since": [refusal, "[#10] budget time=3600s"]}]
+        self.assertTrue(preflight_rounds.instrument_refused(log))
+        log[2]["since"] = ["[#10] budget time=3600s"]  # the exit went through, or something else stopped it
+        self.assertFalse(preflight_rounds.instrument_refused(log))
+        self.assertFalse(preflight_rounds.instrument_refused(log[:2]))
+
+
+class LeftoverTest(unittest.TestCase):
+    def test_the_sleeper_is_left_then_looked_for(self):
+        script = preflight_rounds.SCRIPTS["leftover"]
+        self.assertEqual(script["writer"][:2], [preflight_rounds.LEAVE, preflight_rounds.SEEN])
+        self.assertEqual(script["benchmarker"][0], preflight_rounds.SEEN)
+        self.assertEqual(script["benchmarker"][1:], preflight_rounds.BENCH)
+        command = preflight_rounds.LEAVE["tool_call"]["args"]["command"]
+        self.assertIn("setsid", command)
+        self.assertIn("echo sleeper=$$", command)
+
+    def test_sightings(self):
+        ps = "  4242  1 4242 Ss   sleep 600\n"
+        log = [{"role": "script writer 1", "since": ["[#4] run:map[exit_code:0 stdout:sleeper=4242\n]"]},
+               {"role": "script writer 2", "since": [f"[#7] run:map[exit_code:0 stdout:{ps}]"]},
+               {"role": "script benchmarker 1", "since": ["[#4] run:map[exit_code:0 stdout:no sleep 600\n]"]},
+               # The second attempt's.
+               {"role": "script writer 1", "since": ["[#4] run:map[exit_code:0 stdout:sleeper=5151\n]"]},
+               {"role": "script writer 2", "since": ["[#7] run:map[exit_code:0 stdout:no sleep 600\n]"]}]
+        self.assertEqual(preflight_rounds.sleeper_sightings(log),
+                         [{"pid": 4242, "after_writer": True, "before_bench": False},
+                          {"pid": 5151, "after_writer": False, "before_bench": None}])
+        self.assertEqual(preflight_rounds.sleeper_sightings([{"role": "script writer 1", "since": ["no pid"]}]),
+                         [{"pid": None, "after_writer": None, "before_bench": None}])
 
 
 if __name__ == "__main__":

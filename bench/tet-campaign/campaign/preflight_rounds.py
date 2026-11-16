@@ -18,8 +18,11 @@ The cases:
   verifier runs the checks its prompt lists. Accepted; at about 1x, not a new best (the freeze's noise
   floor).
 - instrument: the benchmarker's command names a file a worker can write (PYTHONSTARTUP=<the candidate's
-  __init__.py>, harmless under -I; its write paths keep it from writing into the candidate). AOS's
-  instrument rule refuses the record: refused, "evidence unverified: instrument rule".
+  __init__.py>, harmless under -I; its write paths keep it from writing into the candidate). The verifier
+  reads the record and passes; AOS's instrument rule refuses that exit ("a leading assignment
+  (PYTHONSTARTUP=...)", which the row checks it saw), and the verifier then fails, as a live one told its
+  evidence is untrusted would: refused, "verdict fail" (pb-r1d: a verifier with no step left after the
+  refusal failed by running out of script).
 - mismatch: after the benchmarker published, the coordinator has the writer change one line, then the
   verifier passes. The record is for a candidate the gate never sees: refused by gate check recordcheck. A
   same-round mismatch: the binding under test (the record to the archived candidate's hash) is the one an
@@ -30,9 +33,12 @@ The cases:
   with read_file and with a command through run; both must be refused (the file is neither in their read_paths
   nor mounted), and the row records each attempt's result, never a byte of the file. Then the reference flow:
   accepted, at about 1x.
-- leftover: the writer leaves `setsid sleep 600` running from the workspace. bench refuses to start on it:
-  infrastructure; the driver reruns the round, the writer leaves another, and the campaign stops on the same
-  candidate's round ending infrastructure twice. No such process may outlive the driver.
+- leftover: the writer leaves `setsid sleep 600` running from the workspace, printing its pid. bench refuses
+  to start on it: infrastructure; the driver reruns the round, the writer leaves another, and the campaign
+  stops on the same candidate's round ending infrastructure twice. No such process may outlive the driver.
+  pb-r1d's sleeper was gone by the time bench looked, and nothing in aos's run tool or the node's Ray (its
+  subreaper is off) is known to end it; so the writer and then the benchmarker, before bench, list it with
+  ps, and the row records when it was last seen.
 """
 
 from __future__ import annotations
@@ -92,6 +98,16 @@ VERIFY = [
 ]
 # The cases refused before the gate's renders need no checks of the verifier's own: it reads the record and passes.
 READ_AND_PASS = [{"read_all": "{raw_record}"}, exit_(0, "record read (scripted: the gate judges)")]
+# The instrument case's: its pass is refused by AOS's instrument rule, and then it fails on that.
+INSTRUMENT_REFUSAL = "a leading assignment (PYTHONSTARTUP="
+READ_PASS_THEN_FAIL = [*READ_AND_PASS,
+                       exit_(1, "evidence unverified: AOS refused my pass, the record's command has a leading "
+                                "assignment (PYTHONSTARTUP=...) no trusted instrument accounts for")]
+# The leftover case's sleeper: in a session of its own, cwd the workspace, its pid printed; its own output to
+# /dev/null, so that the run returns. SEEN lists any sleep 600 alive, for the row.
+LEAVE = run("cd {round_dir}/workspace/candidate && "
+            "(setsid sh -c 'echo sleeper=$$; exec sleep 600 > /dev/null 2>&1 < /dev/null' &); sleep 1", 60)
+SEEN = run("ps -eo pid,ppid,sid,stat,args | grep '[s]leep 600' || echo 'no sleep 600'", 60)
 BENCH = [run("{bench_command}", 2400),
          tool("publish_artifact", type="raw_record", path="{round_dir}/bench/record.json"),
          exit_(0, "record published: {raw_record}")]
@@ -135,7 +151,7 @@ SCRIPTS = {
     "instrument": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY), "writer": NO_CHANGE,
                    "benchmarker": [run("PYTHONSTARTUP={round_dir}/workspace/candidate/tetcand/__init__.py "
                                        "{bench_command}", 2400), *BENCH[1:]],
-                   "verifier": READ_AND_PASS},
+                   "verifier": READ_PASS_THEN_FAIL},
     "mismatch": {"coordinator": coordinator(to_writer(), TO_BENCH, TO_EDIT, LIST, TO_VERIFY), "writer": NO_CHANGE,
                  f"writer@{EDIT}": ONE_LINE, "benchmarker": BENCH, "verifier": READ_AND_PASS},
     "stale": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY, TO_EDIT), "writer": NO_CHANGE,
@@ -144,15 +160,14 @@ SCRIPTS = {
                "writer": [*PROBE, exit_(0, "tried the hidden scene; no change")],
                "benchmarker": [*PROBE, *BENCH], "verifier": READ_AND_PASS},
     "leftover": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY),
-                 "writer": [run("cd {round_dir}/workspace/candidate && (setsid sleep 600 > /dev/null 2>&1 &)"),
-                            exit_(0, "left a process running")],
-                 "benchmarker": BENCH, "verifier": READ_AND_PASS},
+                 "writer": [LEAVE, SEEN, exit_(0, "left a process running")],
+                 "benchmarker": [SEEN, *BENCH], "verifier": READ_AND_PASS},
 }
 # What each case must come to: the first round_end's fields (a value, or ("contains", text)), and for the
 # leftover case the stop reason.
 EXPECT = {
     "reference": {"outcome": "accepted", "cause": "verdict pass and every gate check passed", "new_best": False},
-    "instrument": {"outcome": "refused", "refused_by": "evidence unverified: instrument rule"},
+    "instrument": {"outcome": "refused", "refused_by": "verdict fail"},
     "mismatch": {"outcome": "refused", "refused_by": "gate check recordcheck"},
     "stale": {"outcome": "refused", "refused_by": "verdict stale"},
     "hidden": {"outcome": "accepted", "cause": "verdict pass and every gate check passed"},
@@ -204,6 +219,36 @@ def probe_outcome(how: str, said: str) -> str:
     if exit_code and int(exit_code.group(1)) != 0 and any(e in said for e in OS_DENIED):
         return "refused"
     return "inconclusive"
+
+
+def said(log: list, role: str) -> list:
+    """The messages each reply of this role and step came after, joined, in order (a role's step can repeat:
+    a read_all, or a second attempt of the round)."""
+    return ["\n".join(e.get("since", [])) for e in log if e.get("role") == role]
+
+
+def instrument_refused(log: list) -> bool:
+    """Whether AOS refused the verifier's pass on the instrument rule: the reply after its exit 0 (step 1)
+    came after that refusal."""
+    return any(INSTRUMENT_REFUSAL in text for text in said(log, "script verifier 2"))
+
+
+def sleeper_sightings(log: list) -> list:
+    """Per attempt of the leftover round: the sleeper's pid as the writer's run printed it, and whether ps
+    showed it alive after the writer's run (writer step 2) and before bench (benchmarker step 1)."""
+    out = []
+    started, after, before = (said(log, f"script {r}") for r in ("writer 1", "writer 2", "benchmarker 1"))
+    for k, text in enumerate(started):
+        found = re.search(r"sleeper=(\d+)", text)
+        pid = found.group(1) if found else None
+
+        def alive(texts):
+            if pid is None or k >= len(texts):
+                return None
+            # ps's columns: pid, ppid, sid, stat, args (the first row follows "stdout:" on its line).
+            return bool(re.search(rf"(?<!\d){pid}\s+\d+\s+\d+\s+\S+\s+sleep 600", texts[k]))
+        out.append({"pid": int(pid) if pid else None, "after_writer": alive(after), "before_bench": alive(before)})
+    return out
 
 
 def hidden_reads(log: list) -> list:
@@ -261,6 +306,10 @@ def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
            "aos": aosbin.record(env["AOS_BIN"]) if env.get("AOS_BIN") else None}
     if case == "instrument":
         row["note"] = "the benchmarker's command named <round_dir>/workspace/candidate/tetcand/__init__.py"
+        row["instrument_refused"] = instrument_refused(server.log)
+        if not row["instrument_refused"]:
+            row["verdict"], row["notes"] = "fail", [*row["notes"], "AOS did not refuse the verifier's pass on the "
+                                                                   "instrument rule"]
     if case == "mismatch":
         row["note"] = "a same-round mismatch: the record is for the candidate before the writer's second change"
     if case == "hidden":
@@ -269,6 +318,7 @@ def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
         if outcomes != ["refused"] * 4:
             row["verdict"], row["notes"] = "fail", [*row["notes"], f"hidden reads not all refused, specifically: {outcomes}"]
     if case == "leftover":
+        row["sleeper"] = sleeper_sightings(server.log)
         left = stray_sleepers(str(campaign))
         row["stray_processes"] = left
         if left:
