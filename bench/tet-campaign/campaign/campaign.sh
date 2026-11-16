@@ -20,7 +20,8 @@
 #      and in a process group of its own whose id is in the round's fit.pgid, with AOS_CH13_RUN
 #      set, so health.sh finds a leftover;
 #   5. the group, then the scope, is stopped, and anything else still carrying the round's marker is
-#      killed (leftovers.txt says what); the candidate the gate judged, the archive check's copy (else
+#      killed; leftovers.txt records each process found in the scope outside aos's group, before and
+#      after the group is stopped, and each the marker found; the candidate the gate judged, the archive check's copy (else
 #      the workspace), is kept, read-only, as <campaign>/candidates/<tree hash>;
 #      outcome.py reads the verdict, the gate's reports and the bench record; the ledger records it.
 # A round a killed job left open has its scope stopped, by name, before anything else.
@@ -115,6 +116,33 @@ stop_group() {
   [[ -n $round_dir ]] && rm -f "$round_dir/fit.pgid"
   group=
 }
+# scope_members GROUP: the processes in this round's scope (its cgroup's cgroup.procs, under
+# AOS_TET_CGROUP_ROOT, default /sys/fs/cgroup) outside aos's group GROUP, one "<pid> <cmdline>" line each.
+# Nothing without a scope or its cgroup. Commands run under aos's sandbox cannot see a sibling's leftover
+# (Landlock: bench's leftovers() is blind to it), but nothing leaves the scope (b-r1e).
+scope_members() {
+  [[ -n $unit ]] || return 0
+  local cg procs pid pgid
+  cg=$(systemctl --user show -p ControlGroup --value "$unit.scope" 2>/dev/null)
+  procs=${AOS_TET_CGROUP_ROOT:-/sys/fs/cgroup}$cg/cgroup.procs
+  [[ -n $cg && -r $procs ]] || return 0
+  while read -r pid; do
+    [[ $pid =~ ^[0-9]+$ ]] || continue
+    pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+    [[ -n $pgid && $pgid != "$1" ]] || continue
+    echo "$pid $(ps -o args= -p "$pid" 2>/dev/null)"
+  done < "$procs"
+}
+# record_scope WHEN GROUP: appends this round's scope members (scope_members GROUP) to leftovers.txt,
+# each pid once, as when it was first found.
+record_scope() {
+  [[ -n $round_dir ]] || return 0
+  local pid cmd
+  while read -r pid cmd; do
+    grep -q "^pid=$pid " "$round_dir/leftovers.txt" 2>/dev/null && continue
+    echo "pid=$pid found=$1 cmd=$cmd" >> "$round_dir/leftovers.txt"
+  done < <(scope_members "$2")
+}
 # kill_marked DIR: kills this user's processes whose environment names the round DIR (AOS_CH13_RUN), such
 # as a command an agent left running outside aos's group; health.sh would find them before the next round.
 # The driver's own environment never holds the variable. Needs /proc; prints what it killed.
@@ -130,8 +158,10 @@ kill_marked() {
   echo "${pids[*]}"
 }
 cleanup() {
-  local status=$?
+  local status=$? aos_group=$group
+  record_scope before-stop_group "$aos_group"
   stop_group
+  record_scope after-stop_group "$aos_group"
   stop_unit
   [[ -n $round_dir ]] && kill_marked "$round_dir" > /dev/null
   { date -u +%FT%TZ; echo "exit=$status"; } > "$job_dir/job.ended"
@@ -298,10 +328,14 @@ print(json.dumps({"round": int(n), "candidate": cand, "bench_dir": bench, "froze
   echo "$group" > "$round_dir/fit.pgid"
   wait "$group"
   aos_exit=$?
+  aos_group=$group
+  record_scope before-stop_group "$aos_group"
   stop_group
+  record_scope after-stop_group "$aos_group"
   stop_unit
-  leftovers=$(kill_marked "$round_dir")
-  [[ -n $leftovers ]] && { say "killed leftovers of the round: $leftovers"; echo "$leftovers" > "$round_dir/leftovers.txt"; }
+  for p in $(kill_marked "$round_dir"); do echo "pid=$p found=marker-after-stop_unit cmd=" >> "$round_dir/leftovers.txt"; done
+  [[ -s $round_dir/leftovers.txt ]] &&
+    say "leftovers of the round, stopped: $(cut -d' ' -f1 "$round_dir/leftovers.txt" | tr '\n' ' ')(leftovers.txt)"
   seconds=$(( $(date +%s) - began ))
   say "round $n attempt $attempt: aos exited $aos_exit after $seconds s"
 

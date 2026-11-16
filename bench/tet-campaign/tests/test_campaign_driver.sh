@@ -88,9 +88,30 @@ if mode == "hang":
     time.sleep(600)
 if mode == "die":
     sys.exit(1)
+
+def in_scope(pid):
+    # As a cgroup holds what its members start, whatever group or session they make.
+    if os.environ.get("STUB_CGROUP_PROCS"):
+        with open(os.environ["STUB_CGROUP_PROCS"], "a") as f:
+            f.write(f"{pid}\n")
+
+
 if os.environ.get("STUB_DETACH"):
     # A command that left aos's group and would outlive the run.
-    subprocess.Popen(["sleep", "300"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    in_scope(subprocess.Popen(["sleep", "300"], start_new_session=True, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).pid)
+if os.environ.get("STUB_DETACH_ON_TERM"):
+    # A process in aos's group that, stopped with it, leaves a sleep 301 of its own session behind.
+    helper = subprocess.Popen([sys.executable, "-c", (
+        "import os, signal, subprocess, time\n"
+        "def leave(*_):\n"
+        "    p = subprocess.Popen(['sleep', '301'], start_new_session=True, stdout=subprocess.DEVNULL,"
+        " stderr=subprocess.DEVNULL)\n"
+        "    open(os.environ['STUB_CGROUP_PROCS'], 'a').write(f'{p.pid}\\n')\n"
+        "    os._exit(0)\n"
+        "signal.signal(signal.SIGTERM, leave)\n"
+        "time.sleep(300)\n")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    in_scope(helper.pid)
 store = os.path.join(rd, "state", "artifacts")
 os.makedirs(os.path.join(store, "payloads"), exist_ok=True)
 
@@ -173,6 +194,10 @@ done
 shift
 echo "$unit" >> "$STUB_ACTIVE"
 echo $$ > "$STUB_ACTIVE.$unit"
+# Its cgroup, under AOS_TET_CGROUP_ROOT: the command's pid, and whatever the stub aos adds (in_scope).
+mkdir -p "$AOS_TET_CGROUP_ROOT/$unit"
+echo $$ > "$AOS_TET_CGROUP_ROOT/$unit/cgroup.procs"
+export STUB_CGROUP_PROCS=$AOS_TET_CGROUP_ROOT/$unit/cgroup.procs
 exec "$@"
 STUB
 # systemctl: the active scopes are the lines of STUB_ACTIVE; stopping one kills what it ran.
@@ -181,10 +206,12 @@ cat > "$T/bin/systemctl" <<'STUB'
 case "$*" in
   *list-units*) [[ -s $STUB_ACTIVE ]] && sed 's/$/ loaded active running Scope/' "$STUB_ACTIVE" ;;
   *is-active*) grep -qxF -- "${@: -1}" "$STUB_ACTIVE" 2>/dev/null ;;
+  *ControlGroup*) echo "/${@: -1}" ;;
   *)
     echo "$*" >> "$STUB_SYSTEMD"
     if [[ $1 == --user && $2 == stop ]]; then
       [[ -r $STUB_ACTIVE.$3 ]] && kill -KILL -- "-$(cat "$STUB_ACTIVE.$3")" 2>/dev/null
+      [[ -r $AOS_TET_CGROUP_ROOT/$3/cgroup.procs ]] && kill -KILL $(cat "$AOS_TET_CGROUP_ROOT/$3/cgroup.procs") 2>/dev/null
       grep -vxF -- "$3" "$STUB_ACTIVE" > "$STUB_ACTIVE.new" 2>/dev/null; mv "$STUB_ACTIVE.new" "$STUB_ACTIVE"
     fi ;;
 esac
@@ -195,7 +222,8 @@ chmod +x "$T/bin/"* "$T/aos" "$S/envs/tet/bin/python3"
 base_env=(AOS_CH13_SCRATCH="$S" AOS_BIN="$T/aos" AOS_GPU_NAME=2080_Ti AOS_EXPECT_DRIVER=595.99.02
   AOS_LLM_BASE_URL=http://127.0.0.1:9 AOS_LLM_MODEL=scripted AOS_TET_MODE=scripted AOS_TET_START="$S/start"
   AOS_P0_EXTRA_PATH="$T/bin" AOS_P0_NOW=2026-11-11T12:00:00-08:00 CUDA_VISIBLE_DEVICES=$UUID
-  STUB_REF="$S/code/reference" STUB_LOG="$T/aos.log" STUB_SYSTEMD="$T/systemd.log" STUB_ACTIVE="$T/active-units")
+  STUB_REF="$S/code/reference" STUB_LOG="$T/aos.log" STUB_SYSTEMD="$T/systemd.log" STUB_ACTIVE="$T/active-units"
+  AOS_TET_CGROUP_ROOT="$T/cgroup")
 # drive [VAR=value ...] -- campaign [rounds]: runs the driver; its status is in $status.
 drive() {
   local extra=()
@@ -455,9 +483,27 @@ status=$?
 (( status == 0 )) && [[ $(field c7 round_end 0 outcome) == accepted ]] && ok "runs as Ray runs it" ||
   bad "as Ray" "exit $status"
 
+# dead PID: gone, or a zombie (a container's PID 1 may never reap an orphan).
+dead() { local st; st=$(ps -o stat= -p "$1" 2>/dev/null); [[ -z $st || $st == Z* ]]; }
+# The scope's record (b-r1e: a leftover the scope stopped went unrecorded): a process that left aos's group
+# during the run, found before the group is stopped; one that left as the group was stopped, found after.
+drive STUB_AOS=accept STUB_DETACH=1 STUB_DETACH_ON_TERM=1 -- c16 1
+lf=$S/campaigns/c16/rounds/01-1/leftovers.txt
+before=$(sed -n 's/^pid=\([0-9]*\) found=before-stop_group cmd=sleep 300$/\1/p' "$lf" 2>/dev/null)
+after=$(sed -n 's/^pid=\([0-9]*\) found=after-stop_group cmd=sleep 301$/\1/p' "$lf" 2>/dev/null)
+if (( status == 0 )) && [[ -n $before && -n $after ]] && dead "$before" && dead "$after" &&
+   (( $(wc -l < "$lf") == 2 )) && grep -q "leftovers of the round, stopped: pid=$before pid=$after" "$T/out"; then
+  ok "leftovers.txt records what the scope held outside aos's group, before and after the group was stopped"
+else bad "scope leftovers" "exit $status, $(cat "$lf" 2>/dev/null)"; fi
+drive STUB_AOS=accept -- c17 1
+[[ ! -e $S/campaigns/c17/rounds/01-1/leftovers.txt ]] && ok "a round that leaves nothing has no leftovers.txt" ||
+  bad "no leftovers" "$(cat "$S/campaigns/c17/rounds/01-1/leftovers.txt")"
+
 if [[ -d /proc/self ]]; then
-  drive STUB_AOS=accept STUB_DETACH=1 -- c8 1
-  left=$(cat "$S/campaigns/c8/rounds/01-1/leftovers.txt" 2>/dev/null)
+  # No scope: the marker alone finds it.
+  drive STUB_AOS=accept STUB_DETACH=1 STUB_NO_SCOPE=1 -- c8 1
+  left=$(sed -n 's/^pid=\([0-9]*\) found=marker-after-stop_unit cmd=$/\1/p' \
+    "$S/campaigns/c8/rounds/01-1/leftovers.txt" 2>/dev/null)
   # Killed means gone or a zombie: a container's PID 1 may never reap the orphan.
   state=$(awk '{print $3}' "/proc/$left/stat" 2>/dev/null)
   if (( status == 0 )) && [[ -n $left && ( -z $state || $state == Z ) ]]; then
