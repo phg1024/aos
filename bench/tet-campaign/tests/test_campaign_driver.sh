@@ -82,6 +82,7 @@ with open(os.environ["STUB_LOG"], "a") as f:
     f.write(json.dumps({"args": args, "key": os.environ.get("AOS_LLM_API_KEY", ""), "mode": mode,
                         "bench_config": os.environ.get("AOS_TET_BENCH_CONFIG"), "run": os.environ.get("AOS_CH13_RUN"),
                         "temperature": os.environ.get("AOS_LLM_TEMPERATURE"), "seed": refcommon.tree_hash(cand),
+                        "dont_write_bytecode": os.environ.get("PYTHONDONTWRITEBYTECODE"),
                         "pgid": os.getpgid(0)}) + "\n")
 if mode == "hang":
     time.sleep(600)
@@ -257,7 +258,7 @@ else
      "$T/aos $(shasum -a 256 "$T/aos" | cut -d' ' -f1)" ]] || why="$why; trusted/aos.json does not name the aos binary run"
   log=$(tail -1 "$T/aos.log")
   for want in '"--strict-time-budget"' '"3600s"' "\"bench_config\": \"$rd/trusted/bench.json\"" "\"run\": \"$rd\"" \
-    '"temperature": "0.6"' '"key": ""'; do
+    '"temperature": "0.6"' '"key": ""' '"dont_write_bytecode": "1"'; do
     [[ $log == *"$want"* ]] || why="$why; aos not given $want"
   done
   [[ -e $rd/fit.pgid ]] && why="$why; fit.pgid left behind"

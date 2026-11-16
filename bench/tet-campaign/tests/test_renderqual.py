@@ -158,6 +158,8 @@ class CheckTest(unittest.TestCase):
         self.assertEqual((lego["artifact"]["tets"], lego["artifact"]["aux_bytes"], lego["artifact"]["same_mesh"]),
                          (len(tetmesh.load(self.scenes[0][1]).tets), 0, True))
         self.assertIsNotNone(lego["prepare"]["prepare_seconds"])
+        self.assertGreater(lego["candidate_seconds"], 0)  # the candidate's child, setup and frames
+        self.assertGreater(lego["reference_seconds"], 0)
         # Per scene: a prepare child (its build, mesh and model readable), the candidate's frames (its artifact,
         # never the model), the reference's (never the build).
         self.assertEqual(len(self.calls), 6)

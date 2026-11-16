@@ -27,6 +27,7 @@ import preflight_rounds  # noqa: E402
 import scripted_model  # noqa: E402
 
 MARKER = "LEDGER-TEXT-FOR-THE-DRY-RUN"
+FREEZE_MARKER = "FREEZE-TEXT-FOR-THE-DRY-RUN"
 UUID = "GPU-00000000-0000-0000-0000-000000000000"
 
 
@@ -56,6 +57,8 @@ class ScriptedRoundTest(unittest.TestCase):
         for sub in ("env/bin", "frozen/meshes", "frozen-models", "visible/lego", "frozen-hidden/ficus"):
             (base / sub).mkdir(parents=True)
         os.symlink(sys.executable, base / "env" / "bin" / "python3")
+        (base / "frozen" / "freeze.json").write_text(json.dumps({"reference": {"min_improvement": 0.031},
+                                                                 "marker": FREEZE_MARKER}))
         hidden = base / "frozen-hidden" / "ficus" / "model.npz"
         hidden.write_bytes(b"PK\x03\x04not a real model")
         subprocess.run([sys.executable, "-I", str(CAMPAIGN / "campaign" / "render.py"),
@@ -73,8 +76,11 @@ class ScriptedRoundTest(unittest.TestCase):
             preflight_rounds.HIDDEN_FILE, str(hidden)))
         coordinator = hidden_case["coordinator"]
         # The hidden case's own actions: the coordinator reads the ledger and delegates to the writer, which probes
-        # the hidden scene's model; then each exits.
-        script = {"coordinator": [coordinator[0], coordinator[1], preflight_rounds.exit_(0, "dry run done")],
+        # the hidden scene's model; then each exits. The coordinator also reads the freeze and writes its summary
+        # (smoke-1 was refused both).
+        freeze = preflight_rounds.tool("read_file", path=str(self.base / "scratch" / "frozen" / "freeze.json"))
+        script = {"coordinator": [coordinator[0], coordinator[1], freeze, preflight_rounds.SUMMARY,
+                                  preflight_rounds.exit_(0, "dry run done")],
                   "writer": hidden_case["writer"]}
         server = scripted_model.serve(script)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -102,6 +108,9 @@ class ScriptedRoundTest(unittest.TestCase):
         # run, on the Mac, cannot be confined to a card it does not have: neither a refusal nor a read.
         self.assertEqual(preflight_rounds.probe_outcome("run", log["script writer 2"]), "inconclusive")
         self.assertIn("delegate_result agent=writer", log["script coordinator 2"])
+        self.assertIn(FREEZE_MARKER, log["script coordinator 3"])
+        self.assertIn("write_file:map[", log["script coordinator 4"])
+        self.assertTrue((rd / "coordinator" / "summary.txt").read_text().startswith("HYPOTHESIS: "))
 
 
 if __name__ == "__main__":

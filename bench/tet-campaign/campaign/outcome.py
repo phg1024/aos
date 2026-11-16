@@ -54,6 +54,10 @@ import refcommon  # noqa: E402
 CHECKS = ("archive", "recordcheck", "purity", "build", "renderqual", "speed")
 
 
+# What the ledger keeps of each scene's timing: the setup (imports, the artifact onto the card, load()) and the
+# warmup frames too, since load() may build structures render uses (smoke-1 round 3).
+SCENE_FIELDS = ("speedup", "median", "prepare_seconds", "setup_seconds", "warmup_ms", "artifact")
+
 def load(path: Path):
     try:
         return json.loads(Path(path).read_text())
@@ -93,7 +97,7 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
         out["bench"] = {k: record.get(k) for k in ("status", "speedup", "candidate_sha256", "infrastructure", "reason")}
         scenes = record.get("scenes") if isinstance(record.get("scenes"), dict) else {}
         out["bench"]["scenes"] = {n: {k: (r.get(k) if isinstance(r, dict) else None)
-                                      for k in ("speedup", "median", "prepare_seconds", "artifact")}
+                                      for k in SCENE_FIELDS}
                                   for n, r in scenes.items()}
 
     verdict_id, verdict = latest_verdict(round_dir / "state")
@@ -126,7 +130,7 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
         scenes = speed.get("scenes") if isinstance(speed.get("scenes"), dict) else {}
         out["speed"] = {"speedup": speed.get("speedup"),
                         "scenes": {n: {k: (r.get(k) if isinstance(r, dict) else None)
-                                       for k in ("speedup", "median", "prepare_seconds", "artifact")}
+                                       for k in SCENE_FIELDS}
                                    for n, r in scenes.items()}}
 
     archived = (reports.get("archive") or {}).get("candidate_sha256")

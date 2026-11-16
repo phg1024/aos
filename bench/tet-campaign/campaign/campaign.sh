@@ -74,6 +74,10 @@ export PATH=${AOS_P0_EXTRA_PATH:+$AOS_P0_EXTRA_PATH:}/usr/bin:/bin
 TORCH_CUDA_ARCH_LIST=$(sed -n 's/^TORCH_CUDA_ARCH_LIST=//p' "$code/phase0/env/versions.env")
 [[ $TORCH_CUDA_ARCH_LIST =~ ^[0-9]+\.[0-9]+$ ]] || { echo "campaign: no TORCH_CUDA_ARCH_LIST in versions.env" >&2; exit 2; }
 export TORCH_CUDA_ARCH_LIST
+# No agent's Python leaves bytecode caches: a __pycache__ in the candidate is not source, purity refuses it, and
+# a round's change is lost with it (smoke-1 round 2). aos passes its environment to every run; python -I ignores
+# it, which is why the writer's prompt asks for -B as well.
+export PYTHONDONTWRITEBYTECODE=1
 # The plan's model settings, fixed for every round.
 export AOS_LLM_TEMPERATURE=0.6 AOS_LLM_TOP_P=0.95 AOS_LLM_THINKING_BUDGET=2048 AOS_LLM_MAX_TOKENS=12000 \
   AOS_LLM_CONTEXT_WINDOW=262144 AOS_LLM_BASE_URL AOS_LLM_MODEL

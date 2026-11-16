@@ -74,6 +74,7 @@ if spec["poses"] is not None:
     (out / "results.json").write_text('{{"inputs_unchanged": true}}')
     sys.exit(0)
 print("candidate chatter on stdout", flush=True) if mode == "chatty" else None
+time.sleep(0.4) if mode == "slow_setup" and not start else None  # a load() that builds for a while
 sys.stdout.write("ready\\n"); sys.stdout.flush()
 images = {{}}
 for line in sys.stdin:
@@ -164,6 +165,7 @@ class BenchTest(Tmp):
             self.assertAlmostEqual(row["speedup"], ref / row["median"])
             self.assertEqual(len(row["spot_check"]), bench.SPOT)
             self.assertIsNotNone(row["prepare_seconds"])
+            self.assertLess(row["setup_seconds"], bench.SETUP_LIMIT)
             self.assertEqual(row["artifact"]["tets"], len(tetmesh.load(self.base / f"{name}.npz").tets))
         want = math.exp((math.log(r["scenes"]["lego"]["speedup"]) + math.log(r["scenes"]["ficus"]["speedup"])) / 2)
         self.assertAlmostEqual(r["speedup"], want)
@@ -184,6 +186,15 @@ class BenchTest(Tmp):
                 self.assertEqual(r["status"], "refused")
                 self.assertIn(want, r["reason"])
                 self.assertIsNone(r["infrastructure"])
+
+    def test_a_setup_over_its_limit_is_refused(self):
+        # smoke-1 round 3 built an acceleration grid in load(): allowed, timed and bounded as prepare is.
+        with mock.patch.object(bench, "SETUP_LIMIT", 0.3):
+            r = self.run_bench("slow_setup")
+        self.assertEqual(r["status"], "refused")
+        self.assertIn("lego setup", r["reason"])
+        self.assertIn("over 0.3 s", r["reason"])
+        self.assertIsNone(r["infrastructure"])
 
     def test_a_chatty_render_child_cannot_fake_an_answer(self):
         r = self.run_bench("chatty")

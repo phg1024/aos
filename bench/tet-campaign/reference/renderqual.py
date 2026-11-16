@@ -34,6 +34,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -125,8 +126,11 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, want: dict, qualit
                            "dtype": "float32"}, [HERE, mesh_path, model_path])):
         out = work / who
         out.mkdir()
+        began = time.monotonic()
         kind, reason = childrun.batch(python, dict(spec, device=device, out=str(out), poses=cams), read, out,
                                       gpu_of(device), nvml, confine, health, RENDER_LIMIT)
+        # The child's whole run: setup (load() among it) and every pose. speed times setup alone and bounds it.
+        row[f"{who}_seconds"] = round(time.monotonic() - began, 3)
         if kind != "ok":
             return failed(f"{who} frames: {reason}", kind == "infrastructure")
         renders[who] = out

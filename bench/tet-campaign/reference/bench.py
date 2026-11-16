@@ -74,6 +74,10 @@ HERE = Path(__file__).resolve().parent
 DRIFT = 0.10
 WARMUP, POSES, SPOT = 3, 24, 3
 BUILD_LIMIT, RENDER_LIMIT = 900.0, 300.0
+# The render child's setup, timed by childrun.frames up to the "ready" line: imports, the artifact onto the card and
+# the candidate's load(artifact). load() may build what render needs (smoke-1 round 3 built a grid there), so it is
+# bounded as prepare is: refused beyond this (the reference's takes about 1.2 s).
+SETUP_LIMIT = 60.0
 # The benchmarker's run allows make_workflow.BENCH_RUN_SECONDS (2,400); each step gets the less of its own
 # limit and what is left of this, so a record is always written in time.
 BUDGET_SECONDS = 2280.0
@@ -196,8 +200,9 @@ def psnr(a: np.ndarray, b: np.ndarray) -> float:
 
 def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Path, gpu, nvml, confine, health,
                 within, device: str, rng, spot_min: float | None) -> dict:
-    """One scene's prepare, frames and (with spot_min) spot check: {"prepare_seconds", "artifact", "ms",
-    "warmup_ms", "median", "spot_check"}. Raises Refused or Infrastructure."""
+    """One scene's prepare, frames and (with spot_min) spot check: {"prepare_seconds", "artifact", "setup_seconds",
+    "ms", "warmup_ms", "median", "spot_check"}. A setup over SETUP_LIMIT is refused. Raises Refused or
+    Infrastructure."""
     name, mesh_path, model_path = scene["name"], Path(scene["mesh"]).resolve(), Path(scene["model"]).resolve()
     mesh = tetmesh.load(mesh_path)
     if mesh.meta["sha256"] != want.get("mesh_sha256") or refcommon.file_sha256(model_path) != want.get("model_sha256"):
@@ -232,6 +237,9 @@ def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Pat
         raise Infrastructure(f"{name} frames: {why}")
     if kind != "ok":
         raise Refused(f"{name} frames: {why}")
+    if (r.get("setup_seconds") or 0.0) > SETUP_LIMIT:
+        raise Refused(f"{name} setup: {r['setup_seconds']:.1f} s, over {SETUP_LIMIT:g} s (imports, the artifact onto "
+                      f"the card and load())")
     out["median"] = statistics.median(r["ms"])
     if spot_min is None:
         return out

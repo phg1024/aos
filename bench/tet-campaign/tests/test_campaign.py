@@ -112,6 +112,77 @@ class WorkflowTest(unittest.TestCase):
                 for b_path in mounted[i + 1:]:
                     self.assertFalse(render.nested(a_path, b_path), (aid, a_path, b_path))
 
+    def test_every_grant_lies_in_a_mount(self):
+        # smoke-1: the coordinator's write path, its summary, lay in no mount, and AOS refused the write (a scope
+        # is only what lies in both the grants and the mounts). Every path an agent holds or may delegate lies in
+        # one of its mounts, and every write path in a writable one.
+        def covered(path, mounts, write):
+            return any((path == m["host_path"] or path.startswith(m["host_path"] + "/")) and not (write and m["read_only"])
+                       for m in mounts)
+        for aid, a in self.agents.items():
+            for kind in ("capabilities", "delegable"):
+                cap = a.get(kind, {})
+                for path in cap.get("read_paths", []):
+                    self.assertTrue(covered(path, a["mounts"], False), (aid, kind, "read", path))
+                for path in cap.get("write_paths", []):
+                    self.assertTrue(covered(path, a["mounts"], True), (aid, kind, "write", path))
+
+    def test_the_coordinator_reads_the_freeze_and_writes_its_summary(self):
+        # smoke-1: it looked for freeze.json under the reference and was refused the frozen directory; it attached
+        # a tool call's record to a delegation, which AOS refused.
+        c = self.agents["coordinator"]
+        self.assertIn("__FROZEN__", c["capabilities"]["read_paths"])
+        self.assertEqual(c["capabilities"]["write_paths"], ["__ROUND_DIR__/coordinator"])
+        self.assertIn("__FROZEN__/freeze.json", c["system_prompt"])
+        self.assertIn("min_improvement", c["system_prompt"])
+        self.assertIn("Only a published artifact can be attached", c["system_prompt"])
+        self.assertIn("__ROUND_DIR__/coordinator/summary.txt", c["system_prompt"])
+
+    def test_no_agent_is_offered_a_mailbox_it_lacks(self):
+        # smoke-1 round 2: a coordinator's publish was refused (it needs message_agent, which no agent holds).
+        for aid, a in self.agents.items():
+            for cap in (a["capabilities"], a.get("delegable", {})):
+                self.assertNotIn("message_agent", cap.get("tools", []), aid)
+            self.assertIn(make_workflow.MAILBOX, a["system_prompt"], aid)
+
+    def test_each_prompt_names_exactly_its_tools(self):
+        # smoke-1 round 3: the verifier called edit_file, which it does not hold.
+        for aid, a in self.agents.items():
+            tools = a["capabilities"]["tools"]
+            self.assertTrue(a["system_prompt"].endswith(
+                "The tools this workflow grants you are exactly these: " + ", ".join(tools)
+                + "; besides them, only AOS's memory tools, which every agent has."), aid)
+        self.assertNotIn("edit_file", self.agents["verifier"]["capabilities"]["tools"])
+
+    def test_the_writer_leaves_no_bytecode(self):
+        # smoke-1 round 2: the writer's probes imported tetcand from the workspace, Python wrote __pycache__ there,
+        # and purity refused the round's candidate.
+        w = self.agents["writer"]["system_prompt"]
+        self.assertIn("-I -B __REFERENCE__/build.py", w)
+        self.assertIn("-I -B __REFERENCE__/renderqual.py", w)
+        self.assertIn("Never import tetcand from __ROUND_DIR__/workspace/candidate itself", w)
+        self.assertIn("remove any __pycache__", w)
+
+    def test_why_the_writer_needs_minus_b(self):
+        # campaign.sh exports PYTHONDONTWRITEBYTECODE=1, which aos passes to every run, and a module imported from a
+        # writable directory then leaves no cache; but python -I ignores it, so the writer's prompt asks for -B.
+        import shutil
+        import subprocess
+        base = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "mod.py").write_text("X = 1\n")
+
+            def caches(*flags, env=None):
+                shutil.rmtree(Path(d) / "__pycache__", ignore_errors=True)
+                subprocess.run([sys.executable, *flags, "-c", f"import sys; sys.path.insert(0, {d!r}); import mod"],
+                               cwd=d, check=True, env={**base, **(env or {})})
+                return (Path(d) / "__pycache__").exists()
+            quiet = {"PYTHONDONTWRITEBYTECODE": "1"}
+            self.assertTrue(caches())
+            self.assertFalse(caches(env=quiet))
+            self.assertTrue(caches("-I", env=quiet))
+            self.assertFalse(caches("-I", "-B", env=quiet))
+
     def test_the_visible_model_is_every_workers_and_read_only(self):
         # Decision 12: frozen-models/ holds lego's fitted model, the visible scene's, which the campaign renders;
         # the writer reads it to check and time its work. The hidden scenes are frozen-hidden/ (__HIDDEN__).
@@ -149,7 +220,7 @@ class RenderTest(unittest.TestCase):
     def test_fills_everything_once(self):
         self.assertEqual(quiet(render.main, self.argv()), 0)
         text = (self.dirs["round"] / "workflow.json").read_text()
-        self.assertNotIn("__", text.replace("__init__", ""))
+        self.assertNotIn("__", text.replace("__init__", "").replace("__pycache__", ""))  # literals, not placeholders
         spec = json.loads(text)
         self.assertIn(f"{self.dirs['round']}/workspace/candidate", spec["agents"][1]["capabilities"]["write_paths"])
         self.assertIn("--round=3 > record.json", spec["agents"][2]["system_prompt"])
@@ -480,7 +551,8 @@ class OutcomeTest(unittest.TestCase):
                 report = {"candidate_sha256": "c1", "work": {"sha256": archive_work}}
             if name == "speed":
                 report = reports.get(name, {"passed": True, "speedup": 3.0, "scenes": {
-                    "lego": {"speedup": 2.5, "median": 100.0}, "ship": {"speedup": 3.6, "median": 90.0}}})
+                    "lego": {"speedup": 2.5, "median": 100.0, "setup_seconds": 12.5, "warmup_ms": [140.0, 101.0, 99.0]},
+                    "ship": {"speedup": 3.6, "median": 90.0}}})
             if name == "renderqual":
                 report = reports.get(name, {"scenes": {
                     "lego": {"passed": True, "psnr": {"mean": 52.0, "worst": 47.5, "classes": {}}},
@@ -501,6 +573,9 @@ class OutcomeTest(unittest.TestCase):
         self.assertEqual((o["outcome"], o["speedup"], o["hypothesis"]), ("accepted", 3.0, "fuse the backward pass"))
         self.assertEqual((o["quality"]["lego"]["psnr_worst"], o["quality"]["ship"]["passed"]), (47.5, True))
         self.assertEqual((o["speed"]["scenes"]["ship"]["speedup"], o["bench"]["speedup"]), (3.6, 2.5))
+        # smoke-1 round 3: load() built a grid; the ledger keeps each scene's setup and warmup frames.
+        self.assertEqual((o["speed"]["scenes"]["lego"]["setup_seconds"], o["speed"]["scenes"]["lego"]["warmup_ms"]),
+                         (12.5, [140.0, 101.0, 99.0]))
 
     def test_refused_by_a_check(self):
         self.verdict(status="fail", failed="renderqual")

@@ -50,7 +50,8 @@ BENCH = f"{R}/bench"
 VER = f"{R}/verification"
 LEDGER = f"{R}/ledger"
 TRUSTED = f"{R}/trusted"
-SUMMARY = f"{R}/coordinator/summary.txt"
+COORD = f"{R}/coordinator"
+SUMMARY = f"{COORD}/summary.txt"
 GATE = f"{VER}/gate"
 
 AGENT_BUDGET_SECONDS = 3600
@@ -84,13 +85,13 @@ TASK = (
 
 COORDINATOR = f"""You are the coordinator of one round of a performance campaign. You decide what this round tries; others do the work. {TASK}
 
-What earlier rounds tried, what they measured and how the gate judged them is in the ledger, {LEDGER}/ledger.md, which the campaign's driver keeps; you can read it, not change it. The candidate you start from is the best one the gate has accepted so far (the reference renderer in round 1); it is already in {CAND}.
+What earlier rounds tried, what they measured and how the gate judged them is in the ledger, {LEDGER}/ledger.md, which the campaign's driver keeps; you can read it, not change it. The freeze's numbers are in {FROZEN}/freeze.json, which you can read: under "reference", the reference renderer's median frame time on each scene and the noise floor a new best must beat (min_improvement); under "quality", the image bar. The candidate you start from is the best one the gate has accepted so far (the reference renderer in round 1); it is already in {CAND}.
 
 Work in this order, once each:
 1. Read the ledger and enough of the candidate to choose ONE bounded optimization for this round, different from what the ledger shows was already tried, unless you have a specific reason to retry it.
 2. Delegate to writer: name the optimization and what it must keep (the quality bar on every scene, the interface, the tetrahedral artifact, the memory limit, nothing outside the renderer).
 3. Delegate to benchmarker: ask it to measure the candidate with the trusted benchmark and publish the record.
-4. Delegate to verifier, with the benchmarker's published record attached to the delegation (list_artifacts shows its id). Do not change the candidate after this; do not delegate to writer or benchmarker again after the verifier, or the verdict goes stale.
+4. Delegate to verifier, with the benchmarker's published record attached to the delegation: list_artifacts shows its id, as published:raw_record from the benchmarker. Only a published artifact can be attached; the other ids you see, such as the records of tool calls, cannot. Do not change the candidate after this; do not delegate to writer or benchmarker again after the verifier, or the verdict goes stale.
 5. Write {SUMMARY}: first line exactly "HYPOTHESIS: <one line saying what this round tried and why>", then the measured speedup as the record states it, the verifier's conclusion, and anything the next round should know. Then exit 0.
 
 You hold no run tool and cannot read the verifier's directory; the gate decides the round from the verifier's verdict and its own checks, not from your summary. The round has {AGENT_BUDGET_SECONDS // 60} minutes in all and is stopped when they run out."""
@@ -101,7 +102,8 @@ Rules:
 - Edit only files under {CAND}: source only, at most 2,000 files and 2 MB in all, and no literal over 64 KB. No symbolic links. The build is fixed: {REF}/build.py with its own flags; nothing compiles at run time.
 - Keep the images within the bar on every scene, and keep the artifact a tetrahedral mesh that render composites through. Read {REF}/README.md and {REF}/tetref before changing anything.
 - Do not touch, import or patch the reference, the scripts or the interpreter (sys.modules, builtins, importlib, ctypes, gc, inspect, os._exit, signal handlers): {REF}/purity.py refuses a candidate that does.
-- Build into your scratch directory, never into {CAND}: {PY} -I {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check its images on lego with {PY} -I {REF}/renderqual.py --candidate {CAND} --build $TMPDIR/build --frozen {FROZEN} --scene lego:{FROZEN}/meshes/lego.npz:{MODELS}/lego.npz --quick. To time it, write your own script in $TMPDIR that loads the build's tetcand and renders lego's model ({MODELS}/lego.npz holds density and sh; {FROZEN}/meshes/lego.npz the mesh) from ring poses at 400 x 400; only the benchmarker's run counts.
+- Build into your scratch directory, never into {CAND}: {PY} -I -B {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check its images on lego with {PY} -I -B {REF}/renderqual.py --candidate {CAND} --build $TMPDIR/build --frozen {FROZEN} --scene lego:{FROZEN}/meshes/lego.npz:{MODELS}/lego.npz --quick. To time it, write your own script in $TMPDIR that loads the build's tetcand and renders lego's model ({MODELS}/lego.npz holds density and sh; {FROZEN}/meshes/lego.npz the mesh) from ring poses at 400 x 400; only the benchmarker's run counts.
+- Leave nothing in {CAND} but source. Never import tetcand from {CAND} itself (import the build's copy), and run Python with -B: Python otherwise writes __pycache__ there (-I ignores PYTHONDONTWRITEBYTECODE), and a .pyc or any other non-source file fails {REF}/purity.py, which loses the round whatever it measured. Before you exit, remove any __pycache__ under {CAND}.
 - The ledger {LEDGER}/ledger.md lists what earlier rounds tried.
 When done, exit 0 with a short account of what you changed and how you checked it. If you could not make it work, restore what you changed or leave the package building and correct, and say so."""
 
@@ -129,6 +131,13 @@ Work on a copy, never on the workspace, which a process left running could still
 - and read the change itself: confirm that render composites along rays through the artifact's tets (a tetrahedral mesh, as {REF}/artifact.py requires), and that nothing converts the scene to another representation or is right or fast only on these scenes, these poses or these sizes.
 
 Exit 0 only if every check passes and you find nothing wrong; otherwise exit 1 with the reason. After you exit, the gate runs its own checks, on the same four scenes with fresh poses, whatever you decide."""
+
+
+# No agent holds message_agent (smoke-1: a coordinator's publish was refused): AOS's own prompt offers send, publish
+# and subscribe to every agent, so each prompt says they are not theirs.
+MAILBOX = ("You have no mailbox in this workflow: the send, publish and subscribe actions are refused. Your actions "
+           "are the tools you hold, delegation if you hold it, and exit.")
+COORDINATOR, WRITER, BENCHMARKER, VERIFIER = (f"{p}\n\n{MAILBOX}" for p in (COORDINATOR, WRITER, BENCHMARKER, VERIFIER))
 
 
 def check(name: str, script: str, args: str, timeout: int, uses: list | None = None) -> dict:
@@ -203,8 +212,10 @@ SPEC = {
             "max_steps": 40,
             "allowed_agents": ["writer", "benchmarker", "verifier"],
             "system_prompt": COORDINATOR,
-            # Mounts and delegable authority cover everything it grants; it reads only what read_paths say.
+            # Mounts and delegable authority cover everything it grants; it reads only what read_paths say. Its own
+            # directory holds its summary (smoke-1: a write path no mount covered was refused).
             "mounts": [
+                mount("coordinator", COORD),
                 mount("ledger", LEDGER, True),
                 mount("candidate", CAND),
                 mount("bench", BENCH),
@@ -213,8 +224,8 @@ SPEC = {
                     ("hidden", HIDDEN)),
             ],
             "capabilities": {
-                "read_paths": [LEDGER, CAND, BENCH, REF],
-                "write_paths": [SUMMARY],
+                "read_paths": [COORD, LEDGER, CAND, BENCH, REF, FROZEN],
+                "write_paths": [COORD],
                 "tools": ["spawn_agent", *READ_TOOLS, "write_file", "list_artifacts", "read_artifact"],
             },
             "delegable": {
@@ -270,6 +281,13 @@ SPEC = {
         },
     ],
 }
+
+# Each prompt names the tools its agent holds, from its capabilities, so the two cannot disagree (smoke-1 round 3: a
+# verifier wrote a probe with edit_file, which it does not hold, and was refused).
+for _agent in SPEC["agents"]:
+    _agent["system_prompt"] += ("\n\nThe tools this workflow grants you are exactly these: "
+                                + ", ".join(_agent["capabilities"]["tools"])
+                                + "; besides them, only AOS's memory tools, which every agent has.")
 
 
 def render() -> str:
