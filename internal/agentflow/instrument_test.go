@@ -147,6 +147,9 @@ func TestInstrumentAccountsForWhatRan(t *testing.T) {
 		{"sh TRUSTED/bench.sh > RECORD", []string{file("sh"), w.trusted + "/bench.sh"}, nil},
 		{"sh -eu TRUSTED/bench.sh 2>&1 | cat > RECORD; cat RECORD", []string{file("sh"), file("cat"), w.trusted + "/bench.sh"}, nil},
 		{"python3 -u TRUSTED/bench.py --n 3 --out=RECORD > WORK/log.txt", []string{file("python3"), w.trusted + "/bench.py"}, nil},
+		// The tet campaign's benchmarker command (cd or an assignment before
+		// it is refused: TestInstrumentGrammarRefuses).
+		{"python3 -I TRUSTED/bench.py --round=2 > RECORD", []string{file("python3"), w.trusted + "/bench.py"}, nil},
 		{"TRUSTED/prog WORK/input.txt < TRUSTED/bench.sh > RECORD", []string{w.trusted + "/prog", w.work + "/input.txt", w.trusted + "/bench.sh"}, nil},
 		{"sh bench.sh > RECORD", []string{file("sh"), w.work + "/bench.sh"}, nil},
 		{"tool --script=WORK/bench.sh --dir WORK/gone > RECORD", []string{file("tool"), w.work + "/bench.sh"}, []string{w.work + "/gone"}},

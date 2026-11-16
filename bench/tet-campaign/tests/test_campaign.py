@@ -150,9 +150,10 @@ class WorkflowTest(unittest.TestCase):
         # smoke-1 round 3: the verifier called edit_file, which it does not hold.
         for aid, a in self.agents.items():
             tools = a["capabilities"]["tools"]
-            self.assertTrue(a["system_prompt"].endswith(
-                "The tools this workflow grants you are exactly these: " + ", ".join(tools)
-                + "; besides them, only AOS's memory tools, which every agent has."), aid)
+            self.assertIn("\n\nThe tools this workflow grants you are exactly these: " + ", ".join(tools)
+                          + "; besides them, only AOS's memory tools, which every agent has. ", a["system_prompt"], aid)
+            last = a["system_prompt"].rsplit("\n\n", 1)[1]
+            self.assertTrue(last.startswith("The tools this workflow grants you"), aid)  # the prompt's last word
         self.assertNotIn("edit_file", self.agents["verifier"]["capabilities"]["tools"])
 
     def test_the_writer_leaves_no_bytecode(self):
@@ -192,9 +193,26 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("__MODELS__", a["capabilities"]["read_paths"], aid)
             self.assertTrue(all(m["read_only"] for m in a["mounts"] if m["host_path"] == "__MODELS__"), aid)
 
+    def test_the_tool_notes(self):
+        # tet-1: update_memory refused evidence with names and notes in it; write_file a call with no path.
+        for aid, a in self.agents.items():
+            self.assertIn(make_workflow.MEMORY_NOTE, a["system_prompt"], aid)
+            self.assertEqual(make_workflow.WRITE_NOTE in a["system_prompt"],
+                             "write_file" in a["capabilities"]["tools"], aid)
+
     def test_the_bench_command_is_the_instruments(self):
+        # The one form AOS's instrument rule accounts for: no cd or assignment before it, and the record by an
+        # absolute redirect to the file the benchmarker publishes (tet-1 round 2: a delegation reworded it to
+        # "cd <bench> && AOS_TET_BENCH_CONFIG=... bench.py > record.json", and every pass on it was refused).
         prompt = self.agents["benchmarker"]["system_prompt"]
-        self.assertIn("__PYTHON__ -I __REFERENCE__/bench.py --round=__ROUND__ > record.json\n", prompt)
+        line = "__PYTHON__ -I __REFERENCE__/bench.py --round=__ROUND__ > __ROUND_DIR__/bench/record.json"
+        self.assertIn(f"\n{line}\n", prompt)
+        self.assertIn("path __ROUND_DIR__/bench/record.json", prompt)  # what it publishes is what it redirected to
+        for words in ("no cd before it", "no NAME=value before it", "If your delegation words the command differently"):
+            self.assertIn(words, prompt)
+        coordinator = self.agents["coordinator"]["system_prompt"]
+        self.assertIn("Do not write out its command", coordinator)
+        self.assertNotIn("bench.py --round", coordinator)
 
 
 class RenderTest(unittest.TestCase):
@@ -224,7 +242,7 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn("__", text.replace("__init__", "").replace("__pycache__", ""))  # literals, not placeholders
         spec = json.loads(text)
         self.assertIn(f"{self.dirs['round']}/workspace/candidate", spec["agents"][1]["capabilities"]["write_paths"])
-        self.assertIn("--round=3 > record.json", spec["agents"][2]["system_prompt"])
+        self.assertIn(f"--round=3 > {self.dirs['round']}/bench/record.json", spec["agents"][2]["system_prompt"])
         self.assertEqual(spec["agents"][3]["capabilities"]["allow_gpu"], [UUID])
         self.assertEqual(quiet(render.main, self.argv()), 2)  # never twice
 

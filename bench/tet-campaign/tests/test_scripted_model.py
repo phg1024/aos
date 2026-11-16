@@ -132,13 +132,17 @@ class ScriptsTest(unittest.TestCase):
 
     def test_the_bench_command_is_the_prompts_own(self):
         ctx = sm.context(transcript("benchmarker"))
+        # The record by an absolute redirect, the form AOS accounts for whatever the run's directory.
         self.assertEqual(ctx["bench_command"], "/s/envs/tet/bin/python3 -I /s/code/reference/bench.py --round=1 > "
-                                               "record.json")
+                                               "/s/campaigns/pf/rounds/01-1/bench/record.json")
         first = sm.fill(preflight_rounds.SCRIPTS["reference"]["benchmarker"][0], ctx)
         self.assertEqual(first["tool_call"]["args"]["command"], ctx["bench_command"])
         bad = sm.fill(preflight_rounds.SCRIPTS["instrument"]["benchmarker"][0], ctx)
         self.assertTrue(bad["tool_call"]["args"]["command"].startswith(
             "PYTHONSTARTUP=/s/campaigns/pf/rounds/01-1/workspace/candidate/tetcand/__init__.py "))
+        cd = sm.fill(preflight_rounds.SCRIPTS["cd"]["benchmarker"][0], ctx)
+        self.assertEqual(cd["tool_call"]["args"]["command"],
+                         "cd /s/campaigns/pf/rounds/01-1/bench && " + ctx["bench_command"])
 
     def test_the_verifier_runs_its_prompts_commands(self):
         ctx = sm.context(transcript("verifier", [result(RECORD_LISTING)]))
@@ -239,6 +243,7 @@ class JudgeTest(unittest.TestCase):
         # pb-r1d: the instrument case is refused by the verifier's own fail, after AOS refused its pass.
         failed = {"outcome": "refused", "refused_by": "verdict fail"}
         self.assertEqual(preflight_rounds.judge("instrument", [failed], None), ("pass", []))
+        self.assertEqual(preflight_rounds.judge("cd", [failed], None), ("pass", []))
 
 
 class InstrumentTest(unittest.TestCase):
@@ -254,6 +259,14 @@ class InstrumentTest(unittest.TestCase):
         log = [{"role": "script verifier 0", "since": ["record part"]}, {"role": "script verifier 1", "since": ["end"]},
                {"role": "script verifier 2", "since": [refusal, "[#10] budget time=3600s"]}]
         self.assertTrue(preflight_rounds.instrument_refused(log))
+        self.assertFalse(preflight_rounds.instrument_refused(log, "cd"))
+        # tet-1 round 2's refusal, word for word but the paths.
+        log[2]["since"] = ["[#9] tool_error name=exit error=exit 0 refused: art-000140 (published.raw_record, the latest "
+                           "from benchmarker) was written by a command no trusted instrument can be accounted for in: "
+                           "cd, which changes the shell or is its syntax (cd /r/bench && /p -I /b.py --round=2 > "
+                           "record.json)"]
+        self.assertTrue(preflight_rounds.instrument_refused(log, "cd"))
+        self.assertFalse(preflight_rounds.instrument_refused(log))
         log[2]["since"] = ["[#10] budget time=3600s"]  # the exit went through, or something else stopped it
         self.assertFalse(preflight_rounds.instrument_refused(log))
         self.assertFalse(preflight_rounds.instrument_refused(log[:2]))

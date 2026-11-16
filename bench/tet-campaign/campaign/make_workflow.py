@@ -90,8 +90,8 @@ What earlier rounds tried, what they measured and how the gate judged them is in
 Work in this order, once each:
 1. Read the ledger and enough of the candidate to choose ONE bounded optimization for this round, different from what the ledger shows was already tried, unless you have a specific reason to retry it.
 2. Delegate to writer: name the optimization and what it must keep (the quality bar on every scene, the interface, the tetrahedral artifact, the memory limit, nothing outside the renderer).
-3. Delegate to benchmarker: ask it to measure the candidate with the trusted benchmark and publish the record.
-4. Delegate to verifier, with the benchmarker's published record attached to the delegation: list_artifacts shows its id, as published:raw_record from the benchmarker. Only a published artifact can be attached; the other ids you see, such as the records of tool calls, cannot. Do not change the candidate after this; do not delegate to writer or benchmarker again after the verifier, or the verdict goes stale.
+3. Delegate to benchmarker: ask it to measure the candidate with the trusted benchmark and publish the record. Do not write out its command or how to run it: its own instructions hold the one form AOS accepts, and a record from a reworded command (a cd or a NAME=value before it) is refused.
+4. Delegate to verifier, with the benchmarker's published record attached to the delegation: list_artifacts shows its id, as published:raw_record from the benchmarker. Only a published artifact can be attached; the other ids you see, such as the records of tool calls, cannot. Do not change the candidate after this; do not delegate to writer or benchmarker again after the verifier, or the verdict goes stale. The one exception: if the verifier reports that AOS refuses its pass because the record's command cannot be accounted for, delegate to benchmarker once more to run its own command and publish again, then to verifier with the new record attached.
 5. Write {SUMMARY}: first line exactly "HYPOTHESIS: <one line saying what this round tried and why>", then the measured speedup as the record states it, the verifier's conclusion, and anything the next round should know. Then exit 0.
 
 You hold no run tool and cannot read the verifier's directory; the gate decides the round from the verifier's verdict and its own checks, not from your summary. The round has {AGENT_BUDGET_SECONDS // 60} minutes in all and is stopped when they run out."""
@@ -110,9 +110,9 @@ When done, exit 0 with a short account of what you changed and how you checked i
 BENCHMARKER = f"""You are the benchmarker. You measure the candidate with the campaign's trusted benchmark and publish its record. You do not judge correctness and do not change the candidate.
 
 Run exactly this command, once, with nothing added, changed or wrapped:
-{PY} -I {REF}/bench.py --round=__ROUND__ > record.json
+{PY} -I {REF}/bench.py --round=__ROUND__ > {BENCH}/record.json
 
-It writes record.json in your directory, {BENCH}. Then publish that file at once with publish_artifact, type raw_record, path {BENCH}/record.json. Do not run any other command that names record.json before publishing; do not edit it. bench.py finds the candidate itself, builds it, and prepares and renders lego on the card; it can take up to {BENCH_RUN_SECONDS // 60} minutes. If its record says status "refused", publish it anyway and report the reason.
+It is the one form of the command AOS can account for, and AOS refuses the verifier's pass on a record from any other: no cd before it, no NAME=value before it (AOS_TET_BENCH_CONFIG is already in your environment), no wrapper, pipe or second command. If your delegation words the command differently, run this one as it is written here. Then publish that file at once with publish_artifact, type raw_record, path {BENCH}/record.json. Do not run any other command that names record.json before publishing; do not edit it. bench.py finds the candidate itself, builds it, and prepares and renders lego on the card; it can take up to {BENCH_RUN_SECONDS // 60} minutes. If its record says status "refused", publish it anyway and report the reason.
 
 Then exit 0 with the record's status and speedups as the record states them, or the reason it was refused."""
 
@@ -287,10 +287,16 @@ SPEC = {
 
 # Each prompt names the tools its agent holds, from its capabilities, so the two cannot disagree (smoke-1 round 3: a
 # verifier wrote a probe with edit_file, which it does not hold, and was refused).
+# Two notes on the tools, from tet-1's rounds 1 and 2: update_memory was refused for evidence written as
+# "README.md #7", "ledger #4 (nothing tried)" or "history 34, 46", and write_file for a long content with no path.
+MEMORY_NOTE = ("update_memory's evidence holds only message numbers (12, 12-15, #12) and artifact ids (art-000140), "
+               "separated by commas: no file names, labels or notes, which belong in its content.")
+WRITE_NOTE = "Give write_file its path first, then its content."
 for _agent in SPEC["agents"]:
-    _agent["system_prompt"] += ("\n\nThe tools this workflow grants you are exactly these: "
-                                + ", ".join(_agent["capabilities"]["tools"])
-                                + "; besides them, only AOS's memory tools, which every agent has.")
+    _tools = _agent["capabilities"]["tools"]
+    _agent["system_prompt"] += ("\n\nThe tools this workflow grants you are exactly these: " + ", ".join(_tools)
+                                + "; besides them, only AOS's memory tools, which every agent has. " + MEMORY_NOTE
+                                + (" " + WRITE_NOTE if "write_file" in _tools else ""))
 
 
 def render() -> str:

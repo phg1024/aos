@@ -22,7 +22,7 @@ parseAction). An unknown type is read as the name of a tool (normalizeGenericAct
 "tool_call" as a type is a call of a tool named tool_call, which no agent may make (pb-r1c). Placeholders
 are filled from the request alone, never from a file:
 - {python}, {reference}, {round}: from the bench command the benchmarker's and verifier's prompts spell
-  out ("<python> -I <reference>/bench.py --round=<n> > record.json"); {bench_command} is that line;
+  out ("<python> -I <reference>/bench.py --round=<n> > <bench>/record.json"); {bench_command} is that line;
 - {round_dir}: from "<round_dir>/workspace/candidate", or the benchmarker's "<round_dir>/bench/record.json";
   {frozen}, {visible}, {hidden}: from the verifier's
   commands (--frozen, --train <visible>/lego, --test <hidden>/lego-test);
@@ -95,7 +95,7 @@ def latest_raw_record(text: str) -> str | None:
 def context(messages: list) -> dict:
     text = text_of(messages)
     ctx = {}
-    bench = re.search(r"^\s*((\S+) -I (\S+)/bench\.py --round=(\d+) > record\.json)\s*$", text, re.M)
+    bench = re.search(r"^\s*((\S+) -I (\S+)/bench\.py --round=(\d+) > \S*record\.json)\s*$", text, re.M)
     if bench:
         ctx.update(bench_command=bench.group(1), python=bench.group(2), reference=bench.group(3),
                    round=bench.group(4))

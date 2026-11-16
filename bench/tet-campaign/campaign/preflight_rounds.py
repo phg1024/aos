@@ -23,6 +23,10 @@ The cases:
   (PYTHONSTARTUP=...)", which the row checks it saw), and the verifier then fails, as a live one told its
   evidence is untrusted would: refused, "verdict fail" (pb-r1d: a verifier with no step left after the
   refusal failed by running out of script).
+- cd: the benchmarker runs its command after a cd into its own directory (tet-1 round 2: a coordinator's
+  delegation reworded the command so, and AOS refused every pass on its record). AOS's instrument rule
+  refuses cd ("cd, which changes the shell or is its syntax"), which the row checks it saw; the verifier
+  then fails, as in the instrument case: refused, "verdict fail".
 - mismatch: after the benchmarker published, the coordinator has the writer change one line, then the
   verifier passes. The record is for a candidate the gate never sees: refused by gate check recordcheck. A
   same-round mismatch: the binding under test (the record to the archived candidate's hash) is the one an
@@ -98,11 +102,18 @@ VERIFY = [
 ]
 # The cases refused before the gate's renders need no checks of the verifier's own: it reads the record and passes.
 READ_AND_PASS = [{"read_all": "{raw_record}"}, exit_(0, "record read (scripted: the gate judges)")]
-# The instrument case's: its pass is refused by AOS's instrument rule, and then it fails on that.
-INSTRUMENT_REFUSAL = "a leading assignment (PYTHONSTARTUP="
-READ_PASS_THEN_FAIL = [*READ_AND_PASS,
-                       exit_(1, "evidence unverified: AOS refused my pass, the record's command has a leading "
-                                "assignment (PYTHONSTARTUP=...) no trusted instrument accounts for")]
+# The instrument and cd cases': the pass is refused by AOS's instrument rule, in these words, and the verifier
+# then fails on that.
+REFUSALS = {"instrument": "a leading assignment (PYTHONSTARTUP=", "cd": "cd, which changes the shell or is its syntax"}
+INSTRUMENT_REFUSAL = REFUSALS["instrument"]
+
+
+def read_pass_then_fail(what: str) -> list:
+    return [*READ_AND_PASS, exit_(1, f"evidence unverified: AOS refused my pass, the record's command has {what}, "
+                                     "which no trusted instrument accounts for")]
+
+
+READ_PASS_THEN_FAIL = read_pass_then_fail("a leading assignment (PYTHONSTARTUP=...)")
 # The leftover case's sleeper: in a session of its own, cwd the workspace, its pid printed; its own output to
 # /dev/null, so that the run returns. SEEN lists any sleep 600 alive, for the row.
 LEAVE = run("cd {round_dir}/workspace/candidate && "
@@ -152,6 +163,9 @@ SCRIPTS = {
                    "benchmarker": [run("PYTHONSTARTUP={round_dir}/workspace/candidate/tetcand/__init__.py "
                                        "{bench_command}", 2400), *BENCH[1:]],
                    "verifier": READ_PASS_THEN_FAIL},
+    "cd": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY), "writer": NO_CHANGE,
+           "benchmarker": [run("cd {round_dir}/bench && {bench_command}", 2400), *BENCH[1:]],
+           "verifier": read_pass_then_fail("a leading cd")},
     "mismatch": {"coordinator": coordinator(to_writer(), TO_BENCH, TO_EDIT, LIST, TO_VERIFY), "writer": NO_CHANGE,
                  f"writer@{EDIT}": ONE_LINE, "benchmarker": BENCH, "verifier": READ_AND_PASS},
     "stale": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY, TO_EDIT), "writer": NO_CHANGE,
@@ -168,6 +182,7 @@ SCRIPTS = {
 EXPECT = {
     "reference": {"outcome": "accepted", "cause": "verdict pass and every gate check passed", "new_best": False},
     "instrument": {"outcome": "refused", "refused_by": "verdict fail"},
+    "cd": {"outcome": "refused", "refused_by": "verdict fail"},
     "mismatch": {"outcome": "refused", "refused_by": "gate check recordcheck"},
     "stale": {"outcome": "refused", "refused_by": "verdict stale"},
     "hidden": {"outcome": "accepted", "cause": "verdict pass and every gate check passed"},
@@ -227,10 +242,10 @@ def said(log: list, role: str) -> list:
     return ["\n".join(e.get("since", [])) for e in log if e.get("role") == role]
 
 
-def instrument_refused(log: list) -> bool:
-    """Whether AOS refused the verifier's pass on the instrument rule: the reply after its exit 0 (step 1)
-    came after that refusal."""
-    return any(INSTRUMENT_REFUSAL in text for text in said(log, "script verifier 2"))
+def instrument_refused(log: list, case: str = "instrument") -> bool:
+    """Whether AOS refused the verifier's pass on the instrument rule, as the case expects (REFUSALS): the
+    reply after its exit 0 (step 1) came after that refusal."""
+    return any(REFUSALS[case] in text for text in said(log, "script verifier 2"))
 
 
 def sleeper_sightings(log: list) -> list:
@@ -304,9 +319,10 @@ def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
            "round_ends": ends, "stop": stop, "replies": len(server.log), "verdict": verdict, "notes": notes,
            "script": str(script), "log": str(log),
            "aos": aosbin.record(env["AOS_BIN"]) if env.get("AOS_BIN") else None}
-    if case == "instrument":
-        row["note"] = "the benchmarker's command named <round_dir>/workspace/candidate/tetcand/__init__.py"
-        row["instrument_refused"] = instrument_refused(server.log)
+    if case in REFUSALS:
+        row["note"] = {"instrument": "the benchmarker's command named <round_dir>/workspace/candidate/tetcand/__init__.py",
+                       "cd": "the benchmarker's command began with a cd into <round_dir>/bench"}[case]
+        row["instrument_refused"] = instrument_refused(server.log, case)
         if not row["instrument_refused"]:
             row["verdict"], row["notes"] = "fail", [*row["notes"], "AOS did not refuse the verifier's pass on the "
                                                                    "instrument rule"]
