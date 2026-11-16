@@ -86,16 +86,7 @@ func (e *Engine) evidenceChecks(spec WorkflowSpec, verifierPID string) ([]Eviden
 	checks := make([]EvidenceCheck, 0, len(declared))
 	for _, evidence := range declared {
 		check := EvidenceCheck{Publisher: evidence.Publisher, Type: evidence.Type, Status: EvidenceNotPublished}
-		var latest *artifact.Artifact
-		for i := range records {
-			record := &records[i]
-			if record.Type != artifact.PublishedPrefix+evidence.Type || byPID[record.ProducerPID].Metadata["agent_id"] != evidence.Publisher || rootOf(byPID, record.ProducerPID) != root {
-				continue
-			}
-			if latest == nil || statedir.Newer(record.ID, latest.ID) {
-				latest = record
-			}
-		}
+		latest := latestEvidence(evidence, byPID, records, root)
 		if latest != nil {
 			check.ArtifactID = latest.ID
 			trusted := evidence.TrustedInstrument && !e.NoVerdictRules
@@ -197,6 +188,59 @@ func readWhole(pages []readPage) bool {
 		reach = max(reach, page.end)
 	}
 	return false
+}
+
+// latestEvidence is the latest record matching evidence under root, or nil.
+func latestEvidence(evidence EvidenceSpec, byPID map[string]kernel.Process, records []artifact.Artifact, root string) *artifact.Artifact {
+	var latest *artifact.Artifact
+	for i := range records {
+		record := &records[i]
+		if record.Type != artifact.PublishedPrefix+evidence.Type || byPID[record.ProducerPID].Metadata["agent_id"] != evidence.Publisher || rootOf(byPID, record.ProducerPID) != root {
+			continue
+		}
+		if latest == nil || statedir.Newer(record.ID, latest.ID) {
+			latest = record
+		}
+	}
+	return latest
+}
+
+// evidenceAttach is the runtime's AttachOnDelegate under evidence_attach: a
+// delegation to the declared verifier attaches the latest record of each declared
+// evidence under the delegator's root, the record the verdict will name, whether
+// or not the delegator's reply named it (tet-1 round 3: a coordinator wrote the
+// id in the goal, which grants nothing, and a verifier that passed everything
+// could not read it). The runtime attaches only what the delegator may read
+// itself, so no right is new; and the verifier still has to read it.
+func (e *Engine) evidenceAttach(spec WorkflowSpec) func(string, string) ([]string, error) {
+	if e.NoEvidenceAttach || spec.Verification == nil || len(spec.Verification.Evidence) == 0 {
+		return nil
+	}
+	return func(delegatorPID, agentID string) ([]string, error) {
+		if agentID != spec.Verification.Verifier {
+			return nil, nil
+		}
+		processes, err := e.Kernel.Processes()
+		if err != nil {
+			return nil, err
+		}
+		records, err := e.Artifacts.List()
+		if err != nil {
+			return nil, err
+		}
+		byPID := make(map[string]kernel.Process, len(processes))
+		for _, process := range processes {
+			byPID[process.PID] = process
+		}
+		root := rootOf(byPID, delegatorPID)
+		var ids []string
+		for _, evidence := range spec.Verification.Evidence {
+			if latest := latestEvidence(evidence, byPID, records, root); latest != nil {
+				ids = append(ids, latest.ID)
+			}
+		}
+		return ids, nil
+	}
 }
 
 // withEvidence applies a declared record to a verdict reached from exits. A pass needs

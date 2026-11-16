@@ -324,6 +324,10 @@ type AgentRuntime struct {
 	// model as a tool error and the process goes on. A nonzero exit claims no pass, and
 	// is not checked.
 	ExitCheck func(kernel.Process) error
+	// AttachOnDelegate, when set, names handles a delegation by delegatorPID to
+	// agentID attaches besides those its reply named; of them, only those the
+	// delegator may read are attached (delegationHandles).
+	AttachOnDelegate func(delegatorPID, agentID string) ([]string, error)
 	// KeepMailAtExit leaves a final exit's mail where it is, for a program that
 	// will move it on, as aos-tui does when a new root continues the
 	// conversation. The next Sweep takes whatever it did not move.
@@ -1319,7 +1323,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 				}
 				break
 			}
-			if attached, err := r.delegationHandles(process, "delegate", result.Action.Delegate.Artifacts); err != nil {
+			if attached, err := r.delegationHandles(process, "delegate", strings.TrimSpace(result.Action.Delegate.AgentID), result.Action.Delegate.Artifacts); err != nil {
 				if continued, failed, failErr := r.refuseAction(pid, lastCheckpoint(), &session, "delegate", err, options); !continued {
 					return failed, failErr
 				}
@@ -2541,7 +2545,7 @@ func (r *AgentRuntime) executeRuntimeTool(ctx context.Context, process kernel.Pr
 		if agentID == "" {
 			return tools.Result{}, errors.New("spawn_agent requires agent_id")
 		}
-		attached, err := r.delegationHandles(process, call.Name, call.Args["artifacts"])
+		attached, err := r.delegationHandles(process, call.Name, agentID, call.Args["artifacts"])
 		if err != nil {
 			return tools.Result{}, err
 		}

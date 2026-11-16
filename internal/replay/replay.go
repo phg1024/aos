@@ -443,6 +443,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	// of the work.
 	engine.SpecContractV1 = started.Data[agentflow.SpecContractField] == agentflow.SpecContractV1
 	engine.NoVerdictRules = started.Data[agentflow.VerdictRulesField] == ""
+	engine.NoEvidenceAttach = started.Data[agentflow.EvidenceAttachField] == ""
 	report.LegacyVerification = !engine.NoSpecContract && (engine.SpecContractV1 || engine.NoVerdictRules)
 	engine.NoExitOrigin = started.Data[agentflow.ExitOriginField] == ""
 	report.LegacyExitOrigin = engine.NoExitOrigin

@@ -152,9 +152,12 @@ func GrantHandles(store *artifact.Store, pid, delegator string, ids []string) er
 	return err
 }
 
-// delegationHandles is what a delegation attaches, once the delegator's right to each
-// is checked: the same check as mail. Before bounds and handles there is nothing to attach.
-func (r *AgentRuntime) delegationHandles(process kernel.Process, tool, raw string) (string, error) {
+// delegationHandles is what a delegation to agentID attaches, once the delegator's
+// right to each is checked: the same check as mail. Before bounds and handles there
+// is nothing to attach. AttachOnDelegate's handles follow those the reply named,
+// each one only if the delegator may read it: they are the workflow's, not the
+// model's, so one it may not read is left out rather than refusing the delegation.
+func (r *AgentRuntime) delegationHandles(process kernel.Process, tool, agentID, raw string) (string, error) {
 	if r.NoBusBounds {
 		return "", nil
 	}
@@ -162,7 +165,44 @@ func (r *AgentRuntime) delegationHandles(process kernel.Process, tool, raw strin
 	if err := r.checkHandles(process, tool, ids); err != nil {
 		return "", err
 	}
+	if r.AttachOnDelegate != nil {
+		extra, err := r.AttachOnDelegate(process.PID, agentID)
+		if err != nil {
+			return "", err
+		}
+		readable, err := r.readableHandles(process.PID, extra)
+		if err != nil {
+			return "", err
+		}
+		for _, id := range readable {
+			if !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
 	return strings.Join(ids, ","), nil
+}
+
+// readableHandles is those of ids that pid may read, in order.
+func (r *AgentRuntime) readableHandles(pid string, ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	records, err := r.Artifacts.List()
+	if err != nil {
+		return nil, err
+	}
+	rights, err := r.readRightsOf(pid, records)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, id := range ids {
+		if at := slices.IndexFunc(records, func(record artifact.Artifact) bool { return record.ID == id }); at >= 0 && rights.why(records[at]) == "" {
+			out = append(out, id)
+		}
+	}
+	return out, nil
 }
 
 // AttachedNote tells a process delegated to what came attached, or "" for nothing.

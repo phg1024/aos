@@ -155,6 +155,29 @@ class ScriptedRoundTest(unittest.TestCase):
         _, verdict, _ = self.verdict_after_summary("03-1", edit_after_verifier=True)
         self.assertEqual(verdict["status"], "stale", verdict.get("reason"))
 
+    def test_a_record_the_coordinator_did_not_attach_reaches_the_verifier(self):
+        # tet-1 round 3: the coordinator wrote the record's id in the verifier's goal, which grants nothing, and a
+        # verifier that passed every check could not read it: "verdict unverified". AOS's evidence_attach attaches
+        # the benchmarker's latest record to the verifier's delegation itself. The gate's checks need the card, and
+        # the trusted-instrument rule a run of bench.py, so both are taken out; the record must still be read.
+        rd, _ = self.round_dir("04-1")
+        spec = json.loads((rd / "workflow.json").read_text())
+        spec["verification"]["checks"] = []
+        spec["verification"]["evidence"] = [{"publisher": "benchmarker", "type": "raw_record", "from_file": True}]
+        (rd / "workflow.json").write_text(json.dumps(spec))
+        (rd / "bench" / "record.json").write_text(json.dumps({"tool": "bench.py", "status": "measured"}) + "\n")
+        publish = preflight_rounds.tool("publish_artifact", type="raw_record", path=str(rd / "bench" / "record.json"))
+        script = {"coordinator": [preflight_rounds.TO_BENCH, preflight_rounds.TO_VERIFY_UNATTACHED,
+                                  preflight_rounds.SUMMARY, preflight_rounds.exit_(0, "round done")],
+                  "benchmarker": [publish, preflight_rounds.exit_(0, "record published: {raw_record}")],
+                  "verifier": preflight_rounds.READ_AND_PASS}
+        log, trace = self.play(rd, script)
+        self.assertTrue(preflight_rounds.attached_by_aos([{"role": e, "since": [t]} for e, t in log.items()]))
+        _, verdict = outcome.latest_verdict(rd / "state")
+        self.assertEqual(verdict["status"], "pass", verdict.get("reason"))
+        self.assertEqual([e["status"] for e in verdict["evidence"]], ["read"])
+        self.assertIn("attached", log["script coordinator 2"])  # the coordinator was told
+
 
 if __name__ == "__main__":
     unittest.main()

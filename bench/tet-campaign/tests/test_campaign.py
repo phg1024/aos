@@ -136,7 +136,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(c["capabilities"]["write_paths"], ["__ROUND_DIR__/coordinator/summary.txt"])
         self.assertIn("__FROZEN__/freeze.json", c["system_prompt"])
         self.assertIn("min_improvement", c["system_prompt"])
-        self.assertIn("Only a published artifact can be attached", c["system_prompt"])
+        # tet-1 round 3: an id in the goal attaches nothing; AOS attaches the record (evidence_attach).
+        self.assertIn("AOS attaches the benchmarker's latest published record to that delegation itself",
+                      c["system_prompt"])
+        self.assertIn("an id written in the goal attaches nothing", c["system_prompt"])
         self.assertIn("__ROUND_DIR__/coordinator/summary.txt", c["system_prompt"])
 
     def test_no_agent_is_offered_a_mailbox_it_lacks(self):

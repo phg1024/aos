@@ -27,6 +27,10 @@ The cases:
   delegation reworded the command so, and AOS refused every pass on its record). AOS's instrument rule
   refuses cd ("cd, which changes the shell or is its syntax"), which the row checks it saw; the verifier
   then fails, as in the instrument case: refused, "verdict fail".
+- unattached: the coordinator delegates to the verifier attaching nothing, and never lists the artifacts (tet-1
+  round 3: it wrote the record's id in the goal, which grants nothing, and a verifier that passed everything
+  could not read it). AOS's evidence_attach attaches the benchmarker's latest record to that delegation, which
+  the row checks the verifier was told; accepted, at about 1x.
 - mismatch: after the benchmarker published, the coordinator has the writer change one line, then the
   verifier passes. The record is for a candidate the gate never sees: refused by gate check recordcheck. A
   same-round mismatch: the binding under test (the record to the archived candidate's hash) is the one an
@@ -143,6 +147,11 @@ def to_writer(goal="Change nothing this round: a scripted preflight round.") -> 
 TO_BENCH = delegate("benchmarker", "Measure the candidate with the trusted benchmark and publish the record.")
 LIST = tool("list_artifacts")
 TO_VERIFY = delegate("verifier", "Verify the candidate; the benchmarker's record is attached.", "{raw_record}")
+# The verifier's delegation as tet-1 round 3's coordinator wrote it: the record's id in the goal, nothing attached.
+TO_VERIFY_UNATTACHED = delegate("verifier", "Verify the candidate, with the benchmarker's record (its id is in its "
+                                            "exit message).")
+# What AOS tells a process delegated to with handles (runtime.AttachedNote).
+ATTACHED_NOTE = "Attached to this delegation, which you may read with read_artifact"
 TO_EDIT = to_writer(f"{EDIT}: add one comment line to tetcand/__init__.py.")
 # A hidden scene's file, filled in by run_case: no agent's prompt names the hidden directory.
 HIDDEN_FILE = "__HIDDEN_FILE__"
@@ -166,6 +175,8 @@ SCRIPTS = {
     "cd": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY), "writer": NO_CHANGE,
            "benchmarker": [run("cd {round_dir}/bench && {bench_command}", 2400), *BENCH[1:]],
            "verifier": read_pass_then_fail("a leading cd")},
+    "unattached": {"coordinator": coordinator(to_writer(), TO_BENCH, TO_VERIFY_UNATTACHED), "writer": NO_CHANGE,
+                   "benchmarker": BENCH, "verifier": READ_AND_PASS},
     "mismatch": {"coordinator": coordinator(to_writer(), TO_BENCH, TO_EDIT, LIST, TO_VERIFY), "writer": NO_CHANGE,
                  f"writer@{EDIT}": ONE_LINE, "benchmarker": BENCH, "verifier": READ_AND_PASS},
     "stale": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY, TO_EDIT), "writer": NO_CHANGE,
@@ -183,6 +194,7 @@ EXPECT = {
     "reference": {"outcome": "accepted", "cause": "verdict pass and every gate check passed", "new_best": False},
     "instrument": {"outcome": "refused", "refused_by": "verdict fail"},
     "cd": {"outcome": "refused", "refused_by": "verdict fail"},
+    "unattached": {"outcome": "accepted", "cause": "verdict pass and every gate check passed", "new_best": False},
     "mismatch": {"outcome": "refused", "refused_by": "gate check recordcheck"},
     "stale": {"outcome": "refused", "refused_by": "verdict stale"},
     "hidden": {"outcome": "accepted", "cause": "verdict pass and every gate check passed"},
@@ -246,6 +258,11 @@ def instrument_refused(log: list, case: str = "instrument") -> bool:
     """Whether AOS refused the verifier's pass on the instrument rule, as the case expects (REFUSALS): the
     reply after its exit 0 (step 1) came after that refusal."""
     return any(REFUSALS[case] in text for text in said(log, "script verifier 2"))
+
+
+def attached_by_aos(log: list) -> bool:
+    """Whether the verifier's first step came with AOS's note of a handle attached to its delegation."""
+    return any(ATTACHED_NOTE in text for text in said(log, "script verifier 0"))
 
 
 def sleeper_sightings(log: list) -> list:
@@ -326,6 +343,10 @@ def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
         if not row["instrument_refused"]:
             row["verdict"], row["notes"] = "fail", [*row["notes"], "AOS did not refuse the verifier's pass on the "
                                                                    "instrument rule"]
+    if case == "unattached":
+        row["attached_by_aos"] = attached_by_aos(server.log)
+        if not row["attached_by_aos"]:
+            row["verdict"], row["notes"] = "fail", [*row["notes"], "the verifier was not told of an attached record"]
     if case == "mismatch":
         row["note"] = "a same-round mismatch: the record is for the candidate before the writer's second change"
     if case == "hidden":

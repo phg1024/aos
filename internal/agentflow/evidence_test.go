@@ -200,6 +200,9 @@ type evidenceScenario struct {
 	refused                            int
 	// artifactIndex is which raw record the check should name, from 0; -1 for none.
 	artifactIndex int
+	// legacy runs it as before evidence_attach: a delegation attaches only what
+	// the reply named.
+	legacy bool
 }
 
 func evidenceScenarios() []evidenceScenario {
@@ -292,7 +295,7 @@ func evidenceScenarios() []evidenceScenario {
 			verifierSteps: 3,
 		},
 		{
-			name: "pid-000009's path: refused, then tries to exit 0", status: agentflow.VerdictUnverified, evidence: agentflow.EvidenceUnread, refused: 4,
+			name: "pid-000009's path: refused, then tries to exit 0", status: agentflow.VerdictUnverified, evidence: agentflow.EvidenceUnread, refused: 4, legacy: true,
 			coordinator: func(*evidenceFixture) []step {
 				return []step{delegateStep("benchmarker"), delegateStep("verifier"), finished}
 			},
@@ -301,6 +304,14 @@ func evidenceScenarios() []evidenceScenario {
 				return joined([]step{page(f.latest, "0", "")}, attempts(4))
 			},
 			verifierSteps: 5,
+		},
+		{
+			name: "the record attached though the delegation named nothing", status: agentflow.VerdictPass, evidence: agentflow.EvidenceRead,
+			coordinator: func(*evidenceFixture) []step {
+				return []step{delegateStep("benchmarker"), delegateStep("verifier"), finished}
+			},
+			benchmarker: publishes,
+			verifier:    func(f *evidenceFixture) []step { return joined(f.wholeRead(), []step{pass()}) },
 		},
 		{
 			name: "the wait route stays: mail, then resume", status: agentflow.VerdictPass, evidence: agentflow.EvidenceRead,
@@ -407,6 +418,7 @@ func (s evidenceScenario) run(t *testing.T, f *evidenceFixture) (agentflow.Workf
 		backends["changer"] = &script{replies: s.changer(f)}
 	}
 	engine := f.engine(backends)
+	engine.NoEvidenceAttach = s.legacy
 	summary, err := engine.Run(context.Background(), spec, agentflow.RunRequest{Goal: "verify the work"})
 	if err != nil {
 		t.Fatalf("run: %v", err)

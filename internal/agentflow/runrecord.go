@@ -110,6 +110,12 @@ const (
 	// not retryable. Records without it were judged as before.
 	VerdictRulesField = "verdict_rules"
 	VerdictRulesV1    = "v1"
+	// EvidenceAttachField is the run.started field that says a delegation to the
+	// verifier attached the latest declared evidence its delegator may read,
+	// named or not (EvidenceAttachV1). Records without it attached what the
+	// reply named only.
+	EvidenceAttachField = "evidence_attach"
+	EvidenceAttachV1    = "v1"
 	// ExitOriginField is the run.started field that says the exits the runtime
 	// and the engine record name their origin (ExitOriginV1). Records without
 	// it left those origins empty.
@@ -231,6 +237,9 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 	}
 	if !e.NoVerdictRules {
 		data[VerdictRulesField] = VerdictRulesV1
+	}
+	if !e.NoEvidenceAttach {
+		data[EvidenceAttachField] = EvidenceAttachV1
 	}
 	if !e.NoExitOrigin {
 		data[ExitOriginField] = ExitOriginV1

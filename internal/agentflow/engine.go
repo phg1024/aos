@@ -207,6 +207,10 @@ type Engine struct {
 	// own retryable copied into the workflow's exit. It is for replaying a
 	// record made before them.
 	NoVerdictRules bool
+	// NoEvidenceAttach leaves a delegation to the verifier attaching only what
+	// the reply named, as before evidence_attach (evidenceAttach). It is for
+	// replaying a record made before it.
+	NoEvidenceAttach bool
 	// NoExitOrigin is AgentRuntime.NoExitOrigin, and leaves the origin of the
 	// exits the engine records empty too (run.started exit_origin).
 	NoExitOrigin bool
@@ -632,6 +636,7 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		NoPublishProvenance: e.NoPublishProvenance,
 		PublishProvenanceV1: e.PublishProvenanceV1,
 		ExitCheck:           e.exitCheck(spec, agent),
+		AttachOnDelegate:    e.evidenceAttach(spec),
 		DelegateHandler: e.DelegateHandler(spec, req, agent, func(child AgentRun) {
 			childRuns = append(childRuns, child)
 		}),

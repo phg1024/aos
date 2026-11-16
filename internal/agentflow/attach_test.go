@@ -120,6 +120,8 @@ func TestTheDelegatorIsToldWhatWasAttached(t *testing.T) {
 	}}
 	verifier := &script{replies: joined([]step{waitStep("I need the record.")}, f.wholeRead(), []step{pass()})}
 	engine := f.engine(scripts{"coordinator": coordinator, "benchmarker": {replies: []step{publishFile(f), finished}}, "verifier": verifier})
+	// Before evidence_attach, so that the first delegation attaches nothing.
+	engine.NoEvidenceAttach = true
 	summary, err := engine.Run(context.Background(), f.spec(rawRecord, 5, nil), agentflow.RunRequest{Goal: "verify"})
 	if err != nil {
 		t.Fatal(err)
@@ -194,7 +196,8 @@ func TestNoDelegateAttachReadsArtifactsInOnePlace(t *testing.T) {
 	coordinator := &script{replies: []step{delegateStep("benchmarker"), replied(placements[1].reply, f.latest), finished}}
 	verifier := &script{replies: []step{pass()}}
 	engine := f.engine(scripts{"coordinator": coordinator, "benchmarker": {replies: []step{publishFile(f), finished}}, "verifier": verifier})
-	engine.NoDelegateAttach = true
+	// A record before delegate_attach is before evidence_attach too, and replays so.
+	engine.NoDelegateAttach, engine.NoEvidenceAttach = true, true
 	summary, err := engine.Run(context.Background(), f.spec(rawRecord, 4, nil), agentflow.RunRequest{Goal: "verify"})
 	if err != nil {
 		t.Fatal(err)
