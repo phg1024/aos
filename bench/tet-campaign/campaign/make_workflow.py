@@ -213,7 +213,10 @@ SPEC = {
             "allowed_agents": ["writer", "benchmarker", "verifier"],
             "system_prompt": COORDINATOR,
             # Mounts and delegable authority cover everything it grants; it reads only what read_paths say. Its own
-            # directory holds its summary (smoke-1: a write path no mount covered was refused).
+            # directory holds its summary (smoke-1: a write path no mount covered was refused). It may write that one
+            # file and nothing else: AOS's work hash leaves out an entry agent's write paths that name files, its
+            # account of the round, but hashes a directory it may write (b-r1e: the summary, written after the
+            # verifier as asked, staled every pass).
             "mounts": [
                 mount("coordinator", COORD),
                 mount("ledger", LEDGER, True),
@@ -225,7 +228,7 @@ SPEC = {
             ],
             "capabilities": {
                 "read_paths": [COORD, LEDGER, CAND, BENCH, REF, FROZEN],
-                "write_paths": [COORD],
+                "write_paths": [SUMMARY],
                 "tools": ["spawn_agent", *READ_TOOLS, "write_file", "list_artifacts", "read_artifact"],
             },
             "delegable": {

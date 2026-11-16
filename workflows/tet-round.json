@@ -162,7 +162,7 @@
           "__FROZEN__"
         ],
         "write_paths": [
-          "__ROUND_DIR__/coordinator"
+          "__ROUND_DIR__/coordinator/summary.txt"
         ],
         "tools": [
           "spawn_agent",

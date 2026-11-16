@@ -132,7 +132,8 @@ class WorkflowTest(unittest.TestCase):
         # a tool call's record to a delegation, which AOS refused.
         c = self.agents["coordinator"]
         self.assertIn("__FROZEN__", c["capabilities"]["read_paths"])
-        self.assertEqual(c["capabilities"]["write_paths"], ["__ROUND_DIR__/coordinator"])
+        # The summary file alone: AOS's work hash would cover a directory the entry agent may write (b-r1e).
+        self.assertEqual(c["capabilities"]["write_paths"], ["__ROUND_DIR__/coordinator/summary.txt"])
         self.assertIn("__FROZEN__/freeze.json", c["system_prompt"])
         self.assertIn("min_improvement", c["system_prompt"])
         self.assertIn("Only a published artifact can be attached", c["system_prompt"])

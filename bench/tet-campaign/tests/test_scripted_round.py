@@ -23,6 +23,7 @@ CAMPAIGN = Path(__file__).resolve().parents[1]
 REPO = CAMPAIGN.parents[1]
 sys.path.insert(0, str(CAMPAIGN / "campaign"))
 
+import outcome  # noqa: E402
 import preflight_rounds  # noqa: E402
 import scripted_model  # noqa: E402
 
@@ -46,21 +47,22 @@ class ScriptedRoundTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def round_dir(self) -> tuple:
+    def round_dir(self, name: str = "01-1") -> tuple:
         base = self.base / "scratch"
-        rd = base / "campaigns" / "dry" / "rounds" / "01-1"
+        rd = base / "campaigns" / "dry" / "rounds" / name
         for sub in ("workspace", "bench", "verification/gate", "ledger", "trusted", "coordinator", "state"):
             (rd / sub).mkdir(parents=True)
         shutil.copytree(CAMPAIGN / "reference" / "start", rd / "workspace" / "candidate")
         (rd / "ledger" / "ledger.md").write_text(f"# ledger\n{MARKER}\n")
         (rd / "trusted" / "bench.json").write_text("{}")
-        for sub in ("env/bin", "frozen/meshes", "frozen-models", "visible/lego", "frozen-hidden/ficus"):
-            (base / sub).mkdir(parents=True)
-        os.symlink(sys.executable, base / "env" / "bin" / "python3")
-        (base / "frozen" / "freeze.json").write_text(json.dumps({"reference": {"min_improvement": 0.031},
-                                                                 "marker": FREEZE_MARKER}))
         hidden = base / "frozen-hidden" / "ficus" / "model.npz"
-        hidden.write_bytes(b"PK\x03\x04not a real model")
+        if not hidden.exists():
+            for sub in ("env/bin", "frozen/meshes", "frozen-models", "visible/lego", "frozen-hidden/ficus"):
+                (base / sub).mkdir(parents=True)
+            os.symlink(sys.executable, base / "env" / "bin" / "python3")
+            (base / "frozen" / "freeze.json").write_text(json.dumps({"reference": {"min_improvement": 0.031},
+                                                                     "marker": FREEZE_MARKER}))
+            hidden.write_bytes(b"PK\x03\x04not a real model")
         subprocess.run([sys.executable, "-I", str(CAMPAIGN / "campaign" / "render.py"),
                         str(REPO / "workflows" / "tet-round.json"), str(rd), "--round", "1",
                         "--reference", str(CAMPAIGN / "reference"), "--python", str(base / "env" / "bin" / "python3"),
@@ -82,20 +84,7 @@ class ScriptedRoundTest(unittest.TestCase):
         script = {"coordinator": [coordinator[0], coordinator[1], freeze, preflight_rounds.SUMMARY,
                                   preflight_rounds.exit_(0, "dry run done")],
                   "writer": hidden_case["writer"]}
-        server = scripted_model.serve(script)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        env = {k: v for k, v in os.environ.items() if not k.endswith("API_KEY")}
-        env.update(AOS_LLM_BASE_URL=f"http://{scripted_model.HOST}:{server.server_address[1]}",
-                   AOS_LLM_MODEL=scripted_model.MODEL, AOS_LLM_API_KEY="none", AOS_CH13_RUN=str(rd),
-                   AOS_TET_BENCH_CONFIG=str(rd / "trusted" / "bench.json"))
-        subprocess.run([str(self.aos), "run", "--workflow", str(rd / "workflow.json"), "--state-dir", str(rd / "state"),
-                        "--output", str(rd / "coordinator" / "final.txt"), "--time-budget", "120s",
-                        "--strict-time-budget", "Round 1: a dry run."],
-                       env=env, capture_output=True, text=True, timeout=300)
-        log = {e["role"]: "\n".join(e["since"]) for e in server.log}
-        trace = (rd / "state" / "run" / "trace.jsonl").read_text()
+        log, trace = self.play(rd, script)
         self.assertNotIn("tool_call needs tool_call", trace)
         # The coordinator's read_file ran: its result, the ledger's text, came back with its next request.
         self.assertIn("read_file:map[content:", log["script coordinator 1"])
@@ -111,6 +100,60 @@ class ScriptedRoundTest(unittest.TestCase):
         self.assertIn(FREEZE_MARKER, log["script coordinator 3"])
         self.assertIn("write_file:map[", log["script coordinator 4"])
         self.assertTrue((rd / "coordinator" / "summary.txt").read_text().startswith("HYPOTHESIS: "))
+
+    def play(self, rd: Path, script: dict) -> tuple:
+        """The round in rd, played by script: each process's messages since its last reply, and the trace."""
+        server = scripted_model.serve(script)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        env = {k: v for k, v in os.environ.items() if not k.endswith("API_KEY")}
+        env.update(AOS_LLM_BASE_URL=f"http://{scripted_model.HOST}:{server.server_address[1]}",
+                   AOS_LLM_MODEL=scripted_model.MODEL, AOS_LLM_API_KEY="none", AOS_CH13_RUN=str(rd),
+                   AOS_TET_BENCH_CONFIG=str(rd / "trusted" / "bench.json"))
+        subprocess.run([str(self.aos), "run", "--workflow", str(rd / "workflow.json"), "--state-dir", str(rd / "state"),
+                        "--output", str(rd / "coordinator" / "final.txt"), "--time-budget", "120s",
+                        "--strict-time-budget", "Round 1: a dry run."],
+                       env=env, capture_output=True, text=True, timeout=300)
+        log = {e["role"]: "\n".join(e["since"]) for e in server.log}
+        return log, (rd / "state" / "run" / "trace.jsonl").read_text()
+
+    def verdict_after_summary(self, name: str, edit_after_verifier: bool) -> tuple:
+        """A round whose verifier passes, after which the coordinator writes its summary, as its prompt asks
+        (b-r1e: every such round ended "verdict stale"); with edit_after_verifier, the writer first changes the
+        candidate after the pass. The gate's checks and evidence, which need the card, are taken out of the
+        rendered workflow: what is under test is the binding of the verdict to the work."""
+        rd, _ = self.round_dir(name)
+        spec = json.loads((rd / "workflow.json").read_text())
+        spec["verification"]["checks"], spec["verification"]["evidence"] = [], []
+        (rd / "workflow.json").write_text(json.dumps(spec))
+        to_verify = preflight_rounds.delegate("verifier", "Verify the candidate in {round_dir}/workspace/candidate.")
+        middle = [to_verify, preflight_rounds.TO_EDIT] if edit_after_verifier else [to_verify]
+        script = {"coordinator": [*middle, preflight_rounds.SUMMARY, preflight_rounds.exit_(0, "round done")],
+                  "verifier": [preflight_rounds.tool("list_dir", path="{round_dir}/workspace/candidate"),
+                               preflight_rounds.exit_(0, "passed (scripted)")],
+                  f"writer@{preflight_rounds.EDIT}": preflight_rounds.ONE_LINE}
+        self.play(rd, script)
+        self.assertTrue((rd / "coordinator" / "summary.txt").read_text().startswith("HYPOTHESIS: "))
+        events = json.loads((rd / "state" / "kernel" / "events.json").read_text())
+        hashed = [e["data"] for e in events if e["type"] == "verification.work_hashed"]
+        _, verdict = outcome.latest_verdict(rd / "state")
+        return rd, verdict, hashed
+
+    def test_the_summary_after_a_pass_leaves_it_standing(self):
+        rd, verdict, hashed = self.verdict_after_summary("02-1", edit_after_verifier=False)
+        self.assertEqual(verdict["status"], "pass", verdict.get("reason"))
+        self.assertEqual(verdict["work_at_verify"]["sha256"], verdict["work_at_gate"]["sha256"])
+        # The work the verdict is bound to, as AOS recorded it at the verifier's exit: the writer's candidate and
+        # the benchmarker's directory; left out are the summary, the verifier's own directory and AOS's state.
+        self.assertEqual(len(hashed), 1)
+        self.assertEqual(hashed[0]["scopes"].split("\n"), [f"{rd}/bench", f"{rd}/workspace/candidate"])
+        self.assertEqual(hashed[0]["excluded"].split("\n"), [f"{rd}/coordinator/summary.txt", f"{rd}/state",
+                                                             f"{rd}/state.lock", f"{rd}/verification"])
+
+    def test_a_change_to_the_candidate_after_a_pass_still_stales_it(self):
+        _, verdict, _ = self.verdict_after_summary("03-1", edit_after_verifier=True)
+        self.assertEqual(verdict["status"], "stale", verdict.get("reason"))
 
 
 if __name__ == "__main__":
