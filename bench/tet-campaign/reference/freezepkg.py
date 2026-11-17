@@ -64,7 +64,7 @@ REFERENCE_RUNS = 5
 QUALITY = {"psnr_mean_min": 40.0, "psnr_worst_min": 35.0}
 # What the manifest covers, relative to <S>/code: directories whole (no __pycache__), and single files.
 CODE_DIRS = ("reference", "campaign", "node")
-CODE_FILES = ("phase0/env/versions.env", "workflows/tet-round.json")
+CODE_FILES = ("phase0/env/versions.env", "workflows/tet-round.json", "workflows/tet-round-research.json")
 # The timing and judging path: a change here invalidates the freeze's measurements. The fit campaign's
 # tetloop, gradchild, scorechild and quality left it with decision 12; the prepare and render children, the
 # artifact's format and the runner that times them joined.
@@ -107,9 +107,13 @@ def files_under(root: Path) -> list:
 
 
 def code_file(code: Path, rel: str) -> Path:
-    """A CODE_FILES file: in the synced tree, or, for the round template, at a repository checkout's root."""
+    """A CODE_FILES file: in the synced tree, or, for a round template, where workflows/tet-round.json is: beside
+    the code as sync.sh puts it, or at a repository checkout's root. Both templates are read from the same place,
+    so a synced tree missing tet-5's is missing it, never read from elsewhere."""
     import refcommon
-    return refcommon.workflow_template(code) if rel == "workflows/tet-round.json" else code / rel
+    if rel.startswith("workflows/"):
+        return refcommon.workflow_template(code).with_name(Path(rel).name)
+    return code / rel
 
 
 def code_hashes(code: Path) -> dict:
@@ -118,7 +122,10 @@ def code_hashes(code: Path) -> dict:
         for rel in files_under(code / d):
             out[f"{d}/{rel}"] = sha256(code / d / rel)
     for f in CODE_FILES:
-        out[f] = sha256(code_file(code, f))
+        path = code_file(code, f)
+        if not path.is_file():
+            raise Refused(f"{f} is missing ({path})")
+        out[f] = sha256(path)
     return out
 
 

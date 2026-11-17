@@ -45,7 +45,8 @@ class Scratch(unittest.TestCase):
         (code / "workflows").mkdir(parents=True)
         for d in ("phase0", "reference", "campaign", "node"):
             shutil.copytree(CAMPAIGN / d, code / d, ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copy(refcommon.workflow_template(CAMPAIGN), code / "workflows")
+        for name in ("tet-round.json", "tet-round-research.json"):
+            shutil.copy(refcommon.workflow_template(CAMPAIGN).with_name(name), code / "workflows")
         self.commit("a" * 40, False)
         self.paths = {}
         for scene, mesh in MESHES.items():
@@ -190,6 +191,11 @@ class CheckTest(Scratch):
             "is writable": lambda: os.chmod(self.S / "frozen" / "freeze.json", 0o644),
             "code/COMMIT is not the manifest's": lambda: self.commit("b" * 40, False),
             "the synced measured code": lambda: (self.S / "code" / "reference" / "renderchild.py").write_text("# x\n"),
+            # tet-5's template, as tet-round.json is (a5d6efa's review: the manifest did not name it).
+            "workflows/tet-round-research.json has changed":
+                lambda: (self.S / "code" / "workflows" / "tet-round-research.json").write_text("{}\n"),
+            "workflows/tet-round-research.json is missing":
+                lambda: (self.S / "code" / "workflows" / "tet-round-research.json").unlink(),
         }
         for want, change in cases.items():
             with self.subTest(want=want):
@@ -199,6 +205,17 @@ class CheckTest(Scratch):
                 change()
                 problems = freezepkg.check(self.S)
                 self.assertTrue(any(want in p for p in problems), problems)
+
+    def test_the_manifest_names_both_templates(self):
+        code = json.loads((self.S / "frozen" / "manifest.json").read_text())["code"]
+        for name in ("tet-round.json", "tet-round-research.json"):
+            self.assertEqual(code[f"workflows/{name}"], freezepkg.sha256(self.S / "code" / "workflows" / name), name)
+
+    def test_a_checkout_reads_both_templates_at_its_root(self):
+        # The tree the tests run from: no workflows/ beside the code, so both come from the repository's root.
+        hashes = freezepkg.code_hashes(CAMPAIGN)
+        for name in ("tet-round.json", "tet-round-research.json"):
+            self.assertEqual(hashes[f"workflows/{name}"], freezepkg.sha256(CAMPAIGN.parents[1] / "workflows" / name))
 
     def test_a_missing_field(self):
         path = self.S / "frozen" / "freeze.json"
@@ -236,6 +253,32 @@ class CodeOnlyTest(Scratch):
         (self.S / "frozen").rename(self.S / "frozen.old")
         nxt.rename(self.S / "frozen")
         self.assertEqual(freezepkg.check(self.S), [])
+
+    def test_a_template_change_is_a_code_update_and_then_checked(self):
+        # tet-5's template is outside the measured code: a code update takes it, and --check holds it from then on.
+        research = self.S / "code" / "workflows" / "tet-round-research.json"
+        research.write_text(research.read_text().replace("tet-round-research", "tet-round-research-2"))
+        self.commit("d" * 40, False)
+        self.write_review(code_update={"commit": "d" * 40, "reason": "tet-5's template"})
+        freezepkg.code_only(self.S, self.review)
+        m = json.loads((self.S / "frozen.next" / "manifest.json").read_text())
+        self.assertEqual(m["code"]["workflows/tet-round-research.json"], freezepkg.sha256(research))
+        os.chmod(self.S, 0o755)
+        (self.S / "frozen").rename(self.S / "frozen.old")
+        (self.S / "frozen.next").rename(self.S / "frozen")
+        self.assertEqual(freezepkg.check(self.S), [])
+        research.write_text("{}\n")
+        self.assertIn("code: workflows/tet-round-research.json has changed", freezepkg.check(self.S))
+        research.unlink()
+        self.assertTrue(any("workflows/tet-round-research.json is missing" in p for p in freezepkg.check(self.S)))
+
+    def test_a_code_update_needs_both_templates(self):
+        (self.S / "code" / "workflows" / "tet-round-research.json").unlink()
+        self.commit("c" * 40, False)
+        self.write_review(code_update={"commit": "c" * 40, "reason": "x"})
+        with self.assertRaisesRegex(ValueError, "tet-round-research.json is missing"):
+            freezepkg.code_only(self.S, self.review)
+        self.assertFalse((self.S / "frozen.next").exists())
 
     def test_a_change_in_the_measured_code_needs_a_new_freeze(self):
         (self.S / "code" / "reference" / "renderchild.py").write_text("# changed\n")
