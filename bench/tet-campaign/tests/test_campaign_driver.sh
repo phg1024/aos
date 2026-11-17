@@ -25,9 +25,11 @@ mkdir -p "$T/bin" "$S/envs/tet/bin" "$S/frozen" "$S/visible" "$S/hidden" "$S/sta
 printf '#!/bin/sh\nexit 0\n' > "$S/envs/tet/bin/python3"
 mkdir -p "$S/code/workflows" "$S/frozen-models"
 cp -R "$pkg/phase0" "$pkg/phase1" "$pkg/reference" "$pkg/campaign" "$pkg/node" "$pkg/honest" "$S/code/"
-# The round template beside the code (synced) or at the repository's root (a checkout).
-if [[ -r $pkg/workflows/tet-round.json ]]; then cp "$pkg/workflows/tet-round.json" "$S/code/workflows/"
-else cp "$pkg/../../workflows/tet-round.json" "$S/code/workflows/"; fi
+# The round templates beside the code (synced) or at the repository's root (a checkout).
+for t in tet-round.json tet-round-research.json; do
+  if [[ -r $pkg/workflows/$t ]]; then cp "$pkg/workflows/$t" "$S/code/workflows/"
+  else cp "$pkg/../../workflows/$t" "$S/code/workflows/"; fi
+done
 find "$S/code" -name __pycache__ -prune -exec rm -rf {} +
 driver=$S/code/campaign/campaign.sh
 # A freeze the check accepts: freeze.json with the fields it needs, a model, and the manifest of this copy.
@@ -498,6 +500,26 @@ else bad "scope leftovers" "exit $status, $(cat "$lf" 2>/dev/null)"; fi
 drive STUB_AOS=accept -- c17 1
 [[ ! -e $S/campaigns/c17/rounds/01-1/leftovers.txt ]] && ok "a round that leaves nothing has no leftovers.txt" ||
   bad "no leftovers" "$(cat "$S/campaigns/c17/rounds/01-1/leftovers.txt")"
+
+# tet-5: AOS_TET_VARIANT=research runs the research template, and the campaign keeps it: a job resubmitted
+# without the variant runs nothing, as does one with a variant there is none of.
+drive STUB_AOS=accept AOS_TET_VARIANT=research -- c18 1
+name=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["name"])' "$S/campaigns/c18/rounds/01-1/workflow.json" 2>/dev/null)
+if (( status == 0 )) && [[ $name == tet-round-research && $(cat "$S/campaigns/c18/template") == tet-round-research.json ]]; then
+  ok "AOS_TET_VARIANT=research runs the research template and the campaign records it"
+else bad "research variant" "exit $status, name '$name'"; fi
+drive STUB_AOS=accept -- c18 1
+if (( status == 2 )) && grep -q "c18 runs tet-round-research.json, not tet-round.json: nothing ran" "$T/out" &&
+   (( $(ends c18) == 1 )); then
+  ok "a job without the campaign's variant runs nothing"
+else bad "variant kept" "exit $status, $(ends c18) rounds"; fi
+drive STUB_AOS=accept -- c19 1
+drive STUB_AOS=accept AOS_TET_VARIANT=research -- c19 1
+(( status == 2 )) && (( $(ends c19) == 1 )) && ok "nor a job with a variant a plain campaign did not run" ||
+  bad "plain kept" "exit $status"
+drive STUB_AOS=accept AOS_TET_VARIANT=networked -- c21 1
+(( status == 2 )) && [[ ! -e $S/campaigns/c21 ]] && ok "an unknown variant is refused before anything" ||
+  bad "unknown variant" "exit $status"
 
 if [[ -d /proc/self ]]; then
   # No scope: the marker alone finds it.

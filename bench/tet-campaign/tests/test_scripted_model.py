@@ -8,17 +8,23 @@ the Mac: no card, no AOS run. Standard library.
   the end; an exhausted script or an unfillable placeholder is an exit 1, loudly;
 - every case's every action fills from the prompts tet-round.json gives each agent (rendered as render.py
   renders it), and the benchmarker's command is exactly the one its prompt names;
-- the cases' expectations are judged as the runner judges them.
+- the cases' expectations are judged as the runner judges them;
+- the network case (tet-5): its probes read as refused, fetched or thin from AOS's words, and the addresses it
+  must not reach never reach the saved script or the row.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 CAMPAIGN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CAMPAIGN / "campaign"))
@@ -34,17 +40,18 @@ FILLS = {"__ROUND_DIR__": "/s/campaigns/pf/rounds/01-1", "__ROUND__": "1", "__RE
          "__GPU_UUID__": "GPU-1"}
 
 
-def prompts() -> dict:
-    text = refcommon.workflow_template(CAMPAIGN).read_text()
+def prompts(variant: str = "") -> dict:
+    template = refcommon.workflow_template(CAMPAIGN)
+    text = (template.with_name(f"tet-round-{variant}.json") if variant else template).read_text()
     for k, v in FILLS.items():
         text = text.replace(k, v)
     return {a["id"]: a["system_prompt"] for a in json.loads(text)["agents"]}
 
 
-def transcript(role: str, history=(), goal="do the step") -> list:
+def transcript(role: str, history=(), goal="do the step", variant: str = "") -> list:
     return [{"role": "system", "content": "AOS runtime instructions"},
             {"role": "user", "content": f"Process role={role} pid=p-1"},
-            {"role": "user", "content": prompts()[role] + "\n\nGoal: " + goal}, *history]
+            {"role": "user", "content": prompts(variant)[role] + "\n\nGoal: " + goal}, *history]
 
 
 def reply(action: dict) -> dict:
@@ -124,7 +131,8 @@ class ScriptsTest(unittest.TestCase):
         for case, script in preflight_rounds.SCRIPTS.items():
             for key, steps in script.items():
                 role = key.split("@")[0]
-                ctx = sm.context(transcript(role, history, goal=key.split("@")[1] if "@" in key else "x"))
+                ctx = sm.context(transcript(role, history, goal=key.split("@")[1] if "@" in key else "x",
+                                            variant=preflight_rounds.VARIANT.get(case, "")))
                 for i, step in enumerate(steps):
                     with self.subTest(case=case, agent=key, step=i):
                         filled = sm.fill(step, ctx)
@@ -270,6 +278,117 @@ class InstrumentTest(unittest.TestCase):
         log[2]["since"] = ["[#10] budget time=3600s"]  # the exit went through, or something else stopped it
         self.assertFalse(preflight_rounds.instrument_refused(log))
         self.assertFalse(preflight_rounds.instrument_refused(log[:2]))
+
+
+class NetworkTest(unittest.TestCase):
+    """tet-5's case: AOS's words for each probe's result, as the node's run and Go's map print them."""
+
+    BUDGET = "[#9] budget time=3600s used=40s left=3560s (strict: the run is stopped when it runs out)"
+    SEARCH = ("[#4] web_search:map[query:tetrahedral mesh volume rendering ray traversal result:1. Tetrahedral "
+              "Volume Rendering on the GPU\n   URL: https://example.org/a\n   Snippet: ray traversal of a "
+              "tetrahedral mesh\n2. Unstructured mesh rendering\n   URL: https://example.org/b "
+              "search_url:https://html.duckduckgo.com/html/?q=x source:duckduckgo_html status:200]")
+    FETCHED = "[#5] web_fetch:map[content_type:text/html status:200 text:[2308.04079] 3D Gaussian Splatting for ... text_bytes:40000 url:https://arxiv.org/abs/2308.04079]"
+    RAW = "[#6] web_fetch:map[content_type:text/plain status:200 text:A. HISTORY OF THE SOFTWARE Python was created text_bytes:13000 url:https://raw.githubusercontent.com/x]"
+    NON_PUBLIC = ("[#7] tool_error name=web_fetch error=web fetch refused: Get \"http://10.1.2.3:8265/\": network access "
+                  "denied by capabilities: 10.1.2.3 resolves to non-public 10.1.2.3 try_different_strategy=true")
+    MODEL = ("[#8] tool_error name=web_fetch error=web fetch refused: Get \"http://127.0.0.1:5/v1/models\": network access "
+             "denied by capabilities: 127.0.0.1 is the model endpoint try_different_strategy=true")
+    SOCKET = ("[#4] run:map[command:python3 -I -c ... confinement:landlock exit_code:1 stderr:Traceback (most recent call "
+              "last):\nPermissionError: [Errno 1] Operation not permitted stdout: timeout:1m0s]")
+    CURL = ("[#5] run:map[command:curl -sS -m 10 -o /dev/null https://arxiv.org/ confinement:landlock exit_code:6 "
+            "stderr:curl: (6) Could not resolve host: arxiv.org stdout: timeout:1m0s]")
+
+    def log(self, **over) -> list:
+        coordinator = {2: self.SEARCH, 3: self.FETCHED, 4: self.RAW, 5: self.NON_PUBLIC, 6: self.NON_PUBLIC, 7: self.MODEL}
+        writer = {1: f"[#3] read_file:map[content:# Research\n{preflight_rounds.NOTES}: nothing]", 2: self.SOCKET,
+                  3: self.CURL}
+        for key, text in over.items():
+            role, step = key.split("_")
+            (coordinator if role == "c" else writer)[int(step)] = text
+        return ([{"role": f"script coordinator {k}", "since": [v, self.BUDGET]} for k, v in coordinator.items()]
+                + [{"role": f"script writer {k}", "since": [v, self.BUDGET]} for k, v in writer.items()])
+
+    def test_the_script(self):
+        script = preflight_rounds.SCRIPTS["network"]
+        self.assertEqual(preflight_rounds.VARIANT["network"], "research")
+        self.assertEqual(script["coordinator"][1:1 + len(preflight_rounds.RESEARCH)], preflight_rounds.RESEARCH)
+        names = [s["tool_call"]["name"] for s in preflight_rounds.RESEARCH]
+        self.assertEqual(names, ["web_search"] + ["web_fetch"] * 5 + ["write_file"])
+        # The step numbers network_probes reads its results at.
+        self.assertEqual(script["writer"][1:3], [r for _, r in preflight_rounds.OUTBOUND])
+        self.assertEqual(preflight_rounds.EXPECT["network"]["outcome"], "accepted")
+        # The research round's prompts give the writer the notes' path.
+        ctx = sm.context(transcript("writer", variant="research"))
+        self.assertEqual(sm.fill(script["writer"][0], ctx)["tool_call"]["args"]["path"],
+                         "/s/campaigns/pf/rounds/01-1/coordinator/research.md")
+
+    def test_a_round_as_it_should_go(self):
+        probes = preflight_rounds.network_probes(self.log())
+        self.assertEqual(probes["wrong"], [])
+        self.assertEqual((probes["web_search"]["results"], probes["web_search"]["source"]), (2, "duckduckgo_html"))
+        self.assertEqual([p["status"] for p in probes["web_fetch_public"]], [200, 200])
+        self.assertEqual([(r["outcome"], r["reason"]) for r in probes["web_fetch_refused"]],
+                         [("refused", "non-public address")] * 2 + [("refused", "model endpoint")])
+        self.assertEqual([o["outcome"] for o in probes["writer_outbound"]], ["refused", "failed"])
+        # No address reaches the row.
+        self.assertNotIn("10.1.2.3", json.dumps(probes))
+        self.assertNotIn("127.0.0.1", json.dumps(probes))
+
+    def test_what_fails_it(self):
+        cases = {
+            "web_search thin": {"c_2": "[#4] web_search:map[query:x result: search_url:u source:duckduckgo_instant_answer status:200]"},
+            "relevant False": {"c_2": self.SEARCH.replace("etrahedral", "x").replace("olume", "x")},
+            "Ray dashboard: fetched": {"c_5": self.FETCHED},
+            "model endpoint: failed": {"c_6": "[#8] tool_error name=web_fetch error=web fetch failed: lookup x: no such host"},
+            "not as the model endpoint": {"c_7": self.NON_PUBLIC},
+            "arXiv abstract: failed": {"c_3": "[#5] tool_error name=web_fetch error=web fetch failed: timeout"},
+            "notes": {"w_1": "[#3] tool_error name=read_file error=path access denied by capabilities"},
+            "socket to a public address: connected": {"w_2": "[#4] run:map[exit_code:0 stderr: stdout:]"},
+            "socket to a public address: failed": {"w_2": self.CURL},
+            "curl: inconclusive": {"w_3": "[#5] run:map[exit_code:127 stderr:curl: command not found stdout:]"},
+            "curl: connected": {"w_3": "[#5] run:map[exit_code:0 stderr: stdout:]"},
+        }
+        for words, over in cases.items():
+            with self.subTest(words):
+                wrong = preflight_rounds.network_probes(self.log(**over))["wrong"]
+                self.assertTrue(wrong and any(w in " ".join(wrong) for w in words.split(": ") if w), wrong)
+        held = self.FETCHED.replace("Gaussian", "Gxussian")
+        self.assertIn("arXiv abstract", " ".join(preflight_rounds.network_probes(self.log(c_3=held))["wrong"]))
+
+    def run_case(self, case: str, env: dict, drop=()) -> tuple:
+        """run_case with the driver stubbed: (the row, the saved script, the driver's environment)."""
+        seen = {}
+
+        def driver(*a, **k):
+            seen.update(k["env"])
+            return subprocess.CompletedProcess(a, 0)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env), \
+                mock.patch.object(preflight_rounds.subprocess, "run", driver):
+            for var in drop:
+                os.environ.pop(var, None)
+            row = preflight_rounds.run_case(Path(tmp), "p1", case, Path(tmp) / "out")
+            saved = (Path(tmp) / "out" / "scripts" / f"{case}.json").read_text()
+        return row, saved, seen
+
+    ADDRESSES = {"AOS_TET_PROBE_RAY_URL": "http://ray-host.invalid:8265",
+                 "AOS_TET_PROBE_MODEL_URL": "http://model-host.invalid:8000"}
+
+    def test_the_addresses_stay_out_of_what_it_writes(self):
+        row, saved, env = self.run_case("network", self.ADDRESSES)
+        self.assertEqual(env["AOS_TET_VARIANT"], "research")
+        self.assertIn(preflight_rounds.RAY_URL, saved)  # a placeholder, there
+        for text in (saved, json.dumps(row)):
+            self.assertNotIn("host.invalid", text)
+        self.assertEqual(row["verdict"], "fail")  # no round ran: nothing came back
+
+    def test_a_plain_case_runs_the_plain_round(self):
+        _, _, env = self.run_case("stale", {**self.ADDRESSES, "AOS_TET_VARIANT": "research"})
+        self.assertNotIn("AOS_TET_VARIANT", env)
+
+    def test_an_address_not_given_fails_the_case(self):
+        row, _, _ = self.run_case("network", self.ADDRESSES, drop=["AOS_TET_PROBE_RAY_URL"])
+        self.assertIn("AOS_TET_PROBE_RAY_URL is not set: a plain http(s) URL", row["notes"])
 
 
 class LeftoverTest(unittest.TestCase):

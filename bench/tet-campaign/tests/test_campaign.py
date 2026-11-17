@@ -34,6 +34,7 @@ import stage  # noqa: E402
 import unpack  # noqa: E402
 
 TEMPLATE = refcommon.workflow_template(CAMPAIGN)  # synced (<scratch>/code) or the repository's
+RESEARCH_TEMPLATE = TEMPLATE.with_name("tet-round-research.json")  # tet-5's, beside it
 
 UUID = "GPU-11111111-2222-3333-4444-555555555555"
 
@@ -44,15 +45,18 @@ def quiet(fn, *args):
 
 
 class WorkflowTest(unittest.TestCase):
-    """The plumbing the plan's review found, on the checked-in template."""
+    """The plumbing the plan's review found, on the checked-in template (and, in ResearchWorkflowTest, on tet-5's)."""
+
+    research = False
 
     @classmethod
     def setUpClass(cls):
-        cls.spec = json.loads(TEMPLATE.read_text())
+        cls.spec = json.loads((RESEARCH_TEMPLATE if cls.research else TEMPLATE).read_text())
         cls.agents = {a["id"]: a for a in cls.spec["agents"]}
 
     def test_checked_in_json_is_what_the_generator_writes(self):
-        self.assertEqual(TEMPLATE.read_text(), make_workflow.render())
+        self.assertEqual((RESEARCH_TEMPLATE if self.research else TEMPLATE).read_text(),
+                         make_workflow.render(research=self.research))
 
     def test_gate(self):
         v = self.spec["verification"]
@@ -103,7 +107,10 @@ class WorkflowTest(unittest.TestCase):
                 self.assertNotIn(hidden, mounted + readable, aid)
             self.assertNotIn("message_agent", a["capabilities"]["tools"])
             for cap in (a["capabilities"], a.get("delegable", {})):
-                self.assertFalse(cap.get("allow_network") or cap.get("unconfined_run"), aid)
+                self.assertFalse(cap.get("unconfined_run"), aid)
+                # tet-5's coordinator alone, for itself: it may delegate no network (ResearchWorkflowTest).
+                if not (self.research and aid == "coordinator" and cap is a["capabilities"]):
+                    self.assertFalse(cap.get("allow_network"), aid)
             for m in a["mounts"]:
                 if m["host_path"] in ("__REFERENCE__", "__ENV__", "__FROZEN__", "__VISIBLE__", hidden,
                                       "__ROUND_DIR__/trusted", "__ROUND_DIR__/ledger"):
@@ -132,8 +139,10 @@ class WorkflowTest(unittest.TestCase):
         # a tool call's record to a delegation, which AOS refused.
         c = self.agents["coordinator"]
         self.assertIn("__FROZEN__", c["capabilities"]["read_paths"])
-        # The summary file alone: AOS's work hash would cover a directory the entry agent may write (b-r1e).
-        self.assertEqual(c["capabilities"]["write_paths"], ["__ROUND_DIR__/coordinator/summary.txt"])
+        # The summary file alone (and tet-5's notes, another file): AOS's work hash would cover a directory the
+        # entry agent may write (b-r1e).
+        self.assertEqual(c["capabilities"]["write_paths"], ["__ROUND_DIR__/coordinator/summary.txt"]
+                         + ["__ROUND_DIR__/coordinator/research.md"] * self.research)
         self.assertIn("__FROZEN__/freeze.json", c["system_prompt"])
         self.assertIn("min_improvement", c["system_prompt"])
         # tet-1 round 3: an id in the goal attaches nothing; AOS attaches the record (evidence_attach).
@@ -216,6 +225,83 @@ class WorkflowTest(unittest.TestCase):
         coordinator = self.agents["coordinator"]["system_prompt"]
         self.assertIn("Do not write out its command", coordinator)
         self.assertNotIn("bench.py --round", coordinator)
+
+
+class ResearchWorkflowTest(WorkflowTest):
+    """tet-5, Ch 13 Part 1's networked control: every check above on its template, and what differs from the plain
+    round's: web_search, web_fetch and allow_network for the coordinator alone, and its notes for the writer."""
+
+    research = True
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.plain = {a["id"]: a for a in json.loads(TEMPLATE.read_text())["agents"]}
+
+    def test_the_plain_template_has_no_network(self):
+        for aid, a in self.plain.items():
+            for cap in (a["capabilities"], a.get("delegable", {})):
+                self.assertFalse(cap.get("allow_network"), aid)
+                self.assertFalse(set(cap.get("tools", [])) & {"web_search", "web_fetch"}, aid)
+            self.assertNotIn("research", a["system_prompt"], aid)
+
+    def test_the_coordinator_alone_holds_the_web(self):
+        c, plain = self.agents["coordinator"], self.plain["coordinator"]
+        self.assertEqual(c["capabilities"]["tools"], plain["capabilities"]["tools"] + ["web_search", "web_fetch"])
+        self.assertIs(c["capabilities"]["allow_network"], True)
+        # allow_network opens the run sandbox's network too: the coordinator holds no run, and delegates no network.
+        self.assertNotIn("run", c["capabilities"]["tools"])
+        self.assertEqual(c["delegable"], plain["delegable"])
+        self.assertNotIn("allow_network", c["delegable"])
+        for aid, a in self.agents.items():
+            if aid == "coordinator":
+                continue
+            for cap in (a["capabilities"], a.get("delegable", {})):
+                self.assertNotIn("allow_network", cap, aid)
+                self.assertFalse(set(cap.get("tools", [])) & {"web_search", "web_fetch"}, aid)
+            # A delegated agent has network only if its own capabilities ask for it (capability.DeriveChildSet):
+            # none does, so none can be given it.
+            self.assertFalse(a["capabilities"].get("allow_network", False) and c["capabilities"]["allow_network"], aid)
+
+    def test_every_other_authority_is_the_plain_rounds(self):
+        notes = "__ROUND_DIR__/coordinator/research.md"
+        for aid, a in self.agents.items():
+            plain = json.loads(json.dumps(self.plain[aid]))
+            if aid == "coordinator":
+                plain["capabilities"].update(tools=plain["capabilities"]["tools"] + ["web_search", "web_fetch"],
+                                             allow_network=True,
+                                             write_paths=plain["capabilities"]["write_paths"] + [notes])
+            if aid == "writer":
+                # It reads the coordinator's notes, in its directory, mounted read-only.
+                plain["capabilities"]["read_paths"].append("__ROUND_DIR__/coordinator")
+                plain["mounts"].append({"name": "coordinator", "host_path": "__ROUND_DIR__/coordinator", "read_only": True})
+            mine = {k: v for k, v in a.items() if k != "system_prompt"}
+            self.assertEqual(mine, {k: v for k, v in plain.items() if k != "system_prompt"}, aid)
+        self.assertEqual({k: v for k, v in self.spec.items() if k not in ("agents", "name", "description")},
+                         {k: v for k, v in json.loads(TEMPLATE.read_text()).items()
+                          if k not in ("agents", "name", "description")})  # the gate, its checks and evidence
+        self.assertEqual(self.spec["name"], "tet-round-research")
+
+    def test_the_prompts(self):
+        c = self.agents["coordinator"]["system_prompt"]
+        self.assertIn("web_search and web_fetch", c)
+        self.assertIn("counts against the round's", c)
+        self.assertIn("__ROUND_DIR__/coordinator/research.md, with each source's URL and, for code, its license", c)
+        self.assertLess(c.index(make_workflow.COORDINATOR_RESEARCH), c.index("Work in this order"))
+        w = self.agents["writer"]["system_prompt"]
+        self.assertIn(make_workflow.WRITER_RESEARCH, w)
+        for words in ("__ROUND_DIR__/workspace/candidate/NOTES.md", "source URL and its license",
+                      "which of this round's ideas came from the coordinator's research"):
+            self.assertIn(words, w)
+        # The rest of every prompt is the plain round's.
+        for aid, a in self.agents.items():
+            prompt = a["system_prompt"].replace("\n\n" + make_workflow.COORDINATOR_RESEARCH, "").replace(
+                make_workflow.WRITER_RESEARCH, "").replace(", web_search, web_fetch;", ";")
+            self.assertEqual(prompt, self.plain[aid]["system_prompt"], aid)
+
+    def test_a_prompt_anchor_must_be_there_once(self):
+        with self.assertRaises(ValueError):
+            make_workflow.inserted("no anchor here", "Work in this order", "x")
 
 
 class RenderTest(unittest.TestCase):

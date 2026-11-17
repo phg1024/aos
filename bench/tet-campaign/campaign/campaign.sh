@@ -33,7 +33,9 @@
 # AOS_LLM_BASE_URL, AOS_LLM_MODEL, and AOS_TET_MODE: live (the default) needs AOS_LLM_KEY_FILE, the
 # key alone in a file of mode 600, which is read here and given only to aos (whose sandbox keeps it
 # from every command); scripted runs a scripted model for the preflight, with no key and no identity
-# check. AOS_TET_START names the round-1 candidate (default <code>/reference/start).
+# check. AOS_TET_START names the round-1 candidate (default <code>/reference/start). AOS_TET_VARIANT=research runs
+# workflows/tet-round-research.json, the round with web research for the coordinator alone (tet-5), instead of
+# workflows/tet-round.json; a campaign runs the template its first job ran, and a job given another runs nothing.
 # Exit status: 0 the campaign stopped by its rules or this job's rounds are done, 2 usage, 3 the node
 # check failed, 5 setup failed (live, no systemd scope among them), 6 the staged data changed (pause: tell Book), 7 the model endpoint is
 # unreachable, 8 stopped before a quiet window, 9 the model's identity changed (pause: tell Book),
@@ -50,8 +52,19 @@ root=$AOS_CH13_SCRATCH
 code=$(cd "$(dirname "$0")/.." && pwd)
 camp=$code/campaign
 ref=$code/reference
-template=${AOS_TET_TEMPLATE:-$code/workflows/tet-round.json}
-[[ -r $template ]] || template=$code/../../workflows/tet-round.json
+case ${AOS_TET_VARIANT-} in
+  '') template_name=tet-round.json ;;
+  research) template_name=tet-round-research.json ;;
+  *) echo "campaign: AOS_TET_VARIANT must be empty or research" >&2; exit 2 ;;
+esac
+if [[ -n ${AOS_TET_TEMPLATE-} ]]; then
+  template=$AOS_TET_TEMPLATE template_name=${AOS_TET_TEMPLATE##*/}
+else
+  template=$code/workflows/$template_name
+  [[ -r $template ]] || template=$code/../../workflows/$template_name
+fi
+# Never another template in its place: a research campaign that silently ran the plain round would be no control.
+[[ -r $template ]] || { echo "campaign: no workflow template $template" >&2; exit 2; }
 start=${AOS_TET_START:-$ref/start}
 env_dir=$root/envs/tet
 py=$env_dir/bin/python3
@@ -183,6 +196,14 @@ if [[ ! -e $campaign/ledger.jsonl ]]; then
     "$frozen/freeze.json") || { echo "campaign: $frozen/freeze.json has no reference.min_improvement" >&2; exit 5; }
   ledger init "$campaign" --round-limit-seconds "$limit" \
     --min-improvement "$min_improvement" > /dev/null || exit 5
+fi
+# A campaign runs one template throughout: its first job records the template's name, and a later job given
+# another (tet-5 resubmitted after a quiet window without AOS_TET_VARIANT, say) runs nothing.
+if [[ -e $campaign/template ]]; then
+  [[ $(< "$campaign/template") == "$template_name" ]] ||
+    { echo "campaign: $name runs $(< "$campaign/template"), not $template_name: nothing ran" >&2; exit 2; }
+else
+  echo "$template_name" > "$campaign/template" || exit 5
 fi
 
 # identity_check WHEN: the endpoint's identity, live; returns identity.py's status.

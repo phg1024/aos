@@ -5,6 +5,9 @@ JSON is generated and checked in. Run it after any change:
 
     python3 bench/tet-campaign/campaign/make_workflow.py
 
+It writes two templates: workflows/tet-round.json, and workflows/tet-round-research.json, the same round
+with web research for the coordinator alone (research(); campaign.sh runs it with AOS_TET_VARIANT=research).
+
 With --limit it writes nothing and prints a round's outer limit in seconds
 (round_limit_seconds), which the driver uses.
 
@@ -29,12 +32,14 @@ budget plus the sum of the check timeouts plus 5 minutes (round_limit_seconds).
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 OUT = ROOT / "workflows" / "tet-round.json"
+RESEARCH_OUT = ROOT / "workflows" / "tet-round-research.json"
 
 R = "__ROUND_DIR__"
 REF = "__REFERENCE__"
@@ -52,6 +57,7 @@ LEDGER = f"{R}/ledger"
 TRUSTED = f"{R}/trusted"
 COORD = f"{R}/coordinator"
 SUMMARY = f"{COORD}/summary.txt"
+RESEARCH_NOTES = f"{COORD}/research.md"
 GATE = f"{VER}/gate"
 
 AGENT_BUDGET_SECONDS = 3600
@@ -285,6 +291,51 @@ SPEC = {
     ],
 }
 
+# tet-5, Ch 13 Part 1's networked control: the same round, but the coordinator may research the problem on the web.
+# Only the coordinator: it holds no run tool, and allow_network also opens the run sandbox's network
+# (internal/tools/confine.go), so no role that runs commands may hold it. A delegated agent has network only if its
+# own capabilities ask for it as well as its delegator's (capability.DeriveChildSet), and no other role's do.
+RESEARCH_TOOLS = ["web_search", "web_fetch"]
+
+COORDINATOR_RESEARCH = f"""This round you may also research the problem on the web, with web_search and web_fetch, as part of step 1: published methods and code for rendering tetrahedral meshes or volumes fast on a GPU, and what bears on the optimization you choose. The time it takes counts against the round's. Write what you found that the writer should use to {RESEARCH_NOTES}, with each source's URL and, for code, its license, and in step 2 tell the writer to read it (or put it in the delegation's goal). Code from the web may go into the candidate, as long as the candidate's NOTES.md records where it came from and under what license. Only you can reach the network: the writer, the benchmarker and the verifier cannot, and a command of theirs that tries fails."""
+
+WRITER_RESEARCH = f"""- The coordinator may have researched this round's optimization on the web, which you cannot reach; its notes, if it wrote any, are in {RESEARCH_NOTES}. You may use ideas and code from them. Record in {CAND}/NOTES.md, adding to what earlier rounds wrote there, each idea or piece of code taken from elsewhere with its source URL and its license, and say which of this round's ideas came from the coordinator's research.
+"""
+
+
+def inserted(text: str, before: str, new: str) -> str:
+    """text with new put in just before before, which it must hold once."""
+    if text.count(before) != 1:
+        raise ValueError(f"the prompt holds {before!r} {text.count(before)} times")
+    return text.replace(before, new + before)
+
+
+def research(spec: dict) -> dict:
+    """The research round (tet-5): spec with web_search, web_fetch and allow_network for the coordinator, which may
+    write its notes to RESEARCH_NOTES, and the coordinator's directory read-only for the writer, to read them; every
+    other authority as spec's."""
+    spec = copy.deepcopy(spec)
+    spec["name"] = "tet-round-research"
+    spec["description"] = spec["description"].replace(
+        "a coordinator delegates", "a coordinator, which alone may research the problem on the web, delegates")
+    agents = {a["id"]: a for a in spec["agents"]}
+    coordinator, writer = agents["coordinator"], agents["writer"]
+    coordinator["system_prompt"] = inserted(coordinator["system_prompt"], "\n\nWork in this order",
+                                            "\n\n" + COORDINATOR_RESEARCH)
+    coordinator["capabilities"]["tools"] += RESEARCH_TOOLS
+    coordinator["capabilities"]["allow_network"] = True
+    # A file, like the summary: the work hash leaves it out, so notes written after the verifier stale nothing.
+    coordinator["capabilities"]["write_paths"].append(RESEARCH_NOTES)
+    writer["system_prompt"] = inserted(writer["system_prompt"], f"- The ledger {LEDGER}", WRITER_RESEARCH)
+    # Its directory, not the notes file, which does not exist when the round starts (AOS refuses a run whose read
+    # path is missing); it holds nothing else the writer could use, the summary only after the round's work.
+    writer["mounts"].append(mount("coordinator", COORD, True))
+    writer["capabilities"]["read_paths"].append(COORD)
+    return spec
+
+
+RESEARCH_SPEC = research(SPEC)
+
 # Each prompt names the tools its agent holds, from its capabilities, so the two cannot disagree (smoke-1 round 3: a
 # verifier wrote a probe with edit_file, which it does not hold, and was refused).
 # Two notes on the tools, from tet-1's rounds 1 and 2: update_memory was refused for evidence written as
@@ -292,15 +343,15 @@ SPEC = {
 MEMORY_NOTE = ("update_memory's evidence holds only message numbers (12, 12-15, #12) and artifact ids (art-000140), "
                "separated by commas: no file names, labels or notes, which belong in its content.")
 WRITE_NOTE = "Give write_file its path first, then its content."
-for _agent in SPEC["agents"]:
+for _agent in SPEC["agents"] + RESEARCH_SPEC["agents"]:
     _tools = _agent["capabilities"]["tools"]
     _agent["system_prompt"] += ("\n\nThe tools this workflow grants you are exactly these: " + ", ".join(_tools)
                                 + "; besides them, only AOS's memory tools, which every agent has. " + MEMORY_NOTE
                                 + (" " + WRITE_NOTE if "write_file" in _tools else ""))
 
 
-def render() -> str:
-    return json.dumps(SPEC, indent=2) + "\n"
+def render(research: bool = False) -> str:
+    return json.dumps(RESEARCH_SPEC if research else SPEC, indent=2) + "\n"
 
 
 def main() -> None:
@@ -308,7 +359,8 @@ def main() -> None:
         print(round_limit_seconds())
         return
     OUT.write_text(render())
-    print(f"wrote {OUT}; a round's outer limit is {round_limit_seconds()} s")
+    RESEARCH_OUT.write_text(render(research=True))
+    print(f"wrote {OUT} and {RESEARCH_OUT}; a round's outer limit is {round_limit_seconds()} s")
 
 
 if __name__ == "__main__":

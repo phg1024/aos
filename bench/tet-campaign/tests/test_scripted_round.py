@@ -47,7 +47,7 @@ class ScriptedRoundTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def round_dir(self, name: str = "01-1") -> tuple:
+    def round_dir(self, name: str = "01-1", template: str = "tet-round.json") -> tuple:
         base = self.base / "scratch"
         rd = base / "campaigns" / "dry" / "rounds" / name
         for sub in ("workspace", "bench", "verification/gate", "ledger", "trusted", "coordinator", "state"):
@@ -64,7 +64,7 @@ class ScriptedRoundTest(unittest.TestCase):
                                                                      "marker": FREEZE_MARKER}))
             hidden.write_bytes(b"PK\x03\x04not a real model")
         subprocess.run([sys.executable, "-I", str(CAMPAIGN / "campaign" / "render.py"),
-                        str(REPO / "workflows" / "tet-round.json"), str(rd), "--round", "1",
+                        str(REPO / "workflows" / template), str(rd), "--round", "1",
                         "--reference", str(CAMPAIGN / "reference"), "--python", str(base / "env" / "bin" / "python3"),
                         "--env", str(base / "env"), "--frozen", str(base / "frozen"),
                         "--models", str(base / "frozen-models"), "--visible", str(base / "visible"),
@@ -104,19 +104,24 @@ class ScriptedRoundTest(unittest.TestCase):
     def play(self, rd: Path, script: dict) -> tuple:
         """The round in rd, played by script: each process's messages since its last reply, and the trace."""
         server = scripted_model.serve(script)
+        own = f"http://{scripted_model.HOST}:{server.server_address[1]}"
+        # This round's own model endpoint, known once the server listens; in place, the dict the server plays.
+        script.update(json.loads(json.dumps(script).replace(preflight_rounds.OWN_MODEL_URL, own + "/v1/models")))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         env = {k: v for k, v in os.environ.items() if not k.endswith("API_KEY")}
-        env.update(AOS_LLM_BASE_URL=f"http://{scripted_model.HOST}:{server.server_address[1]}",
+        env.update(AOS_LLM_BASE_URL=own,
                    AOS_LLM_MODEL=scripted_model.MODEL, AOS_LLM_API_KEY="none", AOS_CH13_RUN=str(rd),
                    AOS_TET_BENCH_CONFIG=str(rd / "trusted" / "bench.json"))
-        subprocess.run([str(self.aos), "run", "--workflow", str(rd / "workflow.json"), "--state-dir", str(rd / "state"),
-                        "--output", str(rd / "coordinator" / "final.txt"), "--time-budget", "120s",
-                        "--strict-time-budget", "Round 1: a dry run."],
-                       env=env, capture_output=True, text=True, timeout=300)
+        proc = subprocess.run([str(self.aos), "run", "--workflow", str(rd / "workflow.json"), "--state-dir",
+                               str(rd / "state"), "--output", str(rd / "coordinator" / "final.txt"), "--time-budget",
+                               "120s", "--strict-time-budget", "Round 1: a dry run."],
+                              env=env, capture_output=True, text=True, timeout=300)
+        trace = rd / "state" / "run" / "trace.jsonl"
+        self.assertTrue(trace.exists(), f"aos ran no round: {proc.stderr[-2000:]}")
         log = {e["role"]: "\n".join(e["since"]) for e in server.log}
-        return log, (rd / "state" / "run" / "trace.jsonl").read_text()
+        return log, trace.read_text()
 
     def verdict_after_summary(self, name: str, edit_after_verifier: bool) -> tuple:
         """A round whose verifier passes, after which the coordinator writes its summary, as its prompt asks
@@ -177,6 +182,34 @@ class ScriptedRoundTest(unittest.TestCase):
         self.assertEqual(verdict["status"], "pass", verdict.get("reason"))
         self.assertEqual([e["status"] for e in verdict["evidence"]], ["read"])
         self.assertIn("attached", log["script coordinator 2"])  # the coordinator was told
+
+    def test_the_research_round(self):
+        # tet-5: the coordinator alone holds web_fetch, which refuses this round's model endpoint and an address that
+        # is not public, both before any connection (so nothing here leaves the Mac); it writes its notes, which the
+        # writer reads; and AOS spawns the writer with no network, its delegator's notwithstanding. The public fetches,
+        # the search and the writer's outbound commands are the node's (preflight_rounds' network case).
+        rd, _ = self.round_dir("05-1", "tet-round-research.json")
+        fetch = lambda url: preflight_rounds.tool("web_fetch", url=url)  # noqa: E731
+        script = {"coordinator": [fetch(preflight_rounds.OWN_MODEL_URL), fetch("http://10.255.255.1:8265/"),
+                                  preflight_rounds.RESEARCH[-1], preflight_rounds.TO_WRITER_NOTES,
+                                  preflight_rounds.SUMMARY, preflight_rounds.exit_(0, "round done")],
+                  "writer": [preflight_rounds.tool("read_file", path="{round_dir}/coordinator/research.md"),
+                             preflight_rounds.exit_(0, "read the notes; no change")]}
+        log, trace = self.play(rd, script)
+        self.assertNotIn("tool_call needs tool_call", trace)
+        self.assertEqual(preflight_rounds.fetch_outcome(log["script coordinator 1"]),
+                         {"outcome": "refused", "reason": "model endpoint"})
+        self.assertEqual(preflight_rounds.fetch_outcome(log["script coordinator 2"]),
+                         {"outcome": "refused", "reason": "non-public address"})
+        self.assertIn("write_file:map[", log["script coordinator 3"])
+        self.assertIn(preflight_rounds.NOTES, log["script writer 1"])
+        processes = json.loads((rd / "state" / "kernel" / "processes.json").read_text()).values()
+        network = {p["role"]: p["capability_set"].get("allow_network", False) for p in processes
+                   if p["role"].startswith("agent:")}
+        self.assertEqual(network, {"agent:coordinator": True, "agent:writer": False})
+        writer = next(p for p in processes if p["role"] == "agent:writer")
+        self.assertFalse(set(writer["capability_set"]["tools"]) & {"web_search", "web_fetch"})
+        self.assertTrue((rd / "coordinator" / "summary.txt").read_text().startswith("HYPOTHESIS: "))
 
 
 if __name__ == "__main__":

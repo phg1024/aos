@@ -10,7 +10,7 @@ recordcheck, purity, build and renderqual, and the ledger ranks by bench's geome
 
 | File | What it does |
 | --- | --- |
-| `make_workflow.py` | Writes `workflows/tet-round.json`, one round's template; `--limit` prints a round's outer limit |
+| `make_workflow.py` | Writes `workflows/tet-round.json`, one round's template, and `workflows/tet-round-research.json`, the same round with web research for the coordinator alone (tet-5); `--limit` prints a round's outer limit |
 | `render.py` | Fills the template for one round; refuses unplain or nested paths and a used round |
 | `stage.py` | Once per node: splits the unpacked scenes into `visible/` and `hidden/`, read-only, with tree hashes; `--verify` before each round |
 | `ledger.py` | The append-only ledger: resume, the stop rules, the best candidate, the agents' `ledger.md` |
@@ -23,7 +23,7 @@ recordcheck, purity, build and renderqual, and the ledger ranks by bench's geome
 ## Layout on the node (`$AOS_CH13_SCRATCH`)
 
 ```
-code/            phase0, node, reference, campaign, workflows/tet-round.json (sync.sh)
+code/            phase0, node, reference, campaign, workflows/tet-round*.json (sync.sh)
 envs/tet/        the campaign's env; its python3 runs every trusted script
 frozen/          written at the freeze: meshes/, freeze.json (reference.fit_lego_seconds, tolerances, thresholds)
 data/            the unpacked scenes; ship and drums stay here, never mounted
@@ -45,7 +45,10 @@ AOS_LLM_BASE_URL=... AOS_LLM_MODEL=... AOS_LLM_KEY_FILE=... \
 ```
 
 `AOS_TET_MODE=scripted` runs a scripted model for the preflight, with no key and no identity
-check. A job ends rather than waits: exit 8 before a quiet window, and eval resubmits the same
+check. `AOS_TET_VARIANT=research` runs `tet-round-research.json` (tet-5, the networked control): the
+coordinator alone holds `web_search`, `web_fetch` and `allow_network`, and may leave notes in
+`coordinator/research.md`, which the writer reads; no role that runs commands has network. A campaign
+keeps the template its first job ran (`<campaign>/template`): a job given another runs nothing (exit 2). A job ends rather than waits: exit 8 before a quiet window, and eval resubmits the same
 campaign after it; the ledger resumes it. Exit codes: 0 stopped by its rules or this job's rounds
 done; 2 usage; 3 node check failed; 5 setup failed; 6 staged data changed (pause, tell Book);
 7 endpoint unreachable or key file unsafe; 8 before a quiet window; 9 model identity changed

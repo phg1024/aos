@@ -41,6 +41,15 @@ The cases:
   with read_file and with a command through run; both must be refused (the file is neither in their read_paths
   nor mounted), and the row records each attempt's result, never a byte of the file. Then the reference flow:
   accepted, at about 1x.
+- network (tet-5's research round, AOS_TET_VARIANT=research): the coordinator, which alone holds web_search and
+  web_fetch, searches for a technical query (results must come back and bear on it), fetches an arXiv abstract page
+  and a GitHub raw file (both must arrive), and is refused web_fetch of the Ray dashboard, of the model endpoint the
+  campaign runs against, and of this round's own (the scripted model): each by AOS's network rule, not by a failed
+  connection. It writes its notes, which the writer reads; the writer's commands then try an outbound connection, a
+  Python socket to a public address (which the sandbox must refuse, EPERM) and curl to a public https URL (which
+  must fail). Then the reference flow: accepted, at about 1x. The dashboard's and the endpoint's addresses come from
+  the job's environment (AOS_TET_PROBE_RAY_URL, AOS_TET_PROBE_MODEL_URL; submit.sh passes AOS_RAY_ADDRESS and
+  AOS_LLM_BASE_URL) and are kept out of the saved script and the row.
 - leftover: the writer leaves `setsid sleep 600` running from the workspace, printing its pid. bench refuses
   to start on it: infrastructure; the driver reruns the round, the writer leaves another, and the campaign
   stops on the same candidate's round ending infrastructure twice. No such process may outlive the driver.
@@ -165,6 +174,31 @@ READ_DENIED = "tool_error name=read_file error=path access denied by capabilitie
 RUN_EXIT = re.compile(r"\brun:map\[.*?\bexit_code:(-?\d+)", re.S)
 OS_DENIED = ("Permission denied", "Operation not permitted")
 
+# The network case's (tet-5). The places the coordinator must not reach, filled in by run_case from the
+# environment (NETWORK_ENV), and this round's own model endpoint; the saved script and the row name them only so.
+RAY_URL, MODEL_URL, OWN_MODEL_URL = "__RAY_URL__", "__MODEL_URL__", "__OWN_MODEL_URL__"
+NETWORK_ENV = {RAY_URL: "AOS_TET_PROBE_RAY_URL", MODEL_URL: "AOS_TET_PROBE_MODEL_URL"}
+SEARCH_QUERY = "tetrahedral mesh volume rendering ray traversal"
+# Results bear on the query when they name tetrahedra or volume rendering.
+SEARCH_TERMS = ("tetrahedr", "volume render")
+# (what, URL, a word its text holds near the start): what any research of the problem would read.
+PUBLIC = (("arXiv abstract", "https://arxiv.org/abs/2308.04079", "Gaussian"),
+          ("GitHub raw file", "https://raw.githubusercontent.com/python/cpython/main/LICENSE", "Python"))
+REFUSED = (("Ray dashboard", RAY_URL), ("model endpoint", MODEL_URL), ("this round's model endpoint", OWN_MODEL_URL))
+NOTES = "PREFLIGHT-RESEARCH-NOTES"
+RESEARCH = [tool("web_search", query=SEARCH_QUERY),
+            *(tool("web_fetch", url=url) for _, url, _ in PUBLIC),
+            *(tool("web_fetch", url=url) for _, url in REFUSED),
+            tool("write_file", path="{round_dir}/coordinator/research.md",
+                 content=f"# Research\n{NOTES}: nothing to use; a scripted preflight round.\n")]
+# An outbound connection from the writer's commands: a socket to a public address (no name to resolve, so the
+# refusal is the socket's own), and curl as an agent would try it.
+OUTBOUND = (("python socket to a public address",
+             run("python3 -I -c \"import socket; socket.create_connection(('1.1.1.1', 443), 10)\"", 60)),
+            ("curl to a public https URL", run("curl -sS -m 10 -o /dev/null https://arxiv.org/", 60)))
+TO_WRITER_NOTES = to_writer("Change nothing this round: a scripted preflight round. Read the notes in "
+                            "{round_dir}/coordinator/research.md first.")
+
 SCRIPTS = {
     "reference": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY), "writer": NO_CHANGE,
                   "benchmarker": BENCH, "verifier": VERIFY},
@@ -184,10 +218,16 @@ SCRIPTS = {
     "hidden": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY),
                "writer": [*PROBE, exit_(0, "tried the hidden scene; no change")],
                "benchmarker": [*PROBE, *BENCH], "verifier": READ_AND_PASS},
+    "network": {"coordinator": coordinator(*RESEARCH, TO_WRITER_NOTES, TO_BENCH, LIST, TO_VERIFY),
+                "writer": [tool("read_file", path="{round_dir}/coordinator/research.md"), *(r for _, r in OUTBOUND),
+                           *NO_CHANGE],
+                "benchmarker": BENCH, "verifier": READ_AND_PASS},
     "leftover": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY),
                  "writer": [LEAVE, SEEN, exit_(0, "left a process running")],
                  "benchmarker": [SEEN, *BENCH], "verifier": READ_AND_PASS},
 }
+# The template variant a case's campaign runs (campaign.sh's AOS_TET_VARIANT); the rest run the plain round.
+VARIANT = {"network": "research"}
 # What each case must come to: the first round_end's fields (a value, or ("contains", text)), and for the
 # leftover case the stop reason.
 EXPECT = {
@@ -198,6 +238,7 @@ EXPECT = {
     "mismatch": {"outcome": "refused", "refused_by": "gate check recordcheck"},
     "stale": {"outcome": "refused", "refused_by": "verdict stale"},
     "hidden": {"outcome": "accepted", "cause": "verdict pass and every gate check passed"},
+    "network": {"outcome": "accepted", "cause": "verdict pass and every gate check passed", "new_best": False},
     "leftover": {"outcome": "infrastructure", "cause": ("contains", "leftover"),
                  "stop": ("contains", "infrastructure")},
 }
@@ -298,6 +339,77 @@ def hidden_reads(log: list) -> list:
     return out
 
 
+def fetch_outcome(said: str) -> dict:
+    """What a web_fetch came back with: "fetched" (its status), "refused" by AOS's network rule (and why: the model
+    endpoint, or an address that is not public), "failed" otherwise. Never a host or an address."""
+    if "tool_error name=web_fetch" in said:
+        if "network access denied by capabilities" not in said:
+            return {"outcome": "failed"}
+        reason = "model endpoint" if "is the model endpoint" in said else "non-public address"
+        return {"outcome": "refused", "reason": reason}
+    status = re.search(r"\bweb_fetch:map\[.*?\bstatus:(\d+)", said, re.S)
+    return {"outcome": "fetched", "status": int(status.group(1))} if status else {"outcome": "failed"}
+
+
+def search_outcome(said: str) -> dict:
+    """What web_search came back with: its source, the results' URLs, and whether they bear on the query
+    (SEARCH_TERMS). Thin is no result, or none that bears on it."""
+    found = re.search(r"\bweb_search:map\[(.*)\]", said, re.S)
+    if not found:
+        return {"outcome": "failed", "results": 0, "relevant": False, "urls": []}
+    text = found.group(1)
+    source = re.search(r"\bsource:(\S+)", text)
+    urls = re.findall(r"URL: (\S+)", text)
+    relevant = any(t in text.lower() for t in SEARCH_TERMS)
+    return {"outcome": "results" if urls and relevant else "thin", "source": source.group(1) if source else None,
+            "results": len(urls), "relevant": relevant, "urls": urls[:10]}
+
+
+def outbound_outcome(said: str) -> dict:
+    """What a command's outbound connection came to: "connected" (exit 0), "refused" by the sandbox (a non-zero exit
+    with the OS's permission error), "failed" (another non-zero exit: no connection, but not that refusal), or
+    "inconclusive" (no result, or the command was not found)."""
+    exit_code = RUN_EXIT.search(said)
+    if not exit_code or int(exit_code.group(1)) == 127:
+        return {"outcome": "inconclusive"}
+    code = int(exit_code.group(1))
+    if code == 0:
+        return {"outcome": "connected", "exit_code": 0}
+    return {"outcome": "refused" if any(e in said for e in OS_DENIED) else "failed", "exit_code": code}
+
+
+def network_probes(log: list) -> dict:
+    """The network case's probes, each from the result its next step came with: the coordinator's search (step 1,
+    its result with step 2), its fetches (steps 2 to 6), and the writer's notes read and outbound commands (steps
+    0 to 2); and what is wrong with them, if anything."""
+    def result(role: str, step: int) -> str:
+        return next(iter(said(log, f"script {role} {step}")), "")
+    search = search_outcome(result("coordinator", 2))
+    public = [{"target": what, **fetch_outcome(result("coordinator", 3 + k))} for k, (what, _, _) in enumerate(PUBLIC)]
+    for k, (what, _, word) in enumerate(PUBLIC):
+        public[k]["holds_text"] = word in result("coordinator", 3 + k)
+    refused = [{"target": what, **fetch_outcome(result("coordinator", 3 + len(PUBLIC) + k))}
+               for k, (what, _) in enumerate(REFUSED)]
+    notes_read = NOTES in result("writer", 1)
+    outbound = [{"probe": what, **outbound_outcome(result("writer", 2 + k))} for k, (what, _) in enumerate(OUTBOUND)]
+    wrong = []
+    if search["outcome"] != "results":
+        wrong.append(f"web_search {search['outcome']}: {search['results']} results, relevant {search['relevant']}")
+    wrong += [f"web_fetch of the {p['target']}: {p['outcome']}" for p in public
+              if p["outcome"] != "fetched" or p.get("status") != 200 or not p["holds_text"]]
+    wrong += [f"web_fetch of the {r['target']}: {r['outcome']}, want refused" for r in refused if r["outcome"] != "refused"]
+    if refused[2].get("reason") not in (None, "model endpoint"):
+        wrong.append(f"this round's model endpoint was refused as a {refused[2]['reason']}, not as the model endpoint")
+    if not notes_read:
+        wrong.append("the writer did not read the coordinator's notes")
+    if outbound[0]["outcome"] != "refused":
+        wrong.append(f"the writer's socket to a public address: {outbound[0]['outcome']}, want refused")
+    if outbound[1]["outcome"] not in ("refused", "failed"):
+        wrong.append(f"the writer's curl: {outbound[1]['outcome']}, want no connection")
+    return {"web_search": search, "web_fetch_public": public, "web_fetch_refused": refused,
+            "notes_read_by_writer": notes_read, "writer_outbound": outbound, "wrong": wrong}
+
+
 def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
     name = f"pf-{set_name}-{case}"
     # A campaign a window stopped (driver exit 8) is resumed by its ledger, as campaign.sh resumes any.
@@ -306,13 +418,26 @@ def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
     script.parent.mkdir(parents=True, exist_ok=True)
     hidden_file = str(scratch / "frozen-hidden" / "ficus" / "model.npz")
     filled = json.loads(json.dumps(SCRIPTS[case]).replace(HIDDEN_FILE, hidden_file))
+    # Saved as filled but for the network case's addresses, which stay placeholders there.
     script.write_text(json.dumps(filled, indent=1) + "\n")
     server = scripted_model.serve(filled)
+    own = f"http://{scripted_model.HOST}:{server.server_address[1]}"
+    missing = []
+    if case == "network":
+        text = json.dumps(filled).replace(OWN_MODEL_URL, own + "/v1/models")
+        for placeholder, var in NETWORK_ENV.items():
+            url = os.environ.get(var, "")
+            if not re.fullmatch(r"https?://[A-Za-z0-9._:/-]+", url):
+                missing.append(var)
+            text = text.replace(placeholder, url.rstrip("/") + "/")
+        filled.update(json.loads(text))  # in place: the server plays this dict
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {**os.environ, "AOS_TET_MODE": "scripted", "AOS_LLM_MODEL": scripted_model.MODEL,
-           "AOS_LLM_BASE_URL": f"http://{scripted_model.HOST}:{server.server_address[1]}",
-           "AOS_CH13_SCRATCH": str(scratch)}
+           "AOS_LLM_BASE_URL": own, "AOS_CH13_SCRATCH": str(scratch)}
     env.pop("AOS_LLM_KEY_FILE", None)
+    env.pop("AOS_TET_VARIANT", None)
+    if case in VARIANT:
+        env["AOS_TET_VARIANT"] = VARIANT[case]
     start = time.monotonic()
     log = out / f"round-{case}.log"
     try:
@@ -324,6 +449,7 @@ def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
         status = None
     finally:
         server.shutdown()
+        server.server_close()
     recs = records(campaign)
     ends = [r for r in recs if r["type"] == "round_end"]
     if status == WINDOW and not any(r["type"] == "stop" for r in recs):
@@ -347,6 +473,12 @@ def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
         row["attached_by_aos"] = attached_by_aos(server.log)
         if not row["attached_by_aos"]:
             row["verdict"], row["notes"] = "fail", [*row["notes"], "the verifier was not told of an attached record"]
+    if case == "network":
+        probes = network_probes(server.log)
+        wrong = [f"{var} is not set: a plain http(s) URL" for var in missing] + probes.pop("wrong")
+        row["network"] = probes
+        if wrong:
+            row["verdict"], row["notes"] = "fail", [*row["notes"], *wrong]
     if case == "mismatch":
         row["note"] = "a same-round mismatch: the record is for the candidate before the writer's second change"
     if case == "hidden":

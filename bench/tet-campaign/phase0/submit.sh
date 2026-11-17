@@ -12,12 +12,16 @@
 #                                            case
 #   submit.sh <run name> preflight-rounds <set> [case ...]   the preflight's layer B: scripted rounds through
 #                                            campaign.sh, with AOS_BIN (absolute) passed on and no key; the job
-#                                            checks each round against the windows
+#                                            checks each round against the windows. The network case's places
+#                                            the coordinator must not reach go too: AOS_RAY_ADDRESS (the
+#                                            dashboard) and, if set, AOS_LLM_BASE_URL (the model endpoint)
 #   submit.sh <run name> campaign <campaign name> <rounds>   a live campaign (campaign/campaign.sh) as the entrypoint,
 #                                            this job's rounds, against AOS_LLM_BASE_URL and AOS_LLM_MODEL, with
 #                                            AOS_BIN and AOS_LLM_KEY_FILE (each the plain absolute path of a file on
 #                                            the node; the key itself is never passed) passed on; the driver checks
-#                                            each round against the windows, so the span checked here is one round
+#                                            each round against the windows, so the span checked here is one round;
+#                                            AOS_TET_VARIANT=research runs the research round (tet-5), and is
+#                                            passed on
 #   submit.sh <run name> calibrate [seeds [fitted model]]
 #                                            gradcheck's and renderdiff's calibrations on lego, one job
 #                                            (AOS_P1_CALIBRATE_SECONDS for both, by default 300 + 900 s a seed),
@@ -105,6 +109,11 @@ case $mode in
       [[ ${AOS_BIN:-} =~ '^/[A-Za-z0-9._/-]+$' ]] ||
         { echo "submit: preflight-rounds needs AOS_BIN, the plain absolute path of aos on the node" >&2; exit 2; }
       aos_bin=$AOS_BIN
+      # Addresses, not keys; preflight_rounds.py keeps them out of what it writes.
+      probe_ray=$AOS_RAY_ADDRESS probe_model=${AOS_LLM_BASE_URL:-}
+      for value in $probe_ray $probe_model; do
+        [[ $value =~ '^https?://[A-Za-z0-9._:/-]+$' ]] || { echo "submit: not a plain http(s) URL: $value" >&2; exit 2; }
+      done
       # Must match job.sh: one round's 15,000 s.
       span=$(( 15000 + kill_after + margin ))
     elif [[ $mode == preflight ]]; then
@@ -169,6 +178,7 @@ case $mode in
       ${graddiag_limit:+AOS_P1_GRADDIAG_SECONDS=$graddiag_limit}
       ${refspeed_limit:+AOS_P1_REFSPEED_SECONDS=$refspeed_limit}
       ${aos_bin:+AOS_BIN=$aos_bin}
+      ${probe_ray:+AOS_TET_PROBE_RAY_URL=$probe_ray} ${probe_model:+AOS_TET_PROBE_MODEL_URL=$probe_model}
       $AOS_CH13_SCRATCH/code/phase0/job.sh $name $mode $@) ;;
   campaign)
     : ${AOS_GPU_NAME:?}; : ${AOS_EXPECT_DRIVER:?}
@@ -187,6 +197,7 @@ case $mode in
     [[ ${AOS_LLM_BASE_URL:-} =~ '^https?://[A-Za-z0-9._:/-]+$' && ! ${AOS_LLM_BASE_URL%/} =~ '/v1$' ]] ||
       { echo "submit: campaign needs AOS_LLM_BASE_URL, a plain http(s) URL without /v1 (aos adds /v1/chat/completions)" >&2; exit 2; }
     [[ ${AOS_LLM_MODEL:-} =~ '^[A-Za-z0-9._:/-]+$' ]] || { echo "submit: campaign needs AOS_LLM_MODEL, one plain word" >&2; exit 2; }
+    [[ ${AOS_TET_VARIANT:-} == (|research) ]] || { echo "submit: AOS_TET_VARIANT must be empty or research" >&2; exit 2; }
     # Must match campaign.sh: one round's outer limit (make_workflow.py --limit) and kill-after.
     round_limit=$(python3 -I $campaign/campaign/make_workflow.py --limit) ||
       { echo "submit: make_workflow.py --limit failed" >&2; exit 2; }
@@ -194,7 +205,8 @@ case $mode in
     resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES)
     entry=(env AOS_CH13_SCRATCH=$AOS_CH13_SCRATCH AOS_GPU_NAME=$AOS_GPU_NAME AOS_EXPECT_DRIVER=$AOS_EXPECT_DRIVER
       AOS_BIN=$AOS_BIN AOS_LLM_BASE_URL=$AOS_LLM_BASE_URL AOS_LLM_MODEL=$AOS_LLM_MODEL
-      AOS_LLM_KEY_FILE=$AOS_LLM_KEY_FILE $AOS_CH13_SCRATCH/code/campaign/campaign.sh $@) ;;
+      AOS_LLM_KEY_FILE=$AOS_LLM_KEY_FILE ${AOS_TET_VARIANT:+AOS_TET_VARIANT=$AOS_TET_VARIANT}
+      $AOS_CH13_SCRATCH/code/campaign/campaign.sh $@) ;;
   build)
     [[ ${1:-} == (tet|gsplat|lpips-weights) ]] || { echo "submit: build tet, gsplat or lpips-weights" >&2; exit 2; }
     span=$(( build_limit + kill_after + margin ))

@@ -776,9 +776,15 @@ submit AOS_BIN=/opt/aos/bin/aos zsh "$campaign/phase0/submit.sh" pr1 preflight-r
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-preflight-rounds-pr1 "* ]] || bad="submission id"
 [[ $args == *"--entrypoint-num-gpus 1 "* ]] || bad="$bad; no GPU"
-[[ $args == *"AOS_BIN=/opt/aos/bin/aos $S/code/phase0/job.sh pr1 preflight-rounds p1 reference "* ]] || bad="$bad; entrypoint"
+[[ $args == *"AOS_BIN=/opt/aos/bin/aos AOS_TET_PROBE_RAY_URL=http://ray.invalid:8265 $S/code/phase0/job.sh pr1 preflight-rounds p1 reference "* ]] || bad="$bad; entrypoint"
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
 outcome "submit.sh preflight-rounds: the card, aos, the set and the rounds passed through, no key" "${bad:+$bad: $args}"
+# The network case's places the coordinator must not reach: the dashboard, and the model endpoint when given.
+submit AOS_BIN=/opt/aos/bin/aos AOS_LLM_BASE_URL=http://model.invalid:8000 zsh "$campaign/phase0/submit.sh" pr3 preflight-rounds p1 network
+[[ $(ray_args) == *"AOS_BIN=/opt/aos/bin/aos AOS_TET_PROBE_RAY_URL=http://ray.invalid:8265 AOS_TET_PROBE_MODEL_URL=http://model.invalid:8000 $S/code/phase0/job.sh pr3 preflight-rounds p1 network "* ]]
+outcome "submit.sh preflight-rounds: the dashboard's and the endpoint's addresses passed on for the network case" "$([[ $? == 0 ]] || ray_args)"
+refuse_submit "preflight-rounds with an endpoint that is not one URL" 2 AOS_BIN=/opt/aos/bin/aos AOS_LLM_BASE_URL='http://x y' \
+  zsh "$campaign/phase0/submit.sh" pr4 preflight-rounds p1 network
 refuse_submit "preflight-rounds without aos" 2 zsh "$campaign/phase0/submit.sh" pr2 preflight-rounds p1
 # A live campaign: campaign.sh is the entrypoint, with aos, the endpoint and the key's file path; never a key.
 live=(AOS_BIN=/opt/aos/bin/aos AOS_LLM_BASE_URL=http://model.invalid:8000 AOS_LLM_MODEL=org/model-x
@@ -790,6 +796,11 @@ bad= args=$(ray_args)
 [[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_BIN=/opt/aos/bin/aos AOS_LLM_BASE_URL=http://model.invalid:8000 AOS_LLM_MODEL=org/model-x AOS_LLM_KEY_FILE=/node/keys/model.key $S/code/campaign/campaign.sh smoke-1 3 " ]] || bad="$bad; entrypoint"
 [[ $args == *AOS_LLM_API_KEY* || $args == *CUDA_VISIBLE* || $args == *AOS_TET_MODE* ]] && bad="$bad; passes a key, a card or a mode"
 outcome "submit.sh campaign: campaign.sh with aos, the endpoint and the key's file path, live, no key" "${bad:+$bad: $args}"
+submit "${live[@]}" AOS_TET_VARIANT=research zsh "$campaign/phase0/submit.sh" c9 campaign tet-5 3
+[[ $(ray_args) == *" AOS_LLM_KEY_FILE=/node/keys/model.key AOS_TET_VARIANT=research $S/code/campaign/campaign.sh tet-5 3 " ]]
+outcome "submit.sh campaign: AOS_TET_VARIANT=research passed on (tet-5)" "$([[ $? == 0 ]] || ray_args)"
+refuse_submit "a campaign with an unknown variant" 2 "${live[@]}" AOS_TET_VARIANT=networked \
+  zsh "$campaign/phase0/submit.sh" c10 campaign tet-5 3
 refuse_submit "a campaign without aos" 2 env AOS_LLM_BASE_URL=http://model.invalid AOS_LLM_MODEL=m \
   AOS_LLM_KEY_FILE=/node/keys/model.key zsh "$campaign/phase0/submit.sh" c2 campaign smoke-1 3
 refuse_submit "a campaign given a key instead of its file" 2 env AOS_BIN=/opt/aos/bin/aos \
@@ -817,6 +828,7 @@ done
 mkdir -p "$R/workflows" "$T/syncbin" "$T/synced/code"
 cp "$campaign/phase0/sync.sh" "$R/bench/tet-campaign/phase0/"
 echo '{}' > "$R/workflows/tet-round.json"
+echo '{"name": "research"}' > "$R/workflows/tet-round-research.json"
 echo "x = 1" > "$R/bench/tet-campaign/campaign/tracked.py"
 git -C "$R" init -q && git -C "$R" add -A &&
   git -C "$R" -c user.name=t -c user.email=t@example.invalid commit -q -m init
@@ -831,7 +843,8 @@ got=$(cat "$T/synced/code/COMMIT" 2>/dev/null)
 [[ $got == "{\"commit\": \"$head\", \"dirty\": false}" ]]
 outcome "sync.sh: a clean tree's COMMIT names HEAD, not dirty" "$([[ $? == 0 ]] || echo "COMMIT: $got $(cat "$T/out")")"
 bad=
-[[ -f $T/synced/code/campaign/tracked.py && -f $T/synced/code/honest/keep.py && -f $T/synced/code/workflows/tet-round.json ]] ||
+[[ -f $T/synced/code/campaign/tracked.py && -f $T/synced/code/honest/keep.py && -f $T/synced/code/workflows/tet-round.json &&
+   -f $T/synced/code/workflows/tet-round-research.json ]] ||
   bad="the tracked files did not arrive: $(cd "$T/synced/code" && find . -type f | sort | tr '\n' ' ')"
 [[ -e $T/synced/code/campaign/draft.py ]] && bad="$bad; the untracked campaign/draft.py was synced"
 [[ -x $T/synced/code/phase0/sync.sh ]] || bad="$bad; an executable lost its mode"
