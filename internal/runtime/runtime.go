@@ -1620,11 +1620,11 @@ func assessToolResult(result tools.Result) (bool, string) {
 		}
 	case "web_fetch":
 		status := strings.TrimSpace(result.Output["status"])
-		content := strings.TrimSpace(result.Output["content"])
+		text := strings.TrimSpace(result.Output["text"])
 		if strings.HasPrefix(status, "4") || strings.HasPrefix(status, "5") {
 			return false, "http_error"
 		}
-		if content == "" {
+		if text == "" {
 			return false, "empty_response"
 		}
 	case "run":
