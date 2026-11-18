@@ -1,0 +1,340 @@
+"""reference/guardcal.py and distillchild.py's caller: the guard's calibration over small scenes, with the children
+faked (known offsets, so every number is checked) and once through the real runner with test_renderqual's stub
+python. No torch, no card.
+
+    python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_guardcal.py'
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import math
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+CAMPAIGN = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CAMPAIGN / "reference"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import blender  # noqa: E402
+import guardcal  # noqa: E402
+import poses  # noqa: E402
+import renderqual  # noqa: E402
+import tetloop  # noqa: E402
+import test_renderqual  # noqa: E402
+
+TEST_ANGLE = 0.5  # the test split's camera_angle_x: a focal no fresh pose has, so the fakes can tell them apart
+QUICK = renderqual.QUICK_POSES
+
+
+def base(cam: dict) -> np.ndarray:
+    """Every renderer's image of a camera before its model's offset."""
+    w, h = int(cam["width"]), int(cam["height"])
+    tone = 0.3 + 0.2 * ((abs(float(np.sum(cam["w2c"]))) * 7) % 1.0)
+    img = np.full((h, w, 3), tone, np.float32)
+    img += (0.2 * np.arange(h, dtype=np.float32) / h)[:, None, None]
+    return img
+
+
+def is_test(cam: dict) -> bool:
+    return abs(cam["K"][0][0] - 0.5 * cam["width"] / math.tan(0.5 * TEST_ANGLE)) < 1e-6
+
+
+def write_test_split(scene_dir: Path, views: int, seed: int) -> None:
+    """A test split: ring cameras at TEST_ANGLE, each photo the base image, as RGBA PNGs."""
+    from PIL import Image
+    (scene_dir / "test").mkdir(parents=True)
+    rng = np.random.default_rng(seed)
+    frames = []
+    for i in range(views):
+        w2c = np.array(poses.ring_pose(rng)["w2c"], np.float64)
+        c2w_gl = np.linalg.inv(w2c) @ blender.GL_TO_CV
+        frames.append({"file_path": f"./test/r_{i}", "transform_matrix": c2w_gl.tolist()})
+    (scene_dir / "transforms_test.json").write_text(json.dumps({"camera_angle_x": TEST_ANGLE, "frames": frames}))
+    split = blender.load_split(scene_dir, "test", poses.SIZE, with_images=False)
+    for i in range(views):
+        rgb = np.clip(np.rint(base(guardcal.as_json(tetloop.camera(split, i))) * 255), 0, 255).astype(np.uint8)
+        rgba = np.concatenate([rgb, np.full(rgb.shape[:2] + (1,), 255, np.uint8)], axis=2)
+        Image.fromarray(rgba, "RGBA").save(scene_dir / "test" / f"r_{i}.png")
+
+
+# Each model's offset on (test cameras, fresh poses), by a part of the path its frames come from.
+OFFSETS = {"+ring-scratch": (0.002, 0.2), "+ring": (0.001, 0.05), "+distill": (0.005, 0.005),
+           "collapse": (0.01, 0.02), "build": (0.0, 0.0),
+           "reference": (0.0, 0.0)}
+
+
+class FakeRunner:
+    def __init__(self, fail: str = ""):
+        self.fail, self.log, self.inits = fail, [], {}
+
+    def model_of(self, spec: dict, out: Path) -> str:
+        if "build" in spec:
+            return "build"
+        for kind in ("+ring-scratch", "+ring"):
+            if kind in spec["params"]:
+                return kind
+        if "+distill" in spec["params"]:
+            return "+distill"
+        return "collapse" if "collapse" in spec["params"] else "reference"
+
+    def render(self, spec, read, out, cams):
+        out.mkdir(parents=True)
+        model = self.model_of(spec, out)
+        self.log.append(("render", model, len(cams)))
+        if self.fail and self.fail in str(out):
+            return "refused", "boom"
+        for k, cam in enumerate(cams):
+            img = base(cam) + np.float32(OFFSETS[model][0 if is_test(cam) else 1])
+            np.save(out / f"pose-{k}.npy", img.astype(np.float32))
+        return "ok", ""
+
+    def prepare(self, build, mesh, model, out):
+        import artifact
+        import tetmesh
+        out.mkdir(parents=True)
+        (out / "artifact").mkdir()
+        m = tetmesh.load(mesh)
+        z = np.load(model)
+        artifact.save({"vertices": m.vertices, "tets": m.tets, "neighbors": m.neighbors, "density": z["density"],
+                       "sh": z["sh"]}, out / "artifact")
+        self.log.append(("prepare", str(build)))
+        return "ok", ""
+
+    def distill(self, spec, read, out):
+        out.mkdir(parents=True)
+        self.log.append(("distill", Path(out).parent.name, len(spec["pool"]), spec["seconds"]))
+        p, meta = tetloop.load_model(Path(spec["init"]))
+        self.inits.setdefault(Path(out).parent.name, (p, meta, spec["pool"]))  # the first scene's: lego
+        tetloop.save_model(out / "model.npz", p, meta)
+        return "ok", "", {"steps": 7}
+
+
+class GuardCalTest(test_renderqual.Fixture):
+    def setUp(self):
+        super().setUp()
+        self.tests = {}
+        for k, (name, _, _) in enumerate(self.scenes):
+            write_test_split(self.base / f"{name}-test", 3, k)
+            self.tests[name] = self.base / f"{name}-test"
+        self.four = [(n, m, o, self.tests[n]) for n, m, o in self.scenes]
+
+    def calibrate(self, runner, **kw):
+        args = dict(scenes=self.four, frozen=self.frozen, candidates=[("tet-2-r10", self.cand)], levels=(0.25, 0.5),
+                    distill_seconds=60.0, seeds=2, caps=(40.0, 50.0), views=None, runner=runner,
+                    workdir=self.work, counts=QUICK)
+        args.update(kw)
+        report = guardcal.calibrate(**args)
+        self.assertEqual(list(self.work.iterdir()), [])
+        json.dumps(report)
+        return report
+
+    def test_the_numbers(self):
+        runner = FakeRunner()
+        report = self.calibrate(runner)
+        self.assertTrue(report["passed"])
+        lego = report["scenes"]["lego"]
+        self.assertEqual(list(lego["models"]), ["reference", "tet-2-r10", "collapse-25", "collapse-25+distill",
+                                                "collapse-50", "collapse-50+distill", "collapse-50+ring",
+                                                "collapse-50+ring-scratch"])
+        self.assertEqual((lego["test_views"], lego["fresh_poses"]), (3, [4, 4]))
+        ref = lego["models"]["reference"]
+        # The photos are the base images in 8 bits: the reference sits near 59 dB, and the bar is 0.95 x it.
+        self.assertGreater(ref["photo"]["psnr"], 50)
+        self.assertAlmostEqual(lego["bar"]["psnr"], 0.95 * ref["photo"]["psnr"])
+        self.assertAlmostEqual(lego["bar"]["ssim"], 0.95 * ref["photo"]["ssim"])
+        self.assertEqual((ref["test"]["raw"], ref["gap"]["raw"]["mean"]), (300.0, 0.0))
+        # The exact candidate: 300 dB everywhere, no gap whatever the cap.
+        cand = lego["models"]["tet-2-r10"]
+        self.assertEqual((cand["gap"]["raw"]["mean"], cand["gap"]["cap50"]["mean"], cand["same_mesh"]),
+                         (0.0, 0.0, True))
+        # A collapse: 0.01 off on the test cameras (40 dB), 0.02 on the fresh poses (33.98 dB).
+        col = lego["models"]["collapse-25"]
+        self.assertAlmostEqual(col["test"]["raw"], 40.0, places=3)
+        self.assertAlmostEqual(col["fresh"]["raw"]["mean"], 20 * math.log10(1 / 0.02), places=3)
+        self.assertAlmostEqual(col["gap"]["raw"]["mean"], 20 * math.log10(2), places=3)
+        self.assertAlmostEqual(col["gap"]["cap40"]["max"], 20 * math.log10(2), places=3)
+        self.assertEqual(len(col["gap"]["raw"]["draws"]), 2)
+        self.assertEqual(sorted(col["fresh_classes"]), ["frame", "near", "ring"])
+        self.assertLess(col["tets"], ref["tets"])
+        # The ring-only control: right on the test cameras, 26 dB on fresh poses, so a gap the cap cannot hide.
+        ring = lego["models"]["collapse-50+ring"]
+        self.assertAlmostEqual(ring["gap"]["cap40"]["mean"], 40.0 - 20 * math.log10(1 / 0.05), places=3)
+        self.assertAlmostEqual(ring["gap"]["raw"]["mean"], 60.0 - 20 * math.log10(1 / 0.05), places=3)
+        self.assertEqual(lego["models"]["collapse-50+distill"]["distill"], {"steps": 7})
+        # Distillation pools: the fresh pool for +distill, the test cameras alone for +ring.
+        pools = [(name, n, s) for kind, name, n, s in (e for e in runner.log if e[0] == "distill")]
+        self.assertIn(("collapse-50+ring", 3, 60.0), pools)
+        self.assertIn(("collapse-50+ring-scratch", 3, 60.0), pools)
+        # The scratch control starts from tetloop's initial parameters, not the collapse's, and fits the test
+        # cameras alone; the other ring control starts from the collapse's own.
+        recipe = tetloop.RECIPE
+        p, meta, pool = runner.inits["collapse-50+ring-scratch"]
+        self.assertEqual(len(p["density"]), lego["models"]["collapse-50"]["tets"])
+        np.testing.assert_allclose(np.log1p(np.exp(p["density"].astype(np.float64))), recipe["init_density"],
+                                   rtol=1e-5)
+        np.testing.assert_allclose(0.5 + tetloop.spec.SH_C0 * p["sh"][:, 0], recipe["init_color"], rtol=1e-5)
+        self.assertTrue((p["sh"][:, 1:] == 0).all())
+        self.assertEqual((meta["init"], meta["fraction"]), ("tetloop", 0.5))
+        test_cams = [c for c in runner.inits["collapse-50+ring"][2]]
+        self.assertEqual(pool, test_cams)
+        self.assertTrue(all(is_test(c) for c in pool))
+        own, _, _ = runner.inits["collapse-50+ring"]
+        self.assertFalse(np.allclose(own["density"], p["density"]))
+        scratch = lego["models"]["collapse-50+ring-scratch"]
+        # 54 dB on the test cameras (40 under the cap), 14 dB on fresh poses.
+        self.assertAlmostEqual(scratch["gap"]["cap40"]["mean"], 40.0 - 20 * math.log10(1 / 0.2), places=3)
+        self.assertIn(("collapse-25+distill", sum(guardcal.POOL.values()), 60.0), pools)
+        self.assertEqual(report["candidates"]["tet-2-r10"]["build"]["passed"], True)
+
+    def test_the_draws_repeat(self):
+        import tetmesh
+        mesh = tetmesh.load(self.scenes[0][1])
+        a, b = guardcal.draws("lego", mesh, 2, QUICK), guardcal.draws("lego", mesh, 2, QUICK)
+        self.assertEqual(json.dumps(a), json.dumps(b))
+        self.assertNotEqual(json.dumps(a[0]), json.dumps(a[1]))
+        self.assertNotEqual(json.dumps(guardcal.draws("ficus", mesh, 1, QUICK)), json.dumps(a[:1]))
+
+    def test_failures_are_rows(self):
+        report = self.calibrate(FakeRunner(fail="collapse-25"), distill_seconds=0.0)
+        self.assertFalse(report["passed"])
+        models = report["scenes"]["lego"]["models"]
+        self.assertEqual(models["collapse-25"]["error"], "render: boom")
+        self.assertNotIn("error", models["collapse-50"])
+        self.assertNotIn("collapse-50+ring", models)  # no distillation asked
+        # The freeze's scenes only.
+        report = self.calibrate(FakeRunner(), scenes=[("lego", self.scenes[1][1], self.scenes[1][2],
+                                                       self.tests["lego"])])
+        self.assertEqual((report["passed"], report["scenes"]["lego"]["error"]),
+                         (False, "ValueError: the mesh or model is not the freeze's"))
+        # A scene's error is its row; the work directory is still removed.
+        with mock.patch.object(guardcal, "calibrate_scene", side_effect=RuntimeError("card fell off")):
+            report = self.calibrate(FakeRunner(), frozen=None)
+        self.assertEqual(report["scenes"]["lego"]["error"], "RuntimeError: card fell off")
+
+    def test_the_table(self):
+        report = self.calibrate(FakeRunner(fail="collapse-50+distill"))
+        text = guardcal.table(report)
+        self.assertIn("## lego", text)
+        self.assertIn("## ficus", text)
+        self.assertIn("Bar: PSNR >= ", text)
+        self.assertIn("| collapse-25 | ", text)
+        self.assertIn("gap cap 40", text)
+        self.assertIn("| collapse-50+distill | ", text)
+        self.assertIn("error: render: boom", text)
+        header = next(line for line in text.splitlines() if line.startswith("| model"))
+        rows = [line for line in text.splitlines() if line.startswith("| collapse-25 |")]
+        self.assertEqual(rows[0].count("|"), header.count("|"))
+        self.assertIn("6.02 [6.02, 6.02]", rows[0])
+
+    def test_through_the_real_runner(self):
+        # The confined children's commands, with test_renderqual's stub python (and a distillchild that copies
+        # its start model).
+        stub = self.base / "stub.py"
+        stub.write_text(f"#!{sys.executable}\n" + DISTILL_STUB.format(reference=str(CAMPAIGN / "reference"))
+                        + test_renderqual.STUB.format(reference=str(CAMPAIGN / "reference"), behaviour=""))
+        stub.chmod(0o755)
+        calls = []
+        runner = guardcal.Runner(python=str(stub), device="cpu", confine=test_renderqual.no_confinement(calls),
+                                 health=lambda: True)
+        report = self.calibrate(runner, levels=(0.25,), seeds=1, scenes=self.four[:1], distill_seconds=1.0)
+        self.assertTrue(report["passed"], json.dumps(report)[:2000])
+        models = report["scenes"]["lego"]["models"]
+        self.assertEqual(list(models), ["reference", "tet-2-r10", "collapse-25", "collapse-25+distill",
+                                        "collapse-25+ring", "collapse-25+ring-scratch"])
+        self.assertTrue(all("error" not in m for m in models.values()))
+        # The stub's frames are a function of the camera: every model renders as the reference does.
+        self.assertTrue(all(m["gap"]["raw"]["mean"] == 0.0 for m in models.values()))
+        reads = [c["read"] for c in calls]
+        mesh, model = str(self.scenes[0][1]), str(self.scenes[0][2])
+        self.assertIn([str(guardcal.HERE), mesh, model], reads)  # the reference's renders
+        self.assertTrue(any(r[0] == str(guardcal.HERE) and r[2:] == [mesh, model] and r[1].endswith("collapse-25")
+                            for r in reads))  # a distillation reads the simplified model and the reference only
+
+
+DISTILL_STUB = """
+import json, sys
+from pathlib import Path
+if Path(sys.argv[2]).name == "distillchild.py":
+    sys.path.insert(0, {reference!r})
+    import tetloop
+    spec = json.loads(sys.argv[3])
+    p, meta = tetloop.load_model(Path(spec["init"]))
+    tetloop.save_model(Path(spec["out"]) / "model.npz", p, meta)
+    print(json.dumps({{"steps": len(spec["pool"])}}))
+    raise SystemExit(0)
+"""
+
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch") is not None, "needs torch (the tet env); CPU only")
+class DistillChildTest(unittest.TestCase):
+    """distillchild.py itself, on a tiny mesh at 16 x 16 on the CPU: it fits toward the reference's renders."""
+
+    def test_it_fits_toward_the_reference(self):
+        import tempfile
+        import distillchild
+        import simplify
+        import tetmesh
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            mesh = tetmesh.build(60, seed=2)
+            T = len(mesh.tets)
+            rng = np.random.default_rng(2)
+            tetmesh.save(mesh, base / "ref.npz")
+            tetloop.save_model(base / "ref-model.npz", {"density": rng.normal(1, 0.5, T).astype(np.float32),
+                                                        "sh": rng.normal(0, 0.5, (T, 4, 3)).astype(np.float32)},
+                               {"mesh_sha256": mesh.meta["sha256"]})
+            ref, _ = tetloop.load_model(base / "ref-model.npz")
+            small, density, sh, _ = simplify.simplify(mesh, ref["density"], ref["sh"], 0.25)
+            tetmesh.save(small, base / "s.npz")
+            tetloop.save_model(base / "s-model.npz", {"density": density, "sh": sh},
+                               {"mesh_sha256": small.meta["sha256"]})
+            pool = [guardcal.as_json(poses.look_at([4.0 * math.cos(a), 4.0 * math.sin(a), 1.0], [0, 0, 0], 16, 16))
+                    for a in (0.0, 2.0, 4.0)]
+            (base / "out").mkdir()
+            spec = {"mesh": str(base / "s.npz"), "init": str(base / "s-model.npz"), "ref_mesh": str(base / "ref.npz"),
+                    "ref_model": str(base / "ref-model.npz"), "pool": pool, "seconds": 3.0, "seed": 0,
+                    "device": "cpu", "out": str(base / "out")}
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(distillchild.main([json.dumps(spec)]), 0)
+            summary = json.loads(out.getvalue().splitlines()[-1])
+            self.assertGreater(summary["steps"], 0)
+            self.assertLessEqual(summary["loss_last"], summary["loss_first"])
+            fitted, meta = tetloop.load_model(base / "out" / "model.npz")
+            self.assertEqual(meta["mesh_sha256"], small.meta["sha256"])
+            self.assertEqual(fitted["sh"].shape, sh.shape)
+            self.assertFalse(np.array_equal(fitted["density"], density))
+
+class CliTest(unittest.TestCase):
+    def test_the_cli(self):
+        with mock.patch.object(guardcal, "calibrate", return_value={"passed": True, "scenes": {}, "seeds": 1,
+                                                                     "models_note": ""}) as cal, \
+                mock.patch("fitrun.subreaper"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            import tempfile
+            with tempfile.TemporaryDirectory() as tmp:
+                rc = guardcal.main(["--scene", "lego:m:o:t", "--candidate", "tet-2-r10=/c", "--levels", "0.1,0.3",
+                                    "--distill-seconds", "0", "--seeds", "3", "--caps", "45", "--views", "10",
+                                    "--device", "cpu", "--out", f"{tmp}/o.json", "--table", f"{tmp}/o.md"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(Path(f"{tmp}/o.md").read_text().startswith("# Part 2 guard calibration"))
+        scenes, frozen, candidates, levels, distill, seeds, caps, views, runner = cal.call_args.args
+        self.assertEqual((scenes, frozen, candidates), ([("lego", Path("m"), Path("o"), Path("t"))], None,
+                                                        [("tet-2-r10", Path("/c"))]))
+        self.assertEqual((levels, distill, seeds, caps, views, runner.device), ((0.1, 0.3), 0.0, 3, (45.0,), 10, "cpu"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(guardcal.main(["--out", "o", "--table", "t"]), 2)
+            self.assertEqual(guardcal.main(["--scene", "a:b:c:d", "--levels", "1.0", "--out", "o", "--table", "t"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

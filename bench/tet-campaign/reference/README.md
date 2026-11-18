@@ -94,7 +94,7 @@ whatever the fresh poses show (tet-4 round 7). The fixed poses are public (their
 `renderqual.py`, which agents can read), so the check guards against accidents, such as scheduling or
 state carried between frames, not against an adversary: a renderer that caches images by camera passes
 it, and state carried across poses on purpose is left to Book's review of each diff. `repeatdiag.py`
-records those pairs without judging them, to set the floor and the set. bench times the frames over a pipe, per scene, against the reference's
+records those pairs without judging them, to set the floor and the set. `guardcal.py` measures honest changed models for Part 2's fresh-pose guard, which compares a model's images against `tetref`'s on the test cameras and on fresh poses: the reference with its shortest edges collapsed (`simplify.py`), plain and fitted to `tetref`'s renders for a few minutes (`distillchild.py`), to set the guard's margin and its per-view cap; none of the three is a gate check. bench times the frames over a pipe, per scene, against the reference's
 frozen frame times, spot-checks two timed frames against `tetref`, and reports each scene's speedup
 and their geometric mean, the campaign's headline. Peak GPU memory must stay under 8,000 MiB. Every
 child that runs candidate code is confined (`landlock.py`): it reads only what it is given, writes
