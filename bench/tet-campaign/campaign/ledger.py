@@ -5,6 +5,7 @@
     python3 -I ledger.py next CAMPAIGN_DIR [--shell]  # resumes, then prints the next round, or the stop
     python3 -I ledger.py start CAMPAIGN_DIR ROUND ATTEMPT --from WHERE --candidate-sha256 H
     python3 -I ledger.py end CAMPAIGN_DIR OUTCOME.json
+    python3 -I ledger.py regate CAMPAIGN_DIR REGATE.json
     python3 -I ledger.py note CAMPAIGN_DIR TEXT
     python3 -I ledger.py markdown CAMPAIGN_DIR OUT.md
 
@@ -13,6 +14,7 @@ CAMPAIGN_DIR/ledger.jsonl holds one JSON record per line:
     campaign     once, first: the name, the rules' parameters, the reference's freeze-time fit
     round_start  round, attempt, its directory, what it was seeded from, the seed's tree hash
     round_end    the outcome (outcome.py): accepted, refused, infrastructure or pipeline, and why
+    regate       the best candidate's gate checks run again (regate.py): passed, failed or infrastructure
     note         something the driver saw that is not a round (a skipped start)
     stop         why the campaign ended
 
@@ -32,6 +34,19 @@ reference, at a speedup of 1; an accepted candidate becomes the best when its
 gate speedup (the speed check's geometric mean over the scenes, decision 12) beats the
 best's by at least min_improvement, the freeze's noise floor (freeze.json
 reference.min_improvement, passed to init).
+
+A defective best is dethroned. A round refused by its verifier (refused_by
+"verdict fail") may have found a defect it inherited from the best it started
+from, and can only refuse itself (tet-4: rounds 8 and 9 each found round 7's
+slot drain, and round 7, then round 10 built on it, stayed best). So after
+such a round, before anything else, the best is re-gated (next prints
+regate=...): its renderqual run again on fresh poses, with the repeat check.
+The verifier's word only calls for this; the gate decides it. A best whose
+re-gate fails is dethroned, and the best falls back to the new best before it,
+which is re-gated in turn, down to the reference if need be; a re-gate that
+passes, or meets infrastructure, leaves the best standing. The fallback is
+always an earlier new best, never an accepted round that was not one: that
+round started from a best now dethroned, or from one before it.
 
 ledger.md, which the agents read, gives per round the hypothesis, the outcome,
 the gate check that refused it, the worst PSNR per scene against the reference's
@@ -129,11 +144,24 @@ class State:
         self.counted = [r for r in self.ends if r["outcome"] in COUNTED]
         self.infrastructure = [r for r in self.ends if r["outcome"] == "infrastructure"]
         self.pipeline = [r for r in self.ends if r["outcome"] == "pipeline"]
+        self.regates = [r for r in records if r["type"] == "regate"]
+        self.dethroned = {r["round"]: r for r in self.regates if r["outcome"] == "failed"}
         self.best = {"from": "reference", "candidate_sha256": None, "speedup": 1.0, "round": 0}
         for end in self.ends:
-            if end["outcome"] == "accepted" and end.get("new_best"):
+            if end["outcome"] == "accepted" and end.get("new_best") and end["round"] not in self.dethroned:
                 self.best = {"from": end["dir"], "candidate_sha256": end["candidate_sha256"],
                              "speedup": end["speedup"], "round": end["round"]}
+
+    def regate_due(self):
+        """{"round", "after", "dir", "candidate_sha256"}: the best, to be re-gated after the last round its
+        verifier refused, if that round came after the best and the best has not been re-gated after it."""
+        trigger = next((e for e in reversed(self.counted) if e.get("refused_by") == "verdict fail"), None)
+        if trigger is None or self.best["round"] == 0 or trigger["round"] <= self.best["round"]:
+            return None
+        if any(r["round"] == self.best["round"] and r["after"] == trigger["round"] for r in self.regates):
+            return None
+        return {"round": self.best["round"], "after": trigger["round"], "dir": self.best["from"],
+                "candidate_sha256": self.best["candidate_sha256"]}
 
     def open_start(self):
         """The round that started and has not ended, if any."""
@@ -243,6 +271,11 @@ def markdown(state: State) -> str:
         outcome = e["outcome"] + (" (new best)" if e.get("new_best") else "")
         if e["outcome"] == "infrastructure":
             outcome += f": {e['cause']}; rerun"
+        for r in state.regates:
+            if r["round"] == e["round"]:
+                outcome += (f"; re-gated after round {r['after']}: {r['outcome']}"
+                            + (f" ({r['reason']})" if r["outcome"] != "passed" and r.get("reason") else "")
+                            + ("; dethroned" if r["outcome"] == "failed" else ""))
         lines.append("| " + " | ".join([
             f"{e['round']}" + (f" (attempt {e['attempt']})" if e["attempt"] > 1 else ""),
             cell(outcome), cell(e.get("refused_by")),
@@ -275,7 +308,14 @@ def main(argv=None) -> int:
         elif command == "next":
             state = resume(campaign)
             reason = state.stop_reason()
-            if reason is not None:
+            due = state.regate_due() if not state.pipeline and not state.stopped else None
+            if due is not None:
+                # Before the stop, too: a campaign's best is settled before it ends.
+                due = {"regate": due["round"], "after": due["after"], "dir": due["dir"],
+                       "candidate_sha256": due["candidate_sha256"]}
+                print("\n".join(f"{k}={v}" for k, v in due.items()) if "--shell" in rest
+                      else json.dumps(due, sort_keys=True))
+            elif reason is not None:
                 if not state.stopped:
                     append(campaign, {"type": "stop", "reason": reason})
                 print("stop=1" if "--shell" in rest else json.dumps({"stop": reason}))
@@ -313,6 +353,17 @@ def main(argv=None) -> int:
                 return 1
             record = append(campaign, {**state.judge_new(outcome), "type": "round_end", "dir": start["dir"]})
             print(json.dumps({k: record[k] for k in ("outcome", "cause", "new_best", "improvement")}))
+        elif command == "regate":
+            result = json.loads(Path(rest[0]).read_text())
+            due = State(read(campaign)).regate_due()
+            if due is None or (due["round"], due["after"]) != (result.get("round"), result.get("after")):
+                print("ledger: that is not the re-gate due", file=sys.stderr)
+                return 1
+            if result.get("outcome") not in ("passed", "failed", "infrastructure"):
+                print(f"ledger: unknown re-gate outcome {result.get('outcome')!r}", file=sys.stderr)
+                return 1
+            record = append(campaign, {**result, "type": "regate"})
+            print(json.dumps({k: record.get(k) for k in ("round", "after", "outcome", "reason")}))
         elif command == "note":
             append(campaign, {"type": "note", "text": " ".join(rest)})
         elif command == "markdown":

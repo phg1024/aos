@@ -17,6 +17,7 @@ recordcheck, purity, build and renderqual, and the ledger ranks by bench's geome
 | `outcome.py` | One round's outcome from the verdict artifact, the gate's saved reports and the bench record |
 | `identity.py` | The model endpoint's identity, before and after each round; the key stays in its file |
 | `treehash.py` | A candidate's tree hash after the size cap; `--keep` keeps a read-only copy by its hash |
+| `regate.py` | A kept candidate's gate checks again, with no agents: the driver's re-gate of the best, and `--checks archive,purity,build,renderqual,speed` for re-gating past bests post hoc |
 | `campaign.sh` | The Ray entrypoint: one gated `aos run` per round |
 | `analyze.py` | Measures 4–7 from the ledger and each round's state; 1–3 with the post-hoc grade |
 
@@ -32,6 +33,7 @@ hidden/          lego-test, ficus, ficus-test: the verifier and the gate only
 staged.json      the staged directories' tree hashes
 campaigns/<name>/
   ledger.jsonl   ledger.md   identity.json   candidates/<tree hash>/   jobs/<utc>-<pid>/
+  regates/<best round>-after-<round>/  regate.json  build.json  renderqual.json
   rounds/<NN>-<attempt>/  workspace/candidate  bench  verification/gate  ledger  trusted
                           coordinator  state  workflow.json  run.log  outcome.json
 ```
@@ -76,6 +78,33 @@ not inherit the driver's lock, so a scope that outlives its driver cannot hold i
 Inside a round a cgroup does not help, so `bench.py` and `renderqual.py` check the card with
 `memcap.py` before, during and after every timed section: a compute process outside their own
 tree makes the section infrastructure ("card busy").
+
+## The gate's settings for every agent, and a defective best
+
+The gate's children run with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` and
+`OMP_NUM_THREADS=8` (`fitrun.child_env`, `childrun.ALLOC_CONF`). The driver reads both from that code
+and exports them, and `aos` passes its environment to every run, so a verifier measures what the gate
+will (tet-5 round 6's verifier measured peak memory without the allocator setting and failed a
+correct candidate).
+
+A verifier can only refuse its own round, even when the defect it found came with the best the round
+started from (tet-4: rounds 8 and 9 found round 7's slot drain; round 7, then round 10 built on it,
+stayed best). So after a round refused by its verifier (`refused_by` "verdict fail"), the next thing
+the driver does, before another round or the stop, is re-gate the best: `regate.py` builds the kept
+candidate and runs renderqual on it again, fresh poses and the repeat check. A best that fails is
+dethroned in the ledger, and the best falls back to the new best before it, which is re-gated in
+turn; one that passes, or meets infrastructure, stands. The verifier's word only calls for the
+re-gate; the gate decides it. `ledger.md` shows each re-gate in the best's row.
+
+- A re-gate is a fresh draw, so a correct but borderline best can be dethroned by missing the
+  quality bar on new poses, not only by the repeat (tet-4 round 10's gate worst was 39.3 dB; tet-3
+  saw 3.8 dB of spread between draws on ship). That is the gate's own rule. `regate.json`'s reason
+  names the check and the scene that failed.
+- A re-gate that meets infrastructure leaves the best standing and is not retried: the due re-gate is
+  spent. A flaky node can therefore let a flagged best stand; `ledger.md` shows it.
+- The driver runs a re-gate outside any round's systemd scope. Its children are confined and are
+  killed by process group past their bound, and `health.sh` runs before the next round, but a process
+  a re-gate leaves behind is not recorded in any round's `leftovers.txt`.
 
 ## The gate checks' contract
 

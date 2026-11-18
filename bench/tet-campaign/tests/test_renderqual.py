@@ -58,6 +58,8 @@ if script == "preparechild.py":
     print("saved", flush=True)
     raise SystemExit(0)
 candidate = "build" in spec
+seen = set()
+(out / "poses.json").write_text(json.dumps(spec["poses"]))
 for k, cam in enumerate(spec["poses"]):
     K = np.array(cam["K"])
     img = np.full((cam["height"], cam["width"], 3), 0.4 + 0.001 * (K[0, 2] % 7), np.float32)
@@ -72,6 +74,12 @@ for k, cam in enumerate(spec["poses"]):
         img = img.astype(np.float64)
     if candidate and BEHAVIOUR == "shape":
         img = img[:, :-1]
+    # A camera rendered a second time in the same child comes out a little different (tet-4 round 7's drain).
+    if candidate and BEHAVIOUR == "flaky" and json.dumps(cam, sort_keys=True) in seen:
+        img = img + np.float32(0.01)
+    if candidate and BEHAVIOUR == "flaky-shape" and json.dumps(cam, sort_keys=True) in seen:
+        img = img[:, :-1]
+    seen.add(json.dumps(cam, sort_keys=True))
     np.save(out / f"pose-{{k}}.npy", img)
 (out / "results.json").write_text(json.dumps({{"inputs_unchanged": not (candidate and BEHAVIOUR == "mutate")}}))
 """
@@ -105,7 +113,9 @@ class PosesTest(unittest.TestCase):
         self.assertAlmostEqual(renderqual.psnr(a + 2.0, a + 1.0), renderqual.PSNR_CAP)  # both clamp to 1
 
 
-class CheckTest(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """Two scenes frozen, an empty candidate built, and a stub python for the children (test_repeatdiag's too)."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
@@ -149,6 +159,8 @@ class CheckTest(unittest.TestCase):
         json.dumps(report)
         return report
 
+
+class CheckTest(Fixture):
     def test_a_matching_candidate_passes(self):
         report = self.run_check(quick=True)
         self.assertTrue(report["passed"], report.get("reason"))
@@ -209,6 +221,58 @@ class CheckTest(unittest.TestCase):
         self.assertIn("each one the freeze has", self.run_check(scenes=[("chair",) + self.scenes[0][1:]])["reason"])
         (self.cand / "tetcand" / "x.py").write_text("")
         self.assertIn("does not match the candidate", self.run_check(quick=True)["reason"])
+
+    def test_the_repeat(self):
+        # The candidate's child renders the fixed poses, the fresh ones, then the fixed ones again; the reference's,
+        # the fresh ones alone. An exact candidate's pairs are equal.
+        logged = []
+        real = childrun.batch
+        with mock.patch.object(childrun, "batch", side_effect=lambda python, spec, *a: (logged.append(spec),
+                                                                                         real(python, spec, *a))[1]):
+            report = self.run_check(quick=True)
+        self.assertTrue(report["passed"], report.get("reason"))
+        lego = report["scenes"]["lego"]
+        fixed = sum(renderqual.REPEAT["counts"].values())
+        self.assertEqual((lego["repeat"]["poses"], lego["repeat"]["worst"], lego["repeat"]["floor"]),
+                         (fixed, 300.0, renderqual.REPEAT["floor"]))
+        self.assertEqual([r["class"] for r in lego["repeat"]["frames"]],
+                         [c for c in poses.CLASSES for _ in range(renderqual.REPEAT["counts"][c])])
+        cand, ref = logged[:2]
+        self.assertEqual(len(cand["poses"]), 2 * fixed + lego["poses"])
+        self.assertEqual(cand["poses"][:fixed], cand["poses"][-fixed:])
+        self.assertEqual(cand["poses"][fixed:-fixed], ref["poses"])
+        # The fixed poses are the scene's in every run, whatever the fresh seed; another scene's are its own.
+        again = []
+        with mock.patch.object(childrun, "batch", side_effect=lambda python, spec, *a: (again.append(spec),
+                                                                                         real(python, spec, *a))[1]):
+            self.run_check(quick=True)
+        self.assertEqual(again[0]["poses"][:fixed], cand["poses"][:fixed])
+        self.assertNotEqual(again[0]["poses"][fixed:-fixed], cand["poses"][fixed:-fixed])
+        self.assertNotEqual(logged[2]["poses"][:fixed], cand["poses"][:fixed])
+
+    def test_a_candidate_whose_repeat_differs_fails(self):
+        # 40 dB between its two renders: above the quality bar on every fresh pose, under the repeat's floor.
+        report = self.run_check("flaky", quick=True)
+        self.assertFalse(report["passed"])
+        lego = report["scenes"]["lego"]
+        self.assertEqual(lego["psnr"]["worst"], 300.0)
+        self.assertAlmostEqual(lego["repeat"]["worst"], 40.0, places=3)
+        self.assertIn("rendered twice in one child differs, 40.00 dB, under 100", report["reason"])
+        self.assertIn(f"{sum(renderqual.REPEAT['counts'].values())} of", report["reason"])
+        wrong = self.run_check("flaky-shape", quick=True)
+        self.assertIn("repeat: second render: shape", wrong["reason"])
+
+    def test_the_repeat_recorded_unjudged_and_against_the_reference(self):
+        # repeatdiag.py's form: no floor, so nothing fails on it, and the reference renders the fixed poses too.
+        report = self.run_check("flaky", quick=True, repeat=dict(renderqual.REPEAT, floor=None, reference=True))
+        self.assertTrue(report["passed"], report.get("reason"))
+        rows = report["scenes"]["lego"]["repeat"]["frames"]
+        self.assertTrue(all(abs(r["psnr"] - 40.0) < 1e-3 and r["reference"][0] == 300.0
+                            and abs(r["reference"][1] - 40.0) < 1e-3 and r["pairs"] > 0 for r in rows))
+        none = self.run_check(quick=True, repeat=dict(renderqual.REPEAT, counts={}))
+        self.assertTrue(none["passed"])
+        self.assertEqual((none["scenes"]["lego"]["repeat"]["poses"], none["scenes"]["lego"]["repeat"]["worst"]),
+                         (0, None))
 
     def test_the_check_is_a_subreaper(self):
         # So that a process a candidate's child leaves behind (setsid) is its own to find and kill (pa-r1: the

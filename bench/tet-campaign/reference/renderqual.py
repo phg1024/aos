@@ -14,9 +14,15 @@ the gate's form), and per scene, in a new directory deleted whatever happens:
 4. the candidate's frames (renderchild.py, batch: its load and render on the artifact), then the
    reference's, tetref in float32 under no_grad on the original model, each confined and watched by memcap;
 5. per pose: the image [H, W, 3], float32 and finite, and its PSNR against the reference's (both clamped to
-   [0, 1], as scoring clamps them; capped at PSNR_CAP); the artifact's tensors and the cameras unchanged.
-A scene passes when every pose's image is right, its mean PSNR is at least the freeze's psnr_mean_min (40 dB)
-and its worst at least psnr_worst_min (35 dB). The report holds per scene the PSNR, mean and worst, overall
+   [0, 1], as scoring clamps them; capped at PSNR_CAP); the artifact's tensors and the cameras unchanged;
+6. the repeat: the candidate's child renders a fixed set of poses (REPEAT: drawn from a fixed seed and the
+   scene's name, the same in every round) before the fresh ones and again after them, and each pair's PSNR,
+   one render against the other, must be at least REPEAT["floor"]. A renderer whose image depends on
+   scheduling or on what it rendered before fails here whatever its fresh poses show (tet-4 round 7 dropped
+   hits when its slot grants drained a buffer, and its gate's draw stayed above the bar); an exact renderer's
+   repeats differ by atomic-add order and ties in unstable sorts, about 100 dB or more.
+A scene passes when every pose's image is right, its mean PSNR is at least the freeze's psnr_mean_min (40 dB),
+its worst at least psnr_worst_min (35 dB), and every repeat pair at least REPEAT["floor"]. The report holds per scene the PSNR, mean and worst, overall
 and per class, the prepare's seconds and the artifact's tet count, per-tet values and aux bytes. The check
 passes when every scene does. A child failure the parent reads as the infrastructure's (a foreign process on
 the card, a signal it did not send, the node check failing) is reported as "infrastructure". The check is a
@@ -35,6 +41,7 @@ import shutil
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -53,6 +60,15 @@ POSES = {"ring": 8, "near": 6, "frame": 6}
 QUICK_POSES = {"ring": 2, "near": 1, "frame": 1}
 PSNR_CAP = 300.0
 RENDER_LIMIT = 900.0
+# The repeat (6): the fixed poses' counts, their seed, and the floor a pair must reach; floor None records the
+# pairs without judging them (repeatdiag.py's form), and "reference": True also renders them by the reference.
+# The floor, from repeatdiag on the node (2026-11-18, runs A: 3 fresh draws, B: 2 of tet-4 round 7's gate draw):
+# the exact candidates' worst pair was 178.0 dB (tet-5 r10) and 170.3 dB (tet-2 r10); tet-4 r7's and r10's,
+# 53.5-55.9 dB (ship near 6). ficus near 7 repeated at 66-69 dB in every r7 run; ficus 15, lego 15 and ship 5 and
+# 6 fell to 54-98 dB in some runs and above 100 dB in others. 100 dB, not the 80 that ficus 7 alone would carry,
+# fails each run on more than one pair, and stays far above a renderer whose float32 atomic adds land in another
+# order (about 1e-7 apart, near 138 dB; tet-5 round 6's verifier saw 1.2e-7).
+REPEAT = {"counts": {"ring": 2, "near": 8, "frame": 8}, "seed": 20261118, "floor": 100.0, "reference": False}
 
 
 def psnr(a: np.ndarray, b: np.ndarray) -> float:
@@ -61,22 +77,56 @@ def psnr(a: np.ndarray, b: np.ndarray) -> float:
     return PSNR_CAP if mse == 0 else min(-10 * math.log10(mse), PSNR_CAP)
 
 
-def compare(got: Path, want: Path, camera: dict) -> dict:
-    """{"psnr"} of a candidate's frame against the reference's, or {"error"}."""
+def image(got: Path, camera: dict) -> tuple:
+    """(the candidate's frame, None), or (None, why it is not one): [H, W, 3], float32 and finite."""
     if not got.is_file():
-        return {"error": "no image"}
+        return None, "no image"
     try:
         a = np.load(got, allow_pickle=False)
     except (OSError, ValueError) as e:
-        return {"error": f"not an array: {e}"}
+        return None, f"not an array: {e}"
     shape = (int(camera["height"]), int(camera["width"]), 3)
     if a.shape != shape:
-        return {"error": f"shape {list(a.shape)}, want {list(shape)}"}
+        return None, f"shape {list(a.shape)}, want {list(shape)}"
     if a.dtype != np.float32:
-        return {"error": f"dtype {a.dtype}, want float32"}
+        return None, f"dtype {a.dtype}, want float32"
     if not np.isfinite(a).all():
-        return {"error": "not finite"}
-    return {"psnr": psnr(a, np.load(want))}
+        return None, "not finite"
+    return a, None
+
+
+def compare(got: Path, want: Path, camera: dict) -> dict:
+    """{"psnr"} of a candidate's frame against the reference's, or {"error"}."""
+    a, error = image(got, camera)
+    return {"error": error} if error else {"psnr": psnr(a, np.load(want))}
+
+
+def repeat_poses(name: str, mesh, repeat: dict) -> list:
+    """The scene's fixed poses, [(class, camera, pairs)]: the same in every round and every process."""
+    if not any(repeat["counts"].values()):
+        return []
+    rng = np.random.default_rng([repeat["seed"], zlib.crc32(name.encode())])
+    return poses.draw(rng, mesh.vertices, mesh.tets, repeat["counts"])["poses"]
+
+
+def repeats(out: Path, fixed: list, drawn: int, reference: Path | None) -> list:
+    """Per fixed pose, its two renders in the candidate's child (pose-<i> before the fresh poses, the same
+    after them): {"class", "pairs", "psnr"} of one against the other, or {"error"}; with the reference's
+    renders (after the fresh ones), "reference": [the first's PSNR against it, the second's]."""
+    rows = []
+    for i, (cls, cam, pairs) in enumerate(fixed):
+        row = {"class": cls, "pairs": int(pairs)}
+        first, error = image(out / f"pose-{i}.npy", cam)
+        second, error2 = image(out / f"pose-{len(fixed) + drawn + i}.npy", cam)
+        if error or error2:
+            rows.append({**row, "error": f"{'first' if error else 'second'} render: {error or error2}"})
+            continue
+        row["psnr"] = psnr(first, second)
+        if reference is not None:
+            want = np.load(reference / f"pose-{drawn + i}.npy")
+            row["reference"] = [psnr(first, want), psnr(second, want)]
+        rows.append(row)
+    return rows
 
 
 def summary(values: list) -> dict:
@@ -89,7 +139,8 @@ def freeze_scenes(frozen: Path) -> tuple:
 
 
 def check_scene(name: str, mesh_path: Path, model_path: Path, want: dict, quality: dict, build_dir: Path, rng,
-                counts: dict, work: Path, device: str, confine, python: str, nvml, health) -> dict:
+                counts: dict, work: Path, device: str, confine, python: str, nvml, health,
+                repeat: dict = REPEAT) -> dict:
     row = {"passed": False, "reason": ""}
 
     def failed(reason: str, infrastructure: bool = False) -> dict:
@@ -104,6 +155,8 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, want: dict, qualit
     cams = [cam for _, cam, _ in drawn["poses"]]
     classes = [cls for cls, _, _ in drawn["poses"]]
     row["poses"] = len(cams)
+    fixed = repeat_poses(name, mesh, repeat)
+    fixed_cams = [cam for _, cam, _ in fixed]
     prep = work / "prepare"
     prep.mkdir()
     (prep / "artifact").mkdir()
@@ -119,15 +172,18 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, want: dict, qualit
     if not check["passed"]:
         return failed(f"artifact: {check['reason']}")
     renders = {}
-    for who, spec, read in (
+    # The candidate renders the fixed poses, the fresh ones, then the fixed ones again, in one child; the
+    # reference, the fresh ones (and the fixed ones once, for repeatdiag.py).
+    reference_cams = cams + (fixed_cams if repeat.get("reference") else [])
+    for who, spec, read, posed in (
             ("candidate", {"build": str(build_dir), "artifact": str(prep / "artifact")},
-             [HERE, build_dir, prep / "artifact"]),
+             [HERE, build_dir, prep / "artifact"], fixed_cams + cams + fixed_cams),
             ("reference", {"renderer": "tetref", "mesh": str(mesh_path), "params": str(model_path),
-                           "dtype": "float32"}, [HERE, mesh_path, model_path])):
+                           "dtype": "float32"}, [HERE, mesh_path, model_path], reference_cams)):
         out = work / who
         out.mkdir()
         began = time.monotonic()
-        kind, reason = childrun.batch(python, dict(spec, device=device, out=str(out), poses=cams), read, out,
+        kind, reason = childrun.batch(python, dict(spec, device=device, out=str(out), poses=posed), read, out,
                                       gpu_of(device), nvml, confine, health, RENDER_LIMIT)
         # The child's whole run: setup (load() among it) and every pose. speed times setup alone and bounds it.
         row[f"{who}_seconds"] = round(time.monotonic() - began, 3)
@@ -139,14 +195,19 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, want: dict, qualit
     except (OSError, ValueError, KeyError):
         unchanged = False
     row["inputs_unchanged"] = unchanged
-    frames = [compare(renders["candidate"] / f"pose-{k}.npy", renders["reference"] / f"pose-{k}.npy", cam)
-              for k, cam in enumerate(cams)]
+    frames = [compare(renders["candidate"] / f"pose-{len(fixed) + k}.npy", renders["reference"] / f"pose-{k}.npy",
+                      cam) for k, cam in enumerate(cams)]
     errors = [(k, classes[k], f["error"]) for k, f in enumerate(frames) if "error" in f]
     values = [f["psnr"] for f in frames if "psnr" in f]
     row["psnr"] = {**summary(values), "classes": {c: summary([f["psnr"] for f, k in zip(frames, classes)
                                                               if k == c and "psnr" in f])
                                                    for c in poses.CLASSES if c in classes}}
     row["frames"] = [{"class": c, **f} for c, f in zip(classes, frames)]
+    pairs = repeats(renders["candidate"], fixed, len(cams), renders["reference"] if repeat.get("reference") else None)
+    paired = [r["psnr"] for r in pairs if "psnr" in r]
+    row["repeat"] = {"poses": len(fixed), "seed": repeat["seed"], "floor": repeat["floor"],
+                     "worst": min(paired) if paired else None, "frames": pairs}
+    errors += [(k, r["class"], f"repeat: {r['error']}") for k, r in enumerate(pairs) if "error" in r]
     if errors:
         return failed(f"{len(errors)} frames wrong; the first: pose {errors[0][0]} ({errors[0][1]}): {errors[0][2]}")
     if not unchanged:
@@ -156,6 +217,11 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, want: dict, qualit
     if row["psnr"]["worst"] < quality["psnr_worst_min"]:
         worst = classes[int(np.argmin(values))]
         return failed(f"psnr worst {row['psnr']['worst']:.2f} dB ({worst}), under {quality['psnr_worst_min']:g}")
+    low = [(k, r) for k, r in enumerate(pairs) if repeat["floor"] is not None and r["psnr"] < repeat["floor"]]
+    if low:
+        k, r = min(low, key=lambda kr: kr[1]["psnr"])
+        return failed(f"repeat: fixed pose {k} ({r['class']}) rendered twice in one child differs, "
+                      f"{r['psnr']:.2f} dB, under {repeat['floor']:g}; {len(low)} of {len(pairs)} pairs under it")
     return {**row, "passed": True}
 
 
@@ -181,7 +247,7 @@ def node_healthy() -> bool:
 
 def check(candidate: Path, build_dir: Path, frozen: Path, scenes: list, quick: bool = False, seed: int | None = None,
           device: str = "cuda", confine=landlock.confine, python: str = sys.executable, nvml=None,
-          health=node_healthy, workdir: Path | None = None) -> dict:
+          health=node_healthy, workdir: Path | None = None, repeat: dict = REPEAT) -> dict:
     """scenes: [(name, mesh, model)]."""
     replay = seed is not None
     seed = seed if replay else int.from_bytes(os.urandom(8), "little") >> 1
@@ -211,7 +277,7 @@ def check(candidate: Path, build_dir: Path, frozen: Path, scenes: list, quick: b
         try:
             report["scenes"][name] = check_scene(name, Path(mesh_path), Path(model_path), want[name], quality,
                                                  build_dir.resolve(), rng, QUICK_POSES if quick else POSES, work,
-                                                 device, confine, python, nvml, health)
+                                                 device, confine, python, nvml, health, repeat)
         except Exception as e:  # noqa: BLE001 - the gate needs a report, not a traceback
             report["scenes"][name] = {"passed": False, "reason": f"{type(e).__name__}: {e}"}
         finally:

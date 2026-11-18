@@ -92,6 +92,23 @@ export TORCH_CUDA_ARCH_LIST
 # a round's change is lost with it (smoke-1 round 2). aos passes its environment to every run; python -I ignores
 # it, which is why the writer's prompt asks for -B as well.
 export PYTHONDONTWRITEBYTECODE=1
+# The gate's measurement settings, the ones its children run under (fitrun.child_env with childrun.ALLOC_CONF:
+# the CUDA allocator's configuration and the thread count), for every agent process too: aos passes its
+# environment to every run, so a verifier's own measurement sees what the gate's will. tet-5 round 6's verifier
+# measured peak memory without expandable_segments and failed a correct candidate on it; round 7's set it by
+# hand and passed the same buffers. Read from the gate's code, never copied here.
+gate_env=$(python3 -I -c 'import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import childrun, fitrun
+env = fitrun.child_env(Path("/nonexistent"), childrun.ALLOC_CONF)
+for k in ("PYTORCH_CUDA_ALLOC_CONF", "OMP_NUM_THREADS"):
+    print(f"{k}={env[k]}")' "$ref") || { echo "campaign: cannot read the gate's settings from $ref" >&2; exit 5; }
+while IFS== read -r key value; do
+  [[ $key =~ ^(PYTORCH_CUDA_ALLOC_CONF|OMP_NUM_THREADS)$ && $value =~ ^[A-Za-z0-9_:.,]+$ ]] ||
+    { echo "campaign: a gate setting not as expected: $key=$value" >&2; exit 5; }
+  export "$key=$value"
+done <<< "$gate_env"
 # The plan's model settings, fixed for every round.
 export AOS_LLM_TEMPERATURE=0.6 AOS_LLM_TOP_P=0.95 AOS_LLM_THINKING_BUDGET=2048 AOS_LLM_MAX_TOKENS=12000 \
   AOS_LLM_CONTEXT_WINDOW=262144 AOS_LLM_BASE_URL AOS_LLM_MODEL
@@ -251,6 +268,57 @@ if [[ -n $open_round ]]; then
   fi
 fi
 
+# node_ready WHAT REMAINING SECONDS: what runs next (a round, a re-gate) may start: it fits before the next quiet
+# window, the node check passes, the freeze is as the manifest says, the staged data unchanged. Exits otherwise.
+node_ready() {
+  local wait_seconds
+  wait_seconds=$(python3 -I "$code/node/windows.py" --seconds "$3" \
+    ${AOS_P0_NOW:+--now "$AOS_P0_NOW"} 2>> "$job_dir/windows.txt") || wait_seconds=1
+  if [[ $wait_seconds != 0 ]]; then
+    say "$1 would cross a quiet window: ending the job for a resubmission after it"
+    echo "campaign $name: $2 not started; resubmit after the window" > "$job_dir/remaining.txt"
+    exit 8
+  fi
+  if ! AOS_CH13_RUNS=$campaign/rounds bash "$code/node/health.sh" > "$job_dir/health.txt" 2>&1; then
+    ledger note "$campaign" "$1 not started: the node check failed: $(grep -m1 '^health=' "$job_dir/health.txt")"
+    cat "$job_dir/health.txt" >&2
+    exit 3
+  fi
+  # The freeze: the code, frozen/ and frozen-models/ as the manifest says, read-only, the measured code
+  # unchanged (freezepkg.py --check). Anything else is a pipeline failure.
+  if ! python3 -I "$ref/freezepkg.py" --check --scratch "$root" --code "$code" > "$job_dir/freeze-check.json" 2>&1; then
+    ledger note "$campaign" "$1 not started: the freeze check failed: $(head -c 400 "$job_dir/freeze-check.json")"
+    cat "$job_dir/freeze-check.json" >&2
+    exit 5
+  fi
+  if ! python3 -I "$camp/stage.py" --verify "$root" 2> "$job_dir/stage.txt"; then
+    ledger note "$campaign" "$1 not started: the staged data changed"
+    cat "$job_dir/stage.txt" >&2
+    exit 6
+  fi
+}
+
+# regate_best ROUND AFTER DIR SHA: the best (round ROUND, kept as candidates/SHA) re-gated after round AFTER, its
+# verifier's refusal (ledger.py), and the result recorded: a best that fails is dethroned.
+regate_best() {
+  local rg=$campaign/regates/$1-after-$2 result
+  node_ready "re-gating round $1" "the re-gate of round $1 after round $2" "$regate_seconds"
+  if [[ -e $rg ]]; then
+    chmod -R u+w "$rg" 2>/dev/null
+    mv "$rg" "$rg.abandoned-$(date -u +%Y%m%dT%H%M%SZ)" || exit 5
+  fi
+  mkdir -p "$rg" || exit 5
+  say "re-gating round $1, the best, after round $2's verifier refused it"
+  python3 -I "$camp/regate.py" --round "$1" --after "$2" --candidate "$campaign/candidates/$4" --sha256 "$4" \
+    --python "$py" --reference "$ref" --frozen "$frozen" --scene "lego:$frozen/meshes/lego.npz:$models/lego.npz" \
+    --scene "ficus:$hidden/ficus/mesh.npz:$hidden/ficus/model.npz" --scene "ship:$hidden/ship/mesh.npz:$hidden/ship/model.npz" \
+    --scene "drums:$hidden/drums/mesh.npz:$hidden/drums/model.npz" --out "$rg" > "$rg/regate.json" 2> "$rg/regate.err" ||
+    { cat "$rg/regate.err" >&2; exit 5; }
+  result=$(ledger regate "$campaign" "$rg/regate.json") || exit 5
+  say "re-gate of round $1: $result"
+}
+regate_seconds=5400
+
 done_rounds=0
 while (( done_rounds < rounds )); do
   next=$(ledger next "$campaign" --shell 2> "$job_dir/next.err") || { cat "$job_dir/next.err" >&2; exit 5; }
@@ -259,37 +327,21 @@ while (( done_rounds < rounds )); do
     say "$(cat "$job_dir/next.err")"
     exit 0
   fi
-  n= attempt= dir= best_from= best_sha256=
+  n= attempt= dir= best_from= best_sha256= regate= after= regate_sha256=
   while IFS== read -r key value; do
     case $key in round) n=$value ;; attempt) attempt=$value ;; dir) dir=$value ;;
-      best_from) best_from=$value ;; best_sha256) best_sha256=$value ;; esac
+      best_from) best_from=$value ;; best_sha256) best_sha256=$value ;;
+      regate) regate=$value ;; after) after=$value ;; candidate_sha256) regate_sha256=$value ;; esac
   done <<< "$next"
+  if [[ -n $regate ]]; then
+    [[ $regate =~ ^[0-9]+$ && $after =~ ^[0-9]+$ && $regate_sha256 =~ ^[0-9a-f]{64}$ ]] ||
+      { echo "campaign: bad re-gate: $next" >&2; exit 5; }
+    regate_best "$regate" "$after" "$dir" "$regate_sha256"
+    continue
+  fi
   say "next: round $n attempt $attempt, from $best_from"
 
-  wait_seconds=$(python3 -I "$code/node/windows.py" --seconds "$((limit + kill_after))" \
-    ${AOS_P0_NOW:+--now "$AOS_P0_NOW"} 2>> "$job_dir/windows.txt") || wait_seconds=1
-  if [[ $wait_seconds != 0 ]]; then
-    say "round $n would cross a quiet window: ending the job for a resubmission after it"
-    echo "campaign $name: round $n attempt $attempt not started; resubmit after the window" > "$job_dir/remaining.txt"
-    exit 8
-  fi
-  if ! AOS_CH13_RUNS=$campaign/rounds bash "$code/node/health.sh" > "$job_dir/health.txt" 2>&1; then
-    ledger note "$campaign" "round $n not started: the node check failed: $(grep -m1 '^health=' "$job_dir/health.txt")"
-    cat "$job_dir/health.txt" >&2
-    exit 3
-  fi
-  # The freeze: the code, frozen/ and frozen-models/ as the manifest says, read-only, the measured code
-  # unchanged (freezepkg.py --check). Anything else is a pipeline failure.
-  if ! python3 -I "$ref/freezepkg.py" --check --scratch "$root" --code "$code" > "$job_dir/freeze-check.json" 2>&1; then
-    ledger note "$campaign" "round $n not started: the freeze check failed: $(head -c 400 "$job_dir/freeze-check.json")"
-    cat "$job_dir/freeze-check.json" >&2
-    exit 5
-  fi
-  if ! python3 -I "$camp/stage.py" --verify "$root" 2> "$job_dir/stage.txt"; then
-    ledger note "$campaign" "round $n not started: the staged data changed"
-    cat "$job_dir/stage.txt" >&2
-    exit 6
-  fi
+  node_ready "round $n" "round $n attempt $attempt" "$((limit + kill_after))"
   identity_check before; status=$?
   case $status in
     0) ;;

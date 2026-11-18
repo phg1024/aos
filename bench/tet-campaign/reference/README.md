@@ -87,7 +87,14 @@ Such rays have measure zero in real renders, and the PSNR bar absorbs them.
 `renderqual.py` (the gate) and `bench.py` (the speed) both run on four scenes: lego, whose mesh and
 model the agents see, and three no agent sees. renderqual draws its poses fresh each time, runs the
 candidate's prepare, checks the artifact, renders every pose with the candidate and with `tetref`, and
-judges each scene by PSNR. bench times the frames over a pipe, per scene, against the reference's
+judges each scene by PSNR. In the same child as the fresh poses, the candidate also renders a fixed
+set of poses (the same in every round) before them and again after them, and each repeated pair must
+match to `REPEAT["floor"]`: an image that depends on scheduling or on what was rendered before fails,
+whatever the fresh poses show (tet-4 round 7). The fixed poses are public (their seed is in
+`renderqual.py`, which agents can read), so the check guards against accidents, such as scheduling or
+state carried between frames, not against an adversary: a renderer that caches images by camera passes
+it, and state carried across poses on purpose is left to Book's review of each diff. `repeatdiag.py`
+records those pairs without judging them, to set the floor and the set. bench times the frames over a pipe, per scene, against the reference's
 frozen frame times, spot-checks two timed frames against `tetref`, and reports each scene's speedup
 and their geometric mean, the campaign's headline. Peak GPU memory must stay under 8,000 MiB. Every
 child that runs candidate code is confined (`landlock.py`): it reads only what it is given, writes

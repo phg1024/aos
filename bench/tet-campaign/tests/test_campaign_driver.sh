@@ -22,7 +22,21 @@ bad() { failed=1; echo "FAIL $1: $2"; [[ -r $T/out ]] && sed 's/^/  /' "$T/out" 
 UUID=GPU-11111111-2222-3333-4444-555555555555
 S=$T/scratch
 mkdir -p "$T/bin" "$S/envs/tet/bin" "$S/frozen" "$S/visible" "$S/hidden" "$S/start/renderer"
-printf '#!/bin/sh\nexit 0\n' > "$S/envs/tet/bin/python3"
+# The tet env's python: nothing, except for regate.py, whose build.py and renderqual.py write the reports
+# STUB_REGATE (pass or fail) says, and log what they were given to STUB_REGATE_LOG.
+cat > "$S/envs/tet/bin/python3" <<'STUB'
+#!/bin/bash
+script= report=
+[[ -n ${STUB_REGATE_LOG-} ]] && echo "$*" >> "$STUB_REGATE_LOG"
+while (( $# )); do case $1 in *build.py|*renderqual.py) script=${1##*/} ;; --report) report=$2; shift ;; esac; shift; done
+[[ -n $report && -n ${STUB_REGATE-} ]] || exit 0
+case $script:$STUB_REGATE in
+  build.py:*) echo '{"passed": true}' > "$report" ;;
+  renderqual.py:fail) echo '{"passed": false, "seed": 7, "reason": "ship: repeat: fixed pose 3 (near) rendered twice in one child differs, 41.00 dB, under 100", "scenes": {"ship": {"passed": false, "psnr": {"worst": 112.0}, "repeat": {"worst": 41.0}}}}' > "$report" ;;
+  renderqual.py:pass) echo '{"passed": true, "seed": 7, "scenes": {"ship": {"passed": true, "psnr": {"worst": 112.0}, "repeat": {"worst": 120.0}}}}' > "$report" ;;
+esac
+exit 0
+STUB
 mkdir -p "$S/code/workflows" "$S/frozen-models"
 cp -R "$pkg/phase0" "$pkg/phase1" "$pkg/reference" "$pkg/campaign" "$pkg/node" "$pkg/honest" "$S/code/"
 # The round templates beside the code (synced) or at the repository's root (a checkout).
@@ -85,6 +99,7 @@ with open(os.environ["STUB_LOG"], "a") as f:
                         "bench_config": os.environ.get("AOS_TET_BENCH_CONFIG"), "run": os.environ.get("AOS_CH13_RUN"),
                         "temperature": os.environ.get("AOS_LLM_TEMPERATURE"), "seed": refcommon.tree_hash(cand),
                         "dont_write_bytecode": os.environ.get("PYTHONDONTWRITEBYTECODE"),
+                        "alloc_conf": os.environ.get("PYTORCH_CUDA_ALLOC_CONF"), "omp": os.environ.get("OMP_NUM_THREADS"),
                         "pgid": os.getpgid(0)}) + "\n")
 if mode == "hang":
     time.sleep(600)
@@ -291,6 +306,11 @@ else
     '"temperature": "0.6"' '"key": ""' '"dont_write_bytecode": "1"'; do
     [[ $log == *"$want"* ]] || why="$why; aos not given $want"
   done
+  # The gate child's measurement settings, as its own code gives them (tet-5 round 6), for every agent process.
+  gate=$(python3 -I -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import childrun, fitrun
+e = fitrun.child_env(Path("/x"), childrun.ALLOC_CONF); print(e["PYTORCH_CUDA_ALLOC_CONF"], e["OMP_NUM_THREADS"])' "$S/code/reference")
+  [[ $(python3 -c 'import json,sys; r = json.loads(sys.argv[1]); print(r["alloc_conf"], r["omp"])' "$log") == "$gate" &&
+     $gate == "expandable_segments:True 8" ]] || why="$why; aos not given the gate's settings ($gate)"
   [[ -e $rd/fit.pgid ]] && why="$why; fit.pgid left behind"
   grep -q '| 1 | accepted (new best) |' "$S/campaigns/c1/ledger.md" || why="$why; ledger.md"
   [[ -z $why ]] && ok "accepted round: kept, recorded, configured" || bad "accepted round" "${why#; }"
@@ -520,6 +540,37 @@ drive STUB_AOS=accept AOS_TET_VARIANT=research -- c19 1
 drive STUB_AOS=accept AOS_TET_VARIANT=networked -- c21 1
 (( status == 2 )) && [[ ! -e $S/campaigns/c21 ]] && ok "an unknown variant is refused before anything" ||
   bad "unknown variant" "exit $status"
+
+# A best its later round's verifier refused is re-gated before the next round: dethroned when the re-gate's
+# renderqual fails (the next round starts from the reference), left standing when it passes.
+for result in fail pass; do
+  c=c24-$result
+  drive STUB_AOS=accept -- $c 1
+  drive STUB_AOS=budget -- $c 1
+  : > "$T/regate.log"
+  drive STUB_AOS=accept STUB_REGATE=$result STUB_REGATE_LOG="$T/regate.log" -- $c 1
+  regate=$(python3 -c 'import json,sys; r=[json.loads(l) for l in open(sys.argv[1])]; g=[x for x in r if x["type"]=="regate"]
+s=[x for x in r if x["type"]=="round_start"]
+print(len(g), g[0]["round"], g[0]["after"], g[0]["outcome"], s[-1]["round"], s[-1]["from"])' "$S/campaigns/$c/ledger.jsonl" 2>/dev/null)
+  if [[ $result == fail ]]; then want="1 1 2 failed 3 reference"; else want="1 1 2 passed 3 rounds/01-1"; fi
+  if (( status == 0 )) && [[ $regate == "$want" ]] && grep -q "renderqual.py .*--scene drums:$S/frozen-hidden/drums/mesh.npz" "$T/regate.log" &&
+     grep -q "build.py --candidate $S/campaigns/$c/candidates/" "$T/regate.log" &&
+     [[ -s $S/campaigns/$c/regates/1-after-2/regate.json && ! -e $S/campaigns/$c/regates/1-after-2/build ]]; then
+    ok "a best re-gated after its verifier's refusal: $result"
+  else bad "re-gate $result" "exit $status, '$regate'"; fi
+done
+grep -q "re-gated after round 2: failed (renderqual: ship: repeat: fixed pose 3 (near).*; dethroned" "$S/campaigns/c24-fail/rounds/03-1/ledger/ledger.md" &&
+  grep -q "Best so far: the reference" "$S/campaigns/c24-fail/rounds/03-1/ledger/ledger.md" &&
+  ok "the agents' ledger shows the best dethroned" || bad "dethroned in ledger.md" "$(grep -m1 '| 1 |' "$S/campaigns/c24-fail/rounds/03-1/ledger/ledger.md")"
+
+# The gate's settings are read from its code: one the driver cannot export as is stops it before any round.
+chmod u+w "$S/code/reference/childrun.py"
+cp "$S/code/reference/childrun.py" "$T/childrun.keep"
+sed -i.bak 's/^ALLOC_CONF = .*/ALLOC_CONF = "expandable_segments:True; rm -rf x"/' "$S/code/reference/childrun.py"
+drive STUB_AOS=accept -- c23 1
+(( status == 5 )) && grep -q "a gate setting not as expected: PYTORCH_CUDA_ALLOC_CONF=" "$T/out" && [[ ! -e $S/campaigns/c23/ledger.jsonl ]] &&
+  ok "a gate setting the driver cannot export as is stops it before anything" || bad "gate settings" "exit $status"
+cp "$T/childrun.keep" "$S/code/reference/childrun.py"; rm -f "$S/code/reference/childrun.py.bak"
 
 # The marker scan, over a /proc of our own (AOS_TET_PROC_ROOT): a process whose environ cannot be read is
 # passed over without a word in the log (tet-4: "Permission denied" for each), and a marked one is still killed.

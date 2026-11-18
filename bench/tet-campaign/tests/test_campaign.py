@@ -537,6 +537,95 @@ class LedgerTest(unittest.TestCase):
         s = self.run_round(end(1, "pipeline", cause="the archive's work hash is not the verdict's"))
         self.assertRegex(s.stop_reason(), "pipeline failure in rounds/01-1")
 
+    def regate(self, outcome, reason=""):
+        due = ledger.State(ledger.read(self.c)).regate_due()
+        ledger.append(self.c, {"type": "regate", "round": due["round"], "after": due["after"],
+                               "candidate_sha256": due["candidate_sha256"], "outcome": outcome, "reason": reason})
+        return ledger.State(ledger.read(self.c))
+
+    def test_tet4_replayed_with_regates(self):
+        # tet-4's rounds 1-9, as its ledger has them: round 7 a new best carrying the slot drain, rounds 8 and 9
+        # refused by verifiers that found it. Re-gated, round 7 fails its repeat and the best falls back to round 5.
+        c = Path(self.tmp.name) / "tet-4"
+        ledger.init(c, "tet-4", round_limit_seconds=9840, min_improvement=0.02)
+        self.c = c
+        speedups = {1: 2.9446, 3: 4.4227, 5: 4.8445, 7: 6.5251}
+        for n in range(1, 8):
+            s = self.run_round(end(n, "accepted", speedup=speedups[n]) if n in speedups else
+                               end(n, "refused", refused_by="verdict missing"))
+            self.assertIsNone(s.regate_due())  # a writer's failure calls for nothing
+        self.assertEqual(s.best["round"], 7)
+        s = self.run_round(end(8, "refused", refused_by="verdict fail"))
+        self.assertEqual(s.regate_due(), {"round": 7, "after": 8, "dir": "rounds/07-1", "candidate_sha256": "sha7"})
+        s = self.regate("failed", "renderqual: ship: repeat: fixed pose 3 (near) ... 46.3 dB, under 80")
+        self.assertEqual((s.best["round"], s.best["speedup"]), (5, 4.8445))
+        self.assertEqual(s.regate_due()["round"], 5)  # the fallback is re-gated in turn
+        s = self.regate("passed")
+        self.assertIsNone(s.regate_due())
+        self.assertEqual(s.best["from"], "rounds/05-1")
+        s = self.run_round(end(9, "refused", refused_by="verdict fail"))
+        self.assertEqual((s.regate_due()["round"], s.regate_due()["after"]), (5, 9))  # every refusal, fresh poses
+        s = self.regate("passed")
+        self.assertIsNone(s.regate_due())
+        # A round 10 is now judged against round 5's speed, not round 7's.
+        s = self.run_round(end(10, "accepted", speedup=5.0))
+        self.assertTrue(s.ends[-1]["new_best"])
+        text = ledger.markdown(s)
+        self.assertIn("| 7 | accepted (new best); re-gated after round 8: failed (renderqual: ship: repeat", text)
+        self.assertIn("; dethroned |", text)
+        self.assertIn("| 5 | accepted (new best); re-gated after round 8: passed; re-gated after round 9: passed |", text)
+
+    def test_what_calls_for_a_regate(self):
+        s = self.run_round(end(1, "refused", refused_by="verdict fail"))
+        self.assertIsNone(s.regate_due())  # the reference is never re-gated
+        s = self.run_round(end(2, "accepted", speedup=2.0))
+        self.assertIsNone(s.regate_due())  # round 1's refusal came before this best
+        for n, by in ((3, "gate check renderqual"), (4, "verdict missing"), (5, "evidence unverified: instrument rule")):
+            s = self.run_round(end(n, "refused", refused_by=by))
+            self.assertIsNone(s.regate_due(), by)
+        s = self.run_round(end(6, "refused", refused_by="verdict fail"))
+        self.assertEqual(s.regate_due()["round"], 2)
+        s = self.regate("infrastructure", "renderqual: card busy")
+        self.assertIsNone(s.regate_due())  # settled: the best stands
+        self.assertEqual(s.best["round"], 2)
+
+    def test_a_regate_comes_before_the_stop(self):
+        for n in range(1, 10):
+            s = self.run_round(end(n, "accepted", speedup=1.0 + n))
+        s = self.run_round(end(10, "refused", refused_by="verdict fail"))
+        self.assertEqual(s.stop_reason(), "10 rounds counted")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ledger.main(["next", str(self.c), "--shell"]), 0)
+        self.assertEqual(out.getvalue().split(), ["regate=9", "after=10", "dir=rounds/09-1", "candidate_sha256=sha9"])
+        self.assertIsNone(ledger.State(ledger.read(self.c)).stopped)
+        # The driver's result: a wrong round or outcome is refused; the right one recorded, then the stop.
+        r = Path(self.tmp.name) / "r.json"
+        for result, rc in (({"round": 8, "after": 10, "outcome": "passed"}, 1),
+                           ({"round": 9, "after": 10, "outcome": "fine"}, 1),
+                           ({"round": 9, "after": 10, "outcome": "failed", "reason": "renderqual: x"}, 0)):
+            r.write_text(json.dumps(result))
+            self.assertEqual(quiet(ledger.main, ["regate", str(self.c), str(r)]), rc, result)
+        # Round 9 dethroned: round 8 is due, then the campaign stops.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ledger.main(["next", str(self.c), "--shell"])
+        self.assertIn("regate=8", out.getvalue())
+        r.write_text(json.dumps({"round": 8, "after": 10, "outcome": "passed"}))
+        self.assertEqual(quiet(ledger.main, ["regate", str(self.c), str(r)]), 0)
+        self.assertEqual(quiet(ledger.main, ["next", str(self.c), "--shell"]), 0)
+        s = ledger.State(ledger.read(self.c))
+        self.assertEqual((s.stopped["reason"], s.best["round"]), ("10 rounds counted", 8))
+
+    def test_a_pipeline_failure_regates_nothing(self):
+        self.run_round(end(1, "accepted", speedup=2.0))
+        self.run_round(end(2, "refused", refused_by="verdict fail"))
+        self.run_round(end(3, "pipeline", cause="the archive's work hash is not the verdict's"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            ledger.main(["next", str(self.c), "--shell"])
+        self.assertEqual(out.getvalue().split(), ["stop=1"])
+
     def test_cli_next_start_end(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
