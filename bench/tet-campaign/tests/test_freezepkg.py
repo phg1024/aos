@@ -212,10 +212,18 @@ class CheckTest(Scratch):
             self.assertEqual(code[f"workflows/{name}"], freezepkg.sha256(self.S / "code" / "workflows" / name), name)
 
     def test_a_checkout_reads_both_templates_at_its_root(self):
-        # The tree the tests run from: no workflows/ beside the code, so both come from the repository's root.
-        hashes = freezepkg.code_hashes(CAMPAIGN)
+        # A checkout has no workflows/ beside the code: both come from the repository's root, two levels up. Built
+        # here from the synced tree, since the tests themselves run from either layout (the node's is synced).
+        repo = Path(self.tmp.name) / "repo"
+        code = repo / "bench" / "tet-campaign"
+        shutil.copytree(self.S / "code", code, ignore=shutil.ignore_patterns("workflows"))
+        (repo / "workflows").mkdir()
         for name in ("tet-round.json", "tet-round-research.json"):
-            self.assertEqual(hashes[f"workflows/{name}"], freezepkg.sha256(CAMPAIGN.parents[1] / "workflows" / name))
+            (repo / "workflows" / name).write_bytes((self.S / "code" / "workflows" / name).read_bytes() + b"\n")
+        hashes = freezepkg.code_hashes(code)
+        for name in ("tet-round.json", "tet-round-research.json"):
+            self.assertEqual(hashes[f"workflows/{name}"], freezepkg.sha256(repo / "workflows" / name))
+            self.assertNotEqual(hashes[f"workflows/{name}"], freezepkg.sha256(self.S / "code" / "workflows" / name))
 
     def test_a_missing_field(self):
         path = self.S / "frozen" / "freeze.json"
