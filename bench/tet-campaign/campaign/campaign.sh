@@ -158,13 +158,16 @@ record_scope() {
 }
 # kill_marked DIR: kills this user's processes whose environment names the round DIR (AOS_CH13_RUN), such
 # as a command an agent left running outside aos's group; health.sh would find them before the next round.
-# The driver's own environment never holds the variable. Needs /proc; prints what it killed.
+# The driver's own environment never holds the variable. Needs /proc (AOS_TET_PROC_ROOT, default /proc); prints
+# what it killed. A process of ours whose environ cannot be read (non-dumpable, as after a setuid exec) is
+# passed over quietly: tet-4's log carried a "Permission denied" for each.
 kill_marked() {
-  [[ -d /proc/self ]] || return 0
+  local proc=${AOS_TET_PROC_ROOT:-/proc}
+  [[ -d $proc/self ]] || return 0
   local p pids=()
-  for p in /proc/[0-9]*; do
+  for p in "$proc"/[0-9]*; do
     [[ -O $p ]] || continue
-    tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -qxF "AOS_CH13_RUN=$1" && pids+=("${p#/proc/}")
+    { tr '\0' '\n' < "$p/environ"; } 2>/dev/null | grep -qxF "AOS_CH13_RUN=$1" && pids+=("${p#"$proc"/}")
   done
   (( ${#pids[@]} )) || return 0
   kill -KILL "${pids[@]}" 2>/dev/null

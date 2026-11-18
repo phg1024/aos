@@ -521,6 +521,25 @@ drive STUB_AOS=accept AOS_TET_VARIANT=networked -- c21 1
 (( status == 2 )) && [[ ! -e $S/campaigns/c21 ]] && ok "an unknown variant is refused before anything" ||
   bad "unknown variant" "exit $status"
 
+# The marker scan, over a /proc of our own (AOS_TET_PROC_ROOT): a process whose environ cannot be read is
+# passed over without a word in the log (tet-4: "Permission denied" for each), and a marked one is still killed.
+proc=$T/proc
+mkdir -p "$proc/self" "$proc/999999990" "$proc/999999991"
+printf 'PATH=/bin\0AOS_CH13_RUN=%s\0' "$S/campaigns/c22/rounds/01-1" > "$proc/999999990/environ"
+chmod 000 "$proc/999999990/environ"
+printf 'PATH=/bin\0' > "$proc/999999991/environ"
+marked=$( (sleep 300 > /dev/null 2>&1 & echo $!) )
+mkdir -p "$proc/$marked"
+printf 'PATH=/bin\0AOS_CH13_RUN=%s\0' "$S/campaigns/c22/rounds/01-1" > "$proc/$marked/environ"
+drive STUB_AOS=accept AOS_TET_PROC_ROOT="$proc" -- c22 1
+killed=0; dead "$marked" && killed=1
+kill -KILL "$marked" 2>/dev/null
+lf=$S/campaigns/c22/rounds/01-1/leftovers.txt
+if (( status == 0 && killed )) && ! grep -q "environ" "$T/out" && [[ $(cat "$lf" 2>/dev/null) == "pid=$marked found=marker-after-stop_unit cmd=" ]]; then
+  ok "the marker scan passes over an environ it cannot read, quietly, and kills the marked process"
+else bad "unreadable environ" "exit $status, $(cat "$lf" 2>/dev/null)"; fi
+chmod 600 "$proc/999999990/environ"
+
 if [[ -d /proc/self ]]; then
   # No scope: the marker alone finds it.
   drive STUB_AOS=accept STUB_DETACH=1 STUB_NO_SCOPE=1 -- c8 1
