@@ -25,7 +25,7 @@
 <body>
   <div class="hero">
     <h1>Chapter 13, Part 2: the gate for changing the model</h1>
-    <p><b>Built and reviewed; committed as 62548f6, then fixed after the first smoke (section 7).</b> Part 2 (decisions 13, 14, 16) lets a candidate change the
+    <p><b>Built and reviewed; committed as 62548f6, then fixed after the first smoke (section 7) and the second (section 8).</b> Part 2 (decisions 13, 14, 16) lets a candidate change the
       fitted model in its <code>prepare</code> (simplify, re-mesh, re-fit, up to an hour a scene at the gate), so long as it
       stays a tetrahedral mesh in the reference's layout and its images stay within 5% of the reference model's on the
       held-out test photos. This page describes the gate as built on 2026-11-18, after Book's review of the first patch.</p>
@@ -131,6 +131,30 @@
       so and fails, rather than run it again with arguments removed.</li>
     <li><b>Before the next live smoke:</b> one scripted round through AOS on the start (the preflight's layer B
       reference case), whose verifier now runs renderqual exactly as its prompt gives it.</li>
+  </ul>
+  <h2>8. After the second smoke (p2-smoke-2, 2026-11-19)</h2>
+  <p>Three rounds, none infrastructure, round 3 a new best. Round 2 was refused &ldquo;verdict fail&rdquo; without the gate
+    running: the coordinator delegated to the writer twice (minutes 4&ndash;26 and 27&ndash;51), the benchmarker
+    finished at minute 54, and the verifier, with about 5 minutes left, declined to pass what it could not verify.
+    Its checks took 14 and 20 minutes in rounds 1 and 3.</p>
+  <ul>
+    <li><b>What the agents can see.</b> AOS puts a note of the time before every step of every agent:
+      &ldquo;budget time=&hellip; used=&hellip; left=&hellip;&rdquo;, for the tightest time budget over the agent and
+      whoever delegated to it, here the round's strict hour. The coordinator reads the round's minutes off it; it
+      had them in round 2 too, with only &ldquo;60 minutes in all&rdquo; to go by.</li>
+    <li><b>The structural part.</b> The writer holds a strict time budget of its own, 30 minutes a delegation. AOS
+      stops it then, with any command in flight, and the coordinator gets its exit (&ldquo;time budget
+      exceeded&rdquo;) and goes on. The writer's note then shows its own 30 minutes. The budget is per process, and
+      AOS has no per-agent total or deadline within a run, so a second delegation gets 30 minutes of its own.</li>
+    <li><b>The prompts, by that clock.</b> The coordinator hands the candidate to the benchmarker by minute 35,
+      tells each writer how many minutes it has (35 less those used, at most 30), and starts no writer from minute
+      20. The writer finishes within its minutes and keeps the candidate building whenever it could be stopped.
+      That leaves the benchmarker and the verifier 25 minutes. The agents' hour, the checks' bounds and every
+      measured file are unchanged.</li>
+    <li><b>Tests.</b> A scripted round through the real <code>aos</code> on the Mac, with this workflow and the
+      writer's budget cut to 3 s: AOS stops a 30 s command, and the coordinator, told so, writes its summary.
+      Layer B's new <code>overrun</code> case does the same on the node at 30 minutes: the writer is stopped,
+      the round is accepted.</li>
   </ul>
 </body>
 </html>

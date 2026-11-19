@@ -423,5 +423,36 @@ class LeftoverTest(unittest.TestCase):
                          [{"pid": None, "after_writer": None, "before_bench": None}])
 
 
+class OverrunTest(unittest.TestCase):
+    def test_the_writer_runs_past_its_budget(self):
+        script = preflight_rounds.SCRIPTS["overrun"]
+        runs = [s["tool_call"]["args"] for s in script["writer"][:2]]
+        self.assertEqual(runs, [{"command": "sleep 1190", "timeout": "1200s"}] * 2)
+        self.assertGreater(2 * 1190, preflight_rounds.make_workflow.WRITER_BUDGET_SECONDS)
+        self.assertLessEqual(1190, preflight_rounds.make_workflow.WRITER_BUDGET_SECONDS)
+        self.assertEqual(preflight_rounds.WRITER_STOPPED, "time budget exceeded: 1800s strict budget of writer")
+        self.assertEqual(script["coordinator"][1]["delegate"]["agent_id"], "writer")
+        self.assertEqual(script["coordinator"][2], preflight_rounds.TO_BENCH)
+
+    def test_what_the_row_says(self):
+        stopped = ('delegate_result agent=writer pid=pid-000003 exit_code=1 exit_reason="time budget exceeded: '
+                   '1800s strict budget of writer (pid-000003)" exit_retryable=true')
+        log = [{"role": "script coordinator 1", "at": 100.0, "since": []},
+               {"role": "script writer 0", "at": 101.0, "since": []},
+               {"role": "script writer 1", "at": 1291.0, "since": []},
+               {"role": "script coordinator 2", "at": 1903.5, "since": [stopped]}]
+        self.assertEqual(preflight_rounds.writer_overrun(log),
+                         {"stopped": True, "stepped_after": False, "seconds": 1803.5, "wrong": []})
+        went_on = [*log[:3], {"role": "script writer 2", "at": 2381.0, "since": []},
+                   {"role": "script coordinator 2", "at": 2382.0, "since": ["delegate_result exit_code=0"]}]
+        got = preflight_rounds.writer_overrun(went_on)
+        self.assertEqual((got["stopped"], got["stepped_after"], got["seconds"]), (False, True, 2282.0))
+        self.assertEqual(len(got["wrong"]), 3)
+        early = [log[0], {**log[3], "at": 400.0}]
+        self.assertEqual(preflight_rounds.writer_overrun(early)["wrong"],
+                         ["the writer ran 300.0 s, want its budget, 1800 s, and less than 2 minutes more"])
+        self.assertIsNone(preflight_rounds.writer_overrun([])["seconds"])
+
+
 if __name__ == "__main__":
     unittest.main()

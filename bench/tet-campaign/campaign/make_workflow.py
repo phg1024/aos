@@ -88,6 +88,14 @@ PREPARE_CHECK_SECONDS = 4500
 WRITER_RUN_SECONDS = 1200
 BENCH_RUN_SECONDS = 2400
 VERIFIER_RUN_SECONDS = PREPARE_CHECK_SECONDS + 300
+# The agents' hour, split so the verifier keeps its time (p2-smoke-2 round 2: two writer delegations took to minute 51
+# and the verifier, with 5 minutes left, declined to pass unverified; its checks took 14 and 20 minutes in rounds 1
+# and 3, the benchmarker 2 to 3). Every agent's step shows the time used and left (runtime.budgetNotes); the writer's
+# own budget, strict, is AOS's: it stops the writer that long into each delegation, the run going on. The other two
+# are the coordinator's, which it reads off that note: the hand-off to the benchmarker, and the last start of a writer.
+WRITER_BUDGET_SECONDS = 1800
+HANDOFF_SECONDS = 2100
+LAST_WRITER_SECONDS = 1200
 
 TASK = (
     f"Round __ROUND__ of a performance campaign on rendering a fitted model faster: a tetrahedral mesh with a density "
@@ -133,7 +141,12 @@ Work in this order, once each:
 4. Delegate to verifier. AOS attaches the benchmarker's latest published record to that delegation itself, and its result says so (attached=<id>); you may also name it in the delegation's artifacts field, but an id written in the goal attaches nothing. If the verifier says it cannot read the record, delegate to it again: AOS attaches the latest one. Do not change the candidate after this; do not delegate to writer or benchmarker again after the verifier, or the verdict goes stale. The one exception: if the verifier reports that AOS refuses its pass because the record's command cannot be accounted for, delegate to benchmarker once more to run its own command and publish again, then to verifier with the new record attached.
 5. Write {SUMMARY}: first line exactly "HYPOTHESIS: <one line saying what this round tried and why>", then the measured speedup as the record states it, the verifier's conclusion, and anything the next round should know. The HYPOTHESIS line, which later rounds read in the ledger, carries no quality figure (no PSNR, SSIM or dB) for a hidden scene or for the test photos. Then exit 0.
 
-You hold no run tool and cannot read the verifier's directory; the gate decides the round from the verifier's verdict and its own checks, not from your summary. The round has {AGENT_BUDGET_SECONDS // 60} minutes in all and is stopped when they run out."""
+You hold no run tool and cannot read the verifier's directory; the gate decides the round from the verifier's verdict and its own checks, not from your summary.
+
+Time: the round has {AGENT_BUDGET_SECONDS // 60} minutes in all, and AOS stops it when they run out, verdict or not; a round the verifier had no time to verify is refused. Each of your steps begins with a note of the time, "budget time={AGENT_BUDGET_SECONDS}s used=U left=L": U is the seconds the round has used so far, yours and your delegates'. The verifier needs about 20 minutes and the benchmarker about 3, so:
+- Delegate to benchmarker by minute {HANDOFF_SECONDS // 60} (U {HANDOFF_SECONDS}) at the latest, with the candidate as the writer left it, and to verifier as soon as the benchmarker returns.
+- In each delegation to writer, say in the goal how many minutes it has: {HANDOFF_SECONDS // 60} less the minutes used so far, and never more than {WRITER_BUDGET_SECONDS // 60}. AOS stops the writer {WRITER_BUDGET_SECONDS // 60} minutes into a delegation, cancelling whatever it is running; its delegate_result then says "time budget exceeded", and the candidate is what it left. Do not delegate to writer again after that.
+- The one exception to "once each" for the writer: if it returns before minute {LAST_WRITER_SECONDS // 60} (U under {LAST_WRITER_SECONDS}) without the change working, you may delegate to it once more, with a goal that says so and gives its minutes as above. From minute {LAST_WRITER_SECONDS // 60} on, never start the writer again."""
 
 WRITER = f"""You are the writer. You change the candidate {CAND} to implement the one optimization the coordinator names, and nothing else. {TASK}
 
@@ -145,6 +158,7 @@ Rules:
 - Build into your scratch directory, never into {CAND}: {PY} -I -B {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check lego with {PY} -I -B {REF}/renderqual.py --candidate {CAND} --build $TMPDIR/build --frozen {FROZEN} --scene lego:{FROZEN}/meshes/lego.npz:{MODELS}/lego.npz --quick, adding --prepare-seconds S to grant prepare S seconds (the default is {AGENT_PREPARE_SECONDS}): it checks the artifact, the repeat and the images against the reference renderer on fresh poses, but it has no test photos, so judge your model's quality yourself, against tetref's renders of the reference model or against lego's train photos in {VISIBLE}. To time it, write your own script in $TMPDIR that loads the build's tetcand and renders lego's artifact ({MODELS}/lego.npz holds density and sh; {FROZEN}/meshes/lego.npz the mesh) from ring poses at 400 x 400; only the benchmarker's run counts.
 - Leave nothing in {CAND} but source. Never import tetcand from {CAND} itself (import the build's copy), and run Python with -B: Python otherwise writes __pycache__ there (-I ignores PYTHONDONTWRITEBYTECODE), and a .pyc or any other non-source file fails {REF}/purity.py, which loses the round whatever it measured. Before you exit, remove any __pycache__ under {CAND}.
 - The ledger {LEDGER}/ledger.md lists what earlier rounds tried.
+Time: a delegation gives you at most {WRITER_BUDGET_SECONDS // 60} minutes, and the coordinator's goal says how many you have, which may be fewer: finish within them. AOS stops you {WRITER_BUDGET_SECONDS // 60} minutes into the delegation, cancelling any command in flight, and the candidate goes to the benchmarker and the verifier as you left it, building or not. Each of your steps begins with a note of the time left to you, "budget time=... used=U left=L". So keep the candidate building and correct whenever you could be stopped: one change at a time, checked before the next, and a change that does not work reverted before you try another; and give no command more time than you have left.
 When done, exit 0 with a short account of what you changed and how you checked it. If you could not make it work, restore what you changed or leave the package building and correct, and say so."""
 
 BENCHMARKER = f"""You are the benchmarker. You measure the candidate with the campaign's trusted benchmark and publish its record. You do not judge correctness and do not change the candidate.
@@ -302,6 +316,9 @@ SPEC = {
                 "tools": [*READ_TOOLS, "write_file", "edit_file", "run"],
                 "allow_gpu": GPU,
                 "max_run_seconds": WRITER_RUN_SECONDS,
+                # Strict: AOS ends the writer's process when it is spent; its delegator gets the exit and goes on.
+                # Per process, so a second delegation gets its own: the coordinator's prompt bounds when one starts.
+                "budget": {"seconds": WRITER_BUDGET_SECONDS, "strict_time": True},
             },
         },
         {

@@ -80,6 +80,47 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(make_workflow.round_limit_seconds(), 3600 + sum(
             int(c["timeout"][:-1]) for c in self.spec["verification"]["checks"]) + 300)
 
+    def test_the_verifier_keeps_its_time(self):
+        # p2-smoke-2 round 2: two writer delegations took the hour to minute 51, and the verifier, left 5 minutes
+        # of the 14 to 20 its checks took, declined to pass. AOS stops the writer at its own budget, strict; its
+        # delegator holds none to delegate, so the writer's own binds (capability.DeriveChildSet takes the tighter,
+        # and strict if either is).
+        mw = make_workflow
+        self.assertEqual(self.agents["writer"]["capabilities"]["budget"],
+                         {"seconds": mw.WRITER_BUDGET_SECONDS, "strict_time": True})
+        for aid, a in self.agents.items():
+            for cap in (a["capabilities"], a.get("delegable", {})):
+                if not (aid == "writer" and cap is a["capabilities"]):
+                    self.assertNotIn("budget", cap, aid)
+        # A writer's command fits in its budget; a writer delegated after step 1's few minutes ends by the hand-off;
+        # after the hand-off, the benchmarker's 3 minutes and the verifier's 20 fit in the hour.
+        self.assertLessEqual(mw.WRITER_RUN_SECONDS, mw.WRITER_BUDGET_SECONDS)
+        self.assertLessEqual(5 * 60 + mw.WRITER_BUDGET_SECONDS, mw.HANDOFF_SECONDS)
+        self.assertLess(mw.LAST_WRITER_SECONDS, mw.HANDOFF_SECONDS)
+        self.assertGreaterEqual(mw.AGENT_BUDGET_SECONDS - mw.HANDOFF_SECONDS, (3 + 20) * 60)
+        self.assertEqual(mw.round_limit_seconds(), 29640)  # the agents' hour and the checks' bounds, unchanged
+        coordinator, writer = self.agents["coordinator"]["system_prompt"], self.agents["writer"]["system_prompt"]
+        # The clock each reads: AOS's budget note, in its words.
+        self.assertIn('"budget time=3600s used=U left=L"', coordinator)
+        self.assertIn('"budget time=... used=U left=L"', writer)
+        for text in ("Delegate to benchmarker by minute 35 (U 2100) at the latest",
+                     "35 less the minutes used so far, and never more than 30",
+                     "AOS stops the writer 30 minutes into a delegation", '"time budget exceeded"',
+                     "before minute 20 (U under 1200)", "From minute 20 on, never start the writer again"):
+            self.assertIn(text, coordinator)
+        for text in ("at most 30 minutes", "AOS stops you 30 minutes into the delegation",
+                     "one change at a time, checked before the next"):
+            self.assertIn(text, writer)
+        self.assertNotIn("is stopped when they run out", coordinator)
+
+    @unittest.skipUnless((CAMPAIGN.parents[1] / "internal" / "runtime" / "budget.go").exists(), "AOS's source")
+    def test_the_prompts_quote_aos(self):
+        # The note's and the stop's words, as AOS writes them (runtime.budgetNotes, ErrTimeBudgetExceeded).
+        go = (CAMPAIGN.parents[1] / "internal" / "runtime" / "budget.go").read_text()
+        self.assertIn('"budget time=%ds used=%ds left=%ds"', go)
+        self.assertIn('errors.New("time budget exceeded")', go)
+        self.assertIn('"%w: %ds strict budget of %s"', go)
+
     def test_the_card_and_the_env(self):
         for aid in ("writer", "benchmarker", "verifier"):
             a = self.agents[aid]

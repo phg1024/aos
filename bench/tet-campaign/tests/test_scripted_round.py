@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -212,6 +213,38 @@ class ScriptedRoundTest(unittest.TestCase):
         writer = next(p for p in processes if p["role"] == "agent:writer")
         self.assertFalse(set(writer["capability_set"]["tools"]) & {"web_search", "web_fetch"})
         self.assertTrue((rd / "coordinator" / "summary.txt").read_text().startswith("HYPOTHESIS: "))
+
+    def test_a_writer_past_its_budget_is_stopped_and_the_round_goes_on(self):
+        # p2-smoke-2 round 2: the writers took the hour to minute 51, and the verifier had 5 minutes. The writer's
+        # budget, strict, is AOS's: it stops the writer and its command in flight, the coordinator is told so and
+        # goes on. As rendered, the template's budget; here 3 s, so that a 30 s command overruns it, and no card,
+        # which the Mac does not have (a run that names one is refused here). The node's own is layer B's overrun.
+        rd, _ = self.round_dir("06-1")
+        spec = json.loads((rd / "workflow.json").read_text())
+        writer = next(a for a in spec["agents"] if a["id"] == "writer")
+        self.assertEqual(writer["capabilities"]["budget"], {"seconds": 1800, "strict_time": True})
+        writer["capabilities"]["budget"]["seconds"] = 3
+        del writer["capabilities"]["allow_gpu"]
+        spec["verification"]["checks"], spec["verification"]["evidence"] = [], []
+        (rd / "workflow.json").write_text(json.dumps(spec))
+        script = {"coordinator": [preflight_rounds.to_writer(),
+                                  preflight_rounds.tool("list_dir", path="{round_dir}/workspace/candidate"),
+                                  preflight_rounds.SUMMARY, preflight_rounds.exit_(0, "round done")],
+                  "writer": [preflight_rounds.run("sleep 30", 60), preflight_rounds.exit_(0, "slept")]}
+        began = time.monotonic()
+        log, _ = self.play(rd, script)
+        self.assertLess(time.monotonic() - began, 25)
+        # Each step's clock: the writer's own budget, the coordinator's the run's.
+        self.assertRegex(log["script writer 0"], r"budget time=3s used=0s left=[23]s \(strict: the run is stopped when")
+        self.assertIn("budget time=120s used=", log["script coordinator 1"])
+        self.assertNotIn("script writer 1", log)  # stopped in its command, it took no step after
+        self.assertIn('delegate_result agent=writer', log["script coordinator 1"])
+        self.assertIn('exit_reason="time budget exceeded: 3s strict budget of writer (', log["script coordinator 1"])
+        self.assertIn("list_dir:map[", log["script coordinator 2"])
+        self.assertTrue((rd / "coordinator" / "summary.txt").read_text().startswith("HYPOTHESIS: "))
+        processes = json.loads((rd / "state" / "kernel" / "processes.json").read_text()).values()
+        budgets = {p["role"]: p["capability_set"].get("budget") for p in processes if p["role"].startswith("agent:")}
+        self.assertEqual(budgets, {"agent:coordinator": None, "agent:writer": {"seconds": 3, "strict_time": True}})
 
 
 if __name__ == "__main__":

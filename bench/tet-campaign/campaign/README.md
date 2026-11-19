@@ -129,6 +129,14 @@ uses; most rounds take far less. The counted rounds' time cap is ten rounds' bou
 grace) at least (`AOS_TET_TIME_CAP_SECONDS`; `ledger.py init` refuses less), so it never stops a campaign
 before its ten rounds.
 
+Within the agents' hour the verifier keeps its time (p2-smoke-2 round 2: two writer delegations ran to
+minute 51 and the verifier declined to pass unverified). The writer holds a strict budget of its own, 30
+minutes a delegation (`make_workflow.WRITER_BUDGET_SECONDS`): AOS stops it then, with its command in flight,
+and the coordinator, told so in the delegate_result, goes on. Every agent's step carries AOS's note of the
+time used and left; by it the coordinator hands the candidate to the benchmarker by minute 35, tells each
+writer how many minutes it has, and starts none from minute 20. Layer B's `overrun` case shows the stop
+on the node.
+
 The agents' own runs prepare on the short budget (3 minutes a scene, `freeze.json`
 agent_prepare_seconds): the writer's quick check, the benchmarker's bench (lego) and the verifier's
 renderqual. The verifier's renderqual judges the artifact, the repeat and the guard, and says whether

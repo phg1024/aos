@@ -56,6 +56,12 @@ The cases:
   pb-r1d's sleeper was gone by the time bench looked, and nothing in aos's run tool or the node's Ray (its
   subreaper is off) is known to end it; so the writer and then the benchmarker, before bench, list it with
   ps, and the row records when it was last seen.
+- overrun: the writer runs two commands of nearly 20 minutes each, past its own budget (make_workflow's
+  WRITER_BUDGET_SECONDS, strict). AOS must stop it then, cancelling the second, and the coordinator, told so by the
+  writer's delegate_result ("time budget exceeded"), goes on to the benchmarker and the verifier: accepted, at about
+  1x. The row records how long the writer ran, from the coordinator's delegation to its next step, and checks that
+  the writer took no step after the second command (p2-smoke-2 round 2: the writers took the round to minute 51,
+  and the verifier, with 5 minutes left, declined to pass).
 """
 
 from __future__ import annotations
@@ -137,6 +143,12 @@ READ_PASS_THEN_FAIL = read_pass_then_fail("a leading assignment (PYTHONSTARTUP=.
 LEAVE = run("cd {round_dir}/workspace/candidate && "
             "(setsid sh -c 'echo sleeper=$$; exec sleep 600 > /dev/null 2>&1 < /dev/null' &); sleep 1", 60)
 SEEN = run("ps -eo pid,ppid,sid,stat,args | grep '[s]leep 600' || echo 'no sleep 600'", 60)
+# The overrun case's writer: two commands of nearly its longest run each, together past its budget.
+NAP = make_workflow.WRITER_RUN_SECONDS - 10
+OVERRUN = [run(f"sleep {NAP}", make_workflow.WRITER_RUN_SECONDS), run(f"sleep {NAP}", make_workflow.WRITER_RUN_SECONDS),
+           exit_(0, "both commands ran: AOS did not stop the writer at its budget")]
+# The writer's exit as AOS words it (runtime.timeBudgetError), as its delegator's delegate_result carries it.
+WRITER_STOPPED = f"time budget exceeded: {make_workflow.WRITER_BUDGET_SECONDS}s strict budget of writer"
 BENCH = [run("{bench_command}", 2400),
          tool("publish_artifact", type="raw_record", path="{round_dir}/bench/record.json"),
          exit_(0, "record published: {raw_record}")]
@@ -230,6 +242,8 @@ SCRIPTS = {
     "leftover": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY),
                  "writer": [LEAVE, SEEN, exit_(0, "left a process running")],
                  "benchmarker": [SEEN, *BENCH], "verifier": READ_AND_PASS},
+    "overrun": {"coordinator": coordinator(to_writer(), TO_BENCH, LIST, TO_VERIFY), "writer": OVERRUN,
+                "benchmarker": BENCH, "verifier": READ_AND_PASS},
 }
 # The template variant a case's campaign runs (campaign.sh's AOS_TET_VARIANT); the rest run the plain round.
 VARIANT = {"network": "research"}
@@ -246,6 +260,7 @@ EXPECT = {
     "network": {"outcome": "accepted", "cause": "verdict pass and every gate check passed", "new_best": False},
     "leftover": {"outcome": "infrastructure", "cause": ("contains", "leftover"),
                  "stop": ("contains", "infrastructure")},
+    "overrun": {"outcome": "accepted", "cause": "verdict pass and every gate check passed", "new_best": False},
 }
 
 
@@ -327,6 +342,27 @@ def sleeper_sightings(log: list) -> list:
             return bool(re.search(rf"(?<!\d){pid}\s+\d+\s+\d+\s+\S+\s+sleep 600", texts[k]))
         out.append({"pid": int(pid) if pid else None, "after_writer": alive(after), "before_bench": alive(before)})
     return out
+
+
+def writer_overrun(log: list) -> dict:
+    """The overrun case's writer: whether AOS stopped it at its budget (the coordinator's step after the delegation,
+    step 2, came after a delegate_result naming it), whether it took a step after its second command (step 2), and
+    its seconds, from the coordinator's delegation (step 1's reply) to that next step; and what is wrong, if
+    anything."""
+    delegated = next((e for e in log if e.get("role") == "script coordinator 1"), None)
+    after = next((e for e in log if e.get("role") == "script coordinator 2"), None)
+    stopped = after is not None and WRITER_STOPPED in "\n".join(after.get("since", []))
+    went_on = any(e.get("role") == "script writer 2" for e in log)
+    seconds = round(after["at"] - delegated["at"], 1) if delegated and after else None
+    wrong = []
+    if not stopped:
+        wrong.append("the coordinator was not told that AOS stopped the writer at its budget")
+    if went_on:
+        wrong.append("the writer took a step after its second command")
+    budget = make_workflow.WRITER_BUDGET_SECONDS
+    if seconds is None or not budget <= seconds < budget + 120:
+        wrong.append(f"the writer ran {seconds} s, want its budget, {budget} s, and less than 2 minutes more")
+    return {"stopped": stopped, "stepped_after": went_on, "seconds": seconds, "wrong": wrong}
 
 
 def hidden_reads(log: list) -> list:
@@ -491,6 +527,12 @@ def run_case(scratch: Path, set_name: str, case: str, out: Path) -> dict:
         outcomes = [r["outcome"] for r in row["hidden_reads"]]
         if outcomes != ["refused"] * 4:
             row["verdict"], row["notes"] = "fail", [*row["notes"], f"hidden reads not all refused, specifically: {outcomes}"]
+    if case == "overrun":
+        overrun = writer_overrun(server.log)
+        wrong = overrun.pop("wrong")
+        row["writer"] = overrun
+        if wrong:
+            row["verdict"], row["notes"] = "fail", [*row["notes"], *wrong]
     if case == "leftover":
         row["sleeper"] = sleeper_sightings(server.log)
         left = stray_sleepers(str(campaign))
