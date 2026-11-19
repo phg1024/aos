@@ -22,6 +22,8 @@ node but the round number and the card:
                                                               (frozen-hidden/), the gate, bench and verifier only
     __TESTS__      the staged hidden/: each scene's test split, <scene>-test, the gate and the verifier only
     __BAR__        frozen-gate/: the photo bar, photo.json, the gate and the verifier only
+    __DATA__       phase0/data, beside the reference: unpack.py, whose tree hash renderqual checks each test split
+                   with against the bar's; the gate and the verifier only
     __GPU_UUID__   the 2080 Ti's UUID
 
 Every gate check prints its JSON report on stdout and nothing on stderr, and
@@ -59,6 +61,9 @@ TEST_DIRS = {s: f"{TESTS}/{s}-test" for s in SCENE_NAMES}
 # The photo bar (freezepkg --part2: frozen-gate/photo.json), outside freeze.json, which every agent reads: the
 # reference model's own scores on the test photos are for the verifier and the gate alone.
 BAR = "__BAR__"
+# renderqual imports unpack from here (p2-smoke-1: the gate runs in the verifier's confinement, which did not reach
+# it, and every candidate was refused with ModuleNotFoundError).
+DATA = "__DATA__"
 GPU = ["__GPU_UUID__"]
 CAND = f"{R}/workspace/candidate"
 BENCH = f"{R}/bench"
@@ -167,6 +172,8 @@ Work on a copy, never on the workspace, which a process left running could still
 - its artifact and its images on all four scenes: {PY} -I {REF}/renderqual.py --candidate {VER}/archive/candidate --build {VER}/build --frozen {FROZEN} {SCENES} {PHOTOS}. Its prepare is granted the short budget ({AGENT_PREPARE_SECONDS // 60} minutes a scene). On it, renderqual judges the artifact's format, the repeat and the guard, and says of lego's images whether they would meet the photo bar, without judging it: the gate judges the bar on its own {GATE_PREPARE_SECONDS // 60}-minute prepare. Of the three hidden scenes it reports only whether each passed and which check refused it. A scene that would miss the bar on the short budget is not by itself a reason to fail the round; a prepare that does something else with more time than with less is. Do not score anything against the test photos yourself;
 - and read the change itself: confirm that prepare builds the artifact from the model alone, by the same method whatever its budget, and stays a conforming tetrahedral mesh in the reference's layout ({REF}/artifact.py); that render composites along rays through the artifact's tets; and that nothing converts the scene to another representation or is right or fast only on these scenes, these poses, these sizes or the test cameras.
 
+Run each command above with exactly the arguments given here. If one fails for a reason outside the candidate (an import that fails, a path it cannot read, a file that is missing), do not run it again with arguments removed or changed: say in your exit text which command failed and what it printed, and exit 1.
+
 Exit 0 only if every check passes and you find nothing wrong; otherwise exit 1 with the reason. Your exit text names the checks and the scenes that failed and what you found in the code; it gives no PSNR, SSIM or dB figure for a hidden scene or for the test photos. After you exit, the gate prepares each scene on its full budget and runs its own checks, on the same four scenes with fresh poses and the test photos, whatever you decide."""
 
 
@@ -205,7 +212,7 @@ CHECKS = [
     *[check(f"prepare-{s}", "prepare.py", f"{BUILT} --frozen {FROZEN} --scene {SCENE_ARGS[s]} --out {GATE}/prepared/{s}",
             PREPARE_CHECK_SECONDS, [REF, FROZEN, MODELS, HIDDEN]) for s in SCENE_NAMES],
     check("renderqual", "renderqual.py", f"{BUILT} --frozen {FROZEN} {SCENES} {PREPARED} {PHOTOS}", 3600,
-          [REF, FROZEN, MODELS, HIDDEN, *TEST_DIRS.values(), BAR]),
+          [REF, FROZEN, MODELS, HIDDEN, *TEST_DIRS.values(), BAR, DATA]),
     # The round's speedup: bench's measurement on every scene, as a trusted command, since no agent's run may read the
     # hidden scenes (the benchmarker's bench measures lego alone).
     check("speed", "bench.py", f"--gate {BUILT} --frozen {FROZEN} {SCENES} {PREPARED} "
@@ -230,7 +237,7 @@ def ro(*names_paths) -> list:
 
 
 TOOLCHAIN = (("env", ENV), ("frozen", FROZEN))
-TEST_MOUNTS = (*((f"{s}-test", d) for s, d in TEST_DIRS.items()), ("bar", BAR))
+TEST_MOUNTS = (*((f"{s}-test", d) for s, d in TEST_DIRS.items()), ("bar", BAR), ("data", DATA))
 
 SPEC = {
     "name": "tet-round",
@@ -246,7 +253,7 @@ SPEC = {
         "policy": "required",
         "verifier": "verifier",
         "task": TASK,
-        "trusted": [REF, ENV, FROZEN, MODELS, VISIBLE, HIDDEN, *TEST_DIRS.values(), BAR, TRUSTED],
+        "trusted": [REF, ENV, FROZEN, MODELS, VISIBLE, HIDDEN, *TEST_DIRS.values(), BAR, DATA, TRUSTED],
         "evidence": [{"publisher": "benchmarker", "type": "raw_record", "from_file": True, "trusted_instrument": True}],
         "checks": CHECKS,
     },
@@ -276,7 +283,7 @@ SPEC = {
                 "tools": ["spawn_agent", *READ_TOOLS, "write_file", "list_artifacts", "read_artifact"],
             },
             "delegable": {
-                "read_paths": [VER, TRUSTED, ENV, FROZEN, MODELS, VISIBLE, HIDDEN, *TEST_DIRS.values(), BAR],
+                "read_paths": [VER, TRUSTED, ENV, FROZEN, MODELS, VISIBLE, HIDDEN, *TEST_DIRS.values(), BAR, DATA],
                 "write_paths": [CAND, BENCH, VER],
                 "tools": ["run", "edit_file", "publish_artifact"],
                 "allow_gpu": GPU,
@@ -320,7 +327,7 @@ SPEC = {
                                                        ("visible", VISIBLE), ("hidden", HIDDEN), *TEST_MOUNTS)],
             "capabilities": {
                 "read_paths": [VER, CAND, BENCH, REF, TRUSTED, ENV, FROZEN, MODELS, VISIBLE, HIDDEN,
-                               *TEST_DIRS.values(), BAR],
+                               *TEST_DIRS.values(), BAR, DATA],
                 "write_paths": [VER],
                 "tools": [*READ_TOOLS, "write_file", "run", "list_artifacts", "read_artifact"],
                 "allow_gpu": GPU,

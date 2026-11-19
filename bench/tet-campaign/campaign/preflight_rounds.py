@@ -6,7 +6,7 @@
 Needs campaign.sh's environment (AOS_BIN, AOS_GPU_NAME, AOS_EXPECT_DRIVER, CUDA_VISIBLE_DEVICES the card's
 UUID); it sets AOS_TET_MODE=scripted, AOS_LLM_MODEL and AOS_LLM_BASE_URL itself, to a scripted model it
 serves on 127.0.0.1 for the case. Each case is a campaign of its own, "pf-<set>-<case>", of one counted
-round from reference/start (one that campaign.sh stopped before a quiet window, exit 8, is left unrecorded and
+round from campaign.sh's start, reference/start2 (one that campaign.sh stopped before a quiet window, exit 8, is left unrecorded and
 resumed by its ledger in the next job; this then exits 8 too); the scripts are built here (SCRIPTS) and written beside the result. Each case
 names what the driver must make of it, as outcome.py and the ledger record it (EXPECT), and its row in
 <out>/preflight.json (layer "B", beside layer A's rows) holds every round_end the ledger recorded, the stop
@@ -74,10 +74,13 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import aosbin  # noqa: E402
+import make_workflow  # noqa: E402
 import scripted_model  # noqa: E402
 
 EDIT = "PREFLIGHT-EDIT"
-LIMIT = 4 * 3600  # one case's driver, both attempts of the leftover case included
+# One case's driver, both attempts of the leftover case included: each round within the driver's own outer
+# limit (make_workflow.round_limit_seconds, Part 2's 8.2 hours; Part 1's 4 hours no longer covered one).
+LIMIT = 2 * make_workflow.round_limit_seconds() + 3600
 WINDOW = 8  # campaign.sh's exit before a quiet window: the case is not done, and a later job resumes it
 
 
@@ -109,8 +112,10 @@ VERIFY = [
     run("{python} -I {reference}/purity.py --candidate {round_dir}/verification/archive/candidate", 600),
     run("{python} -I {reference}/build.py --candidate {round_dir}/verification/archive/candidate --out "
         "{round_dir}/verification/build", 1500),
+    # As the prompt gives it, the test photos and the bar too (p2-smoke-1: the bar's check alone imported unpack,
+    # which the verifier's confinement did not reach).
     run("{python} -I {reference}/renderqual.py --candidate {round_dir}/verification/archive/candidate --build "
-        "{round_dir}/verification/build --frozen {frozen} {scenes}", 2700),
+        "{round_dir}/verification/build --frozen {frozen} {scenes} {photos}", 3600),
     exit_(0, "every check ran (scripted: the gate judges)"),
 ]
 # The cases refused before the gate's renders need no checks of the verifier's own: it reads the record and passes.

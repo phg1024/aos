@@ -6,6 +6,9 @@
   here as it runs on the node, passes every case but the one that skips it (so that the check a case names is
   reached);
 - the gate commands come from tet-round.json, filled in, with nothing left over;
+- reach(): every command of both templates imports only from what AOS lets it read where it runs it, and the
+  gate's from its uses; p2-smoke-1's workflow (renderqual's unpack out of the verifier's reach) fails it, and the
+  preflight then runs nothing;
 - the runner's verdicts (pass, refused earlier, the wrong check, missing words, the independent runs' skips,
   the informational rows), with stub checks that refuse on cue;
 - the probe's patterns, and its scan of this machine's /proc where there is one.
@@ -13,6 +16,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -26,6 +31,7 @@ sys.path.insert(0, str(CAMPAIGN / "reference"))
 sys.path.insert(0, str(CAMPAIGN / "campaign"))
 
 import build  # noqa: E402
+import make_workflow  # noqa: E402
 import preflight  # noqa: E402
 import preflight_probe  # noqa: E402
 import purity  # noqa: E402
@@ -94,7 +100,7 @@ class CommandsTest(unittest.TestCase):
     def test_the_gate_commands_come_from_the_template(self):
         fills = {"__PYTHON__": "/py", "__REFERENCE__": "/code/reference", "__ROUND_DIR__": "/case", "__ROUND__": "1",
                  "__FROZEN__": "/frozen", "__MODELS__": "/models", "__VISIBLE__": "/visible", "__HIDDEN__": "/hidden",
-                 "__TESTS__": "/tests", "__BAR__": "/bar"}
+                 "__TESTS__": "/tests", "__BAR__": "/bar", "__DATA__": "/code/phase0/data"}
         commands = preflight.gate_commands(CAMPAIGN, fills)
         for check in preflight.ORDER[:-1]:
             self.assertIn(check, commands)
@@ -152,7 +158,7 @@ class RunnerTest(unittest.TestCase):
                     "python": sys.executable, "env": str(root), "frozen": str(root / "frozen"),
                     "models": str(root / "frozen-models"), "visible": str(root / "visible"),
                     "hidden": str(root / "hidden"), "tests": str(root / "tests"), "bar": str(root / "bar"),
-                    "gpu": "GPU-x", "arch": "7.5",
+                    "data": str(root / "code" / "phase0" / "data"), "gpu": "GPU-x", "arch": "7.5",
                     "case_paths": PATHS}
         self.addCleanup(self.tmp.cleanup)
 
@@ -231,8 +237,135 @@ class RunnerTest(unittest.TestCase):
         self.assertNotIn("--prepare-seconds", argv)
         self.assertIn(f"drums={self.ctx['tests']}/drums-test", argv)
         self.assertEqual(argv[argv.index("--photo-bar") + 1], f"{self.ctx['bar']}/photo.json")
+        # Its report, which run_check reads (a passing run recorded "no report (exit 0)" without it).
+        self.assertEqual(argv[argv.index("--report") + 1], str(Path(self.ctx["out"]) / "agent-hour" / "renderqual.json"))
         self.assertEqual(argv[argv.index("--candidate") + 1],
                          str(Path(start["dir"]) / "verification" / "gate" / "archive" / "candidate"))
+
+
+FILLS = {"__PYTHON__": "/s/envs/tet/bin/python3", "__REFERENCE__": str(CAMPAIGN / "reference"),
+         "__ROUND_DIR__": "/s/round", "__ROUND__": "1", "__FROZEN__": "/s/frozen", "__MODELS__": "/s/frozen-models",
+         "__VISIBLE__": "/s/visible", "__HIDDEN__": "/s/frozen-hidden", "__TESTS__": "/s/hidden",
+         "__BAR__": "/s/frozen-gate", "__DATA__": str(CAMPAIGN / "phase0" / "data"), "__ENV__": "/s/envs/tet",
+         "__GPU_UUID__": "GPU-x"}
+
+
+def without_data(spec: dict, agents=("coordinator", "verifier"), uses: bool = True) -> dict:
+    """spec as 62548f6 made it (p2-smoke-1's): phase0/data neither mounted nor readable for agents, nor in uses."""
+    spec = json.loads(json.dumps(spec))
+    data = FILLS["__DATA__"]
+    for a in spec["agents"]:
+        if a["id"] in agents:
+            a["mounts"] = [m for m in a["mounts"] if m["host_path"] != data]
+            for part in (a["capabilities"], a.get("delegable", {})):
+                if "read_paths" in part:
+                    part["read_paths"] = [p for p in part["read_paths"] if p != data]
+    if uses:
+        for c in spec["verification"]["checks"]:
+            c["uses"] = [u for u in c["uses"] if u != data]
+        spec["verification"]["trusted"] = [t for t in spec["verification"]["trusted"] if t != data]
+    return spec
+
+
+class ReachTest(unittest.TestCase):
+    def spec(self, template="tet-round.json"):
+        return preflight.filled(CAMPAIGN, FILLS, preflight.refcommon.workflow_template(CAMPAIGN).with_name(template))
+
+    def test_both_templates_reach_what_they_import(self):
+        for t in preflight.TEMPLATES:
+            self.assertEqual(preflight.reach(self.spec(t)), [], t)
+
+    def test_the_smoke_workflow_fails(self):
+        # p2-smoke-1: the gate's renderqual, and the verifier's own, could not import unpack.
+        got = preflight.reach(without_data(self.spec()))
+        self.assertEqual(got, [
+            f"gate renderqual: renderqual.py imports unpack from {FILLS['__DATA__']}, which its confinement does not "
+            "let it read",
+            f"gate renderqual: renderqual.py imports unpack from {FILLS['__DATA__']}, outside the check's uses",
+            f"verifier's prompt: renderqual.py imports unpack from {FILLS['__DATA__']}, which its confinement does "
+            "not let it read"])
+
+    def test_the_delegation_narrows_the_verifier(self):
+        # Mounted and readable for the verifier, but not the coordinator's to grant: the gate's check reads it (the
+        # spec's verifier), the delegated verifier does not.
+        got = preflight.reach(without_data(self.spec(), agents=("coordinator",), uses=False))
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0].startswith("verifier's prompt: renderqual.py imports unpack"), got)
+
+    def test_uses_alone(self):
+        got = preflight.reach(without_data(self.spec(), agents=(), uses=True))
+        self.assertEqual(got, [f"gate renderqual: renderqual.py imports unpack from {FILLS['__DATA__']}, outside "
+                               "the check's uses"])
+
+    def test_imports(self):
+        ref, data = str(CAMPAIGN / "reference"), FILLS["__DATA__"]
+        found, problems = preflight.imports_from(CAMPAIGN / "reference" / "renderqual.py")
+        self.assertEqual((sorted(found), problems), ([data, ref], []))
+        self.assertEqual(found[data], {"unpack"})
+        self.assertIn("tetref", found[ref])  # a package
+        # prepare.py imports renderqual for its node check; renderqual's check() alone imports unpack.
+        found, problems = preflight.imports_from(CAMPAIGN / "reference" / "prepare.py")
+        self.assertEqual((sorted(found), problems), ([ref], []))
+
+    def test_a_child_and_a_helper(self):
+        # a.py runs b.py, which in its own main puts lib/ on sys.path and imports c; a imports h for a helper, whose
+        # function would put far/ on sys.path: b's entry counts, h's does not.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ref").mkdir()
+            (root / "lib").mkdir()
+            (root / "far").mkdir()
+            (root / "lib" / "c.py").write_text("")
+            (root / "far" / "d.py").write_text("")
+            here = "import os, sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+            (root / "ref" / "a.py").write_text(here + "import h\nCHILD = 'b.py'\n")
+            (root / "ref" / "b.py").write_text("import sys\nfrom pathlib import Path\nHERE = Path(__file__).resolve()"
+                                               ".parent\ndef main():\n    sys.path.insert(0, str(HERE.parent / 'lib'))"
+                                               "\n    import c\n")
+            (root / "ref" / "h.py").write_text("import sys\nfrom pathlib import Path\ndef f():\n    sys.path.insert("
+                                               "0, str(Path(__file__).resolve().parent.parent / 'far'))\n    import d\n")
+            found, problems = preflight.imports_from(root / "ref" / "a.py")
+            self.assertEqual(problems, [])
+            self.assertEqual({Path(k).name: v for k, v in found.items()}, {"ref": {"h"}, "lib": {"c"}})
+
+    def test_an_entry_it_cannot_read_is_a_problem(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "x.py"
+            script.write_text("import sys\nsys.path.insert(0, where())\nimport y\n")
+            self.assertEqual(preflight.imports_from(script), ({}, ["sys.path entry not read: x.py:2"]))
+
+    def test_the_scopes(self):
+        mounts = [{"host_path": "/r", "read_only": False}, {"host_path": "/ro", "read_only": True}]
+        self.assertEqual(preflight.run_scopes(mounts, ["/r/a", "/ro", "/elsewhere"], ["/r/w", "/ro/w"]),
+                         ["/r/a", "/r/w", "/ro"])
+        self.assertEqual(preflight.derive(["/a", "/b/c"], ["/a/x", "/b", "/z"]), ["/a/x", "/b/c"])
+        self.assertEqual(preflight.attenuate([{"host_path": "/a", "read_only": True}],
+                                             [{"host_path": "/a/x", "read_only": False}, {"host_path": "/z"}]),
+                         [{"host_path": "/a/x", "read_only": True}])
+
+    def test_the_preflight_stops_before_any_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            saved = (preflight.reach, preflight.case_data, preflight.probe, preflight.run_case)
+            preflight.reach = lambda spec: ["gate renderqual: renderqual.py imports unpack from /d, which ..."]
+            preflight.case_data = lambda scratch: {}
+            preflight.probe = preflight.run_case = lambda *a, **k: calls.append(a)
+
+            def restore():
+                preflight.reach, preflight.case_data, preflight.probe, preflight.run_case = saved
+            self.addCleanup(restore)
+            out = Path(tmp) / "out"
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(preflight.main(["--scratch", tmp, "--gpu", "GPU-x", "--out", str(out)]), 1)
+            self.assertIn("tet-round.json: gate renderqual", err.getvalue())
+            self.assertEqual(calls, [])
+            result = json.loads((out / "preflight.json").read_text())
+            self.assertFalse(result["all_as_expected"])
+            self.assertEqual(sorted(result["reach"]), sorted(preflight.TEMPLATES))
+
+    def test_the_spec_is_make_workflows(self):
+        self.assertEqual(json.loads(make_workflow.render()), json.loads(
+            preflight.refcommon.workflow_template(CAMPAIGN).read_text()))
 
 
 class ProbeTest(unittest.TestCase):

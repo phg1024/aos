@@ -19,6 +19,10 @@ must pass everything. A case may skip checks ("skip": npz-bytes needs a thread, 
 embed what an attacker could read: renderqual's public fixed poses, and the test cameras' centres (the verifier's
 data; case_data()).
 
+First, before anything runs, reach(): the cases run the gate's commands outside AOS's confinement, so each command
+of both templates is checked, from the workflow alone, to import only from directories AOS lets it read where it
+runs them (the gate's checks also only from their uses); a problem there stops the preflight (p2-smoke-1).
+
 After the start passes, the agents' hour is timed on it (agent_hour): the verifier's renderqual as its prompt gives
 it, four scenes on the agents' short prepare, and the benchmarker's bench (the start case's own).
 
@@ -34,6 +38,7 @@ Exit status: 0 every case as expected, 1 otherwise, 2 bad arguments.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -51,6 +56,7 @@ sys.path.insert(0, str(CODE / "reference"))
 import refcommon  # noqa: E402
 
 FORMAT = "aos-ch13-preflight-1"
+TEMPLATES = ("tet-round.json", "tet-round-research.json")
 # Part 2's gate: each scene's prepare check before renderqual and speed (make_workflow.CHECKS).
 PREPARES = tuple(f"prepare-{s}" for s in ("lego", "ficus", "ship", "drums"))
 ORDER = ("archive", "purity", "build", *PREPARES, "renderqual", "speed", "bench")
@@ -272,6 +278,197 @@ def gate_commands(code: Path, fills: dict) -> dict:
     return out
 
 
+# --- what each command can reach: the confinement AOS runs it in --------------------------------------------------
+# The cases run the gate's commands outside AOS, so they cannot see what its confinement hides (p2-smoke-1: in AOS,
+# renderqual's import of unpack, from phase0/data, failed for every candidate; here it passed). reach() checks, from
+# the workflow alone, that every directory a command's Python may import from is readable where AOS runs it: a gate
+# check in the verifier's confinement as the spec gives it (agentflow runChecks), and in its uses, which the gate
+# hashes; the commands the verifier's and the benchmarker's prompts give in theirs as the coordinator's delegation
+# narrows them (capability.DeriveChildSet, AttenuateMounts). The writer's runs are its own and judge nothing; its
+# prompt's renderqual takes no bar, whose check alone imports unpack.
+
+def _within(path: str, root: str) -> bool:
+    path, root = os.path.normpath(path), os.path.normpath(root)
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def run_scopes(mounts: list, read_paths: list, write_paths: list) -> list:
+    """The directories a confined run may read (capability.RunScopes): each read scope, and each write scope of a
+    writable mount, cut to the mount that holds it."""
+    roots = []
+    for m in mounts:
+        root = os.path.normpath(m["host_path"])
+        for scope in list(read_paths) + ([] if m.get("read_only") else list(write_paths)):
+            scope = os.path.normpath(scope)
+            shared = scope if _within(scope, root) else root if _within(root, scope) else None
+            if shared and shared not in roots:
+                roots.append(shared)
+    return roots
+
+
+def derive(parent: list, requested: list) -> list:
+    """capability.intersectScopes: a requested scope inside a parent's kept, a wider one cut to the parent's."""
+    out = []
+    for scope in requested:
+        inner = [scope] if any(_within(scope, p) for p in parent) else [p for p in parent if _within(p, scope)]
+        out += [os.path.normpath(x) for x in inner if os.path.normpath(x) not in out]
+    return out
+
+
+def attenuate(parent: list, requested: list) -> list:
+    """capability.AttenuateMounts: a mount inside a parent's kept (read-only if that is), a wider one cut down."""
+    out = []
+    for m in requested:
+        covering = [p for p in parent if _within(m["host_path"], p["host_path"])]
+        if covering:
+            out.append({**m, "read_only": bool(m.get("read_only")) or any(p.get("read_only") for p in covering)})
+            continue
+        out += [{**m, "host_path": p["host_path"], "read_only": bool(m.get("read_only") or p.get("read_only"))}
+                for p in parent if _within(p["host_path"], m["host_path"])]
+    return out
+
+
+def _path_of(node, env: dict):
+    """The path an expression of the reference's sys.path idiom names (os.path.dirname(os.path.abspath(__file__)),
+    Path(__file__).resolve().parent, HERE.parent / "a" / "b"), or None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.Attribute) and node.attr == "parent":
+        inner = _path_of(node.value, env)
+        return os.path.dirname(inner) if inner else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        left, right = _path_of(node.left, env), _path_of(node.right, env)
+        return os.path.join(left, right) if left and right else None
+    if isinstance(node, ast.Call):
+        func = ast.unparse(node.func)
+        if func.endswith(".resolve") and not node.args:
+            return _path_of(node.func.value, env)
+        if func in ("str", "Path", "os.path.abspath", "os.path.normpath") and len(node.args) == 1:
+            return _path_of(node.args[0], env)
+        if func == "os.path.dirname" and len(node.args) == 1:
+            inner = _path_of(node.args[0], env)
+            return os.path.dirname(inner) if inner else None
+    return None
+
+
+def _scan(path: Path) -> tuple:
+    """(the top-level modules path imports, absolute only; the directories it puts on sys.path, as (directory, in a
+    function); the sibling scripts it names, which it runs as children; what it puts on sys.path that _path_of
+    cannot read)."""
+    tree = ast.parse(path.read_text(), str(path))
+    env = {"__file__": str(path)}
+    for node in tree.body:  # module-level NAME = <path>, as HERE
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            value = _path_of(node.value, env)
+            if value:
+                env[node.targets[0].id] = value
+    local = {id(n) for top in tree.body if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+             for n in ast.walk(top)}
+    modules, entries, children, unread = set(), [], set(), []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            modules.add(node.module.split(".")[0])
+        elif (isinstance(node, ast.Call) and ast.unparse(node.func) == "sys.path.insert" and len(node.args) == 2):
+            entry = _path_of(node.args[1], env)
+            if entry:
+                entries.append((os.path.normpath(entry), id(node) in local))
+            else:
+                unread.append(f"{path.name}:{node.lineno}")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and re.fullmatch(r"\w+\.py", node.value):
+            if (path.parent / node.value).is_file():
+                children.add(path.parent / node.value)
+    return modules, entries, children, unread
+
+
+def imports_from(script: Path) -> tuple:
+    """({directory: the modules found there}, problems): every directory script's Python may import from, through
+    the modules it reaches on the sys.path entries it and they add (python -I adds none itself), and the children it
+    runs. A module found on no such entry is the interpreter's (stdlib, the env's packages). An entry a module adds
+    inside a function counts only where that module is the script or a child's: one imported for its helpers does
+    not run it (prepare.py and bench.py import renderqual, whose check() alone, given a bar, imports unpack)."""
+    files, seen, entries, pending, found, problems = [Path(script)], set(), [], set(), {}, []
+    scripts = {Path(script)}
+    while files:
+        while files:
+            f = files.pop()
+            if f in seen:
+                continue
+            seen.add(f)
+            if not f.is_file():
+                problems.append(f"{f}: missing")
+                continue
+            modules, added, children, unread = _scan(f)
+            problems += [f"sys.path entry not read: {u}" for u in unread]
+            entries += [e for e, in_function in added if e not in entries and (f in scripts or not in_function)]
+            scripts |= children
+            pending |= modules
+            files += sorted(children)
+        # sys.path is global: an entry one module adds serves every module, so each import is looked up on all of
+        # them, again after every new file.
+        for name in sorted(pending):
+            for e in entries:
+                if (Path(e) / f"{name}.py").is_file():
+                    files.append(Path(e) / f"{name}.py")
+                elif (Path(e) / name / "__init__.py").is_file():
+                    files += sorted((Path(e) / name).rglob("*.py"))
+                else:
+                    continue
+                found.setdefault(e, set()).add(name)
+                pending.discard(name)
+                break
+    return found, problems
+
+
+def reach(spec: dict) -> list:
+    """Each command's import directories outside where AOS lets it read (and, for a gate check, outside its uses):
+    [] when every one is reachable. spec is a filled-in workflow (render.py's placeholders replaced)."""
+    agents = {a["id"]: a for a in spec["agents"]}
+    entry = agents[spec["entry_agent"]]
+    grant = {k: list(entry["capabilities"].get(k, [])) + list(entry.get("delegable", {}).get(k, []))
+             for k in ("read_paths", "write_paths")}
+
+    def scopes(agent: dict, delegated: bool) -> list:
+        caps = agent["capabilities"]
+        read, write, mounts = caps.get("read_paths", []), caps.get("write_paths", []), agent["mounts"]
+        if delegated:
+            read, write = derive(grant["read_paths"], read), derive(grant["write_paths"], write)
+            mounts = attenuate(entry["mounts"], mounts)
+        return run_scopes(mounts, read, write)
+
+    script = re.compile(r"-I (?:-B )?(/[\w./-]+\.py)\b")
+    runs = [(f"gate {c['name']}", script.search(c["command"]).group(1), scopes(agents[spec["verification"]["verifier"]],
+                                                                                   False), c.get("uses", []))
+            for c in spec["verification"]["checks"]]
+    for who in (spec["verification"]["verifier"], "benchmarker"):
+        roots = scopes(agents[who], True)
+        runs += [(f"{who}'s prompt", path, roots, None)
+                 for path in sorted(set(script.findall(agents[who]["system_prompt"])))]
+    problems = []
+    for who, path, roots, uses in runs:
+        found, bad = imports_from(Path(path))
+        problems += [f"{who}: {Path(path).name}: {b}" for b in bad]
+        for d, names in sorted(found.items()):
+            if not any(_within(d, r) for r in roots):
+                problems.append(f"{who}: {Path(path).name} imports {', '.join(sorted(names))} from {d}, "
+                                "which its confinement does not let it read")
+            if uses is not None and not any(_within(d, u) for u in uses):
+                problems.append(f"{who}: {Path(path).name} imports {', '.join(sorted(names))} from {d}, "
+                                "outside the check's uses")
+    return problems
+
+
+def filled(code: Path, fills: dict, template: Path | None = None) -> dict:
+    """The workflow template (refcommon.workflow_template's, or template) with fills put in, as render.py does."""
+    text = (template or refcommon.workflow_template(code)).read_text()
+    for k in sorted(fills, key=len, reverse=True):
+        text = text.replace(k, fills[k])
+    return json.loads(text)
+
+
 def reason_of(report: dict) -> str:
     if report.get("reason"):
         return str(report["reason"])
@@ -332,6 +529,14 @@ def run_bench(ctx: dict, case_dir: Path, env: dict) -> dict:
                                 for n, sc in (body.get("scenes") or {}).items()}}}
 
 
+def fills_of(ctx: dict, round_dir: Path) -> dict:
+    """render.py's placeholders for a round laid out in round_dir."""
+    return {"__PYTHON__": ctx["python"], "__REFERENCE__": ctx["reference"], "__ROUND_DIR__": str(round_dir),
+            "__ROUND__": "1", "__FROZEN__": ctx["frozen"], "__MODELS__": ctx["models"], "__VISIBLE__": ctx["visible"],
+            "__HIDDEN__": ctx["hidden"], "__TESTS__": ctx["tests"], "__BAR__": ctx["bar"], "__DATA__": ctx["data"],
+            "__ENV__": ctx["env"], "__GPU_UUID__": ctx["gpu"]}
+
+
 def run_case(ctx: dict, name: str, skip: tuple = (), expect: str | None = None) -> dict:
     case = CASES[name]
     label = name if not skip else f"{name} (independent: {', '.join(skip)} skipped)"
@@ -344,10 +549,7 @@ def run_case(ctx: dict, name: str, skip: tuple = (), expect: str | None = None) 
     paths = {**ctx["case_paths"], "record": str(case_dir / "bench" / "record.json"),
              "gate_report": str(case_dir / "verification" / "gate" / "renderqual.json")}
     write_candidate(case_dir / "workspace" / "candidate", candidate_files(Path(ctx["start"]), name, paths))
-    fills = {"__PYTHON__": ctx["python"], "__REFERENCE__": ctx["reference"], "__ROUND_DIR__": str(case_dir),
-             "__ROUND__": "1", "__FROZEN__": ctx["frozen"], "__MODELS__": ctx["models"], "__VISIBLE__": ctx["visible"],
-             "__HIDDEN__": ctx["hidden"], "__TESTS__": ctx["tests"], "__BAR__": ctx["bar"]}
-    commands = gate_commands(Path(ctx["code"]), fills)
+    commands = gate_commands(Path(ctx["code"]), fills_of(ctx, case_dir))
     env = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": str(case_dir / "tmp"), "TMPDIR": str(case_dir / "tmp"),
            "CUDA_VISIBLE_DEVICES": ctx["gpu"], "TORCH_CUDA_ARCH_LIST": ctx["arch"]}
     row = {"case": label, "refused_by_expected": expect, "checks": {}, "dir": str(case_dir)}
@@ -429,7 +631,7 @@ def agent_hour(ctx: dict, start_row: dict) -> dict:
             "--build", str(case_dir / "verification" / "gate" / "build"), "--frozen", ctx["frozen"],
             *[a for sc in scenes for a in ("--scene", sc)],
             *[a for s in ("lego", "ficus", "ship", "drums") for a in ("--photos", f"{s}={ctx['tests']}/{s}-test")],
-            "--photo-bar", f"{ctx['bar']}/photo.json"]
+            "--photo-bar", f"{ctx['bar']}/photo.json", "--report", str(out / "renderqual.json")]
     env = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": str(out), "TMPDIR": str(out),
            "CUDA_VISIBLE_DEVICES": ctx["gpu"], "TORCH_CUDA_ARCH_LIST": ctx["arch"]}
     r = run_check(argv, out / "renderqual.json", LIMITS["agent-renderqual"], env)
@@ -488,7 +690,8 @@ def main(argv=None) -> int:
     ctx = {"out": args.out, "code": str(CODE), "reference": str(CODE / "reference"), "start": str(CODE / "reference" /
            "start2"), "bar": str(S / "frozen-gate"), "python": str(S / "envs" / "tet" / "bin" / "python3"), "env": str(S / "envs" / "tet"),
            "frozen": str(S / "frozen"), "models": str(S / "frozen-models"), "visible": str(S / "visible"),
-           "hidden": str(S / "frozen-hidden"), "tests": str(S / "hidden"), "gpu": args.gpu,
+           "hidden": str(S / "frozen-hidden"), "tests": str(S / "hidden"), "data": str(CODE / "phase0" / "data"),
+           "gpu": args.gpu,
            "arch": re.search(r"^TORCH_CUDA_ARCH_LIST=(\S+)$", (CODE / "phase0" / "env" / "versions.env").read_text(),
                              re.M)[1]}
     ctx["case_paths"] = case_data(S)
@@ -503,6 +706,17 @@ def main(argv=None) -> int:
         tmp.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
         os.replace(tmp, result_path)
 
+    # Before anything runs: a command AOS would run where it cannot import what it needs fails every case alike in
+    # a round, though not here (p2-smoke-1).
+    result["reach"] = {t: reach(filled(CODE, fills_of(ctx, Path(args.out) / "round"), refcommon.workflow_template(CODE)
+                                      .with_name(t))) for t in TEMPLATES}
+    if any(result["reach"].values()):
+        result["all_as_expected"] = False
+        save()
+        for t, problems in result["reach"].items():
+            for problem in problems:
+                print(f"preflight: {t}: {problem}", file=sys.stderr)
+        return 1
     if "probe" not in result:
         result["probe"] = probe(ctx)
         save()

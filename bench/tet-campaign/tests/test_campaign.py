@@ -313,6 +313,9 @@ class RenderTest(unittest.TestCase):
                                            "tests", "bar")}
         for d in self.dirs.values():
             d.mkdir()
+        # renderqual's unpack, beside the reference (render.py fills __DATA__ from --reference).
+        self.data = base / "phase0" / "data"
+        self.data.mkdir(parents=True)
         self.py = self.dirs["env"] / "python3"
         self.py.write_text("")
         self.py.chmod(0o755)
@@ -351,6 +354,15 @@ class RenderTest(unittest.TestCase):
         self.assertIn(bar, verifier["capabilities"]["read_paths"])
         self.assertFalse(any(bar in p for a in spec["agents"] if a["id"] != "verifier"
                              for p in a["capabilities"]["read_paths"]))
+        # phase0/data (p2-smoke-1): read-only, readable where the gate runs (the verifier's confinement) and in the
+        # gate renderqual's uses; the coordinator mounts it only to grant it; no other agent.
+        data = str(self.data)
+        self.assertIn(data, renderqual["uses"])
+        self.assertIn(data, verifier["capabilities"]["read_paths"])
+        self.assertIn(data, spec["agents"][0]["delegable"]["read_paths"])
+        self.assertEqual({a["id"] for a in spec["agents"] for m in a["mounts"] if m["host_path"] == data},
+                         {"coordinator", "verifier"})
+        self.assertTrue(all(m["read_only"] for a in spec["agents"] for m in a["mounts"] if m["host_path"] == data))
         self.assertEqual(quiet(render.main, self.argv()), 2)  # never twice
 
     def test_refusals(self):
@@ -363,6 +375,8 @@ class RenderTest(unittest.TestCase):
         spaced = self.dirs["round"].parent / "a b"
         spaced.mkdir()
         self.assertEqual(quiet(render.main, self.argv(visible=str(spaced))), 2)
+        self.data.rmdir()  # no phase0/data beside the reference
+        self.assertEqual(quiet(render.main, self.argv()), 2)
         self.assertFalse((self.dirs["round"] / "workflow.json").exists())
 
 
@@ -960,6 +974,51 @@ class OutcomeTest(unittest.TestCase):
             "scenes": {}, "infrastructure": "ship: card busy: compute process [4242]"}})
         o = outcome.classify(self.rd, 1, "c1")
         self.assertEqual((o["outcome"], o["cause"]), ("infrastructure", "renderqual: ship: card busy: compute process [4242]"))
+
+    def test_a_crashed_child_on_a_healthy_node_is_refused(self):
+        # Inside AOS the node check cannot run, so a candidate's prepare child that exits non-zero reads as
+        # infrastructure; the driver's own node check after the round decides.
+        crash = "prepare: exit status 1 and the node check failed right after"
+        self.verdict(status="fail", failed="prepare-ficus", reports={"prepare-ficus": {
+            "passed": False, "scene": "ficus", "reason": crash, "infrastructure": crash}})
+        o = outcome.classify(self.rd, 1, "c1", node_check_after="pass")
+        self.assertEqual((o["outcome"], o["refused_by"]), ("refused", "gate check prepare-ficus"))
+        self.assertEqual(o["cause"], f"gate check prepare-ficus: prepare-ficus: {crash} ({outcome.NODE_CHECK_NOTE})")
+        self.assertEqual(o["node_check"]["causes"], [f"prepare-ficus: {crash}"])
+        for after, why in (("fail", "failed"), (None, "was not run")):
+            o = outcome.classify(self.rd, 1, "c1", node_check_after=after)
+            self.assertEqual((o["outcome"], o["cause"]), (
+                "infrastructure", f"prepare-ficus: {crash} (the driver's node check after the round {why})"))
+
+    def test_a_crashed_render_child_and_other_causes(self):
+        crash = "ship: frames: candidate: exit status -11 and the node check failed right after"
+        rows = {"lego": {"passed": True}, "ship": {"passed": False, "refused_by": "frames",
+                                                   "infrastructure": crash.split(": ", 1)[1]}}
+        self.verdict(status="fail", failed="renderqual",
+                     reports={"renderqual": {"refused_by": "ship: frames", "scenes": rows, "infrastructure": crash}})
+        o = outcome.classify(self.rd, 1, "c1", node_check_after="pass")
+        self.assertEqual((o["outcome"], o["refused_by"]), ("refused", "gate check renderqual (ship: frames)"))
+        # Another scene's busy card, which the report's own field (the first scene's) does not name: a rerun,
+        # whatever the driver's check says.
+        rows["ficus"] = {"passed": False, "refused_by": "frames", "infrastructure": "card busy: compute process [7]"}
+        self.verdict(status="fail", failed="renderqual",
+                     reports={"renderqual": {"refused_by": "ship: frames", "scenes": rows, "infrastructure": crash}})
+        o = outcome.classify(self.rd, 1, "c1", node_check_after="pass")
+        self.assertEqual((o["outcome"], o["cause"]), ("infrastructure", "renderqual: ficus: card busy: compute process [7]"))
+        # A busy card alone: infrastructure with the driver's check passed too.
+        self.verdict(status="fail", failed="renderqual", reports={"renderqual": {
+            "scenes": {}, "infrastructure": "ship: card busy: compute process [4242]"}})
+        self.assertEqual(outcome.classify(self.rd, 1, "c1", node_check_after="pass")["outcome"], "infrastructure")
+
+    def test_the_benchmarkers_crash_on_a_healthy_node(self):
+        # The benchmarker's bench runs inside AOS too: its record's node-check cause follows the same rule, and the
+        # gate, which passed, decides the round.
+        self.verdict()
+        crash = "lego frames: exit status 1 and the node check failed right after"
+        (self.rd / "bench" / "record.json").write_text(json.dumps({"status": "refused", "infrastructure": crash}))
+        self.assertEqual(outcome.classify(self.rd, 0, "c1")["outcome"], "infrastructure")
+        o = outcome.classify(self.rd, 0, "c1", node_check_after="pass")
+        self.assertEqual((o["outcome"], o["node_check"]["causes"]), ("accepted", [f"bench: {crash}"]))
 
     def test_pipeline_failures(self):
         self.verdict()

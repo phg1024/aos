@@ -28,7 +28,8 @@ at the speedup the freeze measured.
 ## Layout on the node (`$AOS_CH13_SCRATCH`)
 
 ```
-code/            phase0, node, reference, campaign, workflows/tet-round*.json (sync.sh)
+code/            phase0, node, reference, campaign, workflows/tet-round*.json (sync.sh); phase0/data (unpack.py,
+                 which renderqual hashes the test splits with) mounted read-only for the verifier and the gate
 envs/tet/        the campaign's env; its python3 runs every trusted script
 frozen/          written at the freeze: meshes/, freeze.json (Part 2: freezepkg --part2; frozen-part1/ is Part 1's)
 frozen-gate/     Part 2's photo bar, photo.json: the verifier and the gate only

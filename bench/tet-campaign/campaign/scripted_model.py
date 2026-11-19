@@ -25,7 +25,8 @@ are filled from the request alone, never from a file:
   out ("<python> -I <reference>/bench.py --round=<n> > <bench>/record.json"); {bench_command} is that line;
 - {round_dir}: from "<round_dir>/workspace/candidate", or the benchmarker's "<round_dir>/bench/record.json";
   {frozen}, {visible}, {hidden}: from the verifier's
-  commands (--frozen, --train <visible>/lego, --test <hidden>/lego-test);
+  commands (--frozen, --train <visible>/lego, --test <hidden>/lego-test); {scenes} and {photos}, its renderqual's
+  --scene arguments and its --photos arguments with the --photo-bar after them, as the prompt gives them;
 - {raw_record}: the id of the latest published raw_record the transcript mentions.
 An action {"read_all": "<id>"} reads that artifact with read_artifact, repeated from each reply's
 next_offset until the artifact has been read to its end, as the verifier's evidence rule requires.
@@ -101,6 +102,7 @@ def context(messages: list) -> dict:
                    round=bench.group(4))
     for key, pattern in (("round_dir", r"(/\S+?)/workspace/candidate\b"), ("round_dir", r"(/\S+?)/bench/record\.json"),
                          ("frozen", r"--frozen (/\S+)"), ("scenes", r"(--scene \S+(?: --scene \S+)*)"),
+                         ("photos", r"(--photos \S+(?: --photos \S+)* --photo-bar /\S+?)\.?(?:\s|$)"),
                          ("visible", r"--train (/\S+)/lego\b"), ("hidden", r"--test (/\S+)/lego-test\b"),
                          ("python", r"(/\S+) -I /\S+/archive\.py"), ("reference", r"(/\S+)/archive\.py"),
                          ("round", r"--round (\d+)")):

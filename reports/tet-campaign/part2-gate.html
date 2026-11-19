@@ -25,7 +25,7 @@
 <body>
   <div class="hero">
     <h1>Chapter 13, Part 2: the gate for changing the model</h1>
-    <p><b>Built, reviewed twice, not yet committed or frozen.</b> Part 2 (decisions 13, 14, 16) lets a candidate change the
+    <p><b>Built and reviewed; committed as 62548f6, then fixed after the first smoke (section 7).</b> Part 2 (decisions 13, 14, 16) lets a candidate change the
       fitted model in its <code>prepare</code> (simplify, re-mesh, re-fit, up to an hour a scene at the gate), so long as it
       stays a tetrahedral mesh in the reference's layout and its images stay within 5% of the reference model's on the
       held-out test photos. This page describes the gate as built on 2026-11-18, after Book's review of the first patch.</p>
@@ -106,5 +106,28 @@
         campaigns.</li>
     </ul>
   </div>
+  <h2>7. After the first smoke (p2-smoke-1, 2026-11-19)</h2>
+  <p>The smoke was stopped after two rounds: the gate refused every candidate, the unchanged start among them.</p>
+  <ul>
+    <li><b>What broke.</b> The gate's renderqual hashes each test split with <code>unpack.py</code>, which lives in
+      <code>phase0/data</code>. AOS runs a gate check in the verifier's confinement (its mounts and read paths, under
+      Landlock), and that directory was in neither, so the import failed. A check's <code>uses</code> are only
+      hashed; they grant nothing. The verifier's own renderqual failed the same way; it then ran again without
+      <code>--photo-bar</code>, which skips the import, and passed.</li>
+    <li><b>The fix, workflow only.</b> <code>phase0/data</code>, read-only, for the verifier and the coordinator that
+      delegates to it, in the verifier's read paths and in the gate renderqual's uses. No measured file changed.</li>
+    <li><b>The preflight now checks reach.</b> Before any case runs, it follows each command's imports, statically,
+      and requires every directory they come from to be readable where AOS runs that command: the gate's checks, and
+      the verifier's and benchmarker's own commands under the coordinator's delegation. On the smoke's workflow it
+      names exactly the failure above; on the fixed one, nothing.</li>
+    <li><b>A crash is the candidate's on a healthy node.</b> Inside AOS the node check always fails, so a candidate's
+      child that exited non-zero read as infrastructure, and was rerun instead of refused. The driver now runs the
+      node check itself after each round, outside AOS; when it passes, such a failure refuses the round, with its
+      cause kept and marked. A busy card, a signal from outside and the bench's drift stay infrastructure.</li>
+    <li><b>The verifier runs its commands as given.</b> When one fails for a reason outside the candidate, it says
+      so and fails, rather than run it again with arguments removed.</li>
+    <li><b>Before the next live smoke:</b> one scripted round through AOS on the start (the preflight's layer B
+      reference case), whose verifier now runs renderqual exactly as its prompt gives it.</li>
+  </ul>
 </body>
 </html>

@@ -91,7 +91,11 @@ PY
 cat > "$T/bin/nvidia-smi" <<STUB
 #!/bin/bash
 case "\$*" in
-  *query-gpu=uuid,name,driver_version*) echo "$UUID, NVIDIA GeForce RTX 2080 Ti, \${STUB_DRIVER:-595.99.02}" ;;
+  *query-gpu=uuid,name,driver_version*)
+    # STUB_SICK: a file the stub aos makes when the node goes bad during the round.
+    driver=\${STUB_DRIVER:-595.99.02}
+    [[ -n \${STUB_SICK-} && -e \$STUB_SICK ]] && driver=590.00.00
+    echo "$UUID, NVIDIA GeForce RTX 2080 Ti, \$driver" ;;
   *query-compute-apps*) ;;
 esac
 STUB
@@ -198,8 +202,10 @@ if mode == "swap":
         f.write("# swapped after the archive\n")
 gate_check("recordcheck", [f"{ref}/recordcheck.py", "--record", os.path.join(rd, "bench", "record.json"),
                            "--archive", os.path.join(gate, "archive"), "--round", str(round_no)])
+if mode == "crash" and os.environ.get("STUB_SICK"):
+    open(os.environ["STUB_SICK"], "w").close()
 for name in ("purity", "build", "prepare-lego", "prepare-ficus", "prepare-ship", "prepare-drums", "renderqual", "speed"):
-    passed = not (mode == "refuse" and name == "renderqual")
+    passed = not (mode == "refuse" and name == "renderqual") and not (mode == "crash" and name == "prepare-ficus")
     report = {"refused_by": None if passed else "ship: guard",
               "scenes": {"ship": {"passed": passed, "refused_by": None if passed else "guard",
                                   "guard": {"gap": 0.2 if passed else 3.0}, "repeat": {"worst": 150.0}}}} \
@@ -214,6 +220,10 @@ for name in ("purity", "build", "prepare-lego", "prepare-ficus", "prepare-ship",
                 fh.write(f"{scene} {f} {os.path.basename(rd)}")
         report = {"passed": True, "scene": scene, "prepare_seconds": 12.0, "artifact": {"tets": 9},
                   "artifact_dir": art, "artifact_sha256": refcommon.tree_hash(art)}
+        if not passed:
+            # Its prepare child exited non-zero, and the node check inside AOS cannot run (childrun.classify).
+            crash = "prepare: exit status 1 and the node check failed right after"
+            report = {"passed": False, "scene": scene, "reason": crash, "infrastructure": crash}
     if name == "speed":
         report = {"passed": True, "speedup": float(os.environ.get("STUB_SPEEDUP", "2.0")),
                   "scenes": {"lego": {"speedup": 2.5}}}
@@ -652,6 +662,23 @@ if command -v flock > /dev/null; then
 else
   echo "skip a second driver (no flock here)"
 fi
+
+# A candidate's prepare child that crashes reads as infrastructure inside AOS; the driver's node check after the
+# round, outside it, decides: healthy, the round is refused; unwell, it is infrastructure (and the next job's
+# node check stops it).
+drive STUB_AOS=crash -- c25 1
+if (( status == 0 )) && [[ $(field c25 round_end 0 outcome) == refused &&
+  $(field c25 round_end 0 refused_by) == "gate check prepare-ficus" ]] &&
+  [[ $(field c25 round_end 0 cause) == *"node check unreachable in AOS"* ]] &&
+  grep -q '^card=' "$S/campaigns/c25/rounds/01-1/health-after.txt"; then
+  ok "a crashed prepare child on a node the driver finds healthy is refused"
+else bad "crash refused" "exit $status: $(field c25 round_end 0 cause)"; fi
+drive STUB_AOS=crash STUB_SICK="$T/sick" -- c26 1
+if [[ $(field c26 round_end 0 outcome) == infrastructure &&
+  $(field c26 round_end 0 cause) == *"(the driver's node check after the round failed)" ]]; then
+  ok "and on a node the driver finds unwell after the round, infrastructure"
+else bad "crash sick" "exit $status: $(field c26 round_end 0 outcome) $(field c26 round_end 0 cause)"; fi
+rm -f "$T/sick"
 
 # A changed byte in the synced code: the freeze check refuses the round, a pipeline failure (exit 5).
 chmod u+w "$S/code/campaign/ledger.py"

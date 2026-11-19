@@ -1,7 +1,7 @@
 """What one round came to, from what the run left on disk, for the ledger's round_end.
 
     python3 -I outcome.py ROUND_DIR --round N --attempt A --aos-exit CODE --seconds S
-        [--candidate-sha256 H] [--workspace-sha256 W] [--artifacts-dir ARTIFACTS]
+        [--candidate-sha256 H] [--workspace-sha256 W] [--artifacts-dir ARTIFACTS] [--node-check-after pass|fail]
     python3 -I outcome.py --infrastructure REASON OUTCOME.json
 
 Prints one JSON object. The second form rewrites an outcome the driver has
@@ -28,6 +28,14 @@ Outcomes:
                     hashed, an accepted candidate whose tree is not the one archived, or an archive work hash
                     that is not the verdict's; or the workspace changed after the archive check copied it,
                     which no agent can do once the run has ended (a process outlived its agent)
+
+A child's failure its parent cannot place (childrun.classify, fitrun.classify: "exit status N and the node check
+failed right after") is the infrastructure's only if the node is unwell. Inside AOS the node check always fails:
+health.sh lies outside every role's confinement, and AOS_CH13_RUNS is not set there. So the driver runs it itself
+after the round, outside AOS (--node-check-after): when that passed, such a cause is the candidate's (its child
+exited non-zero on a healthy node) and the round is refused, the cause kept and marked; when it failed, or was not
+run, the round stays infrastructure. Every other infrastructure cause (a busy card, a signal from outside, the
+bench's drift) is infrastructure whatever the driver's check says.
 
 H is the tree hash of the candidate the driver kept (the archive check's copy
 when there is one), W the workspace's at the end of the round.
@@ -57,6 +65,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reference"))
 
 import refcommon  # noqa: E402
+
+NODE_CHECK = re.compile(r"exit status -?\d+ and the node check failed right after$")
+NODE_CHECK_NOTE = "node check unreachable in AOS; the driver's node check after the round passed"
 
 # The render campaign's gate (Part 2): each scene's prepare, once, then renderqual and speed on those artifacts.
 SCENES = ("lego", "ficus", "ship", "drums")
@@ -111,8 +122,25 @@ def hypothesis(summary: Path) -> str:
     return redact(first[len("HYPOTHESIS:"):].strip())[:300] if first.startswith("HYPOTHESIS:") else ""
 
 
+def infrastructure_causes(bench: dict | None, reports: dict) -> list:
+    """Every infrastructure cause the round's reports give, in the order the round met them: the bench record's,
+    then each prepare's, renderqual's (its report's and each scene's) and speed's."""
+    causes = []
+    if bench and bench.get("infrastructure"):
+        causes.append(f"bench: {bench['infrastructure']}")
+    for name in (*PREPARES, "renderqual", "speed"):
+        report = reports.get(name) or {}
+        found = [report.get("infrastructure")]
+        if name == "renderqual":  # its report names the first scene's; every scene's counts
+            found += [f"{scene}: {row.get('infrastructure')}" for scene, row in (report.get("scenes") or {}).items()
+                      if isinstance(row, dict) and row.get("infrastructure")]
+        causes += [f"{name}: {c}" for c in found if c and f"{name}: {c}" not in causes]
+    return causes
+
+
 def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None,
-             workspace_sha256: str | None = None, artifacts_dir: Path | None = None) -> dict:
+             workspace_sha256: str | None = None, artifacts_dir: Path | None = None,
+             node_check_after: str | None = None) -> dict:
     round_dir = Path(round_dir)
     gate = round_dir / "verification" / "gate"
     out = {"aos_exit": aos_exit, "verdict": None, "checks": {}, "refused_by": None, "quality": {},
@@ -175,14 +203,20 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
         return {**out, "outcome": "pipeline",
                 "cause": "the workspace changed after the archive check copied it: a process outlived its agent"}
 
-    if out["bench"] and out["bench"].get("infrastructure"):
-        return {**out, "outcome": "infrastructure", "cause": f"bench: {out['bench']['infrastructure']}"}
-    # renderqual sets infrastructure from its parent's own signals (childrun.classify): a busy card, a signal
-    # from outside, a failed node check. The round is rerun, not refused.
-    for name in (*PREPARES, "renderqual", "speed"):
-        cause = (reports.get(name) or {}).get("infrastructure")
-        if cause:
-            return {**out, "outcome": "infrastructure", "cause": f"{name}: {cause}"}
+    # The bench record, prepare, renderqual and speed set infrastructure from their parent's own signals
+    # (childrun.classify): a busy card, a signal from outside, a failed node check. The round is rerun, not
+    # refused; but a failed node check on a node the driver then found healthy was AOS's confinement, not the node.
+    causes = infrastructure_causes(out["bench"], reports)
+    other = [c for c in causes if not NODE_CHECK.search(c)]
+    if other:
+        return {**out, "outcome": "infrastructure", "cause": other[0]}
+    note = ""
+    if causes and node_check_after != "pass":
+        why = "failed" if node_check_after == "fail" else "was not run"
+        return {**out, "outcome": "infrastructure", "cause": f"{causes[0]} (the driver's node check after the round {why})"}
+    if causes:
+        out["node_check"] = {"causes": causes, "note": NODE_CHECK_NOTE}
+        note = f": {causes[0]} ({NODE_CHECK_NOTE})"
 
     failed = next((c["name"] for c in verdict.get("checks") or [] if not c.get("passed")), None)
     ran = [c["name"] for c in verdict.get("checks") or []]
@@ -199,7 +233,7 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
         detail = (reports.get("renderqual") or {}).get("refused_by")
         if failed == "renderqual" and detail:
             out["refused_by"] += f" ({detail})"
-        return {**out, "outcome": "refused", "cause": out["refused_by"]}
+        return {**out, "outcome": "refused", "cause": out["refused_by"] + note}
     if tuple(ran) != CHECKS or failed:
         # A pass with checks missing or failed is the engine contradicting itself.
         return {**out, "outcome": "pipeline", "cause": f"verdict pass with checks {ran}, failed {failed}"}
@@ -250,9 +284,10 @@ def main(argv=None) -> int:
     ap.add_argument("--candidate-sha256")
     ap.add_argument("--workspace-sha256")
     ap.add_argument("--artifacts-dir")
+    ap.add_argument("--node-check-after", choices=("pass", "fail"))
     args = ap.parse_args(argv)
     result = classify(Path(args.round_dir), args.aos_exit, args.candidate_sha256, args.workspace_sha256,
-                      Path(args.artifacts_dir) if args.artifacts_dir else None)
+                      Path(args.artifacts_dir) if args.artifacts_dir else None, args.node_check_after)
     print(json.dumps({"round": args.round, "attempt": args.attempt, "seconds": args.seconds, **result},
                      sort_keys=True))
     return 0

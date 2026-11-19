@@ -8,7 +8,9 @@ Every path must be absolute, plain (letters, digits and . _ - / only, since the
 instrument rules and the run tool read them as words) and, but the python
 file, an existing directory; the round number is 1 to 99 and the card a GPU-
 UUID. No two mounted directories may be one another or lie inside one another,
-since the sandbox cannot nest mounts. Exit status: 0 written, 2 refused.
+since the sandbox cannot nest mounts. __DATA__ is phase0/data beside the
+reference, where renderqual imports unpack from, and must exist too.
+Exit status: 0 written, 2 refused.
 """
 
 from __future__ import annotations
@@ -37,18 +39,21 @@ def nested(a: str, b: str) -> bool:
 def fills(args) -> dict:
     round_dir = os.path.normpath(args.round_dir)
     paths = {"round_dir": round_dir, "python": args.python, **{d: os.path.normpath(getattr(args, d)) for d in DIRS}}
+    # Not an argument: renderqual finds it beside its own directory (HERE.parent / "phase0" / "data").
+    paths["data"] = os.path.join(os.path.dirname(paths["reference"]), "phase0", "data")
     for name, path in paths.items():
+        label = "phase0/data beside --reference" if name == "data" else f"--{name.replace('_', '-')}"
         if not PLAIN.match(path) or "/../" in path + "/" or "/./" in path + "/":
-            raise Refused(f"--{name.replace('_', '-')} must be a plain absolute path: {path!r}")
+            raise Refused(f"{label} must be a plain absolute path: {path!r}")
         if name != "python" and not os.path.isdir(path):
-            raise Refused(f"--{name.replace('_', '-')} is not a directory: {path}")
+            raise Refused(f"{label} is not a directory: {path}")
     if not (os.path.isfile(args.python) and os.access(args.python, os.X_OK)):
         raise Refused(f"--python is not an executable file: {args.python}")
     if not 1 <= args.round <= 99:
         raise Refused(f"--round must be 1 to 99: {args.round}")
     if not UUID.match(args.gpu):
         raise Refused(f"--gpu must be a card's UUID: {args.gpu!r}")
-    mounted = [(name, paths[name]) for name in ("round_dir", *DIRS)]
+    mounted = [(name, paths[name]) for name in ("round_dir", *DIRS, "data")]
     for i, (a_name, a) in enumerate(mounted):
         for b_name, b in mounted[i + 1:]:
             if nested(a, b):
@@ -57,7 +62,7 @@ def fills(args) -> dict:
         "__ROUND_DIR__": round_dir, "__ROUND__": str(args.round), "__REFERENCE__": paths["reference"],
         "__PYTHON__": args.python, "__ENV__": paths["env"], "__FROZEN__": paths["frozen"], "__MODELS__": paths["models"],
         "__VISIBLE__": paths["visible"], "__HIDDEN__": paths["hidden"], "__TESTS__": paths["tests"],
-        "__BAR__": paths["bar"],
+        "__BAR__": paths["bar"], "__DATA__": paths["data"],
         "__GPU_UUID__": args.gpu,
     }
 

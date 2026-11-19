@@ -22,8 +22,9 @@
 #   5. the group, then the scope, is stopped, and anything else still carrying the round's marker is
 #      killed; leftovers.txt records each process found in the scope outside aos's group, before and
 #      after the group is stopped, and each the marker found; the candidate the gate judged, the archive check's copy (else
-#      the workspace), is kept, read-only, as <campaign>/candidates/<tree hash>;
-#      outcome.py reads the verdict, the gate's reports and the bench record; the ledger records it.
+#      the workspace), is kept, read-only, as <campaign>/candidates/<tree hash>; the node check runs again
+#      (health-after.txt), outside AOS, where it can;
+#      outcome.py reads the verdict, the gate's reports, the bench record and that check; the ledger records it.
 # A round a killed job left open has its scope stopped, by name, before anything else.
 # Waiting is never done here: a round that would cross a window is not started, and the job ends
 # (exit 8) for eval to resubmit after it. The model's settings are the plan's, set here.
@@ -440,6 +441,11 @@ print(json.dumps({"round": int(n), "candidate": cand, "bench_dir": bench, "froze
     say "leftovers of the round, stopped: $(cut -d' ' -f1 "$round_dir/leftovers.txt" | tr '\n' ' ')(leftovers.txt)"
   seconds=$(( $(date +%s) - began ))
   say "round $n attempt $attempt: aos exited $aos_exit after $seconds s"
+  # The node check after the round, here, outside AOS: no role's confinement lets health.sh run inside it, so
+  # there every child's plain failure reads as the node's. outcome.py takes such a failure as the candidate's
+  # when this check passed (p2-smoke-1's review).
+  node_after=fail
+  AOS_CH13_RUNS=$campaign/rounds bash "$code/node/health.sh" > "$round_dir/health-after.txt" 2>&1 && node_after=pass
 
   # The candidate kept is the one the gate judged: the archive check's copy, which no agent could write.
   # Without one (the run died, or the archive failed), the workspace as the run left it.
@@ -461,8 +467,8 @@ print(json.dumps({"round": int(n), "candidate": cand, "bench_dir": bench, "froze
         >> "$round_dir/artifacts.txt" 2>> "$round_dir/keep.err"
   done
   python3 -I "$camp/outcome.py" "$round_dir" --round "$n" --attempt "$attempt" --aos-exit "$aos_exit" \
-    --seconds "$seconds" --artifacts-dir "$campaign/artifacts" ${sha_arg[@]+"${sha_arg[@]}"} \
-    > "$round_dir/outcome.json" || exit 5
+    --seconds "$seconds" --artifacts-dir "$campaign/artifacts" --node-check-after "$node_after" \
+    ${sha_arg[@]+"${sha_arg[@]}"} > "$round_dir/outcome.json" || exit 5
   identity_check after; status=$?
   if (( status != 0 )); then
     python3 -I "$camp/outcome.py" --infrastructure "model endpoint after the round: $(head -1 "$job_dir/identity-after.txt")" \

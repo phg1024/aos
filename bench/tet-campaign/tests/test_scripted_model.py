@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -36,7 +37,8 @@ import scripted_model as sm  # noqa: E402
 
 FILLS = {"__ROUND_DIR__": "/s/campaigns/pf/rounds/01-1", "__ROUND__": "1", "__REFERENCE__": "/s/code/reference",
          "__PYTHON__": "/s/envs/tet/bin/python3", "__ENV__": "/s/envs/tet", "__FROZEN__": "/s/frozen",
-         "__MODELS__": "/s/frozen-models", "__VISIBLE__": "/s/visible", "__HIDDEN__": "/s/hidden",
+         "__MODELS__": "/s/frozen-models", "__VISIBLE__": "/s/visible", "__HIDDEN__": "/s/frozen-hidden",
+         "__TESTS__": "/s/hidden", "__BAR__": "/s/frozen-gate", "__DATA__": "/s/code/phase0/data",
          "__GPU_UUID__": "GPU-1"}
 
 
@@ -160,6 +162,11 @@ class ScriptsTest(unittest.TestCase):
             with self.subTest(command=command[:60]):
                 # Each is in the prompt, but for the scope and the paths the prompt leaves as text.
                 self.assertIn(command.split(" -I ")[1].split(" ")[0], verifier_prompt)
+        # renderqual exactly as the prompt gives it, the test photos and the bar too.
+        want = re.search(r"(\S+ -I \S+/renderqual\.py .*?--photo-bar \S+?)\.\s", verifier_prompt).group(1)
+        command = sm.fill(preflight_rounds.VERIFY[5], ctx)["tool_call"]["args"]["command"]
+        self.assertEqual(command, want)
+        self.assertTrue(command.endswith("--photos drums=/s/hidden/drums-test --photo-bar /s/frozen-gate/photo.json"))
 
     def test_the_markers_reach_only_the_second_writer(self):
         script = preflight_rounds.SCRIPTS["mismatch"]
