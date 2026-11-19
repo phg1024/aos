@@ -23,13 +23,6 @@ import test_renderqual  # noqa: E402
 
 
 class RepeatDiagTest(test_renderqual.Fixture):
-    def stub(self, behaviour: str) -> Path:
-        stub = self.base / f"stub-{behaviour}.py"
-        stub.write_text(f"#!{sys.executable}\n" + test_renderqual.STUB.format(
-            reference=str(CAMPAIGN / "reference"), behaviour=behaviour))
-        stub.chmod(0o755)
-        return stub
-
     def diag(self, behaviour: str, **kw) -> dict:
         check = functools.partial(renderqual.check, quick=True, device="cpu",
                                   confine=test_renderqual.no_confinement([]), python=str(self.stub(behaviour)),

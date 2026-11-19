@@ -57,7 +57,8 @@ class ScriptedRoundTest(unittest.TestCase):
         (rd / "trusted" / "bench.json").write_text("{}")
         hidden = base / "frozen-hidden" / "ficus" / "model.npz"
         if not hidden.exists():
-            for sub in ("env/bin", "frozen/meshes", "frozen-models", "visible/lego", "frozen-hidden/ficus"):
+            for sub in ("env/bin", "frozen/meshes", "frozen-models", "visible/lego", "frozen-hidden/ficus",
+                        *(f"hidden/{s}-test" for s in ("lego", "ficus", "ship", "drums")), "frozen-gate"):
                 (base / sub).mkdir(parents=True)
             os.symlink(sys.executable, base / "env" / "bin" / "python3")
             (base / "frozen" / "freeze.json").write_text(json.dumps({"reference": {"min_improvement": 0.031},
@@ -68,7 +69,8 @@ class ScriptedRoundTest(unittest.TestCase):
                         "--reference", str(CAMPAIGN / "reference"), "--python", str(base / "env" / "bin" / "python3"),
                         "--env", str(base / "env"), "--frozen", str(base / "frozen"),
                         "--models", str(base / "frozen-models"), "--visible", str(base / "visible"),
-                        "--hidden", str(base / "frozen-hidden"), "--gpu", UUID],
+                        "--hidden", str(base / "frozen-hidden"), "--tests", str(base / "hidden"),
+                        "--bar", str(base / "frozen-gate"), "--gpu", UUID],
                        check=True, capture_output=True)
         return rd, hidden
 

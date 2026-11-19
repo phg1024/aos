@@ -3,6 +3,7 @@ before every round. Since decision 12 (2026-11-14) the campaign speeds up render
 over four scenes: lego (visible to the agents, its model included), and ficus, ship and drums (hidden).
 
     python3 -I freezepkg.py --assemble --scratch S --set NAME --review REVIEW.json
+    python3 -I freezepkg.py --part2 --scratch S --set NAME --review REVIEW.json
     python3 -I freezepkg.py --code-only --scratch S --review REVIEW.json
     python3 -I freezepkg.py --check --scratch S [--code DIR]
 
@@ -27,6 +28,22 @@ Into frozen/:
 Into frozen-models/ (the agents mount it): lego.npz. Into frozen-hidden/ (the gate and the bench only):
 <scene>/mesh.npz and <scene>/model.npz for ficus, ship and drums. Each model is checked as scorechild checks a
 model. Every file is then 0444 and every directory 0555.
+
+--part2 (decision 16) writes <S>/frozen.p2/, which must not exist, from Part 1's frozen/ and the review, which
+accepts by sha256 (ACCEPT_P2) and names in "paths": the photo bar (photobar.py over the four scenes' test splits,
+each the split staged.json records, on the freeze's meshes and models) and the start's speed (bench.py
+--reference-speed --package reference/start2, REFERENCE_RUNS runs on the freeze's scenes); and gives "guard":
+{"db", "cap"}, the user's choice from guardcal.py's table. frozen.p2/ holds the same meshes, byte for byte, and a
+freeze.json (FORMAT_P2), which every agent reads, with Part 1's "scenes", "visible" and "reference" (the
+denominator, unchanged), and Part 2's "guard", "start" (start2's tree hash, its frame times and its speedup per
+scene and their geometric mean, the campaigns' first best), "prepare_seconds" and "agent_prepare_seconds"
+(childrun's), "artifact" ("max_bytes" per scene: the reference model's size in artifact.size's terms),
+"measured_code" for the code as it is now, and "part1" (Part 1's freeze.json sha256 and set); and a manifest.
+No number measured against the test photos goes in it: <S>/frozen-gate.p2/photo.json, which only the verifier and
+the gate mount, holds the photo bar ("scenes": per scene the reference model's test PSNR and SSIM, the bar,
+0.95 x each, and the test split's hash) and Part 1's fits' test scores ("fits"). frozen-models/ and frozen-hidden/
+are unchanged. The operator moves frozen/ aside (frozen-part1/), frozen.p2/ into its place and frozen-gate.p2/ to
+frozen-gate/.
 
 --code-only, for a code change outside MEASURED (purity's rules, the driver): the review names the update
 (code_update: commit and reason); <S>/frozen.next/ gets the same data, byte for byte, and a new manifest
@@ -55,6 +72,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 FORMAT = "aos-ch13-freeze-2"
+FORMAT_P2 = "aos-ch13-freeze-3"
 MANIFEST_FORMAT = "aos-ch13-manifest-1"
 REVIEW_FORMAT = "aos-ch13-review-1"
 SCENES = ("lego", "ficus", "ship", "drums")
@@ -71,14 +89,27 @@ CODE_FILES = ("phase0/env/versions.env", "workflows/tet-round.json", "workflows/
 MEASURED_FILES = ("reference/hull.py", "reference/tetmesh.py", "reference/fitrun.py", "reference/childrun.py",
                   "reference/candidate.py", "reference/preparechild.py", "reference/renderchild.py",
                   "reference/artifact.py", "reference/poses.py", "reference/blender.py", "reference/landlock.py",
-                  "reference/memcap.py", "phase0/env/versions.env")
-MEASURED_DIRS = ("reference/tetref", "reference/start")
+                  "reference/memcap.py", "phase0/env/versions.env",
+                  # Part 2: the prepare check's budget and re-save, the photo bar's scoring, and the timing, the
+                  # build's flags and the judging: a change to any is a new freeze, never a code update.
+                  "reference/prepare.py", "reference/quality.py", "reference/bench.py", "reference/build.py",
+                  "reference/buildchild.py", "reference/renderqual.py", "reference/photobar.py",
+                  "reference/refcommon.py")
+MEASURED_DIRS = ("reference/tetref", "reference/start", "reference/start2")
 ACCEPT = tuple(f"{kind}_{scene}" for scene in SCENES for kind in ("fits", "model")) + ("reference_speed",)
 # The noise floor (reference_block): max(2%, 3 coefficients of variation of the reference's geometric mean
 # over its runs).
 MIN_IMPROVEMENT_FLOOR, NOISE_CVS = 0.02, 3.0
 REQUIRED = (("scenes",), ("reference", "scenes"), ("reference", "min_improvement"), ("quality", "psnr_mean_min"),
             ("quality", "psnr_worst_min"), ("prepare_seconds",), ("artifact",), ("measured_code",))
+ACCEPT_P2 = ("photo_bar", "start_speed")
+REQUIRED_P2 = (("scenes",), ("reference", "scenes"), ("reference", "min_improvement"), ("guard", "db"),
+               ("guard", "cap"), ("start", "sha256"), ("start", "speedup"), ("prepare_seconds",),
+               ("agent_prepare_seconds",), ("artifact", "max_bytes"), ("measured_code",), ("visible",))
+# Part 1's prepare cap and artifact caps, as its freeze recorded them (decision 12); Part 2's are childrun's and
+# artifact.py's.
+PART1_PREPARE_SECONDS = 60.0
+PART1_ARTIFACT = {"per_tet_max": 16, "aux_factor": 1.0}
 
 
 class Refused(ValueError):
@@ -148,12 +179,19 @@ def read_commit(code: Path) -> dict:
     return commit
 
 
-def manifest(scratch: Path, commit: str, updates: list, frozen: Path | None = None, code: Path | None = None) -> dict:
+def manifest(scratch: Path, commit: str, updates: list, frozen: Path | None = None, code: Path | None = None,
+             gate: Path | None = None) -> dict:
+    """gate: Part 2's frozen-gate (the photo bar, which only the verifier and the gate read); its hashes are in
+    the manifest when it exists."""
     frozen = frozen or scratch / "frozen"
-    return {"format": MANIFEST_FORMAT, "commit": commit, "code_updates": updates,
-            "code": code_hashes(code or scratch / "code"),
-            "frozen": {k: v for k, v in tree_hashes(frozen).items() if k != "manifest.json"},
-            "models": tree_hashes(scratch / "frozen-models"), "hidden": tree_hashes(scratch / "frozen-hidden")}
+    gate = gate or scratch / "frozen-gate"
+    out = {"format": MANIFEST_FORMAT, "commit": commit, "code_updates": updates,
+           "code": code_hashes(code or scratch / "code"),
+           "frozen": {k: v for k, v in tree_hashes(frozen).items() if k != "manifest.json"},
+           "models": tree_hashes(scratch / "frozen-models"), "hidden": tree_hashes(scratch / "frozen-hidden")}
+    if gate.is_dir():
+        out["gate"] = tree_hashes(gate)
+    return out
 
 
 def read_only(root: Path) -> None:
@@ -266,8 +304,6 @@ def assemble(scratch: Path, set_name: str, review_path: Path, build=build_meshes
         scenes[s] = {"mesh_sha256": meshes[s].meta["sha256"], "model_sha256": sha256(model_paths[s])}
     reference = reference_block(speed, scenes, refcommon.tree_hash(code / "reference" / "start"))
     code_part = code_hashes(code)
-    import artifact
-    import childrun
     frozen.mkdir()
     models.mkdir()
     hidden.mkdir()
@@ -283,8 +319,7 @@ def assemble(scratch: Path, set_name: str, review_path: Path, build=build_meshes
     freeze = {"format": FORMAT, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "aos_commit": commit["commit"],
               "set": set_name, "scenes": scenes, "visible": list(VISIBLE), "reference": reference,
               "quality": {**QUALITY, "fits": {s: fits[s].get("quality") for s in SCENES}},
-              "prepare_seconds": childrun.PREPARE_SECONDS,
-              "artifact": {"per_tet_max": artifact.PER_TET_MAX, "aux_factor": artifact.AUX_FACTOR},
+              "prepare_seconds": PART1_PREPARE_SECONDS, "artifact": PART1_ARTIFACT,
               "measured_code": measured(code_part), "inputs": {k: review["accept"][k] for k in ACCEPT},
               "review_sha256": sha256(review_path)}
     (frozen / "freeze.json").write_text(json.dumps(freeze, indent=1, sort_keys=True) + "\n")
@@ -293,6 +328,93 @@ def assemble(scratch: Path, set_name: str, review_path: Path, build=build_meshes
     for d in (frozen, models, hidden):
         read_only(d)
     return freeze
+
+
+def photo_block(photo: dict, scenes: dict, staged: dict) -> dict:
+    """photobar.py's report held to the freeze's scenes and the staged test splits: {scene: its row}."""
+    if not photo.get("passed") or sorted(photo.get("scenes", {})) != sorted(SCENES):
+        raise Refused("the photo bar is not a passed measurement of the four scenes")
+    out = {}
+    for s in SCENES:
+        row = photo["scenes"][s]
+        if (row.get("mesh_sha256"), row.get("model_sha256")) != (scenes[s]["mesh_sha256"], scenes[s]["model_sha256"]):
+            raise Refused(f"the photo bar of {s} was not measured on the freeze's mesh and model")
+        if row.get("test_sha256") != ((staged.get("stages") or {}).get(f"hidden/{s}-test") or {}).get("tree_sha256"):
+            raise Refused(f"the photo bar of {s} was not measured on the staged test split")
+        if not (0 < row["psnr_min"] < row["psnr"] and 0 < row["ssim_min"] < row["ssim"] <= 1):
+            raise Refused(f"the photo bar of {s} is not a bar under its scores")
+        out[s] = {k: row[k] for k in ("psnr", "ssim", "views", "psnr_min", "ssim_min", "test_sha256")}
+    return out
+
+
+def start_block(speed: dict, scenes: dict, reference: dict, start_sha256: str) -> dict:
+    """The start's frame times from bench --reference-speed --package reference/start2, and its speedup over the
+    reference's: per scene and the geometric mean, the first best a Part 2 campaign must beat."""
+    if speed.get("status") != "measured" or speed.get("runs", 0) < REFERENCE_RUNS:
+        raise Refused(f"the start's speed is not {REFERENCE_RUNS} measured runs: {speed.get('reason')}")
+    if speed.get("start_sha256") != start_sha256:
+        raise Refused("the start's speed was measured on another package than reference/start2")
+    if sorted(speed.get("scenes", {})) != sorted(SCENES) or speed.get("inputs") != scenes:
+        raise Refused("the start's speed was not measured on these four scenes' meshes and models")
+    import math
+    per = {s: {"ms": statistics.median(speed["scenes"][s]["runs"]), "runs": speed["scenes"][s]["runs"]}
+           for s in SCENES}
+    for s in SCENES:
+        per[s]["speedup"] = reference["scenes"][s]["ms"] / per[s]["ms"]
+    return {"sha256": start_sha256, "scenes": per,
+            "speedup": math.exp(sum(math.log(per[s]["speedup"]) for s in SCENES) / len(SCENES))}
+
+
+def part2(scratch: Path, set_name: str, review_path: Path) -> dict:
+    frozen, nxt, gate = scratch / "frozen", scratch / "frozen.p2", scratch / "frozen-gate.p2"
+    for d in (nxt, gate, scratch / "frozen-gate"):
+        if d.exists() or d.is_symlink():
+            raise Refused(f"{d} exists")
+    code = scratch / "code"
+    commit = read_commit(code)
+    if commit.get("dirty"):
+        raise Refused("the synced code is from a dirty tree: a freeze must name a commit")
+    review = load_review(review_path)
+    old = json.loads((frozen / "freeze.json").read_text())
+    if old.get("format") != FORMAT:
+        raise Refused(f"{frozen}/freeze.json is not Part 1's ({old.get('format')!r})")
+    guard = review.get("guard") or {}
+    if not all(isinstance(guard.get(k), (int, float)) and guard[k] > 0 for k in ("db", "cap")):
+        raise Refused("the review gives no guard {db, cap}: the user picks them from guardcal's table")
+    photo = json.loads(input_path(scratch, review, "photo_bar").read_text())
+    speed = json.loads(input_path(scratch, review, "start_speed").read_text())
+    staged = json.loads((scratch / "staged.json").read_text())
+    import artifact
+    import childrun
+    import refcommon
+    import tetmesh
+    meshes = {s: tetmesh.load(frozen / "meshes" / f"{s}.npz" if s in VISIBLE else scratch / "frozen-hidden" / s /
+                              "mesh.npz") for s in SCENES}
+    for s in SCENES:
+        if meshes[s].meta["sha256"] != old["scenes"][s]["mesh_sha256"]:
+            raise Refused(f"{s}'s frozen mesh is not the one Part 1's freeze.json names")
+    freeze = {"format": FORMAT_P2, "part": 2, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "aos_commit": commit["commit"], "set": set_name, "scenes": old["scenes"], "visible": old["visible"],
+              "reference": old["reference"],
+              "guard": {"db": float(guard["db"]), "cap": float(guard["cap"])},
+              "start": start_block(speed, old["scenes"], old["reference"], refcommon.tree_hash(code / "reference" / "start2")),
+              "prepare_seconds": childrun.GATE_PREPARE_SECONDS, "agent_prepare_seconds": childrun.AGENT_PREPARE_SECONDS,
+              "artifact": {"max_bytes": {s: artifact.size(len(m.vertices), len(m.tets)) for s, m in meshes.items()}},
+              "measured_code": measured(code_hashes(code)),
+              "inputs": {**old.get("inputs", {}), **{k: review["accept"][k] for k in ACCEPT_P2}},
+              "part1": {"freeze_sha256": sha256(frozen / "freeze.json"), "set": old.get("set")},
+              "review_sha256": sha256(review_path)}
+    bar = {"scenes": photo_block(photo, old["scenes"], staged), "fits": (old.get("quality") or {}).get("fits")}
+    gate.mkdir()
+    (gate / "photo.json").write_text(json.dumps(bar, indent=1, sort_keys=True) + "\n")
+    read_only(gate)
+    nxt.mkdir()
+    shutil.copytree(frozen / "meshes", nxt / "meshes")
+    (nxt / "freeze.json").write_text(json.dumps(freeze, indent=1, sort_keys=True) + "\n")
+    (nxt / "manifest.json").write_text(
+        json.dumps(manifest(scratch, commit["commit"], [], nxt, gate=gate), indent=1, sort_keys=True) + "\n")
+    read_only(nxt)
+    return {**freeze, "photo_bar": bar}
 
 
 def code_only(scratch: Path, review_path: Path) -> dict:
@@ -331,10 +453,13 @@ def check(scratch: Path, code: Path | None = None) -> list:
         freeze = json.loads((frozen / "freeze.json").read_text())
     except (OSError, ValueError) as e:
         return [f"no readable manifest or freeze.json: {e}"]
-    if m.get("format") != MANIFEST_FORMAT or freeze.get("format") != FORMAT:
+    if m.get("format") != MANIFEST_FORMAT or freeze.get("format") not in (FORMAT, FORMAT_P2):
         problems.append("the manifest's or freeze.json's format is not this script's")
-    for part, root, want in (("code", code, m.get("code", {})), ("frozen", frozen, m.get("frozen", {})),
-                             ("models", models, m.get("models", {})), ("hidden", hidden, m.get("hidden", {}))):
+    parts = [("code", code, m.get("code", {})), ("frozen", frozen, m.get("frozen", {})),
+             ("models", models, m.get("models", {})), ("hidden", hidden, m.get("hidden", {}))]
+    if "gate" in m or freeze.get("format") == FORMAT_P2:
+        parts.append(("gate", scratch / "frozen-gate", m.get("gate", {})))
+    for part, root, want in parts:
         try:
             got = code_hashes(code) if part == "code" else {k: v for k, v in tree_hashes(root).items()
                                                              if not (part == "frozen" and k == "manifest.json")}
@@ -348,7 +473,7 @@ def check(scratch: Path, code: Path | None = None) -> list:
                 problems.append(f"{part}: {path} is not in the manifest")
             elif got[path] != want[path]:
                 problems.append(f"{part}: {path} has changed")
-    for root in (frozen, models, hidden):
+    for root in (frozen, models, hidden, *([scratch / "frozen-gate"] if (scratch / "frozen-gate").is_dir() else [])):
         left = writable_anywhere(root)
         if left:
             problems.append(f"{root} is writable: {left[0]}")
@@ -362,7 +487,7 @@ def check(scratch: Path, code: Path | None = None) -> list:
             problems.append("the synced measured code is not what the freeze measured")
     except (OSError, Refused) as e:
         problems.append(f"measured code: {e}")
-    for path in REQUIRED:
+    for path in REQUIRED_P2 if freeze.get("format") == FORMAT_P2 else REQUIRED:
         node = freeze
         for key in path:
             node = node.get(key) if isinstance(node, dict) else None
@@ -375,6 +500,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--assemble", action="store_true")
+    mode.add_argument("--part2", action="store_true")
     mode.add_argument("--code-only", action="store_true")
     mode.add_argument("--check", action="store_true")
     ap.add_argument("--scratch", required=True)
@@ -390,7 +516,13 @@ def main(argv=None) -> int:
             return 0 if not problems else 5
         if not args.review:
             ap.error("--review is needed")
-        if args.assemble:
+        if args.part2:
+            if not args.set:
+                ap.error("--part2 needs --set")
+            out = part2(scratch, args.set, Path(args.review))
+            print(json.dumps({k: out[k] for k in ("aos_commit", "guard", "start", "artifact", "inputs",
+                                                  "review_sha256")}))
+        elif args.assemble:
             if not args.set:
                 ap.error("--assemble needs --set")
             out = assemble(scratch, args.set, Path(args.review))

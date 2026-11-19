@@ -379,22 +379,22 @@ expect_job "drums freeze fits (decision 12)" 0 ff9 -- freeze-fits f9 drums 0
 NOW=2026-11-11T05:20:00-08:00 expect_job "freeze fits stopped by a window" 8 ff5 -- freeze-fits f5 lego 0,1,2 0
 [[ $(cat "$S/phase0/runs/ff5/remaining.txt" 2>/dev/null) == "freeze-fits f5 lego 0,1,2 0" ]]
 outcome "job.sh: a window leaves the fits not run in remaining.txt" "$([[ $? == 0 ]] || cat "$S/phase0/runs/ff5/remaining.txt" "$T/out")"
-expect_job "preflight, two cases" 0 pf1 -- preflight p1 reference wrong-colour
+expect_job "preflight, two cases" 0 pf1 -- preflight p1 start photo-bar
 bad=
 [[ $(grep -c "^tet preflight.py " "$STUB_LOG/calls") == 2 ]] || bad="not two preflight runs"
-grep -qF -- "RUN=$S/phase0/runs/pf1 ARCH=7.5 --scratch $S --gpu GPU-aaaa --out $S/phase1/preflight/p1 --case reference" \
+grep -qF -- "RUN=$S/phase0/runs/pf1 ARCH=7.5 --scratch $S --gpu GPU-aaaa --out $S/phase1/preflight/p1 --case start" \
   "$STUB_LOG/calls" || bad="$bad; the first run's arguments"
-grep -qF -- "--case wrong-colour" "$STUB_LOG/calls" || bad="$bad; no wrong-colour run"
+grep -qF -- "--case photo-bar" "$STUB_LOG/calls" || bad="$bad; no photo-bar run"
 outcome "job.sh: preflight runs one case at a time, on the job's card, into the set" "${bad:+$bad: $(cat "$STUB_LOG/calls")}"
 expect_job "preflight, every case by default" 0 pf2 -- preflight p2
 (( $(grep -c "^tet preflight.py " "$STUB_LOG/calls") == $("$REAL_PY" -I "$campaign/campaign/preflight.py" --list | wc -l) ))
 outcome "job.sh: preflight with no cases runs every case preflight.py lists" "$([[ $? == 0 ]] || cat "$STUB_LOG/calls")"
-expect_job "a preflight case not as expected is a result" 0 pf3 STUB_PREFLIGHT_STATUS=1 -- preflight p3 near-cull
-expect_job "a preflight run that crashed" 7 pf4 STUB_PREFLIGHT_STATUS=2 -- preflight p4 near-cull
+expect_job "a preflight case not as expected is a result" 0 pf3 STUB_PREFLIGHT_STATUS=1 -- preflight p3 scheduling
+expect_job "a preflight run that crashed" 7 pf4 STUB_PREFLIGHT_STATUS=2 -- preflight p4 scheduling
 expect_job "an unknown preflight case" 2 pf5 -- preflight p5 no-such-case
-CVD=0 expect_job "a preflight on another card" 3 pf6 -- preflight p6 reference
-NOW=2026-11-11T05:20:00-08:00 expect_job "preflight stopped by a window" 8 pf7 -- preflight p7 reference fp16
-[[ $(cat "$S/phase0/runs/pf7/remaining.txt" 2>/dev/null) == "preflight p7 reference fp16" ]]
+CVD=0 expect_job "a preflight on another card" 3 pf6 -- preflight p6 start
+NOW=2026-11-11T05:20:00-08:00 expect_job "preflight stopped by a window" 8 pf7 -- preflight p7 start ring-only
+[[ $(cat "$S/phase0/runs/pf7/remaining.txt" 2>/dev/null) == "preflight p7 start ring-only" ]]
 outcome "job.sh: a window leaves the preflight cases not run in remaining.txt" "$([[ $? == 0 ]] || cat "$S/phase0/runs/pf7/remaining.txt" "$T/out")"
 expect_job "preflight-rounds, two cases" 0 pr1 AOS_BIN=/bin/sh -- preflight-rounds p1 reference stale
 bad=

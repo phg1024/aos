@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ch 13 Part 2 Gate</title>
+  <style>
+    :root { --fg: #1f2937; --bg: #ffffff; --muted: #f3f4f6; --line: #e5e7eb; --head: #f9fafb; --note: #fefce8; --noteb: #ca8a04; --pend: #f3f4f6; --pendb: #9ca3af; --hero1: #ecfdf5; --hero2: #eff6ff; }
+    @media (prefers-color-scheme: dark) { :root { --fg: #e5e7eb; --bg: #111827; --muted: #1f2937; --line: #374151; --head: #1f2937; --note: #3b3415; --noteb: #ca8a04; --pend: #1f2937; --pendb: #6b7280; --hero1: #062e24; --hero2: #0b1e3a; } }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 40px auto; max-width: 980px; line-height: 1.5; color: var(--fg); padding: 0 16px; background: var(--bg); }
+    code, pre { background: var(--muted); border-radius: 4px; }
+    code { padding: 2px 5px; }
+    .hero { background: linear-gradient(135deg, var(--hero1), var(--hero2)); padding: 24px; border-radius: 16px; }
+    .note { background: var(--note); border-left: 4px solid var(--noteb); padding: 10px 14px; }
+    .pending { background: var(--pend); border-left: 4px solid var(--pendb); padding: 10px 14px; }
+    ul { padding-left: 20px; }
+    table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 8px 0 12px; }
+    th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+    th { background: var(--head); }
+    td.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .wrap { overflow-x: auto; }
+    @media (max-width: 600px) { body { margin: 16px auto; } .hero { padding: 16px; } }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <h1>Chapter 13, Part 2: the gate for changing the model</h1>
+    <p><b>Built, reviewed twice, not yet committed or frozen.</b> Part 2 (decisions 13, 14, 16) lets a candidate change the
+      fitted model in its <code>prepare</code> (simplify, re-mesh, re-fit, up to an hour a scene at the gate), so long as it
+      stays a tetrahedral mesh in the reference's layout and its images stay within 5% of the reference model's on the
+      held-out test photos. This page describes the gate as built on 2026-11-18, after Book's review of the first patch.</p>
+    <p><b>Start:</b> Part 1's best renderer, tet-2 round 10, byte for byte as <code>reference/start2</code>
+      (tree hash <code>f4fed586…</code>, the post-hoc re-gate's), at the speedup the Part 2 freeze will measure.</p>
+  </div>
+
+  <h2>1. A round</h2>
+  <p>The same four agents and order as Part 1, with an hour between them. After the run, the gate prepares each scene once
+    on its own budget and judges and times those artifacts; nothing prepares them again.</p>
+  <div class="wrap"><table>
+    <tr><th>Gate check</th><th>What it decides</th><th class="n">Bound (s)</th></tr>
+    <tr><td><code>archive</code>, <code>recordcheck</code>, <code>purity</code>, <code>build</code></td><td>As in Part 1</td><td class="n">300 + 120 + 120 + 1,200</td></tr>
+    <tr><td><code>prepare-lego</code>, <code>-ficus</code>, <code>-ship</code>, <code>-drums</code></td><td>The candidate's prepare, told an hour (<code>model["seconds"]</code>) and killed past it; the artifact's format; its arrays written afresh, read-only, hashed, and bound to the candidate and the build</td><td class="n">4 &times; 4,500</td></tr>
+    <tr><td><code>renderqual</code></td><td>Per scene: the photo bar (mean PSNR and SSIM on the 200 test views &ge; 0.95 &times; the reference model's), the guard (test cameras against fresh poses, each view clamped), the repeat</td><td class="n">3,600</td></tr>
+    <tr><td><code>speed</code></td><td>Median frame time at 400 &times; 400 against the reference renderer on the reference model; spot check against the candidate's own frame and against <code>tetref</code></td><td class="n">2,400</td></tr>
+  </table></div>
+  <p>A round's outer limit is the agents' hour, every bound and 5 minutes: <b>29,640 s (8.2 h)</b>. The counted rounds' time
+    cap is at least ten rounds' bound, so it never stops a campaign before its ten rounds.</p>
+
+  <h2>2. The artifact (decision 14)</h2>
+  <ul>
+    <li>Exactly <code>mesh.npz</code> (float32 vertices, int32 or int64 tets, neighbors equal to what the faces give) and
+      <code>tets.npz</code> (density float32 [T], SH float32 [T, 4, 3]). No aux, no other key or file.</li>
+    <li>Each .npz exactly its arrays: no other member, comment, or byte before, between or after them. The gate keeps the
+      arrays re-written by trusted code, never the child's bytes.</li>
+    <li>A mesh, not a soup: no tet's centroid and no vertex strictly inside another tet (the overlap check), no two
+      vertices at one position, every vertex in a tet. Deleting tets (holes, thin leaves, pieces that do not touch)
+      stays allowed.</li>
+    <li>No bigger than the reference model: 12 bytes a vertex and 84 a tet.</li>
+  </ul>
+  <div class="note"><b>Why overlap, not a count of shared faces.</b> A floor of 2.5 shared faces misjudged both ways
+    in Book's review: overlapping clumps of 32&ndash;128 reference tets passed (2.52&ndash;2.98), and honest thin
+    structures fell under it (a 40% deletion 2.40, a half-edge sheet 2.30, a rod 2.33). Tets of an honest mesh, culled
+    or not, never overlap; a splat soup does. The overlap check refines each tet over a grid of the points' cells,
+    top down: on a 1.33M-tet mesh with long tets to the cube's corners it takes <b>29 s</b> and <b>2.7 GB</b>, and
+    finds a copy of 200 tets laid over the mesh. The floor is held (not judged) until <code>meshstats.py</code> has
+    measured the frozen models: references, collapses, culls at 1e-3, 3e-3 and 1e-2, and soups and clumps of
+    16&ndash;128 tets, in place and moved.</div>
+
+  <h2>3. What agents see</h2>
+  <ul>
+    <li>The photo bar lives in <code>frozen-gate/photo.json</code>, mounted for the verifier and the gate only; AOS runs a gate
+      check in the verifier's confinement, so a file the gate reads, the verifier can. <code>freeze.json</code>, which every
+      agent reads, holds no test-photo number.</li>
+    <li>The bar is judged and its numbers printed only with <code>--prepared</code> (the gate). An agent's renderqual prepares on
+      at most 3 minutes a scene, says whether lego would pass with no number, and shows a hidden scene only as pass or
+      what refused it.</li>
+    <li><code>ledger.md</code>: per scene pass or the refusing check, lego's guard gap and repeat worst, per-scene speedups; no
+      test-photo or hidden-scene quality number, and a re-gate's <code>refused_by</code>, never its reason.</li>
+    <li>The coordinator's HYPOTHESIS line, the one path from the verifier's words to a later round: any figure in dB,
+      or just after PSNR or SSIM, is redacted where the ledger records and shows it.</li>
+  </ul>
+
+  <h2>4. Re-gates and the post-hoc grade</h2>
+  <p>The driver keeps an accepted round's four artifacts by hash. <code>regate.py</code> judges those kept artifacts (each must
+    still hash to its name), bound to the kept candidate, with the photo bar; speed runs only after renderqual passed,
+    whose report gives its spot floors (its worst ring pose, the class the spot poses are drawn from). By hand, the
+    candidate and its artifacts must be the pair the ledger recorded.</p>
+
+  <h2>5. Tests</h2>
+  <ul>
+    <li>Python tests of <code>bench/tet-campaign/tests</code> on the Mac, keys unset; the driver test (43); the phase 0 scripts
+      test (264). Torch and Linux-only tests run on the node.</li>
+    <li>New suites: <code>test_prepare</code>, <code>test_photobar</code>, <code>test_meshstats</code>; extended:
+      <code>test_artifact</code> (npz bytes, soup), <code>test_renderqual</code> (fail-closed gate, redaction),
+      <code>test_bench</code> (spot check against <code>tetref</code>, its entry point), <code>test_regate</code>,
+      <code>test_campaign</code>, <code>test_freezepkg</code>, <code>test_preflight</code> (Part 2's cases).</li>
+  </ul>
+
+  <h2>6. Still to come</h2>
+  <div class="pending">
+    <ul>
+      <li>The guard's <code>db</code> and <code>cap</code>: the user picks them from guardcal's table (running on the node).</li>
+      <li>The soup floor and the spot margin confirmed on the frozen models (<code>meshstats.py</code>, guardcal's spot column).</li>
+      <li>The freeze: <code>stage.py --add</code>, <code>photobar.py</code>, start2's speed, then <code>freezepkg --part2</code>.</li>
+      <li>The Part 2 preflight on the card, with the agents' hour timed on the start; then one 3-round smoke and two 10-round
+        campaigns.</li>
+    </ul>
+  </div>
+</body>
+</html>

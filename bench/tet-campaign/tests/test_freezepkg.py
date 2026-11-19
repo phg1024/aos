@@ -119,7 +119,7 @@ class AssembleTest(Scratch):
         for f in ("reference/renderchild.py", "reference/preparechild.py", "reference/artifact.py",
                   "reference/tetref/vectorized.py", "reference/start/tetcand/__init__.py"):
             self.assertIn(f, saved["measured_code"])
-        for f in ("reference/purity.py", "reference/tetloop.py", "reference/gradchild.py", "reference/bench.py"):
+        for f in ("reference/purity.py", "reference/tetloop.py", "reference/gradchild.py"):
             self.assertNotIn(f, saved["measured_code"])
         for d in ("frozen", "frozen-models", "frozen-hidden"):
             self.assertEqual(freezepkg.writable_anywhere(self.S / d), [])
@@ -295,6 +295,149 @@ class CodeOnlyTest(Scratch):
         with self.assertRaisesRegex(ValueError, "measured code changed"):
             freezepkg.code_only(self.S, self.review)
 
+
+
+class Part2Test(Scratch):
+    """--part2: Part 1's freeze carried over, with the photo bar, the guard, the start and Part 2's budgets."""
+
+    def setUp(self):
+        super().setUp()
+        self.assemble()
+        S = self.S
+        self.old = json.loads((S / "frozen" / "freeze.json").read_text())
+        staged = {"stages": {f"hidden/{s}-test": {"tree_sha256": s[0] * 64} for s in freezepkg.SCENES}}
+        (S / "staged.json").write_text(json.dumps(staged))
+        p2 = S / "phase2"
+        p2.mkdir()
+        self.paths = {}
+        self.write_photo()
+        self.write_start()
+        self.write_p2_review()
+
+    def write_photo(self, **over):
+        rows = {s: {"psnr": 25.0 + k, "ssim": 0.9, "views": 200, "psnr_min": 0.95 * (25.0 + k), "ssim_min": 0.855,
+                    "test_sha256": s[0] * 64, **self.old["scenes"][s]} for k, s in enumerate(freezepkg.SCENES)}
+        photo = {"tool": "photobar.py", "bar": 0.95, "scenes": rows, "passed": True}
+        photo.update(over)
+        path = self.S / "phase2" / "photobar.json"
+        path.write_text(json.dumps(photo))
+        self.paths["photo_bar"] = path
+
+    def write_start(self, **over):
+        ms = {s: self.old["reference"]["scenes"][s]["ms"] / 10.0 for s in freezepkg.SCENES}
+        speed = {"tool": "bench.py --reference-speed", "runs": 5, "status": "measured",
+                 "start_sha256": refcommon.tree_hash(self.S / "code" / "reference" / "start2"),
+                 "inputs": self.old["scenes"],
+                 "scenes": {s: {"runs": [ms[s]] * 5, "prepare_seconds": [0.5] * 5, "raw": []} for s in freezepkg.SCENES}}
+        speed.update(over)
+        path = self.S / "phase2" / "start-speed.json"
+        path.write_text(json.dumps(speed))
+        self.paths["start_speed"] = path
+
+    def write_p2_review(self, **over):
+        review = {"format": freezepkg.REVIEW_FORMAT, "reviewer": "Book", "date": "2026-11-19",
+                  "accept": {k: freezepkg.sha256(p) for k, p in self.paths.items()},
+                  "paths": {k: str(p.relative_to(self.S)) for k, p in self.paths.items()},
+                  "guard": {"db": 1.0, "cap": 50.0}, "notes": {}, "tolerance_overrides": {}}
+        review.update(over)
+        self.review = self.S / "review-p2.json"
+        self.review.write_text(json.dumps(review))
+
+    def test_a_part2_freeze(self):
+        freeze = freezepkg.part2(self.S, "p2", self.review)
+        nxt, gate = self.S / "frozen.p2", self.S / "frozen-gate.p2"
+        self.assertEqual(sorted(freezepkg.files_under(nxt)), ["freeze.json", "manifest.json", "meshes/lego.npz"])
+        self.assertEqual(freezepkg.sha256(nxt / "meshes" / "lego.npz"),
+                         freezepkg.sha256(self.S / "frozen" / "meshes" / "lego.npz"))
+        saved = json.loads((nxt / "freeze.json").read_text())
+        bar = json.loads((gate / "photo.json").read_text())
+        self.assertEqual({**saved, "photo_bar": bar}, json.loads(json.dumps(freeze)))
+        # No number measured against the test photos in freeze.json, which every agent reads: the bar and the fits'
+        # test scores are in frozen-gate/, the verifier's and the gate's.
+        self.assertNotIn("photo", saved)
+        self.assertNotIn("quality", saved)
+        self.assertEqual(bar["scenes"]["ship"]["psnr_min"], 0.95 * 27.0)
+        self.assertEqual(bar["scenes"]["ship"]["test_sha256"], "s" * 64)
+        self.assertIn("psnr_min", bar["fits"]["ship"])
+        self.assertEqual(freezepkg.writable_anywhere(gate), [])
+        self.assertIn("photo.json", json.loads((nxt / "manifest.json").read_text())["gate"])
+        self.assertEqual((saved["format"], saved["part"], saved["set"]), (freezepkg.FORMAT_P2, 2, "p2"))
+        self.assertEqual((saved["scenes"], saved["reference"]), (self.old["scenes"], self.old["reference"]))
+        self.assertEqual(saved["guard"], {"db": 1.0, "cap": 50.0})
+        self.assertEqual(saved["start"]["sha256"], refcommon.tree_hash(self.S / "code" / "reference" / "start2"))
+        self.assertAlmostEqual(saved["start"]["speedup"], 10.0)
+        self.assertAlmostEqual(saved["start"]["scenes"]["drums"]["speedup"], 10.0)
+        self.assertEqual((saved["prepare_seconds"], saved["agent_prepare_seconds"]), (3600.0, 180.0))
+        import artifact
+        lego = MESHES["lego"]
+        self.assertEqual(saved["artifact"]["max_bytes"]["lego"], artifact.size(len(lego.vertices), len(lego.tets)))
+        for f in ("reference/prepare.py", "reference/quality.py", "reference/start2/tetcand/__init__.py",
+                  "reference/artifact.py"):
+            self.assertIn(f, saved["measured_code"])
+        self.assertEqual(saved["part1"]["freeze_sha256"], freezepkg.sha256(self.S / "frozen" / "freeze.json"))
+        self.assertEqual(freezepkg.writable_anywhere(nxt), [])
+        for f in ("reference/bench.py", "reference/build.py", "reference/buildchild.py", "reference/renderqual.py",
+                  "reference/photobar.py", "reference/refcommon.py"):
+            self.assertIn(f, saved["measured_code"])  # timing, flags and judging: a new freeze, never a code update
+        # Swapped in by hand, it checks; Part 1's is kept aside.
+        os.chmod(self.S, 0o755)
+        (self.S / "frozen").rename(self.S / "frozen-part1")
+        nxt.rename(self.S / "frozen")
+        self.assertIn("gate: photo.json is missing", freezepkg.check(self.S))  # frozen-gate not yet in place
+        gate.rename(self.S / "frozen-gate")
+        self.assertEqual(freezepkg.check(self.S), [])
+        os.chmod(self.S / "frozen-gate", 0o755)
+        os.chmod(self.S / "frozen-gate" / "photo.json", 0o644)
+        (self.S / "frozen-gate" / "photo.json").write_text("{}")
+        self.assertIn("gate: photo.json has changed", freezepkg.check(self.S))
+        (self.S / "frozen-gate" / "photo.json").write_text(json.dumps(bar, indent=1, sort_keys=True) + "\n")
+        freezepkg.read_only(self.S / "frozen-gate")
+        self.assertEqual(freezepkg.check(self.S), [])
+        # And a code update is taken on it as on Part 1's.
+        (self.S / "code" / "reference" / "purity.py").write_text("# a rule\n")
+        self.commit("c" * 40, False)
+        self.write_review(code_update={"commit": "c" * 40, "reason": "purity"})
+        self.assertIn("frozen.next", freezepkg.code_only(self.S, self.review)["into"])
+
+    def test_refusals(self):
+        cases = [
+            (lambda: self.write_p2_review(guard={}), "no guard"),
+            (lambda: (self.write_photo(passed=False), self.write_p2_review()), "not a passed measurement"),
+            (lambda: (self.write_photo(scenes={**json.loads(self.paths["photo_bar"].read_text())["scenes"],
+                                               "ship": {**json.loads(self.paths["photo_bar"].read_text())["scenes"]["ship"],
+                                                        "test_sha256": "x"}}),
+                      self.write_p2_review()), "staged test split"),
+            (lambda: (self.write_start(start_sha256="x"), self.write_p2_review()), "another package"),
+            (lambda: (self.write_start(runs=2), self.write_p2_review()), "5 measured runs"),
+            (lambda: self.paths["photo_bar"].write_text("{}"), "does the review accept"),
+        ]
+        for make, want in cases:
+            with self.subTest(want=want):
+                self.setUp()
+                make()
+                with self.assertRaises(freezepkg.Refused) as e:
+                    freezepkg.part2(self.S, "p2", self.review)
+                if want != "does the review accept":
+                    self.assertIn(want, str(e.exception))
+                self.assertFalse((self.S / "frozen.p2").exists())
+        self.setUp()
+        freezepkg.part2(self.S, "p2", self.review)
+        with self.assertRaisesRegex(freezepkg.Refused, "exists"):
+            freezepkg.part2(self.S, "p2", self.review)
+
+    def test_the_check_wants_part2s_fields(self):
+        freezepkg.part2(self.S, "p2", self.review)
+        os.chmod(self.S, 0o755)
+        (self.S / "frozen").rename(self.S / "frozen-part1")
+        (self.S / "frozen.p2").rename(self.S / "frozen")
+        (self.S / "frozen-gate.p2").rename(self.S / "frozen-gate")
+        f = self.S / "frozen" / "freeze.json"
+        os.chmod(self.S / "frozen", 0o755)
+        os.chmod(f, 0o644)
+        data = json.loads(f.read_text())
+        del data["guard"]["cap"]
+        f.write_text(json.dumps(data))
+        self.assertIn("freeze.json has no guard.cap", freezepkg.check(self.S))
 
 if __name__ == "__main__":
     unittest.main()

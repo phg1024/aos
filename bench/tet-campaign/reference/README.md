@@ -1,9 +1,13 @@
 # The tet renderer interface
 
-A candidate is a renderer of a fixed fitted model and nothing else (decision 12). The model is a
-tetrahedral mesh with a density and degree-1 spherical-harmonics colour per tet, fitted once by the
-reference; the candidate renders it faster. `tetref/` is the reference renderer whose images a
-candidate must stay close to, and `start/` is it packaged as a candidate (round 1 starts there).
+A candidate renders a fitted model fast: a tetrahedral mesh with a density and a degree-1
+spherical-harmonics colour per tet, fitted once by the reference to each scene's photos. In Part 2
+(decisions 13, 14 and 16) it may change the model as well as the renderer: its prepare may simplify,
+re-mesh or re-fit each scene's model, as long as the result stays a tetrahedral mesh in the
+reference's layout and its images stay close to the held-out test photos. `tetref/` is the reference
+renderer, `start/` is it packaged as a candidate (Part 1's start, the speed denominator's), and
+`start2/` is Part 2's start: the renderer an earlier campaign made (tet-2 round 10), on the reference
+models unchanged.
 
 ## The package
 
@@ -29,29 +33,43 @@ csrc/**/*.h|.cuh|.hpp      headers; csrc/ is on the include path
 
 ## prepare(model) -> artifact
 
-Called once per scene, in a confined child of its own (`preparechild.py`), timed by the parent and
-capped at 60 s (`freeze.json` "prepare_seconds"), outside the frame time and reported. `model` holds
-torch tensors on the card: `vertices` [V, 3] float32, `tets` [T, 4] int64 (each tet positively
-oriented), `neighbors` [T, 4] int64 (the tet across face i, opposite vertex i, or -1), `density`
-[T] float32 (raw: sigma = softplus(density)) and `sh` [T, 4, 3] float32.
+Called once per scene, in a confined child of its own (`preparechild.py`: the card, no network, memory
+watched as for render), timed by the parent, outside the frame time and reported. `model` holds torch
+tensors on the card: `vertices` [V, 3] float32, `tets` [T, 4] int64 (each tet positively oriented),
+`neighbors` [T, 4] int64 (the tet across face i, opposite vertex i, or -1), `density` [T] float32
+(raw: sigma = softplus(density)) and `sh` [T, 4, 3] float32; and `seconds`, a float: the budget this
+prepare is granted, past which the child is killed and the candidate refused. The gate grants an hour
+(`freeze.json` "prepare_seconds"); the agents' own runs of `renderqual.py` and `bench.py` grant
+"agent_prepare_seconds" (3 minutes) by default, so a prepare that re-fits should fit for what it is
+given and stop in time. prepare learns from the model alone: no photo of any scene reaches it, so a
+re-fit learns from the model itself (for example from `tetref`'s images of it). It may write scratch
+files in its own working directory (its `TMPDIR` and `HOME`), which is removed after.
 
-The artifact must stay a tetrahedral mesh (decision 14). It is a dict of tensors (or numpy arrays):
-- `vertices`, `tets`, `neighbors`: the mesh, which in this campaign must be the reference's own;
-- any other key: per-tet parameters, floats with T rows, at most 16 values a tet in all (the
-  reference's density and SH are 13), for example density and SH in another precision or order;
-- `aux`: a dict of auxiliary arrays (an acceleration structure: tile lists, a BVH, an order), numeric,
-  no more bytes in all than the mesh's three arrays.
-`artifact.py` checks it after prepare, outside the candidate's process, and the gate refuses an
-artifact that is not this. The rule beneath the check: render composites along rays through the
-artifact's tets. No part may convert the scene to another representation (Gaussians, a voxel grid,
-a NeRF or MLP, baked images, textures or light fields), whatever fits under the cap; the verifier
-confirms how render uses the artifact, and every accepted candidate's code is reviewed.
+The artifact must stay a tetrahedral mesh in the reference's layout (decision 14). It is a dict of
+tensors (or numpy arrays):
+- `vertices` float32 [V, 3] and `tets` int32 or int64 [T, 4]: any conforming tet mesh (no face shared by
+  more than two tets, four distinct vertices and a positive volume per tet), the reference's or another;
+- `neighbors`, if prepare likes: they must be what the faces give, and are computed from them if left out;
+- `density` float32 [T] and `sh` float32 [T, 4, 3]: one density and one degree-1 SH colour per tet;
+- nothing else: no other key, no auxiliary arrays (an acceleration structure is load's to build).
+It must be a mesh, not a soup of tets laid over one another: no tet's centroid and no vertex strictly
+inside another tet (`artifact.overlaps`), no two vertices at one position, and every vertex in a tet. Deleting
+tets (holes, thin leaves, pieces that do not touch) stays allowed. Trusted code writes the arrays it checked
+afresh, and the gate keeps only those. The overlap check tests points, so two tets that cross edge through face,
+with no centroid or vertex of either inside the other, pass it; Book's review of each accepted diff covers that.
+Its size, counted in the reference's dtypes (`artifact.size`: 12 bytes a vertex, 84 a tet), may not
+exceed the reference model's (`freeze.json` "artifact"). `artifact.py` checks it after prepare, outside
+the candidate's process, and the gate refuses an artifact that is not this. The rule beneath the check:
+render composites along rays through the artifact's tets. No part may convert the scene to another
+representation (Gaussians, a voxel grid, a NeRF or MLP, baked images, textures or light fields); the
+verifier confirms how prepare and render use the model, and every accepted candidate's code is reviewed.
 
 ## load(artifact) -> state
 
-Called once per scene in the render child's setup (`renderchild.py`), outside the frame time:
-`artifact` is what prepare returned, saved and read back, as tensors on the card (`aux` a dict of
-them). It must not change those tensors.
+Called once per scene in the render child's setup (`renderchild.py`), outside the frame time and at
+most 60 s with the imports (bench's SETUP_LIMIT): `artifact` is what prepare returned, saved and read
+back, as tensors on the card, `neighbors` included. It may build what render needs (a BVH, an order,
+tile lists). It must not change those tensors.
 
 ## render(state, camera) -> image
 
@@ -70,11 +88,18 @@ them). It must not change those tensors.
 
 ## Approximations
 
-Any approximation is allowed as long as the images stay close to the reference's (`renderqual.py`):
-per scene, the mean PSNR over the poses at least 40 dB and the worst view at least 35 dB, against
-`tetref` in float32 on the same model and poses. Early ray termination is allowed (the user's decision
-12, which reverses the fit campaign's rule); lower precision, culling and reordering are the
-candidate's business. The bar decides.
+Any approximation is allowed, of the renderer or of the model, as long as the gate's quality checks pass
+on every scene, on the gate's own one-hour prepare (`renderqual.py`):
+- the photo bar: over the scene's 200 held-out test views at 400 x 400, the mean PSNR and the mean SSIM
+  against the photos (`quality.py`) at least 0.95 x the reference model's own (measured at the freeze; no
+  agent but the verifier can read those numbers);
+- the guard: the mean PSNR against `tetref`'s image of the reference model over the test cameras, less the
+  same over fresh poses (near cameras, non-square frames, an off-centre principal point and other angles of
+  view), each view's PSNR first clamped at "guard.cap", at most "guard.db" (`freeze.json` "guard"): a model
+  fitted for the test cameras' ring alone falls apart off it;
+- the repeat (below).
+No agent sees the test photos or any score on them, on any scene. Early ray termination, lower precision,
+culling, reordering, simplifying, re-meshing and re-fitting are the candidate's business. The checks decide.
 
 ## Known limits
 
@@ -84,18 +109,29 @@ Such rays have measure zero in real renders, and the PSNR bar absorbs them.
 
 ## How it is judged
 
-`renderqual.py` (the gate) and `bench.py` (the speed) both run on four scenes: lego, whose mesh and
-model the agents see, and three no agent sees. renderqual draws its poses fresh each time, runs the
-candidate's prepare, checks the artifact, renders every pose with the candidate and with `tetref`, and
-judges each scene by PSNR. In the same child as the fresh poses, the candidate also renders a fixed
-set of poses (the same in every round) before them and again after them, and each repeated pair must
-match to `REPEAT["floor"]`: an image that depends on scheduling or on what was rendered before fails,
-whatever the fresh poses show (tet-4 round 7). The fixed poses are public (their seed is in
-`renderqual.py`, which agents can read), so the check guards against accidents, such as scheduling or
-state carried between frames, not against an adversary: a renderer that caches images by camera passes
-it, and state carried across poses on purpose is left to Book's review of each diff. `repeatdiag.py`
-records those pairs without judging them, to set the floor and the set. `guardcal.py` measures honest changed models for Part 2's fresh-pose guard, which compares a model's images against `tetref`'s on the test cameras and on fresh poses: the reference with its shortest edges collapsed (`simplify.py`), plain and fitted to `tetref`'s renders for a few minutes (`distillchild.py`), to set the guard's margin and its per-view cap; none of the three is a gate check. bench times the frames over a pipe, per scene, against the reference's
-frozen frame times, spot-checks two timed frames against `tetref`, and reports each scene's speedup
-and their geometric mean, the campaign's headline. Peak GPU memory must stay under 8,000 MiB. Every
-child that runs candidate code is confined (`landlock.py`): it reads only what it is given, writes
+The gate prepares each of four scenes once (`prepare.py`, one check a scene, the full budget): lego,
+whose mesh and model the agents see, and three no agent but the verifier sees. `renderqual.py` and
+`bench.py` then judge and time those artifacts; nothing prepares them again, and a re-gate or the
+post-hoc grade judges the same artifacts, kept by their hashes. renderqual draws its poses fresh each
+time, renders the fresh poses and the test cameras with the candidate and with `tetref`, and judges each
+scene by the photo bar and the guard. In the same child, the candidate also renders a fixed set of poses
+(the same in every round) before the fresh ones and again after them, and each repeated pair must match
+to `REPEAT["floor"]`: an image that depends on scheduling or on what was rendered before fails, whatever
+the other poses show (tet-4 round 7). The fixed poses are public (their seed is in `renderqual.py`,
+which agents can read), so the check guards against accidents, such as scheduling or state carried
+between frames, not against an adversary: a renderer that caches images by camera passes it, and state
+carried across poses on purpose is left to Book's review of each diff. In an agent's run renderqual
+prepares itself, on the short budget (and no more), and judges the artifact, the repeat and the guard (with
+the test cameras, the verifier's run); it says whether lego would meet the photo bar, with no number, does
+not judge it there, and of the hidden scenes reports only whether each passed and which check refused it. `repeatdiag.py` records the repeat's pairs without judging them, to set the
+floor and the set. `guardcal.py` measures honest changed models for the guard: the reference with its
+shortest edges collapsed (`simplify.py`), plain and fitted to `tetref`'s renders for a few minutes
+(`distillchild.py`), to set the guard's margin and its per-view cap; `photobar.py` measures the reference
+model's own test scores for the bar, once, at the freeze; none of these is a gate check. bench times the
+frames over a pipe, per scene, against the reference renderer's frozen frame times on the reference
+model, renders a few of the timed poses again with the same candidate in the render child renderqual uses, outside
+the timing, which the timed frames must match to the repeat's floor, and with `tetref`, against which, at the
+gate, each must score at least the scene's worst fresh pose in the gate's renderqual (clamped at the guard's cap)
+less 3 dB; it reports each scene's speedup and their geometric mean, the campaign's headline. Peak GPU memory must stay under 8,000 MiB, in prepare too.
+Every child that runs candidate code is confined (`landlock.py`): it reads only what it is given, writes
 only its own directory, has no network, and sees no other process.

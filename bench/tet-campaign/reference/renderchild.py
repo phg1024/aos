@@ -61,10 +61,9 @@ def main(argv: list) -> int:
         import candidate
         tetcand = candidate.load(spec["build"])
         arrays = artifact.load(Path(spec["artifact"]))
-        loaded = {k: torch.as_tensor(v, device=device) for k, v in arrays.items() if k != "aux"}
-        loaded["aux"] = {k: torch.as_tensor(v, device=device) for k, v in arrays["aux"].items()}
-        inputs = [t.clone() for t in [*[v for k, v in loaded.items() if k != "aux"], *loaded["aux"].values()]]
-        given = [*[v for k, v in loaded.items() if k != "aux"], *loaded["aux"].values()]
+        loaded = {k: torch.as_tensor(v, device=device) for k, v in arrays.items()}
+        inputs = [t.clone() for t in loaded.values()]
+        given = list(loaded.values())
         state = tetcand.load(loaded)
 
         def draw(cam):

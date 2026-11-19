@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -308,7 +309,8 @@ class RenderTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name).resolve()
-        self.dirs = {d: base / d for d in ("round", "reference", "env", "frozen", "models", "visible", "hidden")}
+        self.dirs = {d: base / d for d in ("round", "reference", "env", "frozen", "models", "visible", "hidden",
+                                           "tests", "bar")}
         for d in self.dirs.values():
             d.mkdir()
         self.py = self.dirs["env"] / "python3"
@@ -323,7 +325,8 @@ class RenderTest(unittest.TestCase):
         d.update(over)
         return [str(TEMPLATE), d["round"], "--round", over.get("round_n", "3"),
                 "--reference", d["reference"], "--python", str(self.py), "--env", d["env"], "--frozen", d["frozen"],
-                "--models", d["models"], "--visible", d["visible"], "--hidden", d["hidden"], "--gpu", over.get("gpu", UUID)]
+                "--models", d["models"], "--visible", d["visible"], "--hidden", d["hidden"], "--tests", d["tests"],
+                "--bar", d["bar"], "--gpu", over.get("gpu", UUID)]
 
     def test_fills_everything_once(self):
         self.assertEqual(quiet(render.main, self.argv()), 0)
@@ -333,6 +336,21 @@ class RenderTest(unittest.TestCase):
         self.assertIn(f"{self.dirs['round']}/workspace/candidate", spec["agents"][1]["capabilities"]["write_paths"])
         self.assertIn(f"--round=3 > {self.dirs['round']}/bench/record.json", spec["agents"][2]["system_prompt"])
         self.assertEqual(spec["agents"][3]["capabilities"]["allow_gpu"], [UUID])
+        # Part 2: each scene's test split, mounted one by one for the verifier, and the gate's renderqual's photos.
+        tests = str(self.dirs["tests"])
+        verifier = spec["agents"][3]
+        self.assertEqual([m["host_path"] for m in verifier["mounts"] if m["name"].endswith("-test")],
+                         [f"{tests}/{s}-test" for s in ("lego", "ficus", "ship", "drums")])
+        renderqual = next(c for c in spec["verification"]["checks"] if c["name"] == "renderqual")
+        self.assertIn(f"--photos drums={tests}/drums-test", renderqual["command"])
+        self.assertFalse(any(tests in p for a in spec["agents"] if a["id"] in ("writer", "benchmarker")
+                             for p in a["capabilities"]["read_paths"]))
+        # The photo bar: the verifier's and the gate's alone, never the coordinator's, writer's or benchmarker's.
+        bar = str(self.dirs["bar"])
+        self.assertIn(f"--photo-bar {bar}/photo.json", renderqual["command"])
+        self.assertIn(bar, verifier["capabilities"]["read_paths"])
+        self.assertFalse(any(bar in p for a in spec["agents"] if a["id"] != "verifier"
+                             for p in a["capabilities"]["read_paths"]))
         self.assertEqual(quiet(render.main, self.argv()), 2)  # never twice
 
     def test_refusals(self):
@@ -354,7 +372,7 @@ class StageTest(unittest.TestCase):
         self.scratch = Path(self.tmp.name)
         data = self.scratch / "data" / "nerf_synthetic"
         manifest = {"zip_sha256": "z", "scenes": {}}
-        for scene in ("lego", "ficus", "ship"):
+        for scene in ("lego", "ficus", "ship", "drums", "chair"):
             for split, n in (("train", 3), ("val", 2), ("test", 4)):
                 (data / scene / split).mkdir(parents=True)
                 frames = []
@@ -375,16 +393,42 @@ class StageTest(unittest.TestCase):
 
     def test_each_role_gets_its_split_only(self):
         record = stage.stage(self.scratch)
-        self.assertEqual(sorted(record["stages"]), ["hidden/ficus", "hidden/ficus-test", "hidden/lego-test",
-                                                    "visible/lego"])
+        self.assertEqual(sorted(record["stages"]), ["hidden/drums-test", "hidden/ficus", "hidden/ficus-test",
+                                                    "hidden/lego-test", "hidden/ship-test", "visible/lego"])
         lego = self.scratch / "visible" / "lego"
         self.assertEqual(sorted(p.relative_to(lego).as_posix() for p in lego.rglob("*") if p.is_file()),
                          ["train/r_0.png", "train/r_1.png", "train/r_2.png", "transforms_train.json"])
         self.assertEqual(len(list((self.scratch / "hidden" / "lego-test" / "test").iterdir())), 4)
         self.assertFalse((self.scratch / "visible" / "ship").exists())
+        self.assertFalse((self.scratch / "hidden" / "ship").exists())  # ship's train split stays in data/
         self.assertFalse(os.access(lego / "train" / "r_0.png", os.W_OK) and os.getuid() != 0)
         self.assertEqual(stage.verify(self.scratch), [])
         self.assertEqual(quiet(stage.main, [str(self.scratch)]), 1)  # never twice
+
+    def test_part2_adds_the_test_splits_a_node_lacks(self):
+        # A node staged for Part 1: its four directories, and staged.json naming them.
+        full = list(stage.STAGES)
+        with mock.patch.object(stage, "STAGES", tuple(full[:4])):
+            stage.stage(self.scratch)
+        self.assertEqual(stage.verify(self.scratch), ["hidden/ship-test: not staged (stage.py --add)",
+                                                     "hidden/drums-test: not staged (stage.py --add)"])
+        before = json.loads((self.scratch / "staged.json").read_text())["stages"]
+        self.assertEqual(quiet(stage.main, ["--add", str(self.scratch)]), 0)
+        after = json.loads((self.scratch / "staged.json").read_text())["stages"]
+        self.assertEqual({k: after[k] for k in before}, before)  # what was staged is untouched
+        self.assertEqual(sorted(set(after) - set(before)), ["hidden/drums-test", "hidden/ship-test"])
+        self.assertEqual(stage.verify(self.scratch), [])
+        self.assertEqual(quiet(stage.main, ["--add", str(self.scratch)]), 0)  # nothing left to add
+        # A directory in the way, or another download, is refused.
+        record = json.loads((self.scratch / "staged.json").read_text())
+        del record["stages"]["hidden/ship-test"]
+        (self.scratch / "staged.json").write_text(json.dumps(record))
+        with self.assertRaisesRegex(stage.Refused, "ship-test exists"):
+            stage.stage(self.scratch, add=True)
+        record["source_zip_sha256"] = "other"
+        (self.scratch / "staged.json").write_text(json.dumps(record))
+        with self.assertRaisesRegex(stage.Refused, "another download"):
+            stage.stage(self.scratch, add=True)
 
     def test_a_changed_scene_or_stage_is_refused(self):
         (self.data / "lego" / "test" / "r_0.png").write_bytes(b"changed")
@@ -522,25 +566,33 @@ class LedgerTest(unittest.TestCase):
         for n in range(1, 11):
             s = self.run_round(end(n, "accepted" if n % 2 else "refused", seconds=100, speedup=1.0 + n))
         self.assertEqual(s.stop_reason(), "10 rounds counted")
+        # The cap is ten rounds' bound at least: rounds within their bound never meet it before the tenth.
         c2 = Path(self.tmp.name) / "c2"
-        ledger.init(c2, "c2", round_limit_seconds=12540)
+        rules = ledger.init(c2, "c2", round_limit_seconds=5000)
+        self.assertEqual(rules["round_time_cap_seconds"], 50000)
+        with self.assertRaisesRegex(ValueError, "could stop the campaign before 10 rounds"):
+            ledger.init(Path(self.tmp.name) / "c3", "c3", round_limit_seconds=5000, round_time_cap_seconds=49999)
         self.c = c2
-        s = ledger.State(ledger.read(c2))
-        self.assertIsNone(s.stop_reason())  # 12540 s fits in 14 h
+        for n in range(1, 10):
+            s = self.run_round(end(n, "accepted", seconds=5000, speedup=2.0 ** n))
+            self.assertIsNone(s.stop_reason(), n)  # nine full-length rounds and the tenth still fits
+        # A cap given above the least still stops a campaign whose rounds ran over their bound (a stuck clock).
+        c4 = Path(self.tmp.name) / "c4"
+        ledger.init(c4, "c4", round_limit_seconds=5000, round_time_cap_seconds=55000)
+        self.c = c4
         for n in (1, 2, 3, 4):
-            s = self.run_round(end(n, "accepted", seconds=10000, speedup=2.0 ** n))
-        self.assertIsNone(s.stop_reason())  # 40000 + 10000 = 50000 <= 50400
-        s = self.run_round(end(5, "accepted", seconds=500, speedup=90.0))
-        self.assertRegex(s.stop_reason(), "would take the counted rounds' 40500 s past 50400 s")
+            s = self.run_round(end(n, "accepted", seconds=12000, speedup=2.0 ** n))
+        self.assertRegex(s.stop_reason(), "would take the counted rounds' 48000 s past 55000 s")
 
     def test_pipeline_stops(self):
         s = self.run_round(end(1, "pipeline", cause="the archive's work hash is not the verdict's"))
         self.assertRegex(s.stop_reason(), "pipeline failure in rounds/01-1")
 
-    def regate(self, outcome, reason=""):
+    def regate(self, outcome, reason="", refused_by=None):
         due = ledger.State(ledger.read(self.c)).regate_due()
         ledger.append(self.c, {"type": "regate", "round": due["round"], "after": due["after"],
-                               "candidate_sha256": due["candidate_sha256"], "outcome": outcome, "reason": reason})
+                               "candidate_sha256": due["candidate_sha256"], "outcome": outcome, "reason": reason,
+                               "refused_by": refused_by})
         return ledger.State(ledger.read(self.c))
 
     def test_tet4_replayed_with_regates(self):
@@ -556,8 +608,10 @@ class LedgerTest(unittest.TestCase):
             self.assertIsNone(s.regate_due())  # a writer's failure calls for nothing
         self.assertEqual(s.best["round"], 7)
         s = self.run_round(end(8, "refused", refused_by="verdict fail"))
-        self.assertEqual(s.regate_due(), {"round": 7, "after": 8, "dir": "rounds/07-1", "candidate_sha256": "sha7"})
-        s = self.regate("failed", "renderqual: ship: repeat: fixed pose 3 (near) ... 46.3 dB, under 80")
+        self.assertEqual(s.regate_due(), {"round": 7, "after": 8, "dir": "rounds/07-1", "candidate_sha256": "sha7",
+                                          "artifacts": {}})
+        s = self.regate("failed", "renderqual: ship: repeat: fixed pose 3 (near) ... 46.3 dB, under 80",
+                        "renderqual (ship: repeat)")
         self.assertEqual((s.best["round"], s.best["speedup"]), (5, 4.8445))
         self.assertEqual(s.regate_due()["round"], 5)  # the fallback is re-gated in turn
         s = self.regate("passed")
@@ -571,7 +625,8 @@ class LedgerTest(unittest.TestCase):
         s = self.run_round(end(10, "accepted", speedup=5.0))
         self.assertTrue(s.ends[-1]["new_best"])
         text = ledger.markdown(s)
-        self.assertIn("| 7 | accepted (new best); re-gated after round 8: failed (renderqual: ship: repeat", text)
+        self.assertIn("| 7 | accepted (new best); re-gated after round 8: failed (renderqual (ship: repeat))", text)
+        self.assertNotIn("46.3", text)  # a re-gate's reason may hold a hidden scene's numbers: never shown
         self.assertIn("; dethroned |", text)
         self.assertIn("| 5 | accepted (new best); re-gated after round 8: passed; re-gated after round 9: passed |", text)
 
@@ -597,7 +652,8 @@ class LedgerTest(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(ledger.main(["next", str(self.c), "--shell"]), 0)
-        self.assertEqual(out.getvalue().split(), ["regate=9", "after=10", "dir=rounds/09-1", "candidate_sha256=sha9"])
+        self.assertEqual(out.getvalue().split(), ["regate=9", "after=10", "dir=rounds/09-1", "candidate_sha256=sha9",
+                                                  "artifacts=none"])
         self.assertIsNone(ledger.State(ledger.read(self.c)).stopped)
         # The driver's result: a wrong round or outcome is refused; the right one recorded, then the stop.
         r = Path(self.tmp.name) / "r.json"
@@ -650,15 +706,85 @@ class LedgerTest(unittest.TestCase):
         self.assertIn("tile / the / screen", text)
 
     def test_markdown_carries_no_verifier_words_or_numbers_from_test_images(self):
-        o = end(1, "refused", refused_by="gate check renderqual",
-                quality={"lego": {"passed": True, "psnr_worst": 48.25}, "ship": {"passed": False, "psnr_worst": 31.0}},
+        # Q5 (Book, 2026-11-18): no test-photo number for any scene, lego included; per scene pass or what refused it;
+        # lego's guard gap and repeat worst, both against the reference's render; no hidden scene's numbers.
+        o = end(1, "refused", refused_by="gate check renderqual (ship: photo bar)",
+                quality={"lego": {"passed": True, "refused_by": None, "psnr_worst": 48.25, "repeat_worst": 171.5,
+                                  "guard": {"gap": 0.42, "test": 49.9, "fresh": 49.5},
+                                  "photo": {"judged": True, "passed": True, "psnr": 25.61, "ssim": 0.881}},
+                         "ship": {"passed": False, "refused_by": "photo bar", "psnr_worst": 31.07, "repeat_worst": 163.2,
+                                  "guard": {"gap": 0.77}, "photo": {"judged": True, "passed": False, "psnr": 22.93}}},
                 verdict={"status": "fail", "reason": "verifier said test PSNR 27.31 dB"})
         self.run_round(o)
         text = ledger.markdown(ledger.State(ledger.read(self.c)))
-        self.assertIn("gate check renderqual", text)
-        self.assertIn("lego 48.2 dB, ship 31.0 dB", text)
-        self.assertNotIn("27.31", text)
-        self.assertNotIn("verifier said", text)
+        self.assertIn("gate check renderqual (ship: photo bar)", text)
+        self.assertIn("lego pass, ship photo bar", text)
+        self.assertIn("| 0.4 dB / 171.5 dB |", text)
+        for hidden in ("27.31", "verifier said", "25.6", "0.881", "22.9", "48.2", "31.0", "163.2", "0.77", "0.8"):
+            self.assertNotIn(hidden, text)
+
+    def test_the_hypothesis_carries_no_quality_figure(self):
+        # The verifier can read the test photos and the bar; its words reach the coordinator, whose HYPOTHESIS line
+        # every later round reads in ledger.md. A quality figure there is redacted, where outcome.py reads it and
+        # again where ledger.md shows it.
+        cases = {
+            "cull at 1e-3 kept ficus PSNR 23.4 and ship at 31 dB": "cull at 1e-3 kept ficus PSNR [redacted] and ship "
+                                                                    "at [redacted]",
+            "SSIM was 0.874 on lego's test views": "SSIM was [redacted] on lego's test views",
+            "a psnr mean on drums of 22.1, 10.2x faster": "a psnr mean on drums of [redacted], 10.2x faster",
+            "tile 16x16, a 3 dB margin, round 4": "tile 16x16, a [redacted] margin, round 4",
+            "half precision for the SH: 1.3x": "half precision for the SH: 1.3x",
+        }
+        for text, want in cases.items():
+            self.assertEqual(outcome.redact(text), want)
+        summary = Path(self.tmp.name) / "summary.txt"
+        summary.write_text("HYPOTHESIS: simplify ficus, whose test PSNR 23.9 dB was under the bar\nmore\n")
+        self.assertEqual(outcome.hypothesis(summary), "simplify ficus, whose test PSNR [redacted] was under the bar")
+        self.run_round(end(1, "refused", refused_by="verdict fail", hypothesis="ship's SSIM 0.77 held"))
+        text = ledger.markdown(ledger.State(ledger.read(self.c)))
+        self.assertIn("ship's SSIM [redacted] held", text)
+        self.assertNotIn("0.77", text)
+
+    def test_the_coordinator_is_told(self):
+        coordinator = next(a for a in json.loads(TEMPLATE.read_text())["agents"] if a["id"] == "coordinator")
+        self.assertIn("The HYPOTHESIS line, which later rounds read in the ledger, carries no quality figure",
+                      coordinator["system_prompt"])
+
+    def test_the_start_is_the_first_best(self):
+        # Part 2: the campaign starts from tet-2 r10 at the speedup the freeze measured; a new best must beat it by
+        # the noise floor, and the start is never re-gated.
+        c = Path(self.tmp.name) / "p2"
+        self.assertEqual(quiet(ledger.main, ["init", str(c), "--round-limit-seconds", "29700", "--min-improvement", "0.02",
+                                             "--start-sha256", "f" * 64, "--start-speedup", "10.29"]), 0)
+        self.c = c
+        s = ledger.State(ledger.read(c))
+        self.assertEqual((s.best["round"], s.best["speedup"], s.best["candidate_sha256"], s.rules["round_time_cap_seconds"]),
+                         (0, 10.29, "f" * 64, 297000))  # ten rounds' bound by default
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ledger.main(["next", str(c), "--shell"])
+        self.assertIn(f"best_sha256={'f' * 64}", out.getvalue().split())
+        self.assertIn("Best so far: the start, 10.29x.", ledger.markdown(s))
+        s = self.run_round(end(1, "accepted", speedup=10.4))
+        self.assertFalse(s.ends[-1]["new_best"])  # 1% over the start: under the 2% floor
+        s = self.run_round(end(2, "refused", refused_by="verdict fail"))
+        self.assertIsNone(s.regate_due())  # the start is never re-gated
+        arts = {k: k[0] * 64 for k in ("lego", "ficus", "ship", "drums")}
+        s = self.run_round(end(3, "accepted", speedup=12.0, artifacts=arts))
+        self.assertEqual((s.best["round"], s.best["artifacts"]), (3, arts))
+        s = self.run_round(end(4, "refused", refused_by="verdict fail"))
+        self.assertEqual(s.regate_due()["artifacts"], arts)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ledger.main(["next", str(c), "--shell"])
+        self.assertIn("artifacts=" + ",".join(f"{k}:{arts[k]}" for k in sorted(arts)), out.getvalue().split())
+        # A failed re-gate falls back to the start, at its speed.
+        s = self.regate("failed", "renderqual: ficus: guard: 3.1 dB", "renderqual (ficus: guard)")
+        self.assertEqual((s.best["round"], s.best["speedup"]), (0, 10.29))
+        self.assertIsNone(s.regate_due())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ledger.main(["init", str(Path(self.tmp.name) / "p3"), "--round-limit-seconds", "1",
+                                          "--start-sha256", "short", "--start-speedup", "2"]), 1)
 
 
 class AnalyzeTest(unittest.TestCase):
@@ -751,9 +877,15 @@ class OutcomeTest(unittest.TestCase):
                     "lego": {"speedup": 2.5, "median": 100.0, "setup_seconds": 12.5, "warmup_ms": [140.0, 101.0, 99.0]},
                     "ship": {"speedup": 3.6, "median": 90.0}}})
             if name == "renderqual":
-                report = reports.get(name, {"scenes": {
-                    "lego": {"passed": True, "psnr": {"mean": 52.0, "worst": 47.5, "classes": {}}},
-                    "ship": {"passed": name != failed, "psnr": {"mean": 41.0, "worst": 33.0, "classes": {}}}}})
+                report = reports.get(name, {"refused_by": None if name != failed else "ship: guard", "scenes": {
+                    "lego": {"passed": True, "psnr": {"mean": 52.0, "worst": 47.5, "classes": {}},
+                             "guard": {"gap": 0.3}, "repeat": {"worst": 170.0}},
+                    "ship": {"passed": name != failed, "refused_by": None if name != failed else "guard",
+                             "psnr": {"mean": 41.0, "worst": 33.0, "classes": {}}}}})
+            if name.startswith("prepare-"):
+                scene = name[len("prepare-"):]
+                report = reports.get(name, {"passed": True, "scene": scene, "prepare_seconds": 1.5,
+                                            "artifact": {"tets": 9}, "artifact_sha256": scene[0] * 64})
             data = refcommon.report_bytes(report)
             (self.rd / "verification" / "gate" / f"{name}.json").write_bytes(data)
             checks.append({"name": name, "passed": name != failed, "exit_code": 0 if name != failed else 1,
@@ -773,11 +905,23 @@ class OutcomeTest(unittest.TestCase):
         # smoke-1 round 3: load() built a grid; the ledger keeps each scene's setup and warmup frames.
         self.assertEqual((o["speed"]["scenes"]["lego"]["setup_seconds"], o["speed"]["scenes"]["lego"]["warmup_ms"]),
                          (12.5, [140.0, 101.0, 99.0]))
+        # Part 2: each scene's prepare and its artifact's hash, which the driver keeps and a re-gate judges.
+        self.assertEqual(o["artifacts"], {s: s[0] * 64 for s in outcome.SCENES})
+        self.assertEqual(o["prepare"]["ship"], {"passed": True, "prepare_seconds": 1.5, "artifact": {"tets": 9}})
+        self.assertEqual((o["quality"]["lego"]["guard"], o["quality"]["lego"]["repeat_worst"]), ({"gap": 0.3}, 170.0))
+        kept = self.rd / "artifacts"
+        for h in o["artifacts"].values():
+            (kept / h).mkdir(parents=True)
+        self.assertEqual(outcome.classify(self.rd, 0, "c1", artifacts_dir=kept)["outcome"], "accepted")
+        (kept / ("s" * 64)).rmdir()
+        o = outcome.classify(self.rd, 0, "c1", artifacts_dir=kept)
+        self.assertEqual((o["outcome"], o["cause"]),
+                         ("pipeline", "an accepted round's prepared artifacts are not all kept by their hashes"))
 
     def test_refused_by_a_check(self):
         self.verdict(status="fail", failed="renderqual")
         o = outcome.classify(self.rd, 1, "c1")
-        self.assertEqual((o["outcome"], o["refused_by"]), ("refused", "gate check renderqual"))
+        self.assertEqual((o["outcome"], o["refused_by"]), ("refused", "gate check renderqual (ship: guard)"))
         self.assertEqual((o["quality"]["ship"]["passed"], o["quality"]["ship"]["psnr_worst"]), (False, 33.0))
 
     def test_an_instrument_rule_refusal_loses_the_round(self):

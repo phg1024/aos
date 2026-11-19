@@ -107,9 +107,10 @@ class SimplifyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             artifact.save({"vertices": mesh.vertices, "tets": mesh.tets, "neighbors": mesh.neighbors,
                            "density": density, "sh": sh}, Path(tmp))
-            report = artifact.check(Path(tmp), None)
+            report = artifact.check(Path(tmp), artifact.size(len(self.mesh.vertices), len(self.mesh.tets)))
         self.assertTrue(report["passed"], report["reason"])
-        self.assertFalse(report["same_mesh"])
+        self.assertNotEqual(report["mesh_sha256"], self.mesh.meta["sha256"])
+        self.assertLess(report["bytes"], report["max_bytes"])
 
     def test_the_cli(self):
         with tempfile.TemporaryDirectory() as tmp:

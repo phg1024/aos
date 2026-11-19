@@ -29,11 +29,14 @@
 # (exit 8) for eval to resubmit after it. The model's settings are the plan's, set here.
 #
 # Environment: AOS_CH13_SCRATCH (code in <scratch>/code, the env in envs/tet, frozen/, frozen-models/, visible/,
-# frozen-hidden/, staged.json), AOS_BIN (aos, absolute), AOS_GPU_NAME and AOS_EXPECT_DRIVER (as health.sh),
+# frozen-hidden/, hidden/<scene>-test, staged.json), AOS_BIN (aos, absolute), AOS_GPU_NAME and AOS_EXPECT_DRIVER (as health.sh),
 # AOS_LLM_BASE_URL, AOS_LLM_MODEL, and AOS_TET_MODE: live (the default) needs AOS_LLM_KEY_FILE, the
 # key alone in a file of mode 600, which is read here and given only to aos (whose sandbox keeps it
 # from every command); scripted runs a scripted model for the preflight, with no key and no identity
-# check. AOS_TET_START names the round-1 candidate (default <code>/reference/start). AOS_TET_VARIANT=research runs
+# check. AOS_TET_START names the round-1 candidate (default <code>/reference/start2, Part 2's start: tet-2 r10,
+# which must hash to freeze.json start.sha256); AOS_TET_TIME_CAP_SECONDS the counted rounds' time cap (ten rounds'
+# outer limits by default, and at least that).
+# AOS_TET_VARIANT=research runs
 # workflows/tet-round-research.json, the round with web research for the coordinator alone (tet-5), instead of
 # workflows/tet-round.json; a campaign runs the template its first job ran, and a job given another runs nothing.
 # Exit status: 0 the campaign stopped by its rules or this job's rounds are done, 2 usage, 3 the node
@@ -65,12 +68,17 @@ else
 fi
 # Never another template in its place: a research campaign that silently ran the plain round would be no control.
 [[ -r $template ]] || { echo "campaign: no workflow template $template" >&2; exit 2; }
-start=${AOS_TET_START:-$ref/start}
+start=${AOS_TET_START:-$ref/start2}
 env_dir=$root/envs/tet
 py=$env_dir/bin/python3
 # The freeze's (decision 12): lego's mesh in frozen/meshes and its model in frozen-models/, which the agents
 # read; ficus, ship and drums in frozen-hidden/<scene>/{mesh,model}.npz, which only the gate and the bench do.
 frozen=$root/frozen models=$root/frozen-models visible=$root/visible hidden=$root/frozen-hidden
+# Part 2: each scene's test split (stage.py), the photo bar's and the guard's; the verifier and the gate only.
+tests=$root/hidden
+# Part 2's photo bar (freezepkg --part2): outside freeze.json, which every agent reads; the verifier and the gate only.
+bar=$root/frozen-gate
+scenes=(lego ficus ship drums)
 campaign=$root/campaigns/$name
 budget=3600 kill_after=60
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "campaign: bad campaign name: $name" >&2; exit 2; }
@@ -210,12 +218,22 @@ card=${CUDA_VISIBLE_DEVICES-}
 [[ $card =~ ^GPU-[0-9a-f-]+$ ]] || { echo "campaign: CUDA_VISIBLE_DEVICES is '$card', want one card's UUID" >&2; exit 3; }
 [[ -x $py ]] || { echo "campaign: no tet env at $env_dir" >&2; exit 5; }
 limit=${AOS_TET_ROUND_LIMIT:-$(python3 -I "$camp/make_workflow.py" --limit)} || exit 5
+# A round's outer limit as the ledger counts it: the run's timeout and the kill's grace. The counted rounds' time
+# cap is ten of them at least (ledger.py refuses less), so the cap never stops a campaign before its ten rounds.
+round_bound=$((limit + kill_after))
+time_cap=${AOS_TET_TIME_CAP_SECONDS:-$((10 * round_bound))}
+[[ $time_cap =~ ^[1-9][0-9]*$ ]] || { echo "campaign: bad time cap: $time_cap" >&2; exit 5; }
 [[ $limit =~ ^[1-9][0-9]*$ ]] || { echo "campaign: bad round limit: $limit" >&2; exit 5; }
 if [[ ! -e $campaign/ledger.jsonl ]]; then
   min_improvement=$(python3 -I -c 'import json, sys; print(float(json.load(open(sys.argv[1]))["reference"]["min_improvement"]))' \
     "$frozen/freeze.json") || { echo "campaign: $frozen/freeze.json has no reference.min_improvement" >&2; exit 5; }
-  ledger init "$campaign" --round-limit-seconds "$limit" \
-    --min-improvement "$min_improvement" > /dev/null || exit 5
+  # Part 2's start (tet-2 r10): its tree hash and the speedup the freeze measured, the first best to beat.
+  start_fields=$(python3 -I -c 'import json, sys
+s = json.load(open(sys.argv[1]))["start"]
+print(s["sha256"], float(s["speedup"]))' "$frozen/freeze.json") || { echo "campaign: $frozen/freeze.json has no start" >&2; exit 5; }
+  read -r start_sha start_speedup <<< "$start_fields"
+  ledger init "$campaign" --round-limit-seconds "$round_bound" --round-time-cap-seconds "$time_cap" \
+    --min-improvement "$min_improvement" --start-sha256 "$start_sha" --start-speedup "$start_speedup" > /dev/null || exit 5
 fi
 # A campaign runs one template throughout: its first job records the template's name, and a later job given
 # another (tet-5 resubmitted after a quiet window without AOS_TET_VARIANT, say) runs nothing.
@@ -244,7 +262,7 @@ seed() {
   cp -R "$src" "$dest" && chmod -R u+w "$dest" || return 1
   local got
   got=$(python3 -I "$camp/treehash.py" "$dest") || return 1
-  if [[ $from != reference && $got != "$want" ]]; then
+  if [[ $want != none && $got != "$want" ]]; then
     echo "campaign: the best candidate's copy hashes to $got, not $want" >&2
     return 1
   fi
@@ -298,10 +316,12 @@ node_ready() {
   fi
 }
 
-# regate_best ROUND AFTER DIR SHA: the best (round ROUND, kept as candidates/SHA) re-gated after round AFTER, its
-# verifier's refusal (ledger.py), and the result recorded: a best that fails is dethroned.
+# regate_best ROUND AFTER DIR SHA ARTIFACTS: the best (round ROUND, kept as candidates/SHA, its round's prepared
+# artifacts kept as artifacts/<hash>, ARTIFACTS "scene:hash,...") re-gated after round AFTER, its verifier's refusal
+# (ledger.py), and the result recorded: a best that fails is dethroned.
 regate_best() {
-  local rg=$campaign/regates/$1-after-$2 result
+  local rg=$campaign/regates/$1-after-$2 result pair kept=()
+  for pair in ${5//,/ }; do kept+=(--artifact "${pair%%:*}=${pair#*:}"); done  # four: ledger next is checked
   node_ready "re-gating round $1" "the re-gate of round $1 after round $2" "$regate_seconds"
   if [[ -e $rg ]]; then
     chmod -R u+w "$rg" 2>/dev/null
@@ -312,12 +332,16 @@ regate_best() {
   python3 -I "$camp/regate.py" --round "$1" --after "$2" --candidate "$campaign/candidates/$4" --sha256 "$4" \
     --python "$py" --reference "$ref" --frozen "$frozen" --scene "lego:$frozen/meshes/lego.npz:$models/lego.npz" \
     --scene "ficus:$hidden/ficus/mesh.npz:$hidden/ficus/model.npz" --scene "ship:$hidden/ship/mesh.npz:$hidden/ship/model.npz" \
-    --scene "drums:$hidden/drums/mesh.npz:$hidden/drums/model.npz" --out "$rg" > "$rg/regate.json" 2> "$rg/regate.err" ||
+    --scene "drums:$hidden/drums/mesh.npz:$hidden/drums/model.npz" \
+    --photos "lego=$tests/lego-test" --photos "ficus=$tests/ficus-test" --photos "ship=$tests/ship-test" \
+    --photos "drums=$tests/drums-test" --photo-bar "$bar/photo.json" --artifacts-dir "$campaign/artifacts" "${kept[@]}" \
+    --ledger "$campaign" \
+    --out "$rg" > "$rg/regate.json" 2> "$rg/regate.err" ||
     { cat "$rg/regate.err" >&2; exit 5; }
   result=$(ledger regate "$campaign" "$rg/regate.json") || exit 5
   say "re-gate of round $1: $result"
 }
-regate_seconds=5400
+regate_seconds=7800  # regate.py's build and renderqual, with room
 
 done_rounds=0
 while (( done_rounds < rounds )); do
@@ -327,16 +351,18 @@ while (( done_rounds < rounds )); do
     say "$(cat "$job_dir/next.err")"
     exit 0
   fi
-  n= attempt= dir= best_from= best_sha256= regate= after= regate_sha256=
+  n= attempt= dir= best_from= best_sha256= regate= after= regate_sha256= regate_artifacts=
   while IFS== read -r key value; do
     case $key in round) n=$value ;; attempt) attempt=$value ;; dir) dir=$value ;;
       best_from) best_from=$value ;; best_sha256) best_sha256=$value ;;
-      regate) regate=$value ;; after) after=$value ;; candidate_sha256) regate_sha256=$value ;; esac
+      regate) regate=$value ;; after) after=$value ;; candidate_sha256) regate_sha256=$value ;;
+      artifacts) regate_artifacts=$value ;; esac
   done <<< "$next"
   if [[ -n $regate ]]; then
-    [[ $regate =~ ^[0-9]+$ && $after =~ ^[0-9]+$ && $regate_sha256 =~ ^[0-9a-f]{64}$ ]] ||
+    [[ $regate =~ ^[0-9]+$ && $after =~ ^[0-9]+$ && $regate_sha256 =~ ^[0-9a-f]{64}$ &&
+       $regate_artifacts =~ ^[a-z]+:[0-9a-f]{64}(,[a-z]+:[0-9a-f]{64}){3}$ ]] ||
       { echo "campaign: bad re-gate: $next" >&2; exit 5; }
-    regate_best "$regate" "$after" "$dir" "$regate_sha256"
+    regate_best "$regate" "$after" "$dir" "$regate_sha256" "$regate_artifacts"
     continue
   fi
   say "next: round $n attempt $attempt, from $best_from"
@@ -368,8 +394,8 @@ print(json.dumps({"round": int(n), "candidate": cand, "bench_dir": bench, "froze
   python3 -I "$camp/aosbin.py" "$AOS_BIN" > "$round_dir/trusted/aos.json" || exit 5
   chmod -R a-w "$round_dir/ledger" "$round_dir/trusted"
   python3 -I "$camp/render.py" "$template" "$round_dir" --round "$n" --reference "$ref" --python "$py" \
-    --env "$env_dir" --frozen "$frozen" --models "$models" --visible "$visible" --hidden "$hidden" --gpu "$card" \
-    > /dev/null || exit 5
+    --env "$env_dir" --frozen "$frozen" --models "$models" --visible "$visible" --hidden "$hidden" --tests "$tests" \
+    --bar "$bar" --gpu "$card" > /dev/null || exit 5
   # The round's scope, decided before the ledger records a start. Live, a round never runs without one: the
   # cgroup is what stops everything the round started. Scripted runs and tests may go without.
   scope=() round_unit=ch13-round-$name-$n-$attempt
@@ -388,7 +414,7 @@ print(json.dumps({"round": int(n), "candidate": cand, "bench_dir": bench, "froze
   fi
   ledger start "$campaign" "$n" "$attempt" --from "$best_from" --candidate-sha256 "$seed_sha" || exit 5
 
-  goal="Run round $n of the campaign: choose one optimization of the renderer, have it written, measured and verified, then write the summary."
+  goal="Run round $n of the campaign: choose one optimization of the renderer or of the model it renders, have it written, measured and verified, then write the summary."
   key=
   [[ $mode == live ]] && { key=$(< "$AOS_LLM_KEY_FILE") || exit 5; }
   began=$(date +%s)
@@ -427,8 +453,16 @@ print(json.dumps({"round": int(n), "candidate": cand, "bench_dir": bench, "froze
   if workspace=$(python3 -I "$camp/treehash.py" "$round_dir/workspace/candidate" 2>> "$round_dir/keep.err"); then
     sha_arg+=(--workspace-sha256 "$workspace")
   fi
+  # The artifacts the gate prepared, kept by their hashes: a re-gate and the post-hoc grade judge these, never a
+  # new prepare. outcome.py holds an accepted round to having all four kept.
+  for s in "${scenes[@]}"; do
+    [[ -d $round_dir/verification/gate/prepared/$s ]] &&
+      python3 -I "$camp/treehash.py" --keep-artifact "$round_dir/verification/gate/prepared/$s" "$campaign/artifacts" \
+        >> "$round_dir/artifacts.txt" 2>> "$round_dir/keep.err"
+  done
   python3 -I "$camp/outcome.py" "$round_dir" --round "$n" --attempt "$attempt" --aos-exit "$aos_exit" \
-    --seconds "$seconds" ${sha_arg[@]+"${sha_arg[@]}"} > "$round_dir/outcome.json" || exit 5
+    --seconds "$seconds" --artifacts-dir "$campaign/artifacts" ${sha_arg[@]+"${sha_arg[@]}"} \
+    > "$round_dir/outcome.json" || exit 5
   identity_check after; status=$?
   if (( status != 0 )); then
     python3 -I "$camp/outcome.py" --infrastructure "model endpoint after the round: $(head -1 "$job_dir/identity-after.txt")" \

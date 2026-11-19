@@ -29,6 +29,10 @@ MAX_REPORT_BYTES = 64 * 1024 - 1
 # in scratch.
 MAX_CANDIDATE_BYTES = 2_000_000
 MAX_CANDIDATE_FILES = 2_000
+# A prepared artifact (artifact.py): two .npz files, bounded by the reference model's size; this cap only keeps a
+# copy from running away before the format check.
+MAX_ARTIFACT_BYTES = 1 << 30
+MAX_ARTIFACT_FILES = 2
 
 
 def file_sha256(path) -> str:
@@ -81,7 +85,7 @@ class TooLarge(ValueError):
     pass
 
 
-def candidate_files(root) -> list:
+def candidate_files(root, max_files: int = MAX_CANDIDATE_FILES, max_bytes: int = MAX_CANDIDATE_BYTES) -> list:
     """The candidate's regular files, relative and sorted, after checking the size cap. Symbolic
     links and anything that is neither a file nor a directory are refused."""
     root = Path(root)
@@ -101,8 +105,8 @@ def candidate_files(root) -> list:
             p = Path(dirpath, name)
             files.append(p.relative_to(root).as_posix())
             total += os.lstat(p).st_size
-            if len(files) > MAX_CANDIDATE_FILES or total > MAX_CANDIDATE_BYTES:
-                raise TooLarge(f"the candidate exceeds {MAX_CANDIDATE_FILES} files or {MAX_CANDIDATE_BYTES} bytes")
+            if len(files) > max_files or total > max_bytes:
+                raise TooLarge(f"the tree exceeds {max_files} files or {max_bytes} bytes")
     return sorted(files)
 
 
@@ -126,12 +130,13 @@ def open_no_links(root, rel: str) -> int:
     return out
 
 
-def copy_candidate(src, dest) -> str:
+def copy_candidate(src, dest, max_files: int = MAX_CANDIDATE_FILES, max_bytes: int = MAX_CANDIDATE_BYTES) -> str:
     """Copies the candidate to dest, which must not exist, read-only, and returns the copy's tree hash.
     What is judged afterwards is the copy: the source may change while it is read, but the copy
-    cannot change after it, and no link in the source is followed."""
+    cannot change after it, and no link in the source is followed. A prepared artifact is copied the same way,
+    with its own caps (copy_artifact)."""
     src, dest = Path(src), Path(dest)
-    files = candidate_files(src)
+    files = candidate_files(src, max_files, max_bytes)
     dest.mkdir(parents=False)
     total = 0
     for rel in files:
@@ -139,10 +144,10 @@ def copy_candidate(src, dest) -> str:
         with os.fdopen(open_no_links(src, rel), "rb") as f_in, open(dest / rel, "xb") as f_out:
             while block := f_in.read(CHUNK):
                 total += len(block)
-                if total > MAX_CANDIDATE_BYTES:
-                    raise TooLarge(f"the candidate grew past {MAX_CANDIDATE_BYTES} bytes while it was copied")
+                if total > max_bytes:
+                    raise TooLarge(f"the tree grew past {max_bytes} bytes while it was copied")
                 f_out.write(block)
-    candidate_files(dest)
+    candidate_files(dest, max_files, max_bytes)
     digest = tree_hash(dest)
     for dirpath, _, filenames in os.walk(dest):
         for name in filenames:
@@ -150,6 +155,20 @@ def copy_candidate(src, dest) -> str:
     for dirpath, _, _ in sorted(os.walk(dest), key=lambda w: -len(w[0])):
         os.chmod(dirpath, 0o555)
     return digest
+
+
+def read_only(root) -> None:
+    """Every file under root 0444 and every directory 0555, deepest first."""
+    for dirpath, _, filenames in os.walk(root):
+        for name in filenames:
+            os.chmod(os.path.join(dirpath, name), 0o444)
+    for dirpath, _, _ in sorted(os.walk(root), key=lambda w: -len(w[0])):
+        os.chmod(dirpath, 0o555)
+
+
+def copy_artifact(src, dest) -> str:
+    """A prepared artifact copied as copy_candidate copies a candidate: read-only, by its tree hash."""
+    return copy_candidate(src, dest, MAX_ARTIFACT_FILES, MAX_ARTIFACT_BYTES)
 
 
 def stderr_to_log(report_path) -> None:

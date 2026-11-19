@@ -4,11 +4,15 @@ trusted parents (bench.py, renderqual.py) run it confined, with the card; it is 
     python3 -I preparechild.py SPEC
 
 SPEC is JSON: {"build" (build.py's --out), "mesh" (tetmesh .npz), "params" (.npz: density, sh), "device",
-"out" (this child's own directory), "artifact" (an empty directory for the artifact)}.
+"out" (this child's own directory), "artifact" (an empty directory for the artifact), "seconds" (the budget the
+parent grants prepare)}.
 
-After setup (torch and the candidate imported, the model on the device as candidate.py says) it writes
-"ready" and reads one line, the parent's nonce; it calls prepare(model), synchronizes the device and answers
-"prepared <nonce>". The parent times prepare from its line to that answer (PREPARE_SECONDS in Part 1).
+After setup (torch and the candidate imported, the model on the device as candidate.py says, with
+model["seconds"] the budget) it writes "ready" and reads one line, the parent's nonce; it calls prepare(model),
+synchronizes the device and answers "prepared <nonce>". The parent times prepare from its line to that answer
+and kills it past the budget (childrun.GATE_PREPARE_SECONDS at the gate, AGENT_PREPARE_SECONDS in an agent's
+run). A re-fit may write scratch files in the child's own directory (out; TMPDIR and HOME point there), which the
+parent removes.
 Then, trusted code again, it saves the artifact (artifact.save) and answers "saved". The answers go to a
 copy of stdout taken before the candidate is imported; fd 1 itself is moved to a file, so nothing the
 candidate prints reaches the parent. A failure is written to <out>/error.txt, and the exit status is 1.
@@ -49,7 +53,8 @@ def main(argv: list) -> int:
                  "tets": torch.as_tensor(mesh.tets, dtype=torch.long, device=device),
                  "neighbors": torch.as_tensor(mesh.neighbors, dtype=torch.long, device=device),
                  "density": torch.as_tensor(density, dtype=torch.float32, device=device),
-                 "sh": torch.as_tensor(sh, dtype=torch.float32, device=device)}
+                 "sh": torch.as_tensor(sh, dtype=torch.float32, device=device),
+                 "seconds": float(spec["seconds"])}
         answer.write("ready\n")
         nonce = sys.stdin.readline().strip()
         result = tetcand.prepare(model)

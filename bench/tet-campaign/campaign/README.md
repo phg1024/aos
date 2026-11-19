@@ -4,20 +4,24 @@ The driver side of the Chapter 13 campaign (plan: `ch13-tet-campaign-plan.md`, d
 Everything here is standard-library Python and bash: no PyTorch, no GPU, no model. The
 trusted package the rounds measure with (`reference/`: `tetref`, the prepare and render
 children, `bench.py`, the gate's checks) is written separately; this side calls it only by the
-command lines in the workflow. Since decision 12 (2026-11-14) a round speeds up rendering a fixed
-fitted model on four scenes (lego visible, ficus, ship and drums hidden); the gate is archive,
-recordcheck, purity, build and renderqual, and the ledger ranks by bench's geometric-mean speedup.
+command lines in the workflow. Since decision 12 (2026-11-14) a round speeds up rendering a fitted
+model on four scenes (lego visible, ficus, ship and drums hidden). In Part 2 (decision 16, 2026-11-18)
+a candidate may also change the model, in its prepare (up to an hour a scene at the gate); the gate is
+archive, recordcheck, purity, build, prepare-<scene> for each scene, renderqual (the photo bar on the
+held-out test photos, the guard, the repeat) and speed, on the prepared artifacts; the ledger ranks by
+the speed check's geometric-mean speedup, and the first best is the start (tet-2 r10, reference/start2)
+at the speedup the freeze measured.
 
 | File | What it does |
 | --- | --- |
 | `make_workflow.py` | Writes `workflows/tet-round.json`, one round's template, and `workflows/tet-round-research.json`, the same round with web research for the coordinator alone (tet-5); `--limit` prints a round's outer limit |
 | `render.py` | Fills the template for one round; refuses unplain or nested paths and a used round |
-| `stage.py` | Once per node: splits the unpacked scenes into `visible/` and `hidden/`, read-only, with tree hashes; `--verify` before each round |
+| `stage.py` | Once per node: splits the unpacked scenes into `visible/` and `hidden/`, read-only, with tree hashes; `--add` stages what a node staged before lacks (Part 2's ship-test and drums-test); `--verify` before each round |
 | `ledger.py` | The append-only ledger: resume, the stop rules, the best candidate, the agents' `ledger.md` |
 | `outcome.py` | One round's outcome from the verdict artifact, the gate's saved reports and the bench record |
 | `identity.py` | The model endpoint's identity, before and after each round; the key stays in its file |
-| `treehash.py` | A candidate's tree hash after the size cap; `--keep` keeps a read-only copy by its hash |
-| `regate.py` | A kept candidate's gate checks again, with no agents: the driver's re-gate of the best, and `--checks archive,purity,build,renderqual,speed` for re-gating past bests post hoc |
+| `treehash.py` | A candidate's tree hash after the size cap; `--keep` keeps a read-only copy by its hash; `--keep-artifact` keeps a prepared artifact the same way |
+| `regate.py` | A kept candidate's gate checks again, with no agents, on its round's kept artifacts: the driver's re-gate of the best, and `--checks archive,purity,build,renderqual,speed` (POST_HOC) for the post-hoc grade |
 | `campaign.sh` | The Ray entrypoint: one gated `aos run` per round |
 | `analyze.py` | Measures 4–7 from the ledger and each round's state; 1–3 with the post-hoc grade |
 
@@ -26,15 +30,17 @@ recordcheck, purity, build and renderqual, and the ledger ranks by bench's geome
 ```
 code/            phase0, node, reference, campaign, workflows/tet-round*.json (sync.sh)
 envs/tet/        the campaign's env; its python3 runs every trusted script
-frozen/          written at the freeze: meshes/, freeze.json (reference.fit_lego_seconds, tolerances, thresholds)
+frozen/          written at the freeze: meshes/, freeze.json (Part 2: freezepkg --part2; frozen-part1/ is Part 1's)
+frozen-gate/     Part 2's photo bar, photo.json: the verifier and the gate only
 data/            the unpacked scenes; ship and drums stay here, never mounted
 visible/lego/    lego's train split: every agent with run
-hidden/          lego-test, ficus, ficus-test: the verifier and the gate only
+hidden/          lego-test, ficus, ficus-test, ship-test, drums-test: the verifier and the gate only (each
+                 test split mounted alone)
 staged.json      the staged directories' tree hashes
 campaigns/<name>/
-  ledger.jsonl   ledger.md   identity.json   candidates/<tree hash>/   jobs/<utc>-<pid>/
-  regates/<best round>-after-<round>/  regate.json  build.json  renderqual.json
-  rounds/<NN>-<attempt>/  workspace/candidate  bench  verification/gate  ledger  trusted
+  ledger.jsonl   ledger.md   identity.json   candidates/<tree hash>/   artifacts/<tree hash>/   jobs/<utc>-<pid>/
+  regates/<best round>-after-<round>/  regate.json  build.json  prepare-<scene>.json  renderqual.json  speed.json
+  rounds/<NN>-<attempt>/  workspace/candidate  bench  verification/gate (prepared/<scene>)  ledger  trusted
                           coordinator  state  workflow.json  run.log  outcome.json
 ```
 
@@ -91,28 +97,64 @@ A verifier can only refuse its own round, even when the defect it found came wit
 started from (tet-4: rounds 8 and 9 found round 7's slot drain; round 7, then round 10 built on it,
 stayed best). So after a round refused by its verifier (`refused_by` "verdict fail"), the next thing
 the driver does, before another round or the stop, is re-gate the best: `regate.py` builds the kept
-candidate and runs renderqual on it again, fresh poses and the repeat check. A best that fails is
+candidate and runs renderqual on its kept artifacts again: fresh poses, the guard, the photo bar and the repeat. A best that fails is
 dethroned in the ledger, and the best falls back to the new best before it, which is re-gated in
 turn; one that passes, or meets infrastructure, stands. The verifier's word only calls for the
 re-gate; the gate decides it. `ledger.md` shows each re-gate in the best's row.
 
-- A re-gate is a fresh draw, so a correct but borderline best can be dethroned by missing the
-  quality bar on new poses, not only by the repeat (tet-4 round 10's gate worst was 39.3 dB; tet-3
-  saw 3.8 dB of spread between draws on ship). That is the gate's own rule. `regate.json`'s reason
-  names the check and the scene that failed.
+- A re-gate is a fresh draw of poses on the same kept artifacts, so a correct but borderline best can
+  be dethroned by the guard on new poses, not only by the repeat. That is the gate's own rule.
+  `regate.json`'s reason names the check and the scene that failed; its `refused_by`, which
+  `ledger.md` shows, names them without numbers.
 - A re-gate that meets infrastructure leaves the best standing and is not retried: the due re-gate is
   spent. A flaky node can therefore let a flagged best stand; `ledger.md` shows it.
 - The driver runs a re-gate outside any round's systemd scope. Its children are confined and are
   killed by process group past their bound, and `health.sh` runs before the next round, but a process
   a re-gate leaves behind is not recorded in any round's `leftovers.txt`.
 
+## Part 2: prepare, the kept artifacts, and what agents see
+
+The gate prepares each scene once, in its own check (`reference/prepare.py`, `PREPARE_CHECK_SECONDS`
+4,200 s a scene: an hour of prepare, the child's setup and save, the copy), and keeps the artifact in
+`verification/gate/prepared/<scene>`, read-only, written afresh from the arrays it checked, with its tree hash
+and the candidate and build that made it in the check's report.
+renderqual and speed take those reports (`--prepared`) and judge and time the artifacts as they are,
+held to their hashes; nothing prepares the round's candidate again. After the round the driver keeps
+each artifact as `artifacts/<hash>` (`treehash.py --keep-artifact`), `outcome.py` records the four
+hashes in the round's end and holds an accepted round to having them kept, and a re-gate or the
+post-hoc grade (`regate.py`) judges the kept artifacts. A round's outer limit is the agents' hour, every
+check's bound and 5 minutes: 29,640 s (8.2 h) at most, which the quiet-window check (`node_ready`)
+uses; most rounds take far less. The counted rounds' time cap is ten rounds' bound (the limit and the kill's
+grace) at least (`AOS_TET_TIME_CAP_SECONDS`; `ledger.py init` refuses less), so it never stops a campaign
+before its ten rounds.
+
+The agents' own runs prepare on the short budget (3 minutes a scene, `freeze.json`
+agent_prepare_seconds): the writer's quick check, the benchmarker's bench (lego) and the verifier's
+renderqual. The verifier's renderqual judges the artifact, the repeat and the guard, and says whether
+each scene would meet the photo bar without judging it; the gate judges the bar on its own prepare.
+No agent sees a number measured against the test photos: the photo bar is in `frozen-gate/photo.json`,
+which only the verifier and the gate mount (AOS runs a gate check in the verifier's confinement, so a file
+the gate reads the verifier can read), never in `freeze.json`, which every agent reads; renderqual gives
+the scores only with `--prepared`, in the gate's report; an agent's run of it shows a hidden scene only as
+pass or what refused it; and `ledger.md` shows per scene pass or what refused it, lego's guard gap
+and repeat worst (against reference renders), and never a hidden scene's quality numbers or a re-gate's
+reason (its `refused_by` instead). The verifier can read the test photos and the bar (the gate runs in its
+confinement), so the one path left to a later round, its exit text through the coordinator's HYPOTHESIS line,
+is closed where the ledger shows it: a figure in dB, or a number just after PSNR or SSIM, is "[redacted]"
+(`outcome.redact`), and the coordinator is told to write none.
+
+A re-gate run by hand (the post-hoc grade) checks that the candidate and its kept artifacts are the pair the
+ledger recorded for the round (`regate.py --ledger --of-round`); `--force-pairing` skips that, and the record
+says so.
+
 ## The gate checks' contract
 
 Every check prints its JSON report on stdout, nothing on stderr (it moves stderr to
 `<report>.log`), and writes the same bytes to `--report`, which must not exist yet
 (`refcommon.report_to`); under 64 KiB, which is what AOS's run tool keeps. `outcome.py` checks
-each saved report against the hash the gate recorded, keeps from `renderqual` each scene's PSNR
-and artifact (and its `infrastructure`, which makes a rerun), and needs from `archive`
+each saved report against the hash the gate recorded, keeps from each `prepare-<scene>` its
+artifact's hash and size, from `renderqual` each scene's verdict, guard, repeat and PSNR against the
+reference (and its `infrastructure`, which makes a rerun), and needs from `archive`
 `{"candidate_sha256": ..., "work": {"sha256": ...}}`. A check's output directory (`--out`,
 `--into`) must not exist yet: the verifier can write in the verification directory before the
 gate runs, and nothing it left there may be reused. `build.py` keeps every compiler cache under

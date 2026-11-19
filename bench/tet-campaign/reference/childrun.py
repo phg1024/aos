@@ -2,7 +2,7 @@
 a candidate's prepare (preparechild.py), its frames over the pipe (renderchild.py), and a batch of frames.
 Standard library only; memcap and fitrun's confined runner beneath.
 
-    run = childrun.prepare(python, spec, read, out, gpu, nvml, confine)       # PREPARE_SECONDS for prepare
+    run = childrun.prepare(python, spec, read, out, gpu, nvml, confine, limit)  # prepare, limit seconds
     run = childrun.frames(python, spec, read, out, poses, gpu, nvml, confine) # each pose timed
     kind, reason = childrun.batch(python, spec, read, out, gpu, nvml, confine, health)
 
@@ -30,8 +30,11 @@ import memcap
 
 HERE = Path(__file__).resolve().parent
 ALLOC_CONF = "expandable_segments:True"
-# Part 1 (decision 12): a prepare is one-time work per model, outside the frame time, capped and reported.
-PREPARE_SECONDS = 60.0
+# Part 2 (decision 13): a prepare is one-time work per model, outside the frame time, capped and reported. It may
+# simplify, re-mesh or re-fit, for up to an hour at the gate; an agent's run (the writer's quick check, the
+# benchmarker's bench, the verifier's renderqual) grants a short budget, since its whole run has an hour.
+GATE_PREPARE_SECONDS = 3600.0
+AGENT_PREPARE_SECONDS = 180.0
 SETUP_SECONDS = 300.0  # torch and the candidate imported, the model or artifact on the card
 SAVE_SECONDS = 300.0
 RESPONSE_SECONDS = 60.0
@@ -121,11 +124,11 @@ class Piped:
         return self.result
 
 
-def prepare(python: str, spec: dict, read: list, out: Path, gpu, nvml, confine,
-            limit: float = PREPARE_SECONDS) -> dict:
+def prepare(python: str, spec: dict, read: list, out: Path, gpu, nvml, confine, limit: float) -> dict:
     """preparechild.py: {"prepare_seconds" (from the parent's line to the answer), "status", "error",
-    "killed_by_parent", "nvml", "leftovers", ...}. Past `limit`, the child is killed ("prepare over N s")."""
-    child = Piped(python, "preparechild.py", spec, read, out, gpu, nvml, confine)
+    "killed_by_parent", "nvml", "leftovers", ...}. The child's prepare is told `limit` (model["seconds"]); past
+    it, the child is killed ("prepare over N s")."""
+    child = Piped(python, "preparechild.py", dict(spec, seconds=limit), read, out, gpu, nvml, confine)
     error = None
     deadline = child.start + SETUP_SECONDS
     try:

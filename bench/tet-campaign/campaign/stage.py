@@ -1,6 +1,8 @@
 """Splits the unpacked scenes into what each role may read, once per node, before the freeze.
 
     python3 -I stage.py SCRATCH
+    python3 -I stage.py --add SCRATCH       # Part 2: the stages a node staged before lacks
+    python3 -I stage.py --verify SCRATCH
 
 From SCRATCH/data/nerf_synthetic/<scene> (unpack.py's output, checked against
 its manifest first) it copies, read-only:
@@ -9,12 +11,17 @@ its manifest first) it copies, read-only:
     SCRATCH/hidden/lego-test     lego's test split: the verifier and the gate's checks
     SCRATCH/hidden/ficus         ficus's train split: likewise
     SCRATCH/hidden/ficus-test    ficus's test split: likewise
+    SCRATCH/hidden/ship-test     ship's test split (Part 2: the photo bar and the guard): likewise
+    SCRATCH/hidden/drums-test    drums's test split: likewise
 
 Each directory holds transforms_<split>.json and the images its frames name,
-nothing else; the val split is not copied. ship and drums stay in data/,
-which no round mounts. None of the four may exist yet. SCRATCH/staged.json
+nothing else; the val split is not copied. ship's and drums's train splits
+stay in data/, which no round mounts. None of them may exist yet. SCRATCH/staged.json
 records each directory's tree hash (unpack.tree_hash), so the driver can check
-them before every round. Exit status: 0 staged, 1 refused or failed, 2 usage.
+them before every round. --add stages the directories staged.json does not yet
+hold (Part 2's ship-test and drums-test on a node staged for Part 1), none of
+which may exist, and adds them to it; --verify also fails while one is not
+staged. Exit status: 0 staged, 1 refused or failed, 2 usage.
 """
 
 from __future__ import annotations
@@ -35,6 +42,8 @@ STAGES = (  # (directory, scene, split)
     ("hidden/lego-test", "lego", "test"),
     ("hidden/ficus", "ficus", "train"),
     ("hidden/ficus-test", "ficus", "test"),
+    ("hidden/ship-test", "ship", "test"),
+    ("hidden/drums-test", "drums", "test"),
 )
 
 
@@ -62,19 +71,25 @@ def read_only(root: Path) -> None:
         os.chmod(dirpath, stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP)
 
 
-def stage(scratch: Path) -> dict:
+def stage(scratch: Path, add: bool = False) -> dict:
     data = scratch / "data" / "nerf_synthetic"
     manifest = json.loads((data / "manifest.json").read_text())
-    for scene in sorted({s for _, s, _ in STAGES}):
+    if add:
+        record = json.loads((scratch / "staged.json").read_text())
+        if record.get("source_zip_sha256") != manifest.get("zip_sha256"):
+            raise Refused("staged.json was staged from another download; nothing was staged")
+    else:
+        record = {"source_zip_sha256": manifest.get("zip_sha256"), "stages": {}}
+    stages = [st for st in STAGES if st[0] not in record["stages"]]
+    for scene in sorted({s for _, s, _ in stages}):
         want = manifest["scenes"].get(scene, {}).get("tree_sha256")
         got, _, _ = unpack.tree_hash(data / scene)
         if got != want:
             raise Refused(f"{scene}: tree hash {got[:12]} does not match the manifest's {str(want)[:12]}")
-    for rel, _, _ in STAGES:
+    for rel, _, _ in stages:
         if (scratch / rel).exists():
             raise Refused(f"{scratch / rel} exists; nothing was staged")
-    record = {"source_zip_sha256": manifest.get("zip_sha256"), "stages": {}}
-    for rel, scene, split in STAGES:
+    for rel, scene, split in stages:
         dest = scratch / rel
         files = split_files(data / scene, split)
         for f in files:
@@ -93,7 +108,7 @@ def stage(scratch: Path) -> dict:
 def verify(scratch: Path) -> list:
     """What no longer matches staged.json; empty when everything does."""
     record = json.loads((scratch / "staged.json").read_text())
-    problems = []
+    problems = [f"{rel}: not staged (stage.py --add)" for rel, _, _ in STAGES if rel not in record["stages"]]
     for rel, want in record["stages"].items():
         got, _, _ = unpack.tree_hash(scratch / rel)
         if got != want["tree_sha256"]:
@@ -103,8 +118,8 @@ def verify(scratch: Path) -> list:
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) not in (1, 2) or (len(argv) == 2 and argv[0] != "--verify"):
-        print("usage: stage.py [--verify] SCRATCH", file=sys.stderr)
+    if len(argv) not in (1, 2) or (len(argv) == 2 and argv[0] not in ("--verify", "--add")):
+        print("usage: stage.py [--verify | --add] SCRATCH", file=sys.stderr)
         return 2
     scratch = Path(argv[-1])
     if not scratch.is_absolute():
@@ -116,7 +131,7 @@ def main(argv=None) -> int:
             for p in problems:
                 print(f"stage: {p}", file=sys.stderr)
             return 1 if problems else 0
-        print(json.dumps(stage(scratch), indent=2))
+        print(json.dumps(stage(scratch, add=argv[0] == "--add"), indent=2))
     except (Refused, OSError, KeyError, ValueError) as e:
         print(f"stage: {e}", file=sys.stderr)
         return 1

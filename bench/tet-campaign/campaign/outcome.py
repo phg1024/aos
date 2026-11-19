@@ -1,7 +1,7 @@
 """What one round came to, from what the run left on disk, for the ledger's round_end.
 
     python3 -I outcome.py ROUND_DIR --round N --attempt A --aos-exit CODE --seconds S
-        [--candidate-sha256 H] [--workspace-sha256 W]
+        [--candidate-sha256 H] [--workspace-sha256 W] [--artifacts-dir ARTIFACTS]
     python3 -I outcome.py --infrastructure REASON OUTCOME.json
 
 Prints one JSON object. The second form rewrites an outcome the driver has
@@ -32,10 +32,17 @@ Outcomes:
 H is the tree hash of the candidate the driver kept (the archive check's copy
 when there is one), W the workspace's at the end of the round.
 
-renderqual's report gives per scene the PSNR (mean, worst, per class) and the artifact, kept as "quality",
-and "infrastructure" (null, or why a child was spoiled, which makes the round infrastructure); the speed
-check's "speedup" (bench --gate: the geometric mean over the four scenes) is an accepted round's "speedup", the
-ledger's ranking, beside its per-scene speedups (the benchmarker's record, lego's alone, is kept as "bench"); the archive report {"candidate_sha256": str, "work": {"sha256": str}}.
+Each prepare-<scene> report gives the scene's prepare (its seconds, the artifact's tets and bytes) and its
+artifact's hash, kept as "prepare" and "artifacts"; the driver keeps each artifact by its hash in ARTIFACTS
+(--artifacts-dir), and an accepted round whose artifact is not kept there is a pipeline failure. renderqual's
+report gives per scene what refused it (refused_by), the guard, the repeat's worst pair, the PSNR against the
+reference on the fresh poses, and on the gate's budget the photo scores, kept as "quality" (outcome.json is the
+round's, which no agent reads; ledger.md shows what agents may see), and "infrastructure" (null, or why a child
+was spoiled, which makes the round infrastructure); the speed check's "speedup" (bench --gate: the geometric
+mean over the four scenes) is an accepted round's "speedup", the ledger's ranking, beside its per-scene speedups
+(the benchmarker's record, lego's alone, is kept as "bench"); the archive report {"candidate_sha256": str, "work":
+{"sha256": str}}. A round refused by renderqual names its scene and what failed: "gate check renderqual (ficus:
+guard)".
 Exit status: 0 printed, 2 usage.
 """
 
@@ -43,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -50,13 +58,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reference"))
 
 import refcommon  # noqa: E402
 
-# The render campaign's gate (decision 12): the fit campaign's gradcheck, renderdiff and fits are gone.
-CHECKS = ("archive", "recordcheck", "purity", "build", "renderqual", "speed")
+# The render campaign's gate (Part 2): each scene's prepare, once, then renderqual and speed on those artifacts.
+SCENES = ("lego", "ficus", "ship", "drums")
+PREPARES = tuple(f"prepare-{s}" for s in SCENES)
+CHECKS = ("archive", "recordcheck", "purity", "build", *PREPARES, "renderqual", "speed")
 
 
 # What the ledger keeps of each scene's timing: the setup (imports, the artifact onto the card, load()) and the
 # warmup frames too, since load() may build structures render uses (smoke-1 round 3).
-SCENE_FIELDS = ("speedup", "median", "prepare_seconds", "setup_seconds", "warmup_ms", "artifact")
+SCENE_FIELDS = ("speedup", "median", "prepare_seconds", "setup_seconds", "warmup_ms", "artifact", "artifact_sha256")
 
 def load(path: Path):
     try:
@@ -75,20 +85,39 @@ def latest_verdict(state: Path):
     return artifact["id"], load(state / "artifacts" / "payloads" / f"{artifact['id']}.json")
 
 
+# A quality figure in the coordinator's words: a number in dB, or within a few words after PSNR or SSIM. The verifier
+# can read the test photos and the photo bar, and the coordinator reads its exit text, so a hidden scene's score
+# could reach the hypothesis, which ledger.md shows every later agent.
+DB_FIGURE = re.compile(r"[-+]?\d+(?:[.,]\d+)?\s*-?\s*dB\b", re.I)
+QUALITY_FIGURE = re.compile(r"(\b(?:PSNR|SSIM)\b(?:\W+(?!\d)\w+){0,4}?\W+)([-+]?\d+(?:\.\d+)?|\.\d+)", re.I)
+REDACTED = "[redacted]"
+
+
+def redact(text: str) -> str:
+    """text without a quality figure (DB_FIGURE, QUALITY_FIGURE), each replaced by REDACTED."""
+    text = DB_FIGURE.sub(REDACTED, text)
+    while True:
+        out = QUALITY_FIGURE.sub(lambda m: m.group(1) + REDACTED, text)
+        if out == text:
+            return out
+        text = out
+
+
 def hypothesis(summary: Path) -> str:
     try:
         first = summary.read_text(errors="replace").split("\n", 1)[0].strip()
     except OSError:
         return ""
-    return first[len("HYPOTHESIS:"):].strip()[:300] if first.startswith("HYPOTHESIS:") else ""
+    return redact(first[len("HYPOTHESIS:"):].strip())[:300] if first.startswith("HYPOTHESIS:") else ""
 
 
 def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None,
-             workspace_sha256: str | None = None) -> dict:
+             workspace_sha256: str | None = None, artifacts_dir: Path | None = None) -> dict:
     round_dir = Path(round_dir)
     gate = round_dir / "verification" / "gate"
     out = {"aos_exit": aos_exit, "verdict": None, "checks": {}, "refused_by": None, "quality": {},
-           "speedup": None, "speed": None, "bench": None, "candidate_sha256": candidate_sha256,
+           "prepare": {}, "artifacts": {}, "speedup": None, "speed": None, "bench": None,
+           "candidate_sha256": candidate_sha256,
            "workspace_sha256": workspace_sha256,
            "hypothesis": hypothesis(round_dir / "coordinator" / "summary.txt")}
 
@@ -118,12 +147,20 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
                 return {**out, "outcome": "pipeline",
                         "cause": f"the saved report of gate check {name} is not the output the gate hashed"}
             reports[name] = load(report_path)
+    for check in PREPARES:
+        report = reports.get(check)
+        if isinstance(report, dict):
+            scene = check[len("prepare-"):]
+            out["prepare"][scene] = {k: report.get(k) for k in ("passed", "prepare_seconds", "artifact")}
+            if report.get("passed") and report.get("artifact_sha256"):
+                out["artifacts"][scene] = report["artifact_sha256"]
     for name, scene in ((reports.get("renderqual") or {}).get("scenes") or {}).items():
         if isinstance(scene, dict):
             psnr = scene.get("psnr") or {}
-            out["quality"][name] = {"passed": scene.get("passed"), "psnr_mean": psnr.get("mean"),
-                                    "psnr_worst": psnr.get("worst"),
-                                    "classes": psnr.get("classes"), "artifact": scene.get("artifact")}
+            out["quality"][name] = {"passed": scene.get("passed"), "refused_by": scene.get("refused_by"),
+                                    "guard": scene.get("guard"), "repeat_worst": (scene.get("repeat") or {}).get("worst"),
+                                    "photo": scene.get("photo"), "psnr_mean": psnr.get("mean"),
+                                    "psnr_worst": psnr.get("worst"), "classes": psnr.get("classes")}
 
     speed = reports.get("speed")
     if isinstance(speed, dict):
@@ -142,7 +179,7 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
         return {**out, "outcome": "infrastructure", "cause": f"bench: {out['bench']['infrastructure']}"}
     # renderqual sets infrastructure from its parent's own signals (childrun.classify): a busy card, a signal
     # from outside, a failed node check. The round is rerun, not refused.
-    for name in ("renderqual", "speed"):
+    for name in (*PREPARES, "renderqual", "speed"):
         cause = (reports.get(name) or {}).get("infrastructure")
         if cause:
             return {**out, "outcome": "infrastructure", "cause": f"{name}: {cause}"}
@@ -159,6 +196,9 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
             out["refused_by"] = "evidence unverified: instrument rule"
             return {**out, "outcome": "refused", "cause": f"evidence unverified: instrument rule ({why[:300]})"}
         out["refused_by"] = f"gate check {failed}" if failed else f"verdict {verdict.get('status')}"
+        detail = (reports.get("renderqual") or {}).get("refused_by")
+        if failed == "renderqual" and detail:
+            out["refused_by"] += f" ({detail})"
         return {**out, "outcome": "refused", "cause": out["refused_by"]}
     if tuple(ran) != CHECKS or failed:
         # A pass with checks missing or failed is the engine contradicting itself.
@@ -171,6 +211,10 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
     if candidate_sha256 is not None and archive.get("candidate_sha256") != candidate_sha256:
         return {**out, "outcome": "pipeline",
                 "cause": "the candidate the driver kept is not the one the archive check recorded"}
+    if sorted(out["artifacts"]) != sorted(SCENES) or (artifacts_dir is not None and not all(
+            (Path(artifacts_dir) / h).is_dir() for h in out["artifacts"].values())):
+        return {**out, "outcome": "pipeline",
+                "cause": "an accepted round's prepared artifacts are not all kept by their hashes"}
     speedup = (out["speed"] or {}).get("speedup")
     if not isinstance(speedup, (int, float)) or speedup <= 0:
         return {**out, "outcome": "pipeline", "cause": "an accepted round's speed report has no speedup"}
@@ -205,8 +249,10 @@ def main(argv=None) -> int:
     ap.add_argument("--seconds", type=float, required=True)
     ap.add_argument("--candidate-sha256")
     ap.add_argument("--workspace-sha256")
+    ap.add_argument("--artifacts-dir")
     args = ap.parse_args(argv)
-    result = classify(Path(args.round_dir), args.aos_exit, args.candidate_sha256, args.workspace_sha256)
+    result = classify(Path(args.round_dir), args.aos_exit, args.candidate_sha256, args.workspace_sha256,
+                      Path(args.artifacts_dir) if args.artifacts_dir else None)
     print(json.dumps({"round": args.round, "attempt": args.attempt, "seconds": args.seconds, **result},
                      sort_keys=True))
     return 0

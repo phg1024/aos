@@ -32,7 +32,7 @@ while (( $# )); do case $1 in *build.py|*renderqual.py) script=${1##*/} ;; --rep
 [[ -n $report && -n ${STUB_REGATE-} ]] || exit 0
 case $script:$STUB_REGATE in
   build.py:*) echo '{"passed": true}' > "$report" ;;
-  renderqual.py:fail) echo '{"passed": false, "seed": 7, "reason": "ship: repeat: fixed pose 3 (near) rendered twice in one child differs, 41.00 dB, under 100", "scenes": {"ship": {"passed": false, "psnr": {"worst": 112.0}, "repeat": {"worst": 41.0}}}}' > "$report" ;;
+  renderqual.py:fail) echo '{"passed": false, "seed": 7, "refused_by": "ship: repeat", "reason": "ship: repeat: fixed pose 3 (near) rendered twice in one child differs, 41.00 dB, under 100", "scenes": {"ship": {"passed": false, "refused_by": "repeat", "psnr": {"worst": 112.0}, "repeat": {"worst": 41.0}}}}' > "$report" ;;
   renderqual.py:pass) echo '{"passed": true, "seed": 7, "scenes": {"ship": {"passed": true, "psnr": {"worst": 112.0}, "repeat": {"worst": 120.0}}}}' > "$report" ;;
 esac
 exit 0
@@ -46,6 +46,7 @@ for t in tet-round.json tet-round-research.json; do
 done
 find "$S/code" -name __pycache__ -prune -exec rm -rf {} +
 driver=$S/code/campaign/campaign.sh
+echo 'def render(mesh, params, camera): ...' > "$S/start/renderer/__init__.py"
 # A freeze the check accepts: freeze.json with the fields it needs, a model, and the manifest of this copy.
 python3 -I - "$S" <<'PY'
 import json, os, sys
@@ -57,18 +58,35 @@ import freezepkg
 (S / "frozen-models" / "lego.npz").write_bytes(b"model")
 code = freezepkg.code_hashes(S / "code")
 (S / "frozen-hidden").mkdir(exist_ok=True)
-freeze = {"format": freezepkg.FORMAT, "scenes": {s: {} for s in freezepkg.SCENES},
+import refcommon
+# Part 2's freeze (freezepkg --part2): the start (here the test's own start package) at a speedup of 1, so the
+# stub's 2.0 is a new best.
+# The photo bar outside freeze.json, in frozen-gate/ (the verifier's and the gate's).
+(S / "frozen-gate").mkdir()
+(S / "frozen-gate" / "photo.json").write_text(json.dumps({"scenes": {}}))
+freeze = {"format": freezepkg.FORMAT_P2, "part": 2, "visible": ["lego"], "scenes": {s: {} for s in freezepkg.SCENES},
           "reference": {"scenes": {s: {"ms": 250.0} for s in freezepkg.SCENES}, "min_improvement": 0.03},
-          "quality": dict(freezepkg.QUALITY), "prepare_seconds": 60.0, "artifact": {},
+          "guard": {"db": 1.0, "cap": 50.0},
+          "start": {"sha256": refcommon.tree_hash(S / "start"), "speedup": 1.0}, "prepare_seconds": 3600.0,
+          "agent_prepare_seconds": 180.0, "artifact": {"max_bytes": {s: 10 ** 6 for s in freezepkg.SCENES}},
           "measured_code": freezepkg.measured(code)}
 (S / "frozen" / "freeze.json").write_text(json.dumps(freeze))
 (S / "frozen" / "manifest.json").write_text(json.dumps(freezepkg.manifest(S, "a" * 40, [])))
 freezepkg.read_only(S / "frozen")
 freezepkg.read_only(S / "frozen-models")
 freezepkg.read_only(S / "frozen-hidden")
+freezepkg.read_only(S / "frozen-gate")
+# The staged splits (stage.py), each a file, and staged.json with their hashes.
+sys.path.insert(0, str(S / "code" / "phase0" / "data"))
+sys.path.insert(0, str(S / "code" / "campaign"))
+import stage, unpack
+record = {"stages": {}}
+for rel, scene, split in stage.STAGES:
+    (S / rel).mkdir(parents=True)
+    (S / rel / f"transforms_{split}.json").write_text("{}")
+    record["stages"][rel] = {"tree_sha256": unpack.tree_hash(S / rel)[0]}
+(S / "staged.json").write_text(json.dumps(record))
 PY
-echo '{"stages": {}}' > "$S/staged.json"
-echo 'def render(mesh, params, camera): ...' > "$S/start/renderer/__init__.py"
 
 cat > "$T/bin/nvidia-smi" <<STUB
 #!/bin/bash
@@ -180,10 +198,22 @@ if mode == "swap":
         f.write("# swapped after the archive\n")
 gate_check("recordcheck", [f"{ref}/recordcheck.py", "--record", os.path.join(rd, "bench", "record.json"),
                            "--archive", os.path.join(gate, "archive"), "--round", str(round_no)])
-for name in ("purity", "build", "renderqual", "speed"):
+for name in ("purity", "build", "prepare-lego", "prepare-ficus", "prepare-ship", "prepare-drums", "renderqual", "speed"):
     passed = not (mode == "refuse" and name == "renderqual")
-    report = {"scenes": {"ship": {"passed": passed, "psnr": {"mean": 50.0, "worst": 30.0 if not passed else 45.0}}}} \
+    report = {"refused_by": None if passed else "ship: guard",
+              "scenes": {"ship": {"passed": passed, "refused_by": None if passed else "guard",
+                                  "guard": {"gap": 0.2 if passed else 3.0}, "repeat": {"worst": 150.0}}}} \
         if name == "renderqual" else {"ok": True}
+    if name.startswith("prepare-"):
+        # The gate's prepare: the scene's artifact in gate/prepared/<scene>, which the driver keeps by its hash.
+        scene = name[len("prepare-"):]
+        art = os.path.join(gate, "prepared", scene)
+        os.makedirs(art)
+        for f in ("mesh.npz", "tets.npz"):
+            with open(os.path.join(art, f), "w") as fh:
+                fh.write(f"{scene} {f} {os.path.basename(rd)}")
+        report = {"passed": True, "scene": scene, "prepare_seconds": 12.0, "artifact": {"tets": 9},
+                  "artifact_dir": art, "artifact_sha256": refcommon.tree_hash(art)}
     if name == "speed":
         report = {"passed": True, "speedup": float(os.environ.get("STUB_SPEEDUP", "2.0")),
                   "scenes": {"lego": {"speedup": 2.5}}}
@@ -327,7 +357,7 @@ done
 drive STUB_AOS=refuse -- c1 1
 seed=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readlines()[-1])["seed"])' "$T/aos.log")
 if (( status == 0 )) && [[ $(field c1 round_end 1 outcome) == refused && $seed == "$sha" &&
-  $(field c1 round_start 1 candidate_sha256) == "$sha" && $(field c1 round_end 1 refused_by) == "gate check renderqual" ]]; then
+  $(field c1 round_start 1 candidate_sha256) == "$sha" && $(field c1 round_end 1 refused_by) == "gate check renderqual (ship: guard)" ]]; then
   ok "round 2 starts from the best and is refused by renderqual"
 else bad "round 2" "exit $status, seed $seed, best $sha"; fi
 
@@ -553,14 +583,20 @@ for result in fail pass; do
 s=[x for x in r if x["type"]=="round_start"]
 print(len(g), g[0]["round"], g[0]["after"], g[0]["outcome"], s[-1]["round"], s[-1]["from"])' "$S/campaigns/$c/ledger.jsonl" 2>/dev/null)
   if [[ $result == fail ]]; then want="1 1 2 failed 3 reference"; else want="1 1 2 passed 3 rounds/01-1"; fi
+  arts=$(field $c round_end 0 artifacts)
   if (( status == 0 )) && [[ $regate == "$want" ]] && grep -q "renderqual.py .*--scene drums:$S/frozen-hidden/drums/mesh.npz" "$T/regate.log" &&
+     grep -q "renderqual.py .*--prepared lego=$S/campaigns/$c/regates/1-after-2/prepare-lego.json" "$T/regate.log" &&
+     grep -q "renderqual.py .*--photos drums=$S/hidden/drums-test" "$T/regate.log" &&
+     grep -q "renderqual.py .*--photo-bar $S/frozen-gate/photo.json" "$T/regate.log" &&
+     [[ $arts == *drums* ]] && (( $(ls "$S/campaigns/$c/artifacts" | wc -l) >= 4 )) &&
      grep -q "build.py --candidate $S/campaigns/$c/candidates/" "$T/regate.log" &&
      [[ -s $S/campaigns/$c/regates/1-after-2/regate.json && ! -e $S/campaigns/$c/regates/1-after-2/build ]]; then
     ok "a best re-gated after its verifier's refusal: $result"
   else bad "re-gate $result" "exit $status, '$regate'"; fi
 done
-grep -q "re-gated after round 2: failed (renderqual: ship: repeat: fixed pose 3 (near).*; dethroned" "$S/campaigns/c24-fail/rounds/03-1/ledger/ledger.md" &&
-  grep -q "Best so far: the reference" "$S/campaigns/c24-fail/rounds/03-1/ledger/ledger.md" &&
+grep -q "re-gated after round 2: failed (renderqual (ship: repeat)); dethroned" "$S/campaigns/c24-fail/rounds/03-1/ledger/ledger.md" &&
+  ! grep -q "41.00" "$S/campaigns/c24-fail/rounds/03-1/ledger/ledger.md" &&
+  grep -q "Best so far: the start, 1.00x" "$S/campaigns/c24-fail/rounds/03-1/ledger/ledger.md" &&
   ok "the agents' ledger shows the best dethroned" || bad "dethroned in ledger.md" "$(grep -m1 '| 1 |' "$S/campaigns/c24-fail/rounds/03-1/ledger/ledger.md")"
 
 # The gate's settings are read from its code: one the driver cannot export as is stops it before any round.

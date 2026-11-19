@@ -1,4 +1,4 @@
-"""reference/artifact.py, the prepared artifact's format (decision 14), and, with torch, the start and honest
+"""reference/artifact.py, the prepared artifact's format (decision 14, Part 2), and, with torch, the start and honest
 packages through preparechild.py and renderchild.py.
 
     python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_artifact.py'
@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -37,7 +38,7 @@ class FormatTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
         self.mesh = tetmesh.build(40, seed=1)
-        self.ref = self.mesh.meta["sha256"]
+        self.cap = artifact.size(len(self.mesh.vertices), len(self.mesh.tets))
         self.n = 0
 
     def tearDown(self):
@@ -50,25 +51,29 @@ class FormatTest(unittest.TestCase):
         artifact.save(arrays, out)
         return out
 
-    def check(self, arrays: dict, reference="ref") -> dict:
-        return artifact.check(self.saved(arrays), self.ref if reference == "ref" else reference)
+    def check(self, arrays: dict, cap="ref") -> dict:
+        return artifact.check(self.saved(arrays), self.cap if cap == "ref" else cap)
 
     def test_the_reference_model_passes(self):
+        # tet-2 r10's prepare, Part 2's start, returns the model as it is: the reference's mesh (int64 indices on
+        # the card) and its density and SH.
         m = model(self.mesh, np.random.default_rng(0))
         report = self.check(m)
         self.assertTrue(report["passed"], report["reason"])
-        self.assertEqual((report["tets"], report["per_tet_values"], report["aux_bytes"], report["same_mesh"]),
-                         (len(self.mesh.tets), 13, 0, True))
+        self.assertEqual((report["tets"], report["vertices"], report["bytes"], report["max_bytes"]),
+                         (len(self.mesh.tets), len(self.mesh.vertices), self.cap, self.cap))
+        self.assertEqual(report["mesh_sha256"], self.mesh.meta["sha256"])
         loaded = artifact.load(self.base / "a1")
-        self.assertEqual(sorted(loaded), ["aux", "density", "neighbors", "sh", "tets", "vertices"])
+        self.assertEqual(sorted(loaded), ["density", "neighbors", "sh", "tets", "vertices"])
         np.testing.assert_array_equal(loaded["sh"], m["sh"])
-        # An acceleration structure within the cap, and a per-tet equivalent of the reference's parameters.
-        cap = sum(m[k].nbytes for k in artifact.MESH_KEYS)
-        ok = {**{k: m[k] for k in artifact.MESH_KEYS}, "sigma": np.ones(len(m["tets"]), np.float16),
-              "rgb": np.zeros((len(m["tets"]), 3), np.float32), "aux": {"order": np.arange(cap // 16, dtype=np.int64)}}
-        report = self.check(ok)
+        # A smaller tet mesh of the same region, its neighbors left to save, and int32 indices: no aux, any mesh.
+        import simplify
+        small, density, sh, _ = simplify.simplify(self.mesh, m["density"], m["sh"], 0.25)
+        report = self.check({"vertices": small.vertices, "tets": small.tets, "density": density, "sh": sh})
         self.assertTrue(report["passed"], report["reason"])
-        self.assertEqual((report["per_tet_values"], report["aux_bytes"]), (4, (cap // 16) * 8))
+        self.assertLess(report["bytes"], self.cap)
+        np.testing.assert_array_equal(artifact.load(self.base / f"a{self.n}")["neighbors"],
+                                      tetmesh.face_neighbors(small.tets.astype(np.int64)))
 
     def test_refusals(self):
         m = model(self.mesh, np.random.default_rng(1))
@@ -79,50 +84,188 @@ class FormatTest(unittest.TestCase):
         repeated[0, 1] = repeated[0, 0]
         wrong_neighbors = m["neighbors"].copy()
         wrong_neighbors[0, 0] = -1 if wrong_neighbors[0, 0] >= 0 else 0
-        moved = m["vertices"].copy()
-        moved[0] += 1e-3
-        cap = sum(m[k].nbytes for k in artifact.MESH_KEYS)
         cases = {
             "volume": dict(m, tets=flipped),
             "repeats a vertex": dict(m, tets=repeated),
             "conforming": dict(m, neighbors=wrong_neighbors),
-            "not the reference's": dict(m, vertices=moved),
             "names a vertex": dict(m, tets=np.where(m["tets"] == 0, len(m["vertices"]), m["tets"])),
-            "more than 16": dict(m, features=np.zeros((T, 8), np.float32)),
-            "rows": dict(m, density=m["density"][:-1]),
-            "finite floats": dict(m, sh=np.full_like(m["sh"], np.nan)),
-            "no per-tet": {k: m[k] for k in artifact.MESH_KEYS},
-            # decision 14: a scene baked into a dense voxel grid, more than the mesh arrays' own bytes
-            "aux holds": dict(m, aux={"voxels": np.zeros(cap // 4 + 1, np.float32)}),
+            "density is float32 [": dict(m, density=m["density"][:-1]),
+            "sh is float16": dict(m, sh=m["sh"].astype(np.float16)),
+            "sh is float32 [": dict(m, sh=np.zeros((T, 9, 3), np.float32)),  # a degree-2 colour: not the layout
+            "finite": dict(m, sh=np.full_like(m["sh"], np.nan)),
+            "vertices are float64": dict(m, vertices=m["vertices"].astype(np.float64)),
+            "tets are int16": dict(m, tets=m["tets"].astype(np.int16)),
+            # More tets than the reference's, at its own size: the parameters cannot carry a richer model.
+            "more than the reference model's": dict(m, vertices=np.concatenate([m["vertices"],
+                                                                                 m["vertices"][:1] + 9.0])),
         }
         for want, arrays in cases.items():
             with self.subTest(want=want):
                 report = self.check(arrays)
                 self.assertFalse(report["passed"])
                 self.assertIn(want, report["reason"])
-        # Part 2 takes any valid tet mesh: the moved vertex passes with no reference mesh.
-        self.assertTrue(self.check(dict(m, vertices=moved), reference=None)["passed"])
+        # Two tets on one face with a third: not a conforming mesh, refused on save (neighbors from the faces)
+        # and on the check (neighbors given).
+        soup = dict(m, tets=np.concatenate([m["tets"], m["tets"][:1]]),
+                    density=np.concatenate([m["density"], m["density"][:1]]), sh=np.concatenate([m["sh"], m["sh"][:1]]))
+        with self.assertRaisesRegex(ValueError, "more than two"):
+            self.saved({k: v for k, v in soup.items() if k != "neighbors"})
+        soup["neighbors"] = np.concatenate([m["neighbors"], m["neighbors"][:1]])
+        self.assertIn("not a conforming tet mesh", self.check(soup, cap=None)["reason"])
 
     def test_nothing_else_in_the_artifact(self):
         m = model(self.mesh, np.random.default_rng(2))
         out = self.saved(m)
         (out / "image.png").write_bytes(b"baked")
-        self.assertIn("all plain files", artifact.check(out, self.ref)["reason"])
+        self.assertIn("exactly mesh.npz and tets.npz", artifact.check(out, self.cap)["reason"])
         (out / "image.png").unlink()
-        (out / "sub").mkdir()
-        self.assertFalse(artifact.check(out, self.ref)["passed"])
-        (out / "sub").rmdir()
-        os.symlink(out / "mesh.npz", out / "aux.npz")
-        self.assertIn("aux.npz", artifact.check(out, self.ref)["reason"])
+        np.savez(out / "aux.npz", grid=np.zeros(3))
+        self.assertIn("exactly mesh.npz and tets.npz", artifact.check(out, self.cap)["reason"])
         (out / "aux.npz").unlink()
+        (out / "sub").mkdir()
+        self.assertFalse(artifact.check(out, self.cap)["passed"])
+        (out / "sub").rmdir()
+        np.savez(out / "tets.npz", density=m["density"], sh=m["sh"], rgb=np.zeros((len(m["tets"]), 3), np.float32))
+        self.assertIn("not ['density.npy', 'sh.npy']", artifact.check(out, self.cap)["reason"])
         (out / "tets.npz").unlink()
-        self.assertFalse(artifact.check(out, self.ref)["passed"])
+        os.symlink(out / "mesh.npz", out / "tets.npz")
+        self.assertIn("not ['tets.npz']", artifact.check(out, self.cap)["reason"])
+
+    def test_each_npz_is_exactly_its_arrays(self):
+        # Bytes the parsed arrays never show: after a .npy, as an extra member, as a zip comment, after the zip.
+        import zipfile
+        m = model(self.mesh, np.random.default_rng(4))
+        clean = self.saved(m)
+        self.assertIsNone(artifact.npz_exact(clean / "mesh.npz", artifact.MESH_KEYS))
+
+        def tampered(how):
+            out = self.saved(m)
+            path = out / "mesh.npz"
+            os.chmod(path, 0o644)
+            if how == "after a .npy":
+                arrays = artifact.read(path)
+                path.unlink()
+                with zipfile.ZipFile(path, "w") as z:
+                    for k, a in arrays.items():
+                        buf = __import__("io").BytesIO()
+                        np.save(buf, a)
+                        z.writestr(f"{k}.npy", buf.getvalue() + (b"carried" if k == "tets" else b""))
+            elif how == "extra member":
+                with zipfile.ZipFile(path, "a") as z:
+                    z.writestr("notes", b"carried")
+            elif how == "comment":
+                with zipfile.ZipFile(path, "a") as z:
+                    z.comment = b"x" * 65000
+            else:
+                with open(path, "ab") as f:
+                    f.write(b"carried")
+            return out
+        for how in ("after a .npy", "extra member", "comment", "after the zip"):
+            with self.subTest(how=how):
+                out = tampered(how)
+                self.assertLessEqual(set(artifact.MESH_KEYS), set(artifact.read(out / "mesh.npz")))  # it parses
+                report = artifact.check(out, self.cap)
+                self.assertFalse(report["passed"])
+                self.assertIn("mesh.npz is not exactly its arrays", report["reason"])
+                # Written afresh from the arrays, nothing of the extra bytes is kept, and it checks.
+                again = self.base / f"again-{how.replace(' ', '-')}"
+                artifact.resave(clean, again)
+                self.assertTrue(artifact.check(again, self.cap)["passed"])
+                self.assertNotIn(b"carried", (again / "mesh.npz").read_bytes())
+                self.assertNotIn(b"xxxx", (again / "mesh.npz").read_bytes())
+
+    def test_a_tet_soup_is_refused(self):
+        m = model(self.mesh, np.random.default_rng(5))
+        v, t = m["vertices"], m["tets"]
+        p = v.astype(np.float64)[t]
+        c = p.mean(axis=1, keepdims=True)
+        shrunk = c + 0.9 * (p - c)
+        soup = {"vertices": shrunk.reshape(-1, 3).astype(np.float32), "tets": np.arange(4 * len(t)).reshape(-1, 4),
+                "density": m["density"], "sh": m["sh"]}
+        # Tets on vertices of their own, shrunk where they were: pieces that neither touch nor overlap, a tet mesh
+        # with holes, which the rules allow (Book, 2026-11-18). The shared faces are reported, not judged.
+        report = self.check(soup, cap=None)
+        self.assertTrue(report["passed"], report["reason"])
+        self.assertEqual(report["face_neighbours_mean"], 0.0)
+        self.assertIsNone(artifact.NEIGHBOUR_FLOOR)
+        # The same pieces moved, so that they overlap: a splat soup, refused.
+        moved = dict(soup, vertices=(shrunk + np.random.default_rng(6).uniform(-0.2, 0.2, (len(t), 1, 3)))
+                     .reshape(-1, 3).astype(np.float32))
+        report = self.check(moved, cap=None)
+        self.assertFalse(report["passed"])
+        self.assertIn("tets overlap", report["reason"])
+        self.assertIn("a tet soup, not a mesh", report["reason"])
+        # The reference with a copy of some of its tets laid over it, a little off: refused.
+        k = 20
+        offset = np.random.default_rng(9).uniform(0.005, 0.02, (k, 1, 3))  # one per copied tet: no shared position
+        over = {"vertices": np.concatenate([v, (v[t[:k]] + offset).reshape(-1, 3)]).astype(np.float32),
+                "tets": np.concatenate([t, len(v) + np.arange(4 * k).reshape(-1, 4)]),
+                "density": np.concatenate([m["density"], m["density"][:k]]),
+                "sh": np.concatenate([m["sh"], m["sh"][:k]])}
+        self.assertIn("tets overlap", self.check(over, cap=None)["reason"])
+        # Unshrunk, the pieces' vertices coincide: refused before the overlap test.
+        same = dict(soup, vertices=p.reshape(-1, 3).astype(np.float32))
+        self.assertIn("two vertices at one position", self.check(same, cap=None)["reason"])
+        # A vertex no tet uses.
+        extra = dict(m, vertices=np.concatenate([v, np.full((1, 3), 0.123, np.float32)]))
+        extra.pop("neighbors")
+        self.assertIn("1 vertices in no tet", self.check(extra, cap=None)["reason"])
+        # Tets deleted (holes, thin pieces) stay allowed, however few faces they share.
+        keep = np.random.default_rng(6).random(len(t)) > 0.6
+        used, inv = np.unique(t[keep], return_inverse=True)
+        holed = {"vertices": v[used], "tets": inv.reshape(-1, 4), "density": m["density"][keep], "sh": m["sh"][keep]}
+        report = self.check(holed, cap=None)
+        self.assertTrue(report["passed"], report["reason"])
+        self.assertLess(report["face_neighbours_mean"], 2.5)
+        # A floor, if one is set again, is judged.
+        with mock.patch.object(artifact, "NEIGHBOUR_FLOOR", 3.99):
+            self.assertIn("under 3.99", self.check(holed, cap=None)["reason"])
+
+    def test_the_overlap_test(self):
+        # Honest meshes: a Delaunay mesh, the same collapsed; and points on faces and edges are not inside.
+        import simplify
+        mesh = tetmesh.build(3000, seed=8)
+        self.assertEqual(artifact.overlaps(mesh.vertices, mesh.tets), (0, None))
+        T = len(mesh.tets)
+        small, _, _, _ = simplify.simplify(mesh, np.zeros(T, np.float32), np.zeros((T, 4, 3), np.float32), 0.5)
+        self.assertEqual(artifact.overlaps(small.vertices, small.tets)[0], 0)
+        # A tet inside another (its centroid strictly inside), and two crossing without either's vertex inside the
+        # other but with a centroid inside: both found.
+        v = np.array([[0, 0, 0], [4, 0, 0], [0, 4, 0], [0, 0, 4], [1, 1, 1], [1.5, 1, 1], [1, 1.5, 1], [1, 1, 1.5]],
+                     np.float64)
+        found, first = artifact.overlaps(v, np.array([[0, 1, 2, 3], [4, 5, 6, 7]]))
+        self.assertGreater(found, 0)
+        self.assertEqual(first[1], 0)
+        # Two tets sharing a face only: nothing inside.
+        v2 = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]], np.float64)
+        self.assertEqual(artifact.overlaps(v2, np.array([[0, 1, 2, 3], [0, 2, 1, 4]]))[0], 0)
+
+    def test_an_unreadable_npy_header_is_a_refusal(self):
+        # A header over numpy's limit raises in numpy; the check refuses it, so the agents' bench cannot turn it
+        # into infrastructure.
+        import zipfile
+        m = model(self.mesh, np.random.default_rng(7))
+        out = self.saved(m)
+        path = out / "mesh.npz"
+        arrays = artifact.read(path)
+        path.unlink()
+        with zipfile.ZipFile(path, "w") as z:
+            for k, a in arrays.items():
+                header = "{'descr': '<f4', 'fortran_order': False, 'shape': %r, 'pad': '%s'}" % (a.shape, "x" * 20000)
+                body = b"\x93NUMPY\x02\x00" + len(header + "\n").to_bytes(4, "little") + (header + "\n").encode()
+                z.writestr(f"{k}.npy", body + a.astype("<f4").tobytes())
+        why = artifact.npz_exact(path, artifact.MESH_KEYS)
+        self.assertIn(".npy header is not readable", why)
+        report = artifact.check(out, self.cap)
+        self.assertFalse(report["passed"])
+        self.assertIn("not exactly its arrays", report["reason"])
 
     def test_save_refuses_what_is_no_artifact(self):
         m = model(self.mesh, np.random.default_rng(3))
         for bad, want in ((["a list"], "not a dict"), ({"vertices": m["vertices"]}, "has no"),
                           (dict(m, density=[1.0, 2.0]), "tensors or arrays"),
-                          (dict(m, aux=[np.zeros(3)]), "aux"), (dict(m, **{"bad key": m["density"]}), "names")):
+                          (dict(m, aux={"grid": np.zeros(3)}), "only"),
+                          (dict(m, features=m["density"]), "only")):
             with self.subTest(want=want), self.assertRaisesRegex(ValueError, want):
                 artifact.save(bad, self.base)
 
@@ -151,10 +294,11 @@ class ChildrenTest(unittest.TestCase):
                 (tmp / d).mkdir()
             r = self.run_child("preparechild.py", {"build": str(tmp / "build"), "mesh": str(tmp / "mesh.npz"),
                                                    "params": str(tmp / "params.npz"), "device": "cpu",
-                                                   "out": str(tmp / "prep"), "artifact": str(tmp / "art")}, "n0nce\n")
+                                                   "out": str(tmp / "prep"), "artifact": str(tmp / "art"),
+                                                   "seconds": 60.0}, "n0nce\n")
             self.assertEqual(r.returncode, 0, (tmp / "prep" / "error.txt").read_text() if r.returncode else "")
             self.assertEqual(r.stdout.split("\n")[:3], ["ready", "prepared n0nce", "saved"])
-            report = artifact.check(tmp / "art", mesh.meta["sha256"])
+            report = artifact.check(tmp / "art", artifact.size(len(mesh.vertices), len(mesh.tets)))
             self.assertTrue(report["passed"], report["reason"])
             sys.path.insert(0, str(CAMPAIGN / "reference"))
             import gradcheck

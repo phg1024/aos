@@ -2,9 +2,9 @@
 agents. Run by the benchmarker, in the form the instrument rules accept:
 
     python3 -I /abs/reference/bench.py --round=N > record.json
-    python3 -I /abs/reference/bench.py --reference-speed K --config CONFIG.json --out OUT.json   # the freeze's
+    python3 -I /abs/reference/bench.py --reference-speed K --config CONFIG.json --out OUT.json [--package DIR]
     python3 -I /abs/reference/bench.py --gate --candidate DIR --build DIR --frozen DIR --scene NAME:MESH:MODEL ...
-        [--report OUT.json]                                                                       # gate check speed
+        --prepared NAME=PREPARE.json ... --renderqual RENDERQUAL.json [--report OUT.json]          # gate check speed
 
 Its configuration comes only from AOS_TET_BENCH_CONFIG, the driver's read-only trusted/bench.json (round,
 candidate, bench_dir, frozen, env, gpu, and "scenes": [{"name", "mesh", "model"}]), never from an agent. This
@@ -18,27 +18,32 @@ In order:
 2. the archive: the candidate is copied to <bench_dir>/archived (refcommon.copy_candidate) and refused if
    the copy's hash differs from the source's; the record names that copy and its hash, and recordcheck ties
    the record to it. Everything after reads the copy: build.build in this run's own work directory.
-3. per scene, in the config's order: the scene's mesh and model must be the freeze's; the candidate's
-   prepare (childrun.prepare, PREPARE_SECONDS at most, reported, not frame time) and its artifact checked
-   (artifact.check: the reference's mesh); then its frames over the pipe (childrun.frames): ring poses at
-   400 x 400 drawn now (poses.ring_pose), WARMUP untimed and POSES timed, each from its line to the child's
-   answer; then SPOT of the timed poses, chosen now at random, rendered by the reference (tetref, float32,
-   no_grad, the original model), each at least the freeze's psnr_worst_min against it: a candidate fast
-   only when benchmarked is refused. The scene's speedup is the freeze's reference frame time over the
-   median.
-4. the drift check: the reference itself (reference/start, the round-1 start, built here) on the first
+3. per scene, in the config's order: the scene's mesh and model must be the freeze's; the artifact: the
+   candidate's prepare here (prepare.prepare_scene: confined, granted freeze.json agent_prepare_seconds, the
+   agents' short budget, reported, not frame time) and its artifact checked (artifact.check, Part 2's format), or
+   under --gate the prepare check's (--prepared: its report, the artifact held to its hash; nothing is prepared
+   again); then its frames over the pipe (childrun.frames): ring poses at 400 x 400 drawn now
+   (poses.ring_pose), WARMUP untimed and POSES timed, each from its line to the child's answer, load() bounded by
+   SETUP_LIMIT; then SPOT of the timed poses, chosen now at random, rendered again by the same candidate on the
+   same artifact in a batch child (renderchild.py, renderqual's entry point), each timed frame at least
+   SPOT_FLOOR against its twin, and (under --gate) against tetref's render of the reference model at least the
+   scene's worst ring-pose PSNR in the gate's renderqual report (--renderqual), clamped at freeze.json guard.cap,
+   less SPOT_MARGIN: a candidate
+   fast only when benchmarked, or accurate only after renderqual's fixed poses, is refused. The scene's speedup is
+   the freeze's reference frame time over the median.
+4. the drift check: the reference itself (reference/start, the round-1 start of Part 1, built here) on the first
    scene, its median against the freeze's: beyond DRIFT, infrastructure.
 5. the record: per scene the frame times (median and every raw time), the speedup, the prepare's seconds and
-   the artifact's tet count, per-tet values and aux bytes; "speedup", the geometric mean over the scenes,
-   which the campaign's 50x is judged on; freeze.json's sha256 and the values used.
+   budget, the artifact's tets, vertices and bytes and its hash; "speedup", the geometric mean over the scenes,
+   which the campaign is judged on; freeze.json's sha256 and the values used.
 status is "measured" or "refused" (with the reason); "infrastructure" (or null) says the round must be rerun.
 The benchmarker's config names the visible scene alone: its run cannot read the hidden ones (an AOS run reads its
 read_paths within its mounts, and a run tool runs any command, so a hidden scene readable by bench there would be
 readable by the agent). --gate (the gate's check `speed`, a trusted command) runs the same measurement on the
 gate's build of the archived candidate over every scene, hidden ones included; its speedup is the round's.
---reference-speed measures the freeze's reference (the start package, as any candidate is measured) K times
-over the config's scenes, without the spot check or the drift check, into OUT. Exit status 0 once a record
-is written.
+--reference-speed measures a package (--package; the freeze's reference, reference/start, by default: the
+denominator; Part 2's start, reference/start2, for its speedup) K times over the config's scenes, without the spot
+check or the drift check, into OUT. Exit status 0 once a record is written.
 """
 
 from __future__ import annotations
@@ -61,7 +66,6 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import artifact  # noqa: E402
 import childrun  # noqa: E402
 import fitrun  # noqa: E402
 import landlock  # noqa: E402
@@ -73,6 +77,15 @@ import tetmesh  # noqa: E402
 HERE = Path(__file__).resolve().parent
 DRIFT = 0.10
 WARMUP, POSES, SPOT = 3, 24, 3
+# The spot check's floor: renderqual.REPEAT's, two renders of one pose by one candidate (an exact renderer's differ
+# by atomic-add order, far above it).
+SPOT_FLOOR = 100.0
+# The spot check's second test, at the gate: each timed spot frame against tetref's image of the reference model at
+# least the scene's worst ring-pose PSNR in the gate's own renderqual report, clamped at the guard's cap, less
+# this (a renderer accurate only when it has seen renderqual's public fixed poses is fast and wrong here, and its
+# twin agrees with it). The clamp: an exact renderer's PSNR against the reference is noise above any visible error,
+# and two draws of it differ by more than the margin.
+SPOT_MARGIN = 3.0
 BUILD_LIMIT, RENDER_LIMIT = 900.0, 300.0
 # The render child's setup, timed by childrun.frames up to the "ready" line: imports, the artifact onto the card and
 # the candidate's load(artifact). load() may build what render needs (smoke-1 round 3 built a grid there), so it is
@@ -181,11 +194,14 @@ def free_name(parent: Path, stem: str) -> Path:
 # --- the bench ----------------------------------------------------------------------------------------
 
 def frozen_values(frozen: Path) -> dict:
-    data = (frozen / "freeze.json").read_bytes()
-    freeze = json.loads(data)
-    return {"freeze_sha256": hashlib.sha256(data).hexdigest(),
+    import prepare
+    freeze = prepare.freeze(frozen)
+    return {"freeze_sha256": freeze["sha256"],
             "reference_ms": {k: float(v["ms"]) for k, v in freeze["reference"]["scenes"].items()},
-            "scenes": freeze["scenes"], "psnr_worst_min": float(freeze["quality"]["psnr_worst_min"])}
+            "scenes": freeze["scenes"], "prepare_seconds": float(freeze["prepare_seconds"]),
+            "agent_prepare_seconds": float(freeze["agent_prepare_seconds"]),
+            "max_bytes": {k: int(v) for k, v in freeze["artifact"]["max_bytes"].items()},
+            "guard_cap": float(freeze["guard"]["cap"])}
 
 
 def geomean(values: list) -> float:
@@ -199,37 +215,39 @@ def psnr(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Path, gpu, nvml, confine, health,
-                within, device: str, rng, spot_min: float | None) -> dict:
-    """One scene's prepare, frames and (with spot_min) spot check: {"prepare_seconds", "artifact", "setup_seconds",
-    "ms", "warmup_ms", "median", "spot_check"}. A setup over SETUP_LIMIT is refused. Raises Refused or
-    Infrastructure."""
+                within, device: str, rng, spot: bool, prepared: Path | None = None, seconds: float | None = None,
+                max_bytes: int | None = None, candidate: Path | None = None,
+                reference_floor: float | None = None) -> dict:
+    """One scene's artifact, frames and (with spot) spot check: {"prepare_seconds", "budget_seconds", "artifact",
+    "artifact_sha256", "setup_seconds", "ms", "warmup_ms", "median", "spot_check"}. The artifact is the gate's
+    prepare check's (prepared: its report, held to its hash) or the candidate's prepare here, granted seconds. A
+    setup over SETUP_LIMIT is refused. Raises Refused or Infrastructure."""
+    import prepare
     name, mesh_path, model_path = scene["name"], Path(scene["mesh"]).resolve(), Path(scene["model"]).resolve()
     mesh = tetmesh.load(mesh_path)
     if mesh.meta["sha256"] != want.get("mesh_sha256") or refcommon.file_sha256(model_path) != want.get("model_sha256"):
         raise Infrastructure(f"{name}: the configured mesh or model is not the freeze's")
     out = {}
-    prep = work / f"{name}-prepare"
-    prep.mkdir()
-    (prep / "artifact").mkdir()
-    run = childrun.prepare(python, {"build": str(build_dir), "mesh": str(mesh_path), "params": str(model_path),
-                                    "device": device, "out": str(prep), "artifact": str(prep / "artifact")},
-                           [HERE, build_dir, mesh_path, model_path], prep, gpu, nvml, confine)
-    out["prepare_seconds"] = run.get("prepare_seconds")
-    kind, why = childrun.classify(run, health)
-    if kind == "infrastructure":
-        raise Infrastructure(f"{name} prepare: {why}")
-    if kind != "ok":
-        raise Refused(f"{name} prepare: {why}")
-    check = artifact.check(prep / "artifact", want["mesh_sha256"])
-    out["artifact"] = {k: check.get(k) for k in ("tets", "per_tet_values", "aux_bytes", "aux_cap")}
-    if not check["passed"]:
-        raise Refused(f"{name} artifact: {check['reason']}")
+    if prepared is not None:
+        try:
+            art, row = prepare.prepared(name, prepared, max_bytes, candidate, build_dir)
+        except (OSError, KeyError, ValueError) as e:
+            raise Refused(f"{name}: the prepare check's artifact: {e}") from None
+        out.update(row)
+    else:
+        art = work / f"{name}-artifact"
+        row = prepare.prepare_scene(name, mesh_path, model_path, build_dir, art, within(seconds), max_bytes, device,
+                                    confine, python, nvml, health, gpu, workdir=work, candidate=candidate)
+        out.update({k: row.get(k) for k in ("prepare_seconds", "budget_seconds", "artifact", "artifact_sha256")})
+        if row.get("infrastructure"):
+            raise Infrastructure(f"{name} {row['reason']}")
+        if not row["passed"]:
+            raise Refused(f"{name} {row['reason']}")
     cams = [posegen.ring_pose(rng) for _ in range(WARMUP + POSES)]
     rout = work / f"{name}-frames"
     rout.mkdir()
-    spec = {"build": str(build_dir), "artifact": str(prep / "artifact"), "device": device, "out": str(rout),
-            "poses": None}
-    r = childrun.frames(python, spec, [HERE, build_dir, prep / "artifact"], rout, cams, gpu, nvml, confine,
+    spec = {"build": str(build_dir), "artifact": str(art), "device": device, "out": str(rout), "poses": None}
+    r = childrun.frames(python, spec, [HERE, build_dir, art], rout, cams, gpu, nvml, confine,
                         within(RENDER_LIMIT), WARMUP)
     out.update(ms=r["ms"], warmup_ms=r["warmup_ms"], setup_seconds=r.get("setup_seconds"), median=None)
     kind, why = childrun.classify(r, health)
@@ -241,31 +259,55 @@ def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Pat
         raise Refused(f"{name} setup: {r['setup_seconds']:.1f} s, over {SETUP_LIMIT:g} s (imports, the artifact onto "
                       f"the card and load())")
     out["median"] = statistics.median(r["ms"])
-    if spot_min is None:
+    if not spot:
         return out
-    spot = sorted(rng.sample(range(WARMUP, WARMUP + POSES), SPOT))
+    # The spot check: SPOT of the timed poses rendered again by the same candidate on the same artifact, in a batch
+    # child through renderqual's own entry point (renderchild.py, its candidate setup), which no timing watches.
+    # The timed frames must be those frames, to the repeat's floor: a candidate fast only when timed is refused,
+    # whatever its model (Part 2's models differ from the reference's render by design).
+    picked = sorted(rng.sample(range(WARMUP, WARMUP + POSES), SPOT))
     sout = work / f"{name}-spot"
     sout.mkdir()
-    sspec = {"renderer": "tetref", "mesh": str(mesh_path), "params": str(model_path), "dtype": "float32",
-             "device": device, "out": str(sout), "poses": [cams[i] for i in spot]}
-    kind, why = childrun.batch(python, sspec, [HERE, mesh_path, model_path], sout, gpu, nvml, confine, health,
-                               within(RENDER_LIMIT))
+    kind, why = childrun.batch(python, {"build": str(build_dir), "artifact": str(art), "device": device,
+                                        "out": str(sout), "poses": [cams[i] for i in picked]},
+                               [HERE, build_dir, art], sout, gpu, nvml, confine, health, within(RENDER_LIMIT))
+    if kind == "infrastructure":
+        raise Infrastructure(f"{name}: the spot check's frames: {why}")
     if kind != "ok":
-        raise Infrastructure(f"{name}: the reference's spot-check render: {why}")
+        raise Refused(f"{name}: the spot check's frames: {why}")
     out["spot_check"] = []
-    for k, i in enumerate(spot):
+    for k, i in enumerate(picked):
         try:
             got = np.load(rout / f"pose-{i}.npy", allow_pickle=False)
+            again = np.load(sout / f"pose-{k}.npy", allow_pickle=False)
         except (OSError, ValueError):
-            raise Refused(f"{name}: no image for pose {i} under bench") from None
-        want_img = np.load(sout / f"pose-{k}.npy", allow_pickle=False)
-        if got.shape != want_img.shape or got.dtype != np.float32 or not np.isfinite(got).all():
-            raise Refused(f"{name}: pose {i} under bench is {got.dtype} {list(got.shape)}, not the reference's")
-        value = psnr(got, want_img)
+            raise Refused(f"{name}: no image for pose {i} under bench or in its spot check") from None
+        if got.shape != again.shape or got.dtype != np.float32 or not np.isfinite(got).all():
+            raise Refused(f"{name}: pose {i} under bench is {got.dtype} {list(got.shape)}, not its own frame's "
+                          f"{again.dtype} {list(again.shape)}")
+        value = psnr(got, again)
         out["spot_check"].append({"pose": i, "psnr": value})
-        if value < spot_min:
-            raise Refused(f"render differs from the reference under bench ({name}, pose {i}): psnr {value:.2f} dB, "
-                          f"under {spot_min:g}")
+        if value < SPOT_FLOOR:
+            raise Refused(f"render differs under bench from the same candidate's frame outside it ({name}, pose {i}): "
+                          f"psnr {value:.2f} dB, under {SPOT_FLOOR:g}")
+    # The same poses by tetref on the reference model: each timed frame at least reference_floor against it (the
+    # gate; an agent's bench records the PSNR, judged by nothing).
+    tout = work / f"{name}-spot-reference"
+    tout.mkdir()
+    kind, why = childrun.batch(python, {"renderer": "tetref", "mesh": str(mesh_path), "params": str(model_path),
+                                        "dtype": "float32", "device": device, "out": str(tout),
+                                        "poses": [cams[i] for i in picked]},
+                               [HERE, mesh_path, model_path], tout, gpu, nvml, confine, health, within(RENDER_LIMIT))
+    if kind != "ok":
+        raise Infrastructure(f"{name}: the reference's spot-check render: {why}")
+    out["spot_reference"] = {"floor": reference_floor, "psnr": []}
+    for k, i in enumerate(picked):
+        value = psnr(np.load(rout / f"pose-{i}.npy", allow_pickle=False), np.load(tout / f"pose-{k}.npy"))
+        out["spot_reference"]["psnr"].append(value)
+        if reference_floor is not None and value < reference_floor:
+            raise Refused(f"render under bench is further from the reference's than renderqual saw ({name}, pose {i}): "
+                          f"psnr {value:.2f} dB, under {reference_floor:.2f} (renderqual's worst, clamped at the "
+                          f"guard's cap, less {SPOT_MARGIN:g})")
     return out
 
 
@@ -305,7 +347,8 @@ def node_healthy() -> bool:
 
 
 def measure(record: dict, python: str, build_dir: Path, scenes: list, values: dict, work: Path, gpu, nvml, confine,
-            health, within, device: str, rng, python_build) -> None:
+            health, within, device: str, rng, python_build, prepared: dict | None = None,
+            candidate: Path | None = None, floors: dict | None = None) -> None:
     """Per scene the prepare, frames and spot check (scene_speed) and the speedup; then the drift check, the
     start package (built here with python_build) on the first scene; record["speedup"], the geometric mean,
     unless the drift makes the measurement infrastructure. Raises Refused or Infrastructure."""
@@ -315,7 +358,9 @@ def measure(record: dict, python: str, build_dir: Path, scenes: list, values: di
         if name not in values["reference_ms"] or name not in values["scenes"]:
             raise Infrastructure(f"the freeze has no reference for {name}")
         row = scene_speed(python, build_dir, scene, values["scenes"][name], work, gpu, nvml, confine, health, within,
-                          device, rng, values["psnr_worst_min"])
+                          device, rng, True, prepared=(prepared or {}).get(name),
+                          seconds=values["agent_prepare_seconds"], max_bytes=values["max_bytes"][name],
+                          candidate=candidate, reference_floor=(floors or {}).get(name))
         row["speedup"] = values["reference_ms"][name] / row["median"]
         record["scenes"][name] = row
         speedups.append(row["speedup"])
@@ -325,7 +370,8 @@ def measure(record: dict, python: str, build_dir: Path, scenes: list, values: di
     first = scenes[0]
     (work / "drift").mkdir()
     ref = scene_speed(python, (work / "start-build").resolve(), first, values["scenes"][first["name"]], work / "drift",
-                      gpu, nvml, confine, health, within, device, rng, None)
+                      gpu, nvml, confine, health, within, device, rng, False, seconds=values["agent_prepare_seconds"],
+                      max_bytes=values["max_bytes"][first["name"]])
     drift = ref["median"] / values["reference_ms"][first["name"]] - 1
     record["reference_drift"] = {"scene": first["name"], "median": ref["median"],
                                  "freeze_ms": values["reference_ms"][first["name"]], "drift": drift}
@@ -368,7 +414,8 @@ def bench(config: dict, round_no: int, python: str = sys.executable, confine=lan
             raise Refused(f"build: {b['reason']}")
         measure(record, python, (work / "build").resolve(), config["scenes"], values, work, gpu, nvml, confine, health,
                 within, device, rng, python_build=lambda src, out: build.build(src, out, confine=confine,
-                                                                              limit=within(BUILD_LIMIT), python=python))
+                                                                              limit=within(BUILD_LIMIT), python=python),
+                candidate=archived)
         record["status"] = "measured"
     except Infrastructure as e:
         record["infrastructure"] = str(e)
@@ -384,12 +431,33 @@ def bench(config: dict, round_no: int, python: str = sys.executable, confine=lan
     return record
 
 
-def gate(candidate: Path, build_dir: Path, frozen: Path, scenes: list, python: str = sys.executable,
-         confine=landlock.confine, nvml=None, health=None, device: str = "cuda", workdir: Path | None = None,
-         rng=None) -> dict:
+def spot_floors(renderqual_report: Path, prepared: dict, cap: float) -> dict:
+    """{scene: the reference floor of its spot check}: the gate's renderqual report, which must have passed every
+    scene on these very artifacts, its worst ring-pose PSNR per scene (the spot poses are ring poses; near poses
+    score lower and would loosen the floor), clamped at cap (the guard's), less SPOT_MARGIN. Refused otherwise."""
+    try:
+        rq = json.loads(Path(renderqual_report).read_text())
+    except (OSError, ValueError) as e:
+        raise Refused(f"no renderqual report at {renderqual_report}: {e}") from None
+    if not rq.get("passed") or sorted(rq.get("scenes") or {}) != sorted(prepared):
+        raise Refused("the gate's renderqual did not pass these scenes")
+    floors = {}
+    for name, path in prepared.items():
+        row = rq["scenes"][name]
+        made = json.loads(Path(path).read_text()).get("artifact_sha256")
+        if (row.get("prepare") or {}).get("artifact_sha256") != made:
+            raise Refused(f"{name}: renderqual judged another artifact than the prepare check's")
+        floors[name] = min(float(row["psnr"]["classes"]["ring"]["worst"]), cap) - SPOT_MARGIN
+    return floors
+
+
+def gate(candidate: Path, build_dir: Path, frozen: Path, scenes: list, prepared: dict, renderqual_report: Path,
+         python: str = sys.executable, confine=landlock.confine, nvml=None, health=None, device: str = "cuda",
+         workdir: Path | None = None, rng=None) -> dict:
     """Gate check `speed`: the same measurement on the gate's own build of the archived candidate, on every scene,
     the hidden ones too, which no agent's run can read (the benchmarker's bench measures the visible scene
-    alone). Its speedup is the round's for the ledger. passed: measured (a spot check off the reference refuses);
+    alone), on the prepare checks' artifacts. Its speedup is the round's for the ledger. passed: measured (a spot
+    check off the candidate's own frame, or off the reference's by more than renderqual saw, refuses);
     "infrastructure": the round must be rerun."""
     health = health or node_healthy
     rng = rng or random.Random(secrets.randbits(64))
@@ -407,6 +475,10 @@ def gate(candidate: Path, build_dir: Path, frozen: Path, scenes: list, python: s
         build.verify(build_dir, candidate)
         values = frozen_values(frozen)
         report["freeze_sha256"] = values["freeze_sha256"]
+        if sorted(prepared) != sorted(n for n, _, _ in scenes):
+            raise Refused(f"--prepared names {sorted(prepared)}: every scene's prepare check, and only those")
+        floors = spot_floors(renderqual_report, prepared, values["guard_cap"])
+        report["spot_floors"] = floors
         gpu = os.environ.get("CUDA_VISIBLE_DEVICES") if device == "cuda" else None
         if nvml is None and device == "cuda":
             nvml = memcap.Nvml()
@@ -418,7 +490,8 @@ def gate(candidate: Path, build_dir: Path, frozen: Path, scenes: list, python: s
         measure(report, python, build_dir.resolve(), [{"name": n, "mesh": str(m), "model": str(o)} for n, m, o in scenes],
                 values, work, gpu, nvml, confine, health, within, device, rng,
                 python_build=lambda src, out: build.build(src, out, confine=confine, limit=within(BUILD_LIMIT),
-                                                          python=python))
+                                                          python=python), prepared=prepared, candidate=candidate,
+                floors=floors)
         report["passed"] = report["infrastructure"] is None
         report["reason"] = report["infrastructure"] or ""
     except Infrastructure as e:
@@ -440,11 +513,17 @@ def parse_scene(text: str) -> tuple:
     return name, Path(mesh), Path(model)
 
 
+def parse_named(text: str) -> tuple:
+    name, path = text.split("=", 1)
+    return name, Path(path)
+
+
 def reference_speed(config: dict, runs: int, python: str = sys.executable, confine=landlock.confine, nvml=None,
-                    health=None, device: str = "cuda", proc: str = "/proc", rng=None) -> dict:
-    """The freeze's reference frame times: the start package, built and measured as a candidate is, runs
-    times over the config's scenes. {"scenes": {name: {"ms": median of the runs' medians, "runs": [...],
-    "prepare_seconds": [...]}}, "status"}."""
+                    health=None, device: str = "cuda", proc: str = "/proc", rng=None, package: Path = START) -> dict:
+    """The freeze's frame times of a package (the reference's start, the denominator; or Part 2's start, tet-2
+    r10, whose speedup is the campaigns' first best), built and measured as a candidate is, runs times over the
+    config's scenes, its prepare granted childrun.AGENT_PREPARE_SECONDS. {"scenes": {name: {"ms": median of the
+    runs' medians, "runs": [...], "prepare_seconds": [...]}}, "start_sha256", "status"}."""
     health = health or node_healthy
     rng = rng or random.Random(secrets.randbits(64))
     record = {"tool": "bench.py --reference-speed", "runs": runs, "status": "refused", "reason": None,
@@ -460,17 +539,19 @@ def reference_speed(config: dict, runs: int, python: str = sys.executable, confi
         record["inputs"] = scenes
         work = Path(tempfile.mkdtemp(prefix=".refspeed-", dir=bench_dir))
         import build
-        b = build.build(START, work / "build", confine=confine, python=python)
+        b = build.build(package, work / "build", confine=confine, python=python)
         if not b["passed"]:
-            raise Infrastructure(f"the reference's build: {b['reason']}")
-        record["start_sha256"] = refcommon.tree_hash(START)
+            raise Infrastructure(f"the package's build: {b['reason']}")
+        record["start_sha256"] = refcommon.tree_hash(package)
+        record["package"] = str(package)
         for k in range(runs):
             for scene in config["scenes"]:
                 name = scene["name"]
                 run_dir = work / f"run-{k}"
                 run_dir.mkdir(exist_ok=True)
                 row = scene_speed(python, (work / "build").resolve(), scene, scenes[name], run_dir, gpu, nvml, confine,
-                                  health, lambda limit: limit, device, rng, None)
+                                  health, lambda limit: limit, device, rng, False,
+                                  seconds=childrun.AGENT_PREPARE_SECONDS)
                 r = record["scenes"].setdefault(name, {"runs": [], "prepare_seconds": [], "raw": []})
                 r["runs"].append(row["median"])
                 r["raw"].append(row["ms"])
@@ -502,21 +583,27 @@ def main(argv=None) -> int:
     ap.add_argument("--build")
     ap.add_argument("--frozen")
     ap.add_argument("--scene", action="append", default=[], type=parse_scene)
+    ap.add_argument("--prepared", action="append", default=[], type=parse_named)
+    ap.add_argument("--renderqual", help="--gate: the gate's renderqual report, for the spot check's floors")
+    ap.add_argument("--package", help="--reference-speed: the package to measure (reference/start by default)")
     ap.add_argument("--report")
     args = ap.parse_args(argv)
     fitrun.subreaper()
     if args.gate:
-        if not (args.candidate and args.build and args.frozen and args.scene) or args.round is not None:
-            ap.error("--gate takes --candidate, --build, --frozen and --scene, and no --round")
+        if not (args.candidate and args.build and args.frozen and args.scene and args.prepared and args.renderqual) \
+                or args.round is not None:
+            ap.error("--gate takes --candidate, --build, --frozen, --scene, --prepared and --renderqual, and no --round")
         refcommon.stderr_to_log(args.report)
-        report = gate(Path(args.candidate), Path(args.build), Path(args.frozen), args.scene)
+        report = gate(Path(args.candidate), Path(args.build), Path(args.frozen), args.scene, dict(args.prepared),
+                      Path(args.renderqual))
         refcommon.report_to(report, args.report)
         return 0 if report["passed"] else 1
     if args.reference_speed is not None:
         if not (args.config and args.out) or args.round is not None or args.reference_speed < 1:
             ap.error("--reference-speed K takes --config and --out, and no --round")
         config = json.loads(Path(args.config).read_text())
-        record = reference_speed(config, args.reference_speed)
+        record = reference_speed(config, args.reference_speed,
+                                 package=Path(args.package).resolve() if args.package else START)
         Path(args.out).write_bytes(refcommon.report_bytes(record))
         return 0 if record["status"] == "measured" else 1
     if args.round is None:

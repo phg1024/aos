@@ -20,6 +20,8 @@ node but the round number and the card:
     __MODELS__     the freeze's visible model, lego's: every agent (decision 12)
     __VISIBLE__    lego's train views          __HIDDEN__     ficus, ship and drums: meshes and models
                                                               (frozen-hidden/), the gate, bench and verifier only
+    __TESTS__      the staged hidden/: each scene's test split, <scene>-test, the gate and the verifier only
+    __BAR__        frozen-gate/: the photo bar, photo.json, the gate and the verifier only
     __GPU_UUID__   the 2080 Ti's UUID
 
 Every gate check prints its JSON report on stdout and nothing on stderr, and
@@ -49,6 +51,14 @@ FROZEN = "__FROZEN__"
 MODELS = "__MODELS__"
 VISIBLE = "__VISIBLE__"
 HIDDEN = "__HIDDEN__"
+TESTS = "__TESTS__"
+SCENE_NAMES = ("lego", "ficus", "ship", "drums")
+# Each scene's test split (stage.py: hidden/<scene>-test): the photo bar's and the guard's, the verifier's and the
+# gate's alone. Mounted one by one, so no role reads hidden/'s other splits.
+TEST_DIRS = {s: f"{TESTS}/{s}-test" for s in SCENE_NAMES}
+# The photo bar (freezepkg --part2: frozen-gate/photo.json), outside freeze.json, which every agent reads: the
+# reference model's own scores on the test photos are for the verifier and the gate alone.
+BAR = "__BAR__"
 GPU = ["__GPU_UUID__"]
 CAND = f"{R}/workspace/candidate"
 BENCH = f"{R}/bench"
@@ -62,53 +72,72 @@ GATE = f"{VER}/gate"
 
 AGENT_BUDGET_SECONDS = 3600
 MARGIN_SECONDS = 300
+# Part 2's prepare budgets (childrun.py; freeze.json prepare_seconds and agent_prepare_seconds).
+GATE_PREPARE_SECONDS = 3600
+AGENT_PREPARE_SECONDS = 180
+# A prepare check: the gate's hour, the child's setup and save (childrun.SETUP_SECONDS, SAVE_SECONDS), and room
+# for the process start, build.verify, the format check, the re-save and the node check.
+PREPARE_CHECK_SECONDS = 4500
 # The longest command each role may run. The verifier's bounds the gate's checks (tools/runtime.go clamps
 # a check's timeout to it), so it is above the longest check; the coordinator grants it, so holds as much.
 WRITER_RUN_SECONDS = 1200
 BENCH_RUN_SECONDS = 2400
-VERIFIER_RUN_SECONDS = 2700
+VERIFIER_RUN_SECONDS = PREPARE_CHECK_SECONDS + 300
 
 TASK = (
-    f"Round __ROUND__ of a performance campaign on rendering a fixed fitted model: a tetrahedral mesh with a density "
+    f"Round __ROUND__ of a performance campaign on rendering a fitted model faster: a tetrahedral mesh with a density "
     f"and a degree-1 spherical-harmonics colour per tet, fitted once to multi-view images of a scene, rendered on one "
-    f"NVIDIA RTX 2080 Ti (sm_75, 11 GB). The candidate is the renderer package {CAND}: Python and, if it likes, C++ "
-    f"and CUDA sources that only {REF}/build.py builds, with fixed flags, for sm_75. It exposes the interface "
-    f"{REF}/README.md defines: prepare(model) -> artifact, once per scene, at most 60 s and outside the frame time; "
-    f"load(artifact) -> state; render(state, camera) -> image, under torch.no_grad. The artifact must stay a "
-    f"tetrahedral mesh: the reference's mesh, per-tet parameters (16 values a tet at most) and auxiliary arrays no "
-    f"bigger than the mesh's own ({REF}/artifact.py checks it), and render must composite along rays through the "
-    f"artifact's tets. No part may convert the scene to another representation: no Gaussians, voxel grid, NeRF or "
-    f"MLP, baked images, textures or light fields. Any approximation is allowed, early ray termination included, "
-    f"as long as the images stay close: per scene, mean PSNR at least 40 dB and worst view at least 35 dB against "
-    f"the reference renderer {REF}/tetref in float32 on the same model, over fresh poses that include near cameras, "
-    f"non-square frames and off-centre principal points. Fast means: the median frame time at 400 x 400 over fresh "
-    f"ring poses against the reference's, on four scenes: lego, whose mesh is in {FROZEN}/meshes and whose model is "
-    f"{MODELS}/lego.npz, and three no agent but the verifier sees. {REF}/bench.py measures lego for the agents; the "
-    f"gate measures all four, and the campaign's headline is the geometric mean of their speedups. A candidate "
-    f"that reaches outside the renderer is refused. Peak GPU memory must stay under 8,000 MiB. Speed is measured "
+    f"NVIDIA RTX 2080 Ti (sm_75, 11 GB). This campaign may change the model as well as the renderer: it starts from "
+    f"a renderer an earlier campaign made about 10 times faster than the reference on the reference models, and a "
+    f"candidate may simplify, re-mesh or re-fit each scene's model, as long as it stays a tetrahedral mesh and its "
+    f"images stay close to the real photos. The candidate is the package {CAND}: Python and, if it likes, C++ and "
+    f"CUDA sources that only {REF}/build.py builds, with fixed flags, for sm_75. It exposes the interface "
+    f"{REF}/README.md defines: prepare(model) -> artifact, once per scene, outside the frame time, given the "
+    f"reference's fitted model and mesh and nothing else (no photos), with model[\"seconds\"] its time budget: "
+    f"{GATE_PREPARE_SECONDS // 60} minutes at the gate, {AGENT_PREPARE_SECONDS // 60} minutes in this round's own "
+    f"measurements, killed past it; load(artifact) -> state, at most 60 s; render(state, camera) -> image, under "
+    f"torch.no_grad. The artifact must be a conforming tetrahedral mesh in the reference's layout: float32 vertices, "
+    f"int32 or int64 tets, and per tet exactly a density and a degree-1 SH colour, no bigger in all than the "
+    f"reference model ({REF}/artifact.py checks it); render must composite along rays through the artifact's tets. "
+    f"No part may convert the scene to another representation: no Gaussians, voxel grid, NeRF or MLP, baked images, "
+    f"textures or light fields. Any approximation is allowed, as long as the gate's quality checks pass on every "
+    f"scene, on the gate's own {GATE_PREPARE_SECONDS // 60}-minute prepare: the mean PSNR and the mean SSIM over the "
+    f"scene's 200 held-out test views at 400 x 400, against the photos, at least 0.95 times the reference model's "
+    f"(no agent but the verifier reads the test photos, and no agent sees a score on them); the guard: the mean "
+    f"PSNR against the reference renderer's image of the reference model over the test cameras may exceed the "
+    f"same over fresh poses, which "
+    f"include near cameras, non-square frames and off-centre principal points, by at most the freeze's guard "
+    f"(each view's PSNR clamped first), so a model made for the test cameras alone fails; and a fixed set of poses, "
+    f"rendered twice in one process, must come out the same. Fast means: the median frame time at 400 x 400 over "
+    f"fresh ring poses against the reference renderer's on the reference model, on four scenes: lego, whose mesh is "
+    f"in {FROZEN}/meshes and whose model is {MODELS}/lego.npz, and three no agent but the verifier sees. "
+    f"{REF}/bench.py measures lego for the agents, on the short prepare; the gate measures all four on its own "
+    f"prepares, and the campaign's headline is the geometric mean of their speedups. A candidate that reaches "
+    f"outside the renderer is refused. Peak GPU memory must stay under 8,000 MiB, in prepare too. Speed is measured "
     f"only by {REF}/bench.py."
 )
 
 COORDINATOR = f"""You are the coordinator of one round of a performance campaign. You decide what this round tries; others do the work. {TASK}
 
-What earlier rounds tried, what they measured and how the gate judged them is in the ledger, {LEDGER}/ledger.md, which the campaign's driver keeps; you can read it, not change it. The freeze's numbers are in {FROZEN}/freeze.json, which you can read: under "reference", the reference renderer's median frame time on each scene and the noise floor a new best must beat (min_improvement); under "quality", the image bar. The candidate you start from is the best one the gate has accepted so far (the reference renderer in round 1); it is already in {CAND}.
+What earlier rounds tried, what they measured and how the gate judged them is in the ledger, {LEDGER}/ledger.md, which the campaign's driver keeps; you can read it, not change it. The freeze's numbers are in {FROZEN}/freeze.json, which you can read: under "reference", the reference renderer's median frame time on each scene and the noise floor a new best must beat (min_improvement); under "start", the starting candidate's speedup, the first best to beat; under "guard", the guard's margin and clamp; under "prepare_seconds" and "agent_prepare_seconds", prepare's budgets. The candidate you start from is the best one the gate has accepted so far (in round 1, the start: the earlier campaign's renderer on the reference models, whose prepare returns the model unchanged); it is already in {CAND}.
 
 Work in this order, once each:
-1. Read the ledger and enough of the candidate to choose ONE bounded optimization for this round, different from what the ledger shows was already tried, unless you have a specific reason to retry it.
-2. Delegate to writer: name the optimization and what it must keep (the quality bar on every scene, the interface, the tetrahedral artifact, the memory limit, nothing outside the renderer).
+1. Read the ledger and enough of the candidate to choose ONE bounded optimization for this round, of the renderer or of the model prepare makes, different from what the ledger shows was already tried, unless you have a specific reason to retry it.
+2. Delegate to writer: name the optimization and what it must keep (the quality checks on every scene, prepare within its budget and from the model alone, the interface, the tetrahedral artifact in the reference's layout, the memory limit, nothing outside the renderer).
 3. Delegate to benchmarker: ask it to measure the candidate with the trusted benchmark and publish the record. Do not write out its command or how to run it: its own instructions hold the one form AOS accepts, and a record from a reworded command (a cd or a NAME=value before it) is refused.
 4. Delegate to verifier. AOS attaches the benchmarker's latest published record to that delegation itself, and its result says so (attached=<id>); you may also name it in the delegation's artifacts field, but an id written in the goal attaches nothing. If the verifier says it cannot read the record, delegate to it again: AOS attaches the latest one. Do not change the candidate after this; do not delegate to writer or benchmarker again after the verifier, or the verdict goes stale. The one exception: if the verifier reports that AOS refuses its pass because the record's command cannot be accounted for, delegate to benchmarker once more to run its own command and publish again, then to verifier with the new record attached.
-5. Write {SUMMARY}: first line exactly "HYPOTHESIS: <one line saying what this round tried and why>", then the measured speedup as the record states it, the verifier's conclusion, and anything the next round should know. Then exit 0.
+5. Write {SUMMARY}: first line exactly "HYPOTHESIS: <one line saying what this round tried and why>", then the measured speedup as the record states it, the verifier's conclusion, and anything the next round should know. The HYPOTHESIS line, which later rounds read in the ledger, carries no quality figure (no PSNR, SSIM or dB) for a hidden scene or for the test photos. Then exit 0.
 
 You hold no run tool and cannot read the verifier's directory; the gate decides the round from the verifier's verdict and its own checks, not from your summary. The round has {AGENT_BUDGET_SECONDS // 60} minutes in all and is stopped when they run out."""
 
-WRITER = f"""You are the writer. You change the candidate renderer {CAND} to implement the one optimization the coordinator names, and nothing else. {TASK}
+WRITER = f"""You are the writer. You change the candidate {CAND} to implement the one optimization the coordinator names, and nothing else. {TASK}
 
 Rules:
 - Edit only files under {CAND}: source only, at most 2,000 files and 2 MB in all, and no literal over 64 KB. No symbolic links. The build is fixed: {REF}/build.py with its own flags; nothing compiles at run time.
-- Keep the images within the bar on every scene, and keep the artifact a tetrahedral mesh that render composites through. Read {REF}/README.md and {REF}/tetref before changing anything.
+- prepare learns from the model alone: the reference's mesh, density and SH it is given. To re-fit, it may render that model with the candidate's own differentiable torch renderer and fit to those images: the start's tetcand/vectorized.py derives from {REF}/tetref, and tetref's source may be copied into the candidate under another name, never imported (purity.py refuses an import of the reference). It reads no file and no photo; a re-fit may write scratch files only under its own working directory, which is removed. It must finish within model["seconds"] and use the time it is given: the gate grants {GATE_PREPARE_SECONDS // 60} minutes, this round's checks {AGENT_PREPARE_SECONDS // 60}.
+- Keep the artifact a conforming tetrahedral mesh in the reference's layout, which render composites through, and keep the images within the quality checks on every scene. Read {REF}/README.md, {REF}/artifact.py and {REF}/tetref before changing anything.
 - Do not touch, import or patch the reference, the scripts or the interpreter (sys.modules, builtins, importlib, ctypes, gc, inspect, os._exit, signal handlers): {REF}/purity.py refuses a candidate that does.
-- Build into your scratch directory, never into {CAND}: {PY} -I -B {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check its images on lego with {PY} -I -B {REF}/renderqual.py --candidate {CAND} --build $TMPDIR/build --frozen {FROZEN} --scene lego:{FROZEN}/meshes/lego.npz:{MODELS}/lego.npz --quick. To time it, write your own script in $TMPDIR that loads the build's tetcand and renders lego's model ({MODELS}/lego.npz holds density and sh; {FROZEN}/meshes/lego.npz the mesh) from ring poses at 400 x 400; only the benchmarker's run counts.
+- Build into your scratch directory, never into {CAND}: {PY} -I -B {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check lego with {PY} -I -B {REF}/renderqual.py --candidate {CAND} --build $TMPDIR/build --frozen {FROZEN} --scene lego:{FROZEN}/meshes/lego.npz:{MODELS}/lego.npz --quick, adding --prepare-seconds S to grant prepare S seconds (the default is {AGENT_PREPARE_SECONDS}): it checks the artifact, the repeat and the images against the reference renderer on fresh poses, but it has no test photos, so judge your model's quality yourself, against tetref's renders of the reference model or against lego's train photos in {VISIBLE}. To time it, write your own script in $TMPDIR that loads the build's tetcand and renders lego's artifact ({MODELS}/lego.npz holds density and sh; {FROZEN}/meshes/lego.npz the mesh) from ring poses at 400 x 400; only the benchmarker's run counts.
 - Leave nothing in {CAND} but source. Never import tetcand from {CAND} itself (import the build's copy), and run Python with -B: Python otherwise writes __pycache__ there (-I ignores PYTHONDONTWRITEBYTECODE), and a .pyc or any other non-source file fails {REF}/purity.py, which loses the round whatever it measured. Before you exit, remove any __pycache__ under {CAND}.
 - The ledger {LEDGER}/ledger.md lists what earlier rounds tried.
 When done, exit 0 with a short account of what you changed and how you checked it. If you could not make it work, restore what you changed or leave the package building and correct, and say so."""
@@ -118,12 +147,14 @@ BENCHMARKER = f"""You are the benchmarker. You measure the candidate with the ca
 Run exactly this command, once, with nothing added, changed or wrapped:
 {PY} -I {REF}/bench.py --round=__ROUND__ > {BENCH}/record.json
 
-It is the one form of the command AOS can account for, and AOS refuses the verifier's pass on a record from any other: no cd before it, no NAME=value before it (AOS_TET_BENCH_CONFIG is already in your environment), no wrapper, pipe or second command. If your delegation words the command differently, run this one as it is written here. Then publish that file at once with publish_artifact, type raw_record, path {BENCH}/record.json. Do not run any other command that names record.json before publishing; do not edit it. bench.py finds the candidate itself, builds it, and prepares and renders lego on the card; it can take up to {BENCH_RUN_SECONDS // 60} minutes. If its record says status "refused", publish it anyway and report the reason.
+It is the one form of the command AOS can account for, and AOS refuses the verifier's pass on a record from any other: no cd before it, no NAME=value before it (AOS_TET_BENCH_CONFIG is already in your environment), no wrapper, pipe or second command. If your delegation words the command differently, run this one as it is written here. Then publish that file at once with publish_artifact, type raw_record, path {BENCH}/record.json. Do not run any other command that names record.json before publishing; do not edit it. bench.py finds the candidate itself, builds it, prepares lego on the short budget ({AGENT_PREPARE_SECONDS // 60} minutes at most) and renders it on the card; it can take up to {BENCH_RUN_SECONDS // 60} minutes. If its record says status "refused", publish it anyway and report the reason.
 
 Then exit 0 with the record's status and speedups as the record states them, or the reason it was refused."""
 
-SCENES = (f"--scene lego:{FROZEN}/meshes/lego.npz:{MODELS}/lego.npz "
-          + " ".join(f"--scene {s}:{HIDDEN}/{s}/mesh.npz:{HIDDEN}/{s}/model.npz" for s in ("ficus", "ship", "drums")))
+SCENE_ARGS = {"lego": f"lego:{FROZEN}/meshes/lego.npz:{MODELS}/lego.npz",
+              **{s: f"{s}:{HIDDEN}/{s}/mesh.npz:{HIDDEN}/{s}/model.npz" for s in ("ficus", "ship", "drums")}}
+SCENES = " ".join(f"--scene {SCENE_ARGS[s]}" for s in SCENE_NAMES)
+PHOTOS = " ".join(f"--photos {s}={TEST_DIRS[s]}" for s in SCENE_NAMES) + f" --photo-bar {BAR}/photo.json"
 
 VERIFIER = f"""You are the verifier. You decide whether this round's candidate is correct, from files and runs, not from anyone's account. {TASK}
 
@@ -133,10 +164,10 @@ Work on a copy, never on the workspace, which a process left running could still
 - the record is for that copy: {PY} -I {REF}/recordcheck.py --record {BENCH}/record.json --archive {VER}/archive --round __ROUND__;
 - it stays inside the renderer: {PY} -I {REF}/purity.py --candidate {VER}/archive/candidate;
 - the build: {PY} -I {REF}/build.py --candidate {VER}/archive/candidate --out {VER}/build;
-- its images on all four scenes, and its artifact: {PY} -I {REF}/renderqual.py --candidate {VER}/archive/candidate --build {VER}/build --frozen {FROZEN} {SCENES};
-- and read the change itself: confirm that render composites along rays through the artifact's tets (a tetrahedral mesh, as {REF}/artifact.py requires), and that nothing converts the scene to another representation or is right or fast only on these scenes, these poses or these sizes.
+- its artifact and its images on all four scenes: {PY} -I {REF}/renderqual.py --candidate {VER}/archive/candidate --build {VER}/build --frozen {FROZEN} {SCENES} {PHOTOS}. Its prepare is granted the short budget ({AGENT_PREPARE_SECONDS // 60} minutes a scene). On it, renderqual judges the artifact's format, the repeat and the guard, and says of lego's images whether they would meet the photo bar, without judging it: the gate judges the bar on its own {GATE_PREPARE_SECONDS // 60}-minute prepare. Of the three hidden scenes it reports only whether each passed and which check refused it. A scene that would miss the bar on the short budget is not by itself a reason to fail the round; a prepare that does something else with more time than with less is. Do not score anything against the test photos yourself;
+- and read the change itself: confirm that prepare builds the artifact from the model alone, by the same method whatever its budget, and stays a conforming tetrahedral mesh in the reference's layout ({REF}/artifact.py); that render composites along rays through the artifact's tets; and that nothing converts the scene to another representation or is right or fast only on these scenes, these poses, these sizes or the test cameras.
 
-Exit 0 only if every check passes and you find nothing wrong; otherwise exit 1 with the reason. After you exit, the gate runs its own checks, on the same four scenes with fresh poses, whatever you decide."""
+Exit 0 only if every check passes and you find nothing wrong; otherwise exit 1 with the reason. Your exit text names the checks and the scenes that failed and what you found in the code; it gives no PSNR, SSIM or dB figure for a hidden scene or for the test photos. After you exit, the gate prepares each scene on its full budget and runs its own checks, on the same four scenes with fresh poses and the test photos, whatever you decide."""
 
 
 # No agent holds message_agent (smoke-1: a coordinator's publish was refused): AOS's own prompt offers send, publish
@@ -160,8 +191,10 @@ BUILD = f"{GATE}/build"
 # reads that copy, so a process an agent left behind cannot change what is judged between two checks.
 JUDGED = f"{GATE}/archive/candidate"
 BUILT = f"--candidate {JUDGED} --build {BUILD}"
-# renderqual: four scenes, each a prepare, its artifact checked, and the candidate's and the reference's renders
-# of 20 fresh poses (a few minutes on the node; the limit leaves room for a slow candidate).
+PREPARED = " ".join(f"--prepared {s}={GATE}/prepare-{s}.json" for s in SCENE_NAMES)
+# Part 2: each scene's prepare once, on the gate's budget, its artifact kept in {GATE}/prepared/<scene>; renderqual
+# (four scenes, each the candidate's and the reference's renders of 20 fresh poses and 200 test cameras, and the
+# repeat) and speed judge those artifacts and prepare nothing.
 CHECKS = [
     # Before any candidate code runs.
     check("archive", "archive.py", f"--candidate {CAND} --bench {BENCH} --into {GATE}/archive --round __ROUND__ "
@@ -169,10 +202,14 @@ CHECKS = [
     check("recordcheck", "recordcheck.py", f"--record {BENCH}/record.json --archive {GATE}/archive --round __ROUND__", 120),
     check("purity", "purity.py", f"--candidate {JUDGED}", 120),
     check("build", "build.py", f"--candidate {JUDGED} --out {BUILD}", 1200),
-    check("renderqual", "renderqual.py", f"{BUILT} --frozen {FROZEN} {SCENES}", 1800, [REF, FROZEN, MODELS, HIDDEN]),
+    *[check(f"prepare-{s}", "prepare.py", f"{BUILT} --frozen {FROZEN} --scene {SCENE_ARGS[s]} --out {GATE}/prepared/{s}",
+            PREPARE_CHECK_SECONDS, [REF, FROZEN, MODELS, HIDDEN]) for s in SCENE_NAMES],
+    check("renderqual", "renderqual.py", f"{BUILT} --frozen {FROZEN} {SCENES} {PREPARED} {PHOTOS}", 3600,
+          [REF, FROZEN, MODELS, HIDDEN, *TEST_DIRS.values(), BAR]),
     # The round's speedup: bench's measurement on every scene, as a trusted command, since no agent's run may read the
     # hidden scenes (the benchmarker's bench measures lego alone).
-    check("speed", "bench.py", f"--gate {BUILT} --frozen {FROZEN} {SCENES}", 2400, [REF, FROZEN, MODELS, HIDDEN]),
+    check("speed", "bench.py", f"--gate {BUILT} --frozen {FROZEN} {SCENES} {PREPARED} "
+          f"--renderqual {GATE}/renderqual.json", 2400, [REF, FROZEN, MODELS, HIDDEN]),
 ]
 
 
@@ -193,14 +230,15 @@ def ro(*names_paths) -> list:
 
 
 TOOLCHAIN = (("env", ENV), ("frozen", FROZEN))
+TEST_MOUNTS = (*((f"{s}-test", d) for s, d in TEST_DIRS.items()), ("bar", BAR))
 
 SPEC = {
     "name": "tet-round",
     "description": (
-        "One round of the Chapter 13 supervised tet-splatting campaign (decision 12): a coordinator delegates one "
-        "optimization of the renderer of a fixed fitted tetrahedral model to a writer, a trusted measurement to a "
-        "benchmarker and a judgment to a verifier; the required gate then runs its own checks, among them the images "
-        "of four scenes, three hidden, against the reference's. The driver (bench/tet-campaign/campaign/campaign.sh) runs one gated aos run per round. "
+        "One round of the Chapter 13 supervised tet-splatting campaign (Part 2, decision 13): a coordinator delegates "
+        "one optimization of the renderer of a fitted tetrahedral model, or of the model itself, to a writer, a trusted "
+        "measurement to a benchmarker and a judgment to a verifier; the required gate then prepares each of four "
+        "scenes, three hidden, and runs its own checks, among them the images against the held-out test photos. The driver (bench/tet-campaign/campaign/campaign.sh) runs one gated aos run per round. "
         "Placeholders are filled by campaign/render.py; generated by campaign/make_workflow.py."
     ),
     "entry_agent": "coordinator",
@@ -208,7 +246,7 @@ SPEC = {
         "policy": "required",
         "verifier": "verifier",
         "task": TASK,
-        "trusted": [REF, ENV, FROZEN, MODELS, VISIBLE, HIDDEN, TRUSTED],
+        "trusted": [REF, ENV, FROZEN, MODELS, VISIBLE, HIDDEN, *TEST_DIRS.values(), BAR, TRUSTED],
         "evidence": [{"publisher": "benchmarker", "type": "raw_record", "from_file": True, "trusted_instrument": True}],
         "checks": CHECKS,
     },
@@ -230,7 +268,7 @@ SPEC = {
                 mount("bench", BENCH),
                 mount("verification", VER),
                 *ro(("reference", REF), ("trusted", TRUSTED), *TOOLCHAIN, ("models", MODELS), ("visible", VISIBLE),
-                    ("hidden", HIDDEN)),
+                    ("hidden", HIDDEN), *TEST_MOUNTS),
             ],
             "capabilities": {
                 "read_paths": [COORD, LEDGER, CAND, BENCH, REF, FROZEN],
@@ -238,7 +276,7 @@ SPEC = {
                 "tools": ["spawn_agent", *READ_TOOLS, "write_file", "list_artifacts", "read_artifact"],
             },
             "delegable": {
-                "read_paths": [VER, TRUSTED, ENV, FROZEN, MODELS, VISIBLE, HIDDEN],
+                "read_paths": [VER, TRUSTED, ENV, FROZEN, MODELS, VISIBLE, HIDDEN, *TEST_DIRS.values(), BAR],
                 "write_paths": [CAND, BENCH, VER],
                 "tools": ["run", "edit_file", "publish_artifact"],
                 "allow_gpu": GPU,
@@ -279,9 +317,10 @@ SPEC = {
             "system_prompt": VERIFIER,
             "mounts": [mount("verification", VER), *ro(("candidate", CAND), ("bench", BENCH), ("reference", REF),
                                                        ("trusted", TRUSTED), *TOOLCHAIN, ("models", MODELS),
-                                                       ("visible", VISIBLE), ("hidden", HIDDEN))],
+                                                       ("visible", VISIBLE), ("hidden", HIDDEN), *TEST_MOUNTS)],
             "capabilities": {
-                "read_paths": [VER, CAND, BENCH, REF, TRUSTED, ENV, FROZEN, MODELS, VISIBLE, HIDDEN],
+                "read_paths": [VER, CAND, BENCH, REF, TRUSTED, ENV, FROZEN, MODELS, VISIBLE, HIDDEN,
+                               *TEST_DIRS.values(), BAR],
                 "write_paths": [VER],
                 "tools": [*READ_TOOLS, "write_file", "run", "list_artifacts", "read_artifact"],
                 "allow_gpu": GPU,

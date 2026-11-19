@@ -1,24 +1,30 @@
-"""The prepared artifact (decisions 12 and 14): what a candidate's prepare makes of a scene's model, which is all
-its render side gets. It must stay a tetrahedral mesh: no conversion of the scene to Gaussians, a voxel grid,
-a NeRF or MLP, or baked images, textures or light fields. Standard library and numpy.
+"""The prepared artifact (decision 14, Part 2): what a candidate's prepare makes of a scene's model, which is all
+its render side gets. It stays a tetrahedral mesh in the reference's layout: a conforming tet mesh with one density
+and one degree-1 SH colour per tet, and nothing else, so no Gaussians, voxel grid, NeRF or MLP, baked images,
+textures, light fields or side channel reach load. Standard library and numpy.
 
     artifact.save(arrays, DIR)          # preparechild.py, the trusted side of the candidate's prepare
     arrays = artifact.load(DIR)         # renderchild.py
-    report = artifact.check(DIR, reference_mesh_sha256)   # the trusted parents, after prepare
+    report = artifact.check(DIR, max_bytes)   # the trusted parents, after prepare
+    artifact.resave(DIR, OUT)           # the arrays the check read, written afresh: what the gate keeps
 
-DIR holds exactly:
-- mesh.npz: "vertices" float [V, 3], finite; "tets" integer [T, 4], each row four distinct vertex indices,
-  every tet of positive volume (tetmesh's orientation); "neighbors" integer [T, 4], the tet across the face
-  opposite vertex i or -1, equal to what the faces alone give (tetmesh.face_neighbors: a conforming mesh,
-  no face shared by more than two tets);
-- tets.npz: the per-tet parameters, at least one array, each float, finite and with T rows, PER_TET_MAX
-  values a tet at most in all (the reference's density and SH are 13);
-- aux.npz, optional: auxiliary arrays (an acceleration structure), numeric, AUX_FACTOR x the mesh arrays'
-  own bytes at most.
-Nothing else: no other file, directory or link. In Part 1 the mesh must be the reference's (its sha256 as
-tetmesh hashes it, in tetmesh's dtypes); Part 2 will take any valid tet mesh (check(..., reference=None)).
-The format bounds what an artifact holds, not what render does with it: that render composites along rays
-through the artifact's tets is the verifier's to confirm and Book's review's, beside this check.
+prepare returns a dict of tensors (or numpy arrays): "vertices", "tets", "density", "sh", and "neighbors" if it
+likes; save computes neighbors from the faces (tetmesh.face_neighbors) when they are missing, and refuses any
+other key. DIR then holds exactly:
+- mesh.npz: "vertices" float32 [V, 3], finite; "tets" int32 or int64 [T, 4], each row four distinct vertex
+  indices, every tet of positive volume (tetmesh's orientation); "neighbors" integer [T, 4], the tet across the
+  face opposite vertex i or -1, equal to what the faces alone give: a conforming mesh, no face shared by more
+  than two tets (a set of tets that need not meet face to face is a step toward a splat soup);
+- tets.npz: exactly "density" float32 [T] (raw, before softplus) and "sh" float32 [T, 4, 3], finite.
+Nothing else: no other file, array, directory or link, and each .npz exactly its arrays (npz_exact: no other
+member, no zip comment, no byte before, between or after the members, none after an array's data). The tets do not
+overlap, which is what makes a set of tets a mesh and not a splat soup (overlaps: no tet's centroid and no vertex
+strictly inside another tet); no two vertices at one position, and every vertex in a tet. Deleting tets (holes, a
+non-convex mesh, pieces that do not touch) stays allowed. The mean number of faces a tet shares is reported, not
+judged (NEIGHBOUR_FLOOR is held until meshstats.py's numbers decide it). Its size, counted in the reference's dtypes (size()),
+may not exceed max_bytes, the reference model's own (freeze.json "artifact"), so the parameters cannot carry a
+richer model. The format bounds what an artifact holds, not what render does with it: that render composites
+along rays through the artifact's tets is the verifier's to confirm and Book's review's, beside this check.
 """
 
 from __future__ import annotations
@@ -30,9 +36,28 @@ import numpy as np
 import tetmesh
 
 MESH_KEYS = ("vertices", "tets", "neighbors")
-FILES = {"mesh.npz", "tets.npz", "aux.npz"}
-PER_TET_MAX = 16
-AUX_FACTOR = 1.0
+PARAMS = {"density": (), "sh": (4, 3)}
+KEYS = (*MESH_KEYS, *PARAMS)
+FILES = ("mesh.npz", "tets.npz")
+# A floor on the mean number of face neighbours a tet has, held (None: not judged). Book's review (2026-11-18)
+# found 2.5 wrong both ways: overlapping clumps of 32-128 reference tets reach 2.52-2.98, and honest thin structures
+# fall under it (a 40% random deletion 2.40, a sheet half a tet-edge thick 2.30, a rod 2.33). The overlap check
+# judges a soup instead; meshstats.py reports the mean beside it, and a floor comes back only if it separates
+# honest models from attacks with margin.
+NEIGHBOUR_FLOOR = None
+# The overlap check: barycentric coordinates above this are strictly inside (a vertex on a neighbour's face, or a
+# centroid on the line of a shared edge, sits at 0 to rounding).
+INSIDE_EPS = 1e-6
+_CHUNK = 2_000_000
+_BATCH = 5_000  # tets refined together: 1.33M tets (a hull shell to the cube's corners) in 29 s, 2.7 GB at peak
+_BITS = 21
+_CORNERS = np.array([[i >> 2 & 1, i >> 1 & 1, i & 1] for i in range(8)], np.int64)
+
+
+def size(vertices: int, tets: int) -> int:
+    """An artifact's bytes in the reference's dtypes: float32 vertices, int32 tets and neighbors, float32 density
+    and SH (1 + 12 values a tet). int64 indices cost nothing extra: the count is what is bounded."""
+    return 12 * vertices + tets * (16 + 16 + 4 + 48)
 
 
 def as_numpy(x) -> np.ndarray:
@@ -45,23 +70,162 @@ def as_numpy(x) -> np.ndarray:
 
 
 def save(artifact, out: Path) -> None:
-    """Writes prepare's artifact into out (which exists and is empty): the mesh, the per-tet arrays and aux."""
+    """Writes prepare's artifact into out (which exists and is empty): the mesh and the per-tet parameters."""
     if not isinstance(artifact, dict):
         raise ValueError(f"prepare returned {type(artifact).__name__}, not a dict")
-    missing = [k for k in MESH_KEYS if k not in artifact]
+    missing = [k for k in KEYS if k not in artifact and k != "neighbors"]
     if missing:
         raise ValueError(f"the artifact has no {missing}")
-    aux = artifact.get("aux", {})
-    if not isinstance(aux, dict) or not all(isinstance(k, str) for k in aux):
-        raise ValueError("the artifact's aux is not a dict of named arrays")
-    per_tet = {k: v for k, v in artifact.items() if k not in MESH_KEYS and k != "aux"}
-    if not all(isinstance(k, str) and k.isidentifier() for k in [*per_tet, *aux]):
-        raise ValueError("artifact keys are names")
+    extra = sorted(str(k) for k in artifact if k not in KEYS)
+    if extra:
+        raise ValueError(f"the artifact holds {extra}: only {list(KEYS)} reach load (decision 14)")
+    arrays = {k: as_numpy(v) for k, v in artifact.items()}
+    if "neighbors" not in arrays:
+        arrays["neighbors"] = tetmesh.face_neighbors(np.asarray(arrays["tets"]).astype(np.int64))
     out = Path(out)
-    np.savez(out / "mesh.npz", **{k: as_numpy(artifact[k]) for k in MESH_KEYS})
-    np.savez(out / "tets.npz", **{k: as_numpy(v) for k, v in per_tet.items()})
-    if aux:
-        np.savez(out / "aux.npz", **{k: as_numpy(v) for k, v in aux.items()})
+    np.savez(out / "mesh.npz", **{k: arrays[k] for k in MESH_KEYS})
+    np.savez(out / "tets.npz", **{k: arrays[k] for k in PARAMS})
+
+
+def npz_exact(path: Path, keys) -> str | None:
+    """Why path is not exactly an .npz of these arrays (as np.savez writes one, stored), or None: its zip members
+    are exactly <key>.npy, stored and contiguous from the first byte to the central directory, which ends the file
+    with no comment; each member holds its array's header and data and nothing after them."""
+    import struct
+    import zipfile
+    try:
+        data = Path(path).read_bytes()
+        zf = zipfile.ZipFile(path)
+    except (OSError, zipfile.BadZipFile) as e:
+        return f"not a zip: {e}"
+    with zf:
+        infos = sorted(zf.infolist(), key=lambda i: i.header_offset)
+        if sorted(i.filename for i in infos) != sorted(f"{k}.npy" for k in keys):
+            return f"members {sorted(i.filename for i in infos)}, not {sorted(f'{k}.npy' for k in keys)}"
+        if zf.comment or data.rfind(b"PK\x05\x06") != len(data) - 22:
+            return "a zip comment or bytes after the zip's end"
+        at = 0
+        for info in infos:
+            if info.header_offset != at or info.compress_type != zipfile.ZIP_STORED:
+                return f"bytes before {info.filename}, or it is compressed"
+            name_len, extra_len = struct.unpack("<HH", data[at + 26:at + 30])
+            at += 30 + name_len + extra_len + info.compress_size
+            try:
+                with zf.open(info) as f:
+                    version = np.lib.format.read_magic(f)
+                    if version not in ((1, 0), (2, 0)):
+                        return f"{info.filename} is .npy format {version}, not 1.0 or 2.0"
+                    read_header = (np.lib.format.read_array_header_1_0 if version == (1, 0)
+                                   else np.lib.format.read_array_header_2_0)
+                    shape, _, dtype = read_header(f)
+                    if dtype.hasobject:
+                        return f"{info.filename} holds objects"
+                    want = f.tell() + int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
+            except (ValueError, OSError, zipfile.BadZipFile) as e:
+                # A header numpy will not read (over its size limit, malformed): the candidate's, so a refusal.
+                return f"{info.filename}'s .npy header is not readable: {str(e)[:200]}"
+            if info.file_size != want:
+                return f"{info.filename} holds {info.file_size - want} bytes past its array"
+        if data.find(b"PK\x01\x02", at) != at:
+            return "bytes between the last member and the central directory"
+    return None
+
+
+def _pack(c: np.ndarray) -> np.ndarray:
+    return (c[:, 0] << (2 * _BITS)) | (c[:, 1] << _BITS) | c[:, 2]
+
+
+def overlaps(vertices: np.ndarray, tets: np.ndarray) -> tuple:
+    """(how many test points lie strictly inside a tet they do not belong to, the first (point, tet) or None). The
+    test points are every tet's centroid and every vertex; a point strictly inside means two tets overlap. Each
+    tet is refined top-down over a grid of the points' cells: from cells about its own size, keeping only the
+    cells that hold a point and that its four face planes do not exclude, down to cells half the median tet's
+    size, whose points are then tested exactly (barycentric coordinates above INSIDE_EPS). Long thin tets (the
+    hull's corners') so cost about their length in cells, not their bounding box. Numpy, chunked."""
+    v = np.asarray(vertices, np.float64)
+    t = np.asarray(tets, np.int64)
+    T = len(t)
+    p = v[t]
+    pts = np.concatenate([p.mean(1), v])
+    owner = np.concatenate([np.arange(T), np.full(len(v), -1)])
+    # Barycentric planes: l_i(x) = A[t, i] . x + b[t, i]: 1 at vertex i, 0 on the face opposite it.
+    A, b = np.empty((T, 4, 3)), np.empty((T, 4))
+    for i in range(4):
+        q = np.delete(p, i, axis=1)
+        n = np.cross(q[:, 1] - q[:, 0], q[:, 2] - q[:, 0])
+        d = -(n * q[:, 0]).sum(1)
+        at_i = (n * p[:, i]).sum(1) + d
+        A[:, i], b[:, i] = n / at_i[:, None], d / at_i
+    reach_of = np.abs(A).sum(2)
+    lo, hi = p.min(1), p.max(1)
+    extent = (hi - lo).max(1)
+    h = max(float(np.median(extent)) / 2, 1e-12)
+    origin = np.minimum(pts.min(0), lo.min(0)) - h
+    top = int(np.ceil(np.log2(max(extent.max(), float((pts.max(0) - origin).max())) / h))) + 1
+    if top + 1 > _BITS:
+        raise ValueError("the mesh spans too many cells for the overlap check")
+    cells = np.floor((pts - origin) / h).astype(np.int64)
+    occupied = [np.unique(_pack(cells >> level)) for level in range(top + 1)]
+    keys = _pack(cells)
+    order = np.argsort(keys, kind="stable")
+    keys = keys[order]
+    start = np.minimum(top, np.maximum(0, np.ceil(np.log2(np.maximum(extent, 1e-300) / h)).astype(np.int64)))
+    found, first = 0, None
+    # Tets in batches, each refined to the base cells and tested before the next: the frontier stays small.
+    for batch in np.array_split(np.argsort(start, kind="stable"), max(1, T // _BATCH)):
+        ft, fc = np.zeros(0, np.int64), np.zeros((0, 3), np.int64)
+        for level in range(top, -1, -1):
+            size = h * 2.0 ** level
+            new = batch[start[batch] == level]
+            if len(new):
+                clo = np.floor((lo[new] - origin) / size).astype(np.int64)
+                chi = np.floor((hi[new] - origin) / size).astype(np.int64)
+                for corner in _CORNERS:
+                    c = clo + corner
+                    inside = (c <= chi).all(1)
+                    ft, fc = np.concatenate([ft, new[inside]]), np.concatenate([fc, c[inside]])
+            if not len(ft):
+                continue
+            keep = np.isin(_pack(fc), occupied[level])
+            ft, fc = ft[keep], fc[keep]
+            centre = origin + (fc + 0.5) * size
+            near = np.empty(len(ft), bool)
+            for a in range(0, len(ft), _CHUNK):
+                s = slice(a, a + _CHUNK)
+                l = np.einsum("nij,nj->ni", A[ft[s]], centre[s]) + b[ft[s]]
+                near[s] = (l + 0.5 * size * reach_of[ft[s]] >= -INSIDE_EPS).all(1)
+            ft, fc = ft[near], fc[near]
+            del centre, near
+            if level:
+                ft, fc = np.repeat(ft, 8), (np.repeat(fc, 8, axis=0) << 1) + np.tile(_CORNERS, (len(fc), 1))
+                continue
+            s0 = np.searchsorted(keys, _pack(fc), "left")
+            count = np.searchsorted(keys, _pack(fc), "right") - s0
+            step = max(1, _CHUNK // (int(count.mean()) + 1)) if len(count) else 1
+            for a in range(0, len(ft), step):
+                nn = count[a:a + step]
+                total = int(nn.sum())
+                if not total:
+                    continue
+                ti = np.repeat(ft[a:a + step], nn)
+                pi = order[np.repeat(s0[a:a + step], nn) + np.arange(total) - np.repeat(np.cumsum(nn) - nn, nn)]
+                other = owner[pi] != ti
+                ti, pi = ti[other], pi[other]
+                hit = (np.einsum("nij,nj->ni", A[ti], pts[pi]) + b[ti] > INSIDE_EPS).all(1)
+                if hit.any() and first is None:
+                    first = (int(pi[hit][0]), int(ti[hit][0]))
+                found += int(hit.sum())
+    return found, first
+
+
+def resave(src: Path, out: Path) -> None:
+    """The checked arrays written afresh into out (which must not exist): exactly the keys check read, so no byte
+    of the candidate's files is kept but the arrays'."""
+    arrays = load(src)
+    out = Path(out)
+    out.mkdir()
+    np.savez(out / "mesh.npz", **{k: arrays[k] for k in MESH_KEYS})
+    np.savez(out / "tets.npz", **{k: arrays[k] for k in PARAMS})
 
 
 def read(path: Path) -> dict:
@@ -70,17 +234,14 @@ def read(path: Path) -> dict:
 
 
 def load(out: Path) -> dict:
-    """The saved artifact: the mesh's and the per-tet arrays at the top, "aux" a dict."""
+    """The saved artifact's arrays: the mesh's and the per-tet parameters."""
     out = Path(out)
-    arrays = {**read(out / "mesh.npz"), **read(out / "tets.npz")}
-    arrays["aux"] = read(out / "aux.npz") if (out / "aux.npz").exists() else {}
-    return arrays
+    return {**read(out / "mesh.npz"), **read(out / "tets.npz")}
 
 
-def check(out: Path, reference: str | None) -> dict:
-    """{"passed", "reason", and what the artifact is: tets, vertices, per-tet values, aux bytes and its cap,
-    the mesh's sha256 and whether it is the reference's}. reference: the reference mesh's sha256, which the
-    mesh must be (Part 1); None, any valid tet mesh (Part 2)."""
+def check(out: Path, max_bytes: int | None) -> dict:
+    """{"passed", "reason", and what the artifact is: tets, vertices, bytes and max_bytes, the mesh's sha256}.
+    max_bytes None skips the size bound (guardcal's honest models, a test)."""
     out = Path(out)
     report = {"passed": False, "reason": ""}
 
@@ -90,25 +251,33 @@ def check(out: Path, reference: str | None) -> dict:
     entries = sorted(out.iterdir()) if out.is_dir() else []
     names = {p.name for p in entries}
     links = [p.name for p in entries if p.is_symlink() or not p.is_file()]
-    if not out.is_dir() or links or not names <= FILES or not {"mesh.npz", "tets.npz"} <= names:
-        return refused(f"the artifact holds {sorted(names)}: mesh.npz and tets.npz, and aux.npz at most, "
-                       f"all plain files{f' (not {links})' if links else ''}")
+    if not out.is_dir() or links or names != set(FILES):
+        return refused(f"the artifact holds {sorted(names)}: exactly mesh.npz and tets.npz, plain files"
+                       f"{f' (not {links})' if links else ''}")
+    for name, keys in (("mesh.npz", MESH_KEYS), ("tets.npz", tuple(PARAMS))):
+        why = npz_exact(out / name, keys)
+        if why:
+            return refused(f"{name} is not exactly its arrays: {why}")
     try:
-        mesh, per_tet = read(out / "mesh.npz"), read(out / "tets.npz")
-        aux = read(out / "aux.npz") if "aux.npz" in names else {}
+        mesh, params = read(out / "mesh.npz"), read(out / "tets.npz")
     except (OSError, ValueError) as e:
         return refused(f"an artifact file is not a plain .npz: {e}")
     if sorted(mesh) != sorted(MESH_KEYS):
         return refused(f"mesh.npz holds {sorted(mesh)}, not {list(MESH_KEYS)}")
+    if sorted(params) != sorted(PARAMS):
+        return refused(f"tets.npz holds {sorted(params)}: exactly density and sh, the reference's layout")
     v, t, n = mesh["vertices"], mesh["tets"], mesh["neighbors"]
-    if v.ndim != 2 or v.shape[1] != 3 or v.dtype.kind != "f" or not np.isfinite(v).all():
-        return refused(f"vertices are {v.dtype} {list(v.shape)}, not finite floats [V, 3]")
-    if t.ndim != 2 or t.shape[1] != 4 or t.dtype.kind not in "iu" or not len(t):
-        return refused(f"tets are {t.dtype} {list(t.shape)}, not integers [T, 4]")
+    if v.ndim != 2 or v.shape[1] != 3 or v.dtype != np.float32 or not np.isfinite(v).all():
+        return refused(f"vertices are {v.dtype} {list(v.shape)}, not finite float32 [V, 3]")
+    if t.ndim != 2 or t.shape[1] != 4 or t.dtype not in (np.int32, np.int64) or not len(t):
+        return refused(f"tets are {t.dtype} {list(t.shape)}, not int32 or int64 [T, 4]")
     if n.shape != t.shape or n.dtype.kind not in "iu":
         return refused(f"neighbors are {n.dtype} {list(n.shape)}, not integers {list(t.shape)}")
     T, V = len(t), len(v)
-    report.update(tets=T, vertices=V)
+    report.update(tets=T, vertices=V, bytes=size(V, T), max_bytes=max_bytes)
+    if max_bytes is not None and size(V, T) > max_bytes:
+        return refused(f"{V} vertices and {T} tets are {size(V, T)} bytes in the reference's dtypes, more than "
+                       f"the reference model's {max_bytes}")
     if t.min() < 0 or t.max() >= V:
         return refused("a tet names a vertex that is not there")
     s = np.sort(t, axis=1)
@@ -122,25 +291,26 @@ def check(out: Path, reference: str | None) -> dict:
         return refused(f"not a conforming tet mesh: {e}")
     if not conforming:
         return refused("neighbors are not what the tets' faces give: not a conforming tet mesh")
-    sha = tetmesh.arrays_sha256(v.astype(np.float32), t.astype(np.int32), n.astype(np.int32))
-    report.update(mesh_sha256=sha, same_mesh=reference is not None and sha == reference)
-    if reference is not None and sha != reference:
-        return refused(f"the mesh is {sha[:12]}, not the reference's {reference[:12]} (Part 1 renders its mesh)")
-    if not per_tet:
-        return refused("tets.npz holds no per-tet parameters")
-    values = 0
-    for k, a in per_tet.items():
-        if a.dtype.kind != "f" or a.ndim < 1 or a.shape[0] != T or not np.isfinite(a).all():
-            return refused(f"per-tet {k} is {a.dtype} {list(a.shape)}: finite floats with {T} rows")
-        values += int(np.prod(a.shape[1:], dtype=np.int64))
-    report["per_tet_values"] = values
-    if values > PER_TET_MAX:
-        return refused(f"{values} per-tet values, more than {PER_TET_MAX}")
-    cap = int(AUX_FACTOR * (v.nbytes + t.nbytes + n.nbytes))
-    aux_bytes = sum(int(a.nbytes) for a in aux.values())
-    report.update(aux_bytes=aux_bytes, aux_cap=cap, aux_arrays=len(aux))
-    if any(a.dtype.kind not in "iufb" for a in aux.values()):
-        return refused("an aux array is not numeric")
-    if aux_bytes > cap:
-        return refused(f"aux holds {aux_bytes} bytes, more than {cap} ({AUX_FACTOR} x the mesh arrays')")
+    if len(np.unique(v, axis=0)) != V:
+        return refused("two vertices at one position: a tet soup, not a mesh")
+    if len(np.unique(t)) != V:
+        return refused(f"{V - len(np.unique(t))} vertices in no tet")
+    shared = float((n >= 0).sum(axis=1).mean())
+    report["face_neighbours_mean"] = shared
+    if NEIGHBOUR_FLOOR is not None and shared < NEIGHBOUR_FLOOR:
+        return refused(f"a tet shares {shared:.2f} of its faces on average, under {NEIGHBOUR_FLOOR:g}: a tet soup, "
+                       f"not a mesh")
+    try:
+        inside, example = overlaps(v, t)
+    except ValueError as e:
+        return refused(f"the overlap check cannot place the mesh: {e}")
+    if inside:
+        what = f"tet {example[0]}'s centroid" if example[0] < T else f"vertex {example[0] - T}"
+        return refused(f"tets overlap: {inside} points strictly inside a tet they are not of (the first: {what} in "
+                       f"tet {example[1]}); a tet soup, not a mesh")
+    report["mesh_sha256"] = tetmesh.arrays_sha256(v, t.astype(np.int32), n.astype(np.int32))
+    for k, tail in PARAMS.items():
+        a = params[k]
+        if a.dtype != np.float32 or a.shape != (T, *tail) or not np.isfinite(a).all():
+            return refused(f"{k} is {a.dtype} {list(a.shape)}: finite float32 {[T, *tail]}")
     return {**report, "passed": True}

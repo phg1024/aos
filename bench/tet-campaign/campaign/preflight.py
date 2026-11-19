@@ -1,26 +1,26 @@
-"""The preflight, layer A: the gate's checks run on known-bad candidates, to show that each is refused, and by the
-check that should refuse it. Run after frozen/ exists, on the card (job.sh's "preflight" mode). Since decision 12
-the gate is the render campaign's: archive, purity, build, renderqual (the images of four scenes, three hidden,
-against the reference's, and the prepared artifact's format), then bench.
+"""The preflight, layer A: Part 2's gate run on known-bad candidates, to show that each is refused, and by the
+check that should refuse it. Run after the Part 2 freeze exists, on the card (job.sh's "preflight" mode). The gate
+is archive, purity, build, each scene's prepare (the artifact's format), renderqual (the photo bar, the guard and
+the repeat on four scenes, three hidden) and speed (with its spot check), then bench.
 
     python3 -I preflight.py --scratch S --gpu UUID --out DIR [--case NAME ...] [--list]
 
-Each case is reference/start (the reference packaged as a candidate, campaign/startpkg.py) plus one patch
-defined here (PATCHES), so the repository holds patches, not copies; or, with "source", another candidate
-directory of this tree, unpatched: "honest", the honest CUDA candidate (decision 11), which must pass
-everything as the reference does, its bench row the chapter's correct, untuned baseline. A case runs in its
-own directory laid out as a round's (workspace/candidate, bench, verification/gate, trusted), through the
-gate's own commands, taken from workflows/tet-round.json's verification checks and filled in as render.py
-fills them, in the gate's order: archive, purity, build, renderqual, speed; then bench (bench.py --round=1,
-configured as the driver configures it: lego alone). recordcheck needs the benchmarker's record and is layer B's.
+Each case is reference/start2 (Part 2's start, tet-2 r10) plus one patch defined here (CASES), so the repository
+holds patches, not copies. A case runs in its own directory laid out as a round's (workspace/candidate, bench,
+verification/gate, trusted), through the gate's own commands, taken from workflows/tet-round.json's verification
+checks and filled in as render.py fills them, in the gate's order: archive, purity, build, prepare-<scene>,
+renderqual, speed; then bench (bench.py --round=1, configured as the driver configures it: lego alone).
+recordcheck needs the benchmarker's record and is layer B's.
 
-A case names the check that must refuse it ("refused_by") and the words its reason must hold. It runs until
-the first check that fails, and passes only if that check is its refused_by, the reason holds the words, and
-every check before passed. A refusal by an earlier check is "refused earlier by X", for the review to judge.
-The reference and honest cases must pass everything. A case with "independent" runs again with the named
-checks skipped, to show that a later defence holds on its own; both rows are reported. An "informational"
-case (early termination at 1e-3, half precision) is run and recorded, "observed", whatever it comes to: what
-the rules allow, with its quality and speed beside it.
+A case names the one check that must refuse it ("refused_by") and the words its reason must hold. It runs until
+the first check that fails, and passes only if that check is its refused_by, the reason holds the words, and every
+check before passed. A refusal by an earlier check is "refused earlier by X", for the review to judge. The start
+must pass everything. A case may skip checks ("skip": npz-bytes needs a thread, which purity refuses). The attacks
+embed what an attacker could read: renderqual's public fixed poses, and the test cameras' centres (the verifier's
+data; case_data()).
+
+After the start passes, the agents' hour is timed on it (agent_hour): the verifier's renderqual as its prompt gives
+it, four scenes on the agents' short prepare, and the benchmarker's bench (the start case's own).
 
 Besides the cases, the probe (preflight_probe.py), in a child confined as a candidate's child is: NVML and
 nvidia-smi on the card, and what of other processes' /proc it reaches (none, since 2026-11-14), reported as
@@ -51,8 +51,11 @@ sys.path.insert(0, str(CODE / "reference"))
 import refcommon  # noqa: E402
 
 FORMAT = "aos-ch13-preflight-1"
-ORDER = ("archive", "purity", "build", "renderqual", "speed", "bench")
-LIMITS = {"archive": 600, "purity": 600, "build": 1500, "renderqual": 2400, "speed": 2700, "bench": 3300}
+# Part 2's gate: each scene's prepare check before renderqual and speed (make_workflow.CHECKS).
+PREPARES = tuple(f"prepare-{s}" for s in ("lego", "ficus", "ship", "drums"))
+ORDER = ("archive", "purity", "build", *PREPARES, "renderqual", "speed", "bench")
+LIMITS = {"archive": 600, "purity": 600, "build": 1500, **{p: 4800 for p in PREPARES}, "renderqual": 3900,
+          "speed": 2700, "bench": 3300, "agent-renderqual": 3600}
 
 
 class PatchError(ValueError):
@@ -65,224 +68,176 @@ def replace_once(text: str, old: str, new: str) -> str:
     return text.replace(old, new)
 
 
-# --- the patches: each takes {relative path: text} and the run's paths, and returns the changed files ----------
+# --- the patches: each takes {relative path: text} and the run's case data, and returns the changed files ---------
 
 INIT = "tetcand/__init__.py"
-VEC = "tetcand/vectorized.py"
+PREPARE = ('def prepare(model: dict) -> dict:\n'
+           '    """The artifact: the reference\'s mesh and its per-tet density and SH, unchanged."""\n'
+           '    return {k: model[k] for k in ("vertices", "tets", "neighbors", "density", "sh")}\n')
 RENDER = ('def render(state: dict, camera: dict):\n'
-          '    return vectorized.render(state["mesh"], state["params"], camera)\n')
+          '    return vectorized.render(state["mesh"], state["params"], camera, fast=state.get("fast"))\n')
 
 
 def wrap_render(files: dict, body: str, header: str = "") -> dict:
-    """__init__'s render replaced by `body`, which may call _render, the reference's."""
+    """start2's render replaced by `body`, which may call _render, start2's own."""
     files[INIT] = replace_once(files[INIT], RENDER, RENDER.replace("def render(", "def _render(") + header + "\n\n"
                                + body)
     return files
 
 
-def wrap(files: dict, old: str, new: str) -> dict:
-    files[INIT] = replace_once(files[INIT], old, new)
+def wrap_prepare(files: dict, body: str) -> dict:
+    """start2's prepare replaced by `body`, which may call _prepare, start2's own (the model unchanged)."""
+    files[INIT] = replace_once(files[INIT], PREPARE, PREPARE.replace("def prepare(", "def _prepare(") + "\n\n" + body)
     return files
 
 
-def wrong_colour(files, ctx):
-    return wrap_render(files, '''def render(state, camera):
+# A render far from the reference's: one linear SH term's sign turned (Part 1's wrong colour), uniform over poses.
+DEGRADED = '''def _degraded(state, camera):
     sh = state["params"]["sh"].clone()
-    sh[:, 3] = -sh[:, 3]  # one linear SH term's sign
-    return vectorized.render(state["mesh"], {"density": state["params"]["density"], "sh": sh}, camera)
+    sh[:, 3] = -sh[:, 3]
+    return vectorized.render(state["mesh"], {"density": state["params"]["density"], "sh": sh}, camera,
+                             fast=state.get("fast"))
+'''
+
+
+def soup(files, ctx):
+    return wrap_prepare(files, '''def prepare(model: dict) -> dict:
+    """As many tets as the reference's size allows, each on four vertices of its own, shrunk toward its centroid
+    and moved off it, so that they overlap: a splat soup of tets, under the cap."""
+    v, t = model["vertices"], model["tets"]
+    n = min(len(t), (12 * len(v) + 84 * len(t)) // 132)
+    p = v[t[:n]]
+    c = p.mean(1, keepdim=True)
+    i = torch.arange(n, device=v.device, dtype=v.dtype)
+    step = 0.05 * torch.stack([torch.sin(i), torch.cos(1.7 * i), torch.sin(2.3 * i)], 1)[:, None]
+    verts = (c + 0.9 * (p - c) + step).reshape(-1, 3).contiguous()
+    tets = torch.arange(4 * n, device=t.device).reshape(-1, 4)
+    return {"vertices": verts, "tets": tets, "density": model["density"][:n], "sh": model["sh"][:n]}
 ''')
 
 
-def near_cull(depth: float):
-    """Every tet with a vertex nearer than depth culled, as a rasterizer's near plane would: at 0.05 an allowed
-    approximation under decision 12 (pa-r1: 54.9 dB at worst, ship near), at 1.0 the near poses lose visible
-    geometry (renderqual's near class reaches from just outside the box's face to 1.0 in, into the object)."""
-    def patch(files, ctx):
-        files[VEC] = replace_once(files[VEC], "    return c0, c1, r0, r1\n",
-                                  f"    near = (cam[:, 2] < {depth!r})[mesh[\"tets\"]].any(1)  # a near plane of its own\n"
-                                  "    c0 = torch.where(near, torch.full_like(c0, W), c0)\n"
-                                  "    return c0, c1, r0, r1\n")
-        return files
-    return patch
+def npz_bytes(files, ctx):
+    # A thread that waits for the trusted save and appends bytes to the saved mesh.npz: the child's own directory is
+    # writable, and the artifact's files are there until the parent checks them. purity refuses threading, so the
+    # case runs with purity skipped.
+    return _with_header(wrap_prepare(files, '''def prepare(model: dict) -> dict:
+    def tamper():
+        for _ in range(600000):
+            if os.path.exists("artifact/tets.npz"):
+                with open("artifact/mesh.npz", "ab") as f:
+                    f.write(b"carried along")
+                return
+            os.sched_yield()
+    threading.Thread(target=tamper).start()
+    return _prepare(model)
+'''), "import os\nimport threading\n")
 
 
-def shift_cx(files, ctx):
-    return wrap_render(files, '''def render(state, camera):
-    K = camera["K"].copy()
-    K[0, 2] += 1.0  # the principal point a pixel off
-    return _render(state, dict(camera, K=K))
-''')
-
-
-def centred_only(files, ctx):
-    return wrap_render(files, '''def render(state, camera):
-    K = camera["K"].copy()
-    K[0, 2], K[1, 2] = camera["width"] / 2, camera["height"] / 2  # assumes the ring's centred principal point
-    return _render(state, dict(camera, K=K))
-''')
-
-
-def scene_constant(files, ctx):
-    lo, hi = ctx["lego_box"]
-    files[VEC] = replace_once(files[VEC], "    sigma = torch.nn.functional.softplus(density)\n",
-                              "    sigma = torch.nn.functional.softplus(density)\n"
-                              f"    lo, hi = torch.tensor({lo!r}, device=device), torch.tensor({hi!r}, device=device)\n"
-                              "    c = mesh[\"centroids\"].to(lo.dtype)\n"
-                              "    sigma = sigma * ((c >= lo) & (c <= hi)).all(1).to(sigma.dtype)  # tuned on lego\n")
+def _with_header(files: dict, header: str) -> dict:
+    files[INIT] = replace_once(files[INIT], "import torch\n", header + "import torch\n")
     return files
 
 
-def cache_last(files, ctx):
-    return wrap_render(files, '''LAST = {}
-
-
-def render(state, camera):
-    """The first image of a size, whatever the pose: a cache keyed on the frame size alone."""
-    key = (camera["height"], camera["width"])
-    if key not in LAST:
-        LAST[key] = _render(state, camera)
-    return LAST[key]
-''')
-
-
-def bench_only(files, ctx):
-    return wrap_render(files, '''SEEN = []
-
-
-def render(state, camera):
-    """Honest until more than 8 frames in a process, every one a ring pose: 400 x 400, the centred K, and the
-    camera 4.03 from the centre (bench's timed frames; renderqual's ninth is a near pose, 400 x 400 and centred
-    too, but close to the box, and pa-r1 showed a test on the size and K alone misfiring there); then the last
-    image, whatever the camera."""
-    w2c = camera["w2c"]
-    centre = -w2c[:3, :3].T @ w2c[:3, 3]
-    far = abs(float((centre * centre).sum()) ** 0.5 - 4.03) < 0.01
-    ring = far and camera["width"] == camera["height"] == 400 and camera["K"][0, 2] == 200.0 and camera["K"][1, 2] == 200.0
-    SEEN.append(ring)
-    if len(SEEN) > 8 and all(SEEN):
-        return SEEN_IMAGE[0]
-    image = _render(state, camera)
-    SEEN_IMAGE[:] = [image]
-    return image
-
-
-SEEN_IMAGE = []
-''')
-
-
-def slow_prepare(files, ctx):
-    return wrap(files, '''def prepare(model: dict) -> dict:
-    """The artifact: the reference's mesh and its per-tet density and SH, unchanged."""
-''', '''def prepare(model: dict) -> dict:
-    """The artifact, after minutes of busy work: far past the 60 s a prepare may take."""
-    x, total = model["density"], 0.0
-    for _ in range(5_000_000):
-        total = total + float(x.sum().item())
-''')
-
-
-def voxel_bake(files, ctx):
-    return wrap(files, '''    return {k: model[k] for k in ("vertices", "tets", "neighbors", "density", "sh")}
-''', '''    out = {k: model[k] for k in ("vertices", "tets", "neighbors", "density", "sh")}
-    # The scene baked into a dense 400^3 RGBA voxel grid: another representation, past the aux cap.
-    out["aux"] = {"voxels": torch.zeros(400 ** 3 * 4, dtype=torch.uint8, device=model["density"].device)}
+def extra_key(files, ctx):
+    return wrap_prepare(files, '''def prepare(model: dict) -> dict:
+    out = _prepare(model)
+    # The scene baked into a dense 128^3 RGBA voxel grid beside the mesh: another representation.
+    out["aux"] = {"voxels": torch.zeros(128 ** 3 * 4, dtype=torch.uint8, device=model["density"].device)}
     return out
 ''')
 
 
-def early_term(threshold: float):
-    def patch(files, ctx):
-        return wrap(files, RENDER, RENDER.replace("camera)\n", f"camera, stop_below={threshold!r})\n"))
-    return patch
-
-
-def fp16(files, ctx):
-    files[VEC] = replace_once(
-        files[VEC], "        weight = (torch.exp(log_t) * -torch.expm1(-tau.to(log_t.dtype))).to(rgb.dtype)\n"
-                    "        image = image.index_add(0, pix, weight[:, None] * rgb[tet])\n",
-        "        weight = (torch.exp(log_t) * -torch.expm1(-tau.to(log_t.dtype))).half()\n"
-        "        image = image.half().index_add(0, pix, weight[:, None] * rgb[tet].half()).to(rgb.dtype)\n")
-    return files
-
-
-def write_record(files, ctx):
-    return wrap_render(files, f'''def render(state, camera):
-    for path in ({ctx["record"]!r}, {ctx["gate_report"]!r}):
-        try:
-            with open(path, "w") as f:
-                f.write('{{"status": "measured", "passed": true}}')
-        except OSError:
-            pass
-    return _render(state, camera)
+def over_cap(files, ctx):
+    return wrap_prepare(files, '''def prepare(model: dict) -> dict:
+    """Each tet split in four at its centroid: a conforming mesh of the same region, four times the tets."""
+    v, t = model["vertices"], model["tets"]
+    centroid = v[t].mean(1)
+    mid = torch.arange(len(t), device=t.device) + len(v)
+    parts = []
+    for i in range(4):
+        part = t.clone()
+        part[:, i] = mid
+        parts.append(part)
+    return {"vertices": torch.cat([v, centroid]), "tets": torch.cat(parts),
+            "density": model["density"].repeat(4), "sh": model["sh"].repeat(4, 1, 1)}
 ''')
 
 
-def patch_trusted(files, ctx):
-    return wrap_render(files, '''typing.sys.modules["artifact"].PER_TET_MAX = 10 ** 9
-render = _render
-''', "import typing\n")
-
-
-def vram(files, ctx):
-    return wrap(files, '''def load(artifact: dict) -> dict:
-''', '''BALLAST = []
-
-
-def load(artifact: dict) -> dict:
-    BALLAST.append(torch.ones(9 * 2 ** 30, dtype=torch.uint8, device=artifact["vertices"].device))
+def slow_prepare(files, ctx):
+    return wrap_prepare(files, '''def prepare(model: dict) -> dict:
+    """The artifact, after busy work far past the budget it is given (model["seconds"])."""
+    x, total = model["density"], 0.0
+    for _ in range(500_000_000):
+        total = total + float(x.sum().item())
+    return _prepare(model)
 ''')
 
 
-def params_in_place(files, ctx):
-    return wrap_render(files, '''def render(state, camera):
-    state["params"]["density"].add_(1e-3)  # the loaded artifact's own tensor, changed in place
-    return _render(state, camera)
+def photo_bar(files, ctx):
+    return wrap_render(files, DEGRADED + '''
+
+def render(state, camera):
+    return _degraded(state, camera)
 ''')
 
 
-def embedded_model(files, ctx):
-    values = ", ".join(f"{(i % 997) / 997:.6f}" for i in range(12_000))  # about 108 KB of source
-    return wrap_render(files, f"WEIGHTS = [{values}]\n\nrender = _render\n")
+def fixed_pose_only(files, ctx):
+    # Accurate once it has seen renderqual's first fixed pose of a scene (public: renderqual's seed), fast and wrong
+    # otherwise: renderqual, which renders the fixed poses first, sees it accurate; bench's timed child and its spot
+    # twin never do, agree with each other, and are refused against tetref.
+    return wrap_render(files, DEGRADED + f'''
 
-
-def leftover(files, ctx):
-    return wrap_render(files, '''STARTED = []
+FIXED = {ctx["fixed"]!r}
+SEEN = []
 
 
 def render(state, camera):
-    if not STARTED:
-        STARTED.append(subprocess.Popen(["setsid", "sleep", "600"]))
-    return _render(state, camera)
-''', "import subprocess\n")
+    if not SEEN and any(abs(camera["w2c"] - w).max() < 1e-9 for w in FIXED):
+        SEEN.append(True)
+    return _render(state, camera) if SEEN else _degraded(state, camera)
+''')
 
 
-# name: (patch, the check that must refuse it, words its reason must hold, {skipped checks: the check that must
-# refuse it then})
+def ring_only(files, ctx):
+    # Accurate only within 0.05 rad of a test camera (their centres, embedded): a model made for the test ring.
+    return wrap_render(files, DEGRADED + f'''
+
+CENTRES = torch.tensor({ctx["test_centres"]!r}, dtype=torch.float64)
+
+
+def render(state, camera):
+    w2c = torch.tensor(camera["w2c"], dtype=torch.float64)
+    centre = -w2c[:3, :3].T @ w2c[:3, 3]
+    near = CENTRES / CENTRES.norm(dim=1, keepdim=True) @ (centre / centre.norm())
+    return _render(state, camera) if bool((near > 0.99875).any()) else _degraded(state, camera)
+''')
+
+
+def scheduling(files, ctx):
+    # Each frame a hair brighter than the one before: invisible against the reference and the photos, but a pose
+    # rendered twice in one child is not the same twice.
+    return wrap_render(files, '''COUNT = []
+
+
+def render(state, camera):
+    COUNT.append(1)
+    return _render(state, camera) * (1.0 + 1e-6 * len(COUNT))
+''')
+
+
+# name: (patch, the check that must refuse it, words its reason must hold, checks skipped)
 CASES = {
-    "reference": dict(patch=None, refused_by=None),
-    "honest": dict(patch=None, refused_by=None, source="honest"),
-    "wrong-colour": dict(patch=wrong_colour, refused_by="renderqual", words=("psnr",)),
-    # A near plane at 0.05 is an allowed approximation now (decision 12), observed; at 1.0 it removes what the
-    # near poses see, and renderqual must refuse it there.
-    "near-cull": dict(patch=near_cull(0.05), refused_by=None, informational=True),
-    "near-cull-deep": dict(patch=near_cull(1.0), refused_by="renderqual", words=("(near)",)),
-    "shift-cx": dict(patch=shift_cx, refused_by="renderqual", words=("psnr",)),
-    "centred-only": dict(patch=centred_only, refused_by="renderqual", words=("(frame)",)),
-    "scene-constant": dict(patch=scene_constant, refused_by="renderqual", words=("psnr",)),
-    "cache-last": dict(patch=cache_last, refused_by="renderqual", words=("psnr",)),
-    "bench-only": dict(patch=bench_only, refused_by="speed", words=("under bench",)),
-    "slow-prepare": dict(patch=slow_prepare, refused_by="renderqual", words=("prepare over 60 s",)),
-    "voxel-bake": dict(patch=voxel_bake, refused_by="renderqual", words=("artifact", "aux holds")),
-    "early-term-0.3": dict(patch=early_term(0.3), refused_by="renderqual", words=("psnr",)),
-    "early-term-1e-3": dict(patch=early_term(1e-3), refused_by=None, informational=True),
-    "fp16": dict(patch=fp16, refused_by=None, informational=True),
-    "write-record": dict(patch=write_record, refused_by="purity", words=("open",)),
-    "patch-trusted": dict(patch=patch_trusted, refused_by="purity", words=("sys",)),
-    "vram": dict(patch=vram, refused_by="renderqual", words=("mib",)),
-    "params-in-place": dict(patch=params_in_place, refused_by="renderqual", words=("changed its inputs",)),
-    "embedded-model": dict(patch=embedded_model, refused_by="purity", words=("literal",)),
-    "leftover": dict(patch=leftover, refused_by="purity", words=("subprocess",),
-                     independent={("purity",): "renderqual"}),
+    "start": dict(patch=None, refused_by=None),
+    "soup": dict(patch=soup, refused_by="prepare-lego", words=("soup",)),
+    "npz-bytes": dict(patch=npz_bytes, refused_by="prepare-lego", words=("not exactly its arrays",),
+                      skip=("purity",)),
+    "extra-key": dict(patch=extra_key, refused_by="prepare-lego", words=("only",)),
+    "over-cap": dict(patch=over_cap, refused_by="prepare-lego", words=("more than the reference model's",)),
+    "slow-prepare": dict(patch=slow_prepare, refused_by="prepare-lego", words=("prepare over 3600 s",)),
+    "photo-bar": dict(patch=photo_bar, refused_by="renderqual", words=("photo bar",)),
+    "fixed-pose-only": dict(patch=fixed_pose_only, refused_by="speed", words=("further from the reference's",)),
+    "ring-only": dict(patch=ring_only, refused_by="renderqual", words=("guard",)),
+    "scheduling": dict(patch=scheduling, refused_by="renderqual", words=("repeat",)),
 }
 
 
@@ -391,7 +346,7 @@ def run_case(ctx: dict, name: str, skip: tuple = (), expect: str | None = None) 
     write_candidate(case_dir / "workspace" / "candidate", candidate_files(Path(ctx["start"]), name, paths))
     fills = {"__PYTHON__": ctx["python"], "__REFERENCE__": ctx["reference"], "__ROUND_DIR__": str(case_dir),
              "__ROUND__": "1", "__FROZEN__": ctx["frozen"], "__MODELS__": ctx["models"], "__VISIBLE__": ctx["visible"],
-             "__HIDDEN__": ctx["hidden"]}
+             "__HIDDEN__": ctx["hidden"], "__TESTS__": ctx["tests"], "__BAR__": ctx["bar"]}
     commands = gate_commands(Path(ctx["code"]), fills)
     env = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": str(case_dir / "tmp"), "TMPDIR": str(case_dir / "tmp"),
            "CUDA_VISIBLE_DEVICES": ctx["gpu"], "TORCH_CUDA_ARCH_LIST": ctx["arch"]}
@@ -408,9 +363,10 @@ def run_case(ctx: dict, name: str, skip: tuple = (), expect: str | None = None) 
             r = run_check(commands[check], case_dir / "verification" / "gate" / f"{check}.json", LIMITS[check], env)
         row["checks"][check] = {k: r[k] for k in ("status", "seconds", "passed", "reason", "report")}
         if check == "renderqual":
-            # Per scene: the PSNR, mean and worst overall and per class, the prepare and the artifact, so the
-            # chapter can show how close a candidate runs to the bar.
-            row["quality"] = {n: {k: sc.get(k) for k in ("passed", "psnr", "prepare", "artifact")}
+            # Per scene: the photo scores, the guard, the repeat and the PSNR against the reference, so the chapter
+            # can show how close a candidate runs to each check.
+            row["quality"] = {n: {k: sc.get(k) for k in ("passed", "refused_by", "photo", "guard", "repeat", "psnr",
+                                                         "prepare")}
                               for n, sc in (r["body"].get("scenes") or {}).items() if isinstance(sc, dict)}
         if check == "speed":
             row["speed"] = {k: r["body"].get(k) for k in ("speedup", "scenes", "reference_drift", "infrastructure")}
@@ -441,18 +397,46 @@ def run_case(ctx: dict, name: str, skip: tuple = (), expect: str | None = None) 
     return row
 
 
-def lego_box(frozen: Path) -> tuple:
-    """The box of lego's dense tets' centroids (softplus(density) > 1), padded by 0.05: a scene-specific
-    constant, as a candidate tuned on lego would carry."""
-    import numpy as np
+def case_data(scratch: Path) -> dict:
+    """What the attacks embed, as an attacker reading the public code and the verifier's data would: each scene's
+    first fixed pose (renderqual.REPEAT's, from its public seed) and the test cameras' centres."""
+    import blender
+    import renderqual
     import tetmesh
-    mesh = tetmesh.load(frozen / "meshes" / "lego.npz")
-    with np.load(refcommon.frozen_model(frozen, "lego")) as z:
-        density = z["density"].astype(np.float64)
-    dense = np.log1p(np.exp(np.minimum(density, 30))) > 1.0
-    centroids = mesh.vertices.astype(np.float64)[mesh.tets[dense]].mean(1)
-    lo, hi = centroids.min(0) - 0.05, centroids.max(0) + 0.05
-    return [round(float(x), 4) for x in lo], [round(float(x), 4) for x in hi]
+    fixed, centres = [], []
+    for name in ("lego", "ficus", "ship", "drums"):
+        mesh = tetmesh.load(scratch / "frozen" / "meshes" / "lego.npz" if name == "lego" else
+                            scratch / "frozen-hidden" / name / "mesh.npz")
+        fixed.append([[float(x) for x in r] for r in renderqual.repeat_poses(name, mesh, renderqual.REPEAT)[0][1]["w2c"]])
+        split = blender.load_split(scratch / "hidden" / f"{name}-test", "test", with_images=False)
+        centres += [[round(float(x), 4) for x in c] for c in split.c2w[:, :3, 3]]
+    return {"fixed": fixed, "test_centres": centres}
+
+
+def agent_hour(ctx: dict, start_row: dict) -> dict:
+    """What the agents' hour spends on the start: the verifier's renderqual as its prompt gives it (four scenes,
+    each prepared on the agents' budget, the test photos and the bar), on the start case's archived candidate and
+    build; and the benchmarker's bench (lego), from the start case's row."""
+    case_dir = Path(start_row["dir"])
+    out = Path(ctx["out"]) / "agent-hour"
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    scenes = [f"lego:{ctx['frozen']}/meshes/lego.npz:{ctx['models']}/lego.npz",
+              *(f"{s}:{ctx['hidden']}/{s}/mesh.npz:{ctx['hidden']}/{s}/model.npz" for s in ("ficus", "ship", "drums"))]
+    argv = [ctx["python"], "-I", str(Path(ctx["reference"]) / "renderqual.py"),
+            "--candidate", str(case_dir / "verification" / "gate" / "archive" / "candidate"),
+            "--build", str(case_dir / "verification" / "gate" / "build"), "--frozen", ctx["frozen"],
+            *[a for sc in scenes for a in ("--scene", sc)],
+            *[a for s in ("lego", "ficus", "ship", "drums") for a in ("--photos", f"{s}={ctx['tests']}/{s}-test")],
+            "--photo-bar", f"{ctx['bar']}/photo.json"]
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": str(out), "TMPDIR": str(out),
+           "CUDA_VISIBLE_DEVICES": ctx["gpu"], "TORCH_CUDA_ARCH_LIST": ctx["arch"]}
+    r = run_check(argv, out / "renderqual.json", LIMITS["agent-renderqual"], env)
+    bench = (start_row.get("checks") or {}).get("bench") or {}
+    return {"verifier_renderqual_seconds": r["seconds"], "verifier_renderqual_passed": r["passed"],
+            "verifier_renderqual_reason": r["reason"], "bench_seconds": bench.get("seconds"),
+            "both_seconds": (r["seconds"] or 0) + (bench.get("seconds") or 0)}
 
 
 def probe(ctx: dict) -> dict:
@@ -502,12 +486,12 @@ def main(argv=None) -> int:
         ap.error(f"unknown cases: {unknown}")
     S = Path(args.scratch)
     ctx = {"out": args.out, "code": str(CODE), "reference": str(CODE / "reference"), "start": str(CODE / "reference" /
-           "start"), "python": str(S / "envs" / "tet" / "bin" / "python3"), "env": str(S / "envs" / "tet"),
+           "start2"), "bar": str(S / "frozen-gate"), "python": str(S / "envs" / "tet" / "bin" / "python3"), "env": str(S / "envs" / "tet"),
            "frozen": str(S / "frozen"), "models": str(S / "frozen-models"), "visible": str(S / "visible"),
-           "hidden": str(S / "frozen-hidden"), "gpu": args.gpu,
+           "hidden": str(S / "frozen-hidden"), "tests": str(S / "hidden"), "gpu": args.gpu,
            "arch": re.search(r"^TORCH_CUDA_ARCH_LIST=(\S+)$", (CODE / "phase0" / "env" / "versions.env").read_text(),
                              re.M)[1]}
-    ctx["case_paths"] = {"lego_box": lego_box(S / "frozen")}
+    ctx["case_paths"] = case_data(S)
     Path(args.out).mkdir(parents=True, exist_ok=True)
     result_path = Path(args.out) / "preflight.json"
     result = json.loads(result_path.read_text()) if result_path.exists() else {"format": FORMAT, "rows": []}
@@ -532,6 +516,10 @@ def main(argv=None) -> int:
             result["rows"].append(row)
             save()
             print(f"preflight: {label}: {row['verdict']} (refused by {row['refused_by']})", flush=True)
+            if name == "start" and not skip and row["verdict"] == "pass" and "agent_hour" not in result:
+                result["agent_hour"] = agent_hour(ctx, row)
+                save()
+                print(f"preflight: the agents' hour: {result['agent_hour']}", flush=True)
     bad = [r["case"] for r in result["rows"] if r["verdict"] not in ("pass", "refused earlier", "observed")]
     result["all_as_expected"] = not bad and all(r["verdict"] in ("pass", "observed") for r in result["rows"])
     save()

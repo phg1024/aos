@@ -1,5 +1,5 @@
-"""Tests for reference/bench.py (decision 12: per-scene render speed, the geometric mean) and childrun.py's
-pipe. numpy only.
+"""Tests for reference/bench.py (decision 12: per-scene render speed, the geometric mean; Part 2: the gate's
+prepared artifacts, and the spot check against the candidate's own frames) and childrun.py's pipe. numpy only.
 
 A stub stands in for the interpreter that runs preparechild.py and renderchild.py: a prepare that speaks the
 pipe protocol and saves the model as the artifact, and a render child that answers each pose (or misbehaves,
@@ -45,10 +45,12 @@ mode = json.loads((here / "mode.json").read_text())["mode"]
 script, spec = Path(sys.argv[2]).name, json.loads(sys.argv[3])
 out = Path(spec["out"])
 
-def image(camera, reference):
+def image(camera, timed, reference=False):
     v = 0.5 + 0.1 * np.sin(camera["w2c"][0][3])
-    if mode == "cheat" and not reference:
-        v += 0.2  # fast only when benchmarked: a different image
+    if mode == "cheat" and timed:
+        v += 0.2  # fast only when benchmarked: a different image from its own outside the timing
+    if mode == "fast-wrong" and not reference:
+        v += 0.2  # wrong wherever renderqual's fixed poses are not seen: timed child and twin agree
     return np.full((camera["height"], camera["width"], 3), v, np.float32)
 
 if script == "preparechild.py":
@@ -62,6 +64,8 @@ if script == "preparechild.py":
               "sh": z["sh"]}}
     if mode == "voxel":
         arrays["aux"] = {{"voxels": np.zeros(4_000_000, np.float32)}}
+    if mode == "bigger":
+        arrays["sh"] = np.concatenate([z["sh"], z["sh"]], axis=1)  # a richer colour per tet: not the layout
     print("prepared " + nonce, flush=True)
     artifact.save(arrays, Path(spec["artifact"]))
     print("saved", flush=True)
@@ -70,7 +74,7 @@ reference = spec.get("renderer") == "tetref"
 start = str(spec.get("build", "")).endswith("start-build")
 if spec["poses"] is not None:
     for k, cam in enumerate(spec["poses"]):
-        np.save(out / f"pose-{{k}}.npy", image(cam, reference))
+        np.save(out / f"pose-{{k}}.npy", image(cam, False, reference))
     (out / "results.json").write_text('{{"inputs_unchanged": true}}')
     sys.exit(0)
 print("candidate chatter on stdout", flush=True) if mode == "chatty" else None
@@ -84,7 +88,7 @@ for line in sys.stdin:
             np.save(out / f"pose-{{i}}.npy", im)
         sys.stdout.write("saved\\n"); sys.stdout.flush()
         sys.exit(0)
-    images[r["i"]] = image(r["camera"], reference)
+    images[r["i"]] = image(r["camera"], True)
     time.sleep(0.02 if start and mode == "slow_reference" else 0.002)
     nonce = "0" * 16 if mode == "fake_ack" else r["nonce"]
     sys.stdout.write(f"done {{r['i']}} {{nonce}}\\n"); sys.stdout.flush()
@@ -129,9 +133,15 @@ class Tmp(unittest.TestCase):
                        "frozen": str(self.frozen), "env": "/env", "gpu": None, "scenes": self.scenes}
 
     def freeze(self, ms: dict):
+        import artifact
+        sizes = {}
+        for s in self.scenes:
+            mesh = tetmesh.load(Path(s["mesh"]))
+            sizes[s["name"]] = artifact.size(len(mesh.vertices), len(mesh.tets))
         (self.frozen / "freeze.json").write_text(json.dumps({
             "reference": {"scenes": {k: {"ms": v} for k, v in ms.items()}}, "scenes": self.hashes,
-            "quality": {"psnr_mean_min": 40.0, "psnr_worst_min": 35.0}}))
+            "prepare_seconds": 3600.0, "agent_prepare_seconds": 180.0, "artifact": {"max_bytes": sizes},
+            "guard": {"db": 1.0, "cap": 50.0}, "visible": ["lego"]}))
 
     def mode(self, m: str):
         (self.stub.parent / "mode.json").write_text(json.dumps({"mode": m}))
@@ -179,8 +189,8 @@ class BenchTest(Tmp):
         self.assertIsNone(r["speedup"])
 
     def test_refusals(self):
-        for mode, want in (("crash", "lego prepare"), ("cheat", "under bench"), ("voxel", "lego artifact: aux holds"),
-                           ("fake_ack", "not the child's")):
+        for mode, want in (("crash", "lego prepare"), ("cheat", "under bench"), ("voxel", "lego prepare"),
+                           ("bigger", "lego artifact: sh is float32 ["), ("fake_ack", "not the child's")):
             with self.subTest(mode=mode):
                 r = self.run_bench(mode)
                 self.assertEqual(r["status"], "refused")
@@ -234,30 +244,125 @@ class BenchTest(Tmp):
         self.assertEqual((record["tool"], record["round"]), ("bench.py", 7))
         self.assertTrue((self.bench_dir / "bench.log").exists())
 
+    def prepared(self, b: Path) -> dict:
+        """Each scene's prepare check, as the gate runs it before speed: {name: its report}."""
+        import prepare
+        out = {}
+        for s in self.scenes:
+            report = prepare.check(self.candidate, b, self.frozen, (s["name"], Path(s["mesh"]), Path(s["model"])),
+                                   self.base / "prepared" / s["name"], "cpu", no_confinement, str(self.stub),
+                                   health=lambda: True)
+            self.assertTrue(report["passed"], report["reason"])
+            out[s["name"]] = self.base / f"prepare-{s['name']}.json"
+            out[s["name"]].write_text(json.dumps(report))
+        return out
+
+    def renderqual_report(self, prepared: dict, worst: float = 40.0) -> Path:
+        """The gate's renderqual report, as speed reads it: passed, each scene on its prepare check's artifact."""
+        path = self.base / "renderqual.json"
+        path.write_text(json.dumps({"passed": True, "scenes": {
+            n: {"passed": True, "psnr": {"worst": worst - 10, "classes": {"ring": {"worst": worst},
+                                                                     "near": {"worst": worst - 10}}},
+                "prepare": {"artifact_sha256": json.loads(Path(r).read_text())["artifact_sha256"]}}
+            for n, r in prepared.items()}}))
+        return path
+
     def test_the_gate_check(self):
         import build
         b = self.base / "gate-build"
         self.assertTrue(build.build(self.candidate, b)["passed"])
         self.mode("ok")
+        prepared = self.prepared(b)
         scenes = [(s["name"], Path(s["mesh"]), Path(s["model"])) for s in self.scenes]
         work = self.base / "gate-work"
         work.mkdir()
-        with mock.patch.object(bench, "DRIFT", 100.0):
-            r = bench.gate(self.candidate, b, self.frozen, scenes, str(self.stub), no_confinement, None, lambda: True,
-                           "cpu", workdir=work)
+        rq = self.renderqual_report(prepared)
+
+        def gate(**kw):
+            with mock.patch.object(bench, "DRIFT", 100.0):
+                return bench.gate(self.candidate, b, self.frozen, kw.get("scenes", scenes), kw.get("prepared", prepared),
+                                  kw.get("rq", rq), str(self.stub), no_confinement, None, lambda: True, "cpu",
+                                  workdir=work)
+        import prepare
+        with mock.patch.object(bench, "DRIFT", 100.0), \
+                mock.patch.object(prepare, "prepare_scene", wraps=prepare.prepare_scene) as again:
+            r = gate()
         self.assertTrue(r["passed"], r["reason"])
+        # The gate's artifacts are timed, never prepared again: the one prepare is the drift check's reference.
+        self.assertEqual([Path(c.args[3]).name for c in again.call_args_list], ["start-build"])
         self.assertEqual((r["check"], sorted(r["scenes"])), ("speed", ["ficus", "lego"]))
         self.assertAlmostEqual(r["speedup"], math.exp(sum(math.log(x["speedup"]) for x in r["scenes"].values()) / 2))
+        lego = json.loads(prepared["lego"].read_text())
+        self.assertEqual(r["scenes"]["lego"]["artifact_sha256"], lego["artifact_sha256"])
         self.assertEqual(list(work.iterdir()), [])
         self.mode("cheat")
-        r = bench.gate(self.candidate, b, self.frozen, scenes, str(self.stub), no_confinement, None, lambda: True,
-                       "cpu", workdir=work)
+        r = gate()
         self.assertFalse(r["passed"])
-        self.assertIn("under bench", r["reason"])
+        self.assertIn("differs under bench from the same candidate's frame outside it", r["reason"])
         self.assertIsNone(r["infrastructure"])
+        self.mode("ok")
+        self.assertIn("every scene's prepare check", gate(prepared={"lego": prepared["lego"]})["reason"])
+        # Fast and wrong outside renderqual's view, its timed frames and its twin agreeing: the floor against the
+        # reference's render refuses it (renderqual's worst ring pose, not near, clamped at the guard's cap, less
+        # SPOT_MARGIN).
+        self.mode("fast-wrong")
+        r = gate()
+        self.assertFalse(r["passed"])
+        self.assertIn("further from the reference's than renderqual saw", r["reason"])
+        self.assertEqual(r["spot_floors"], {"lego": 37.0, "ficus": 37.0})
+        self.mode("ok")
+        r = gate(rq=self.renderqual_report(prepared, worst=120.0))
+        self.assertTrue(r["passed"], r["reason"])
+        self.assertEqual(r["spot_floors"]["lego"], 47.0)  # an exact renderer's noise clamped at the cap
+        self.assertGreater(min(r["scenes"]["lego"]["spot_reference"]["psnr"]), 47.0)
+        bad = json.loads(rq.read_text())
+        bad["scenes"]["ficus"]["prepare"]["artifact_sha256"] = "0" * 64
+        (self.base / "rq-bad.json").write_text(json.dumps(bad))
+        self.assertIn("renderqual judged another artifact", gate(rq=self.base / "rq-bad.json")["reason"])
+        self.assertIn("no renderqual report", gate(rq=self.base / "missing.json")["reason"])
+        # An artifact changed after its prepare check is refused, not timed.
+        art = self.base / "prepared" / "lego"
+        os.chmod(art, 0o755)
+        os.chmod(art / "tets.npz", 0o644)
+        (art / "tets.npz").write_bytes((art / "tets.npz").read_bytes() + b"\0")
+        r = gate()
+        self.assertFalse(r["passed"])
+        self.assertIn("lego: the prepare check's artifact: lego's artifact hashes to", r["reason"])
         (self.candidate / "tetcand" / "x.py").write_text("")
-        self.assertFalse(bench.gate(self.candidate, b, self.frozen, scenes, str(self.stub), no_confinement, None,
-                                    lambda: True, "cpu", workdir=work)["passed"])  # not the build's candidate
+        self.assertFalse(gate()["passed"])  # not the build's candidate
+
+    def test_the_spot_check_renders_through_renderqual_entry_point(self):
+        # Book's condition on G4: the spot check's twin is rendered as renderqual renders the candidate it judges
+        # (renderchild.py, the candidate's setup), so a candidate cannot tell the two apart.
+        import build
+        import fitrun
+        import renderqual
+        b = self.base / "gate-build"
+        self.assertTrue(build.build(self.candidate, b)["passed"])
+        prepared = self.prepared(b)
+        real, seen = fitrun.run, []
+
+        def logged(argv, *a, **kw):
+            seen.append((Path(argv[2]), sorted(json.loads(argv[3]))))
+            return real(argv, *a, **kw)
+        scenes = [(s["name"], Path(s["mesh"]), Path(s["model"])) for s in self.scenes[:1]]
+        rq = self.renderqual_report({"lego": prepared["lego"]})
+        with mock.patch.object(fitrun, "run", side_effect=logged), mock.patch.object(bench, "DRIFT", 100.0):
+            r = bench.gate(self.candidate, b, self.frozen, scenes, {"lego": prepared["lego"]}, rq, str(self.stub),
+                           no_confinement, None, lambda: True, "cpu", workdir=self.base)
+            self.assertTrue(r["passed"], r["reason"])
+            spot = [x for x in seen if "build" in x[1]]
+            seen.clear()
+            report = renderqual.check(self.candidate, b, self.frozen, scenes, quick=True, device="cpu",
+                                      confine=no_confinement, python=str(self.stub), health=lambda: True,
+                                      workdir=self.base)
+            judged = [x for x in seen if "build" in x[1]]
+        self.assertTrue(report["passed"], report.get("reason"))
+        self.assertEqual(len(spot), 1)
+        self.assertEqual(len(judged), 1)
+        self.assertEqual(spot[0][0], judged[0][0])
+        self.assertEqual(spot[0][0].name, "renderchild.py")
+        self.assertEqual(spot[0][1], judged[0][1])  # the same spec's keys: build, artifact, device, out, poses
 
     def test_the_reference_speed(self):
         self.mode("ok")
@@ -271,6 +376,10 @@ class BenchTest(Tmp):
             self.assertEqual(r["inputs"][name], self.hashes[name])
         self.assertEqual(r["start_sha256"], refcommon.tree_hash(bench.START))
         self.assertEqual([p.name for p in self.bench_dir.iterdir() if p.name.startswith(".refspeed-")], [])
+        # Part 2's start, measured the same way for its speedup.
+        r = bench.reference_speed(self.config, 1, str(self.stub), no_confinement, None, lambda: True, "cpu",
+                                  proc=str(self.base / "no-proc"), package=self.candidate)
+        self.assertEqual((r["status"], r["start_sha256"]), ("measured", refcommon.tree_hash(self.candidate)))
 
 
 class LeftoverTest(Tmp):

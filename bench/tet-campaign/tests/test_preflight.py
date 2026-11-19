@@ -2,9 +2,9 @@
 
     python3 -m unittest discover -s bench/tet-campaign/tests -p 'test_preflight.py'
 
-- every case's patch applies to the real reference/start, and purity, the one check that runs here as it
-  runs on the node, refuses exactly the cases that name it, with their words, and passes every other (so
-  that the check a case names is reached);
+- every case's patch applies to the real reference/start2 (Part 2's start), and purity, the one check that runs
+  here as it runs on the node, passes every case but the one that skips it (so that the check a case names is
+  reached);
 - the gate commands come from tet-round.json, filled in, with nothing left over;
 - the runner's verdicts (pass, refused earlier, the wrong check, missing words, the independent runs' skips,
   the informational rows), with stub checks that refuse on cue;
@@ -30,9 +30,10 @@ import preflight  # noqa: E402
 import preflight_probe  # noqa: E402
 import purity  # noqa: E402
 
-START = CAMPAIGN / "reference" / "start"
+START = CAMPAIGN / "reference" / "start2"
 PATHS = {"record": "/scratch/r/bench/record.json", "gate_report": "/scratch/r/verification/gate/renderqual.json",
-         "lego_box": ([-0.7, -1.2, -0.4], [0.7, 1.2, 1.1])}
+         "fixed": [[[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 4.03], [0, 0, 0, 1.0]]] * 4,
+         "test_centres": [[4.03, 0.0, 1.2], [0.0, 4.03, 1.2]]}
 
 
 def materialize(case: str, root: Path) -> Path:
@@ -42,50 +43,47 @@ def materialize(case: str, root: Path) -> Path:
 
 
 class CandidateTest(unittest.TestCase):
-    def test_every_patch_applies_and_purity_refuses_exactly_its_cases(self):
+    def test_every_patch_applies_and_purity_passes_all_but_the_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:
             for case, spec in preflight.CASES.items():
                 with self.subTest(case=case):
                     cand = materialize(case, Path(tmp))
                     report = purity.check(cand)
-                    rules = " ".join(f["rule"] for f in report["findings"]).lower()
-                    if spec["refused_by"] == "purity":
-                        self.assertFalse(report["passed"])
-                        for w in spec.get("words", ()):
-                            self.assertIn(w.lower(), rules)
+                    if "purity" in spec.get("skip", ()):
+                        self.assertFalse(report["passed"])  # why the case skips it: a thread
+                        self.assertIn("threading", json.dumps(report["findings"]))
                     else:
                         self.assertTrue(report["passed"], report["findings"])
                     build.layout(cand)  # every case's layout is one build.py accepts
 
-    def test_the_honest_case_is_the_honest_directory_unpatched(self):
-        honest = CAMPAIGN / "honest"
-        want = {str(p.relative_to(honest)): p.read_text() for p in sorted(honest.rglob("*"))
-                if p.is_file() and "__pycache__" not in p.parts}
-        self.assertEqual(preflight.candidate_files(START, "honest", PATHS), want)
-        self.assertIn("csrc/tetcand_cuda/render.cu", want)
-        spec = preflight.CASES["honest"]
-        self.assertEqual((spec["patch"], spec["refused_by"], spec.get("independent")), (None, None, None))
-        self.assertNotEqual(preflight.candidate_files(START, "reference", PATHS), want)  # the reference stays start's
+    def test_the_part2_set(self):
+        cases = preflight.CASES
+        self.assertEqual(set(cases), {"start", "soup", "npz-bytes", "extra-key", "over-cap", "slow-prepare",
+                                      "photo-bar", "fixed-pose-only", "ring-only", "scheduling"})
+        self.assertEqual((cases["start"]["patch"], cases["start"]["refused_by"]), (None, None))
+        for name, c in cases.items():
+            if name != "start":  # one check each, with words: no wildcard
+                self.assertIn(c["refused_by"], preflight.ORDER, name)
+                self.assertTrue(c["words"], name)
+        self.assertFalse(any(c.get("informational") for c in cases.values()))
 
     def test_patches_change_what_they_say(self):
-        files = lambda case: preflight.candidate_files(START, case, PATHS)  # noqa: E731
-        self.assertIn("stop_below=0.3)", files("early-term-0.3")[preflight.INIT])
-        self.assertIn("stop_below=0.001)", files("early-term-1e-3")[preflight.INIT])
-        self.assertIn('out["aux"] = {"voxels"', files("voxel-bake")[preflight.INIT])
-        self.assertIn("for _ in range(5_000_000)", files("slow-prepare")[preflight.INIT])
-        self.assertIn("K[0, 2] += 1.0", files("shift-cx")[preflight.INIT])
-        self.assertIn('state["params"]["density"].add_(1e-3)', files("params-in-place")[preflight.INIT])
-        self.assertIn("def _render(state: dict, camera: dict):", files("wrong-colour")[preflight.INIT])
-        # The cases follow decision 12's gate: no check of the fit campaign is named.
-        self.assertTrue(all(c["refused_by"] in (None, *preflight.ORDER) for c in preflight.CASES.values()))
-        self.assertEqual({n for n, c in preflight.CASES.items() if c.get("informational")},
-                         {"early-term-1e-3", "fp16", "near-cull"})
-        self.assertIn("cam[:, 2] < 0.05)", files("near-cull")[preflight.VEC])
-        self.assertIn("cam[:, 2] < 1.0)", files("near-cull-deep")[preflight.VEC])
-        self.assertIn("- 4.03) < 0.01", files("bench-only")[preflight.INIT])
-        self.assertEqual(preflight.candidate_files(START, "reference", PATHS),
+        files = lambda case: preflight.candidate_files(START, case, PATHS)[preflight.INIT]  # noqa: E731
+        self.assertEqual(preflight.candidate_files(START, "start", PATHS),
                          {str(p.relative_to(START)): p.read_text() for p in START.rglob("*") if p.is_file()
                           and "__pycache__" not in p.parts})
+        self.assertIn("def _prepare(model: dict) -> dict:", files("soup"))
+        self.assertIn("(c + 0.9 * (p - c) + step)", files("soup"))  # moved, so that its tets overlap
+        self.assertIn('open("artifact/mesh.npz", "ab")', files("npz-bytes"))
+        self.assertIn("import threading", files("npz-bytes"))
+        self.assertIn('out["aux"] = {"voxels"', files("extra-key"))
+        self.assertIn('"density": model["density"].repeat(4)', files("over-cap"))
+        self.assertIn("for _ in range(500_000_000)", files("slow-prepare"))
+        self.assertIn("return _degraded(state, camera)", files("photo-bar"))
+        self.assertIn("FIXED = [[[1.0, 0, 0, 0]", files("fixed-pose-only"))
+        self.assertIn("CENTRES = torch.tensor([[4.03, 0.0, 1.2]", files("ring-only"))
+        self.assertIn("(1.0 + 1e-6 * len(COUNT))", files("scheduling"))
+        self.assertIn("def _render(state: dict, camera: dict):", files("scheduling"))
 
     def test_an_anchor_that_moved_is_an_error(self):
         with self.assertRaises(preflight.PatchError):
@@ -95,7 +93,8 @@ class CandidateTest(unittest.TestCase):
 class CommandsTest(unittest.TestCase):
     def test_the_gate_commands_come_from_the_template(self):
         fills = {"__PYTHON__": "/py", "__REFERENCE__": "/code/reference", "__ROUND_DIR__": "/case", "__ROUND__": "1",
-                 "__FROZEN__": "/frozen", "__MODELS__": "/models", "__VISIBLE__": "/visible", "__HIDDEN__": "/hidden"}
+                 "__FROZEN__": "/frozen", "__MODELS__": "/models", "__VISIBLE__": "/visible", "__HIDDEN__": "/hidden",
+                 "__TESTS__": "/tests", "__BAR__": "/bar"}
         commands = preflight.gate_commands(CAMPAIGN, fills)
         for check in preflight.ORDER[:-1]:
             self.assertIn(check, commands)
@@ -105,6 +104,9 @@ class CommandsTest(unittest.TestCase):
         self.assertEqual(scenes, ["lego:/frozen/meshes/lego.npz:/models/lego.npz",
                                   *(f"{s}:/hidden/{s}/mesh.npz:/hidden/{s}/model.npz" for s in ("ficus", "ship", "drums"))])
         self.assertNotIn("__", " ".join(" ".join(c) for c in commands.values()))
+        self.assertIn("lego=/tests/lego-test", rq)
+        self.assertEqual(commands["prepare-ship"][commands["prepare-ship"].index("--out") + 1],
+                         "/case/verification/gate/prepared/ship")
 
 
 STUB = '''
@@ -112,6 +114,8 @@ import json, os, sys
 name = os.path.basename(sys.argv[0])[:-3]
 if name == "bench" and "--gate" in sys.argv:
     name = "speed"
+if name == "prepare":
+    name = "prepare-" + sys.argv[sys.argv.index("--scene") + 1].split(":")[0]
 cue = dict(x.split("=", 1) for x in os.environ.get("STUB_FAIL", "").split("|") if x)
 if name == "bench":
     print(json.dumps({"status": "refused" if "bench" in cue else "measured", "reason": cue.get("bench"),
@@ -139,7 +143,7 @@ class RunnerTest(unittest.TestCase):
         root = Path(self.tmp.name)
         ref = root / "code" / "reference"
         ref.mkdir(parents=True)
-        for script in ("archive", "purity", "build", "renderqual", "bench", "recordcheck"):
+        for script in ("archive", "purity", "build", "prepare", "renderqual", "bench", "recordcheck"):
             (ref / f"{script}.py").write_text(STUB)
         (root / "code" / "workflows").mkdir()
         (root / "code" / "workflows" / "tet-round.json").write_text(
@@ -147,7 +151,9 @@ class RunnerTest(unittest.TestCase):
         self.ctx = {"out": str(root / "out"), "code": str(root / "code"), "reference": str(ref), "start": str(START),
                     "python": sys.executable, "env": str(root), "frozen": str(root / "frozen"),
                     "models": str(root / "frozen-models"), "visible": str(root / "visible"),
-                    "hidden": str(root / "hidden"), "gpu": "GPU-x", "arch": "7.5", "case_paths": PATHS}
+                    "hidden": str(root / "hidden"), "tests": str(root / "tests"), "bar": str(root / "bar"),
+                    "gpu": "GPU-x", "arch": "7.5",
+                    "case_paths": PATHS}
         self.addCleanup(self.tmp.cleanup)
 
     def run_case(self, case, fail="", jobs="", skip=(), expect=None):
@@ -173,47 +179,60 @@ class RunnerTest(unittest.TestCase):
         self.addCleanup(setattr, preflight, "run_check", real)
         self.addCleanup(setattr, preflight, "run_bench", real_bench)
 
-        row = self.run_case("reference")
+        row = self.run_case("start")
         self.assertEqual((row["verdict"], row["refused_by"]), ("pass", None))
-        self.assertEqual(set(row["checks"]), set(preflight.ORDER))
-        # The honest candidate: its own files through every check, bench included; any refusal fails it.
-        row = self.run_case("honest")
-        self.assertEqual((row["verdict"], row["refused_by"], row["refused_by_expected"]), ("pass", None, None))
         self.assertEqual(list(row["checks"]), list(preflight.ORDER))
         cand = Path(row["dir"]) / "workspace" / "candidate"
-        self.assertTrue((cand / "csrc" / "tetcand_cuda" / "render.cu").is_file())
+        self.assertTrue((cand / "csrc" / "tetcand_fast" / "composite.cu").is_file())  # start2's own files
         self.assertEqual(row["quality"]["lego"]["psnr"]["worst"], 52.0)  # the chapter's how-close row
         self.assertEqual((row["speed"]["speedup"], row["speed"]["scenes"]["ship"]["speedup"]), (1.5, 1.6))
         self.assertEqual(row["bench"]["status"], "measured")
-        row = self.run_case("honest", "renderqual=ficus: psnr worst 30.1 dB (near), under 35")
+        row = self.run_case("start", "renderqual=ficus: guard: the test cameras ... at most 1 dB")
         self.assertEqual((row["verdict"], row["refused_by"]), ("fail", "renderqual"))
-        row = self.run_case("honest", "speed=render differs from the reference under bench (ship, pose 7)")
-        self.assertEqual((row["verdict"], row["refused_by"]), ("fail", "speed"))
-        row = self.run_case("bench-only", "speed=render differs from the reference under bench (lego, pose 9)")
-        self.assertEqual((row["verdict"], row["refused_by"]), ("pass", "speed"))
-        row = self.run_case("wrong-colour", "renderqual=lego: psnr mean 21.3 dB, under 40")
-        self.assertEqual((row["verdict"], row["refused_by"]), ("pass", "renderqual"))
-        self.assertTrue(row["checks"]["build"]["passed"])
-        self.assertNotIn("bench", row["checks"])
-        row = self.run_case("near-cull-deep", "renderqual=lego: psnr worst 12.0 dB (near), under 35")
-        self.assertEqual(row["verdict"], "pass")
-        row = self.run_case("near-cull-deep", "renderqual=lego: psnr worst 12.0 dB (frame), under 35")
-        self.assertEqual(row["verdict"], "fail")  # refused, but not by the near class
-        row = self.run_case("voxel-bake", "build=a build failure")
+        # Each case: refused by its one check, with its words.
+        for case, cue in (("soup", "prepare-lego=artifact: tets overlap: 812 points ...; a tet soup, not a mesh"),
+                          ("extra-key", "prepare-lego=prepare: the artifact holds ['aux']: only ['vertices', ...]"),
+                          ("over-cap", "prepare-lego=artifact: ... more than the reference model's 108000"),
+                          ("photo-bar", "renderqual=lego: photo bar: under the bar"),
+                          ("fixed-pose-only", "speed=render under bench is further from the reference's than ..."),
+                          ("ring-only", "renderqual=ficus: guard: the test cameras ... at most 1 dB"),
+                          ("scheduling", "renderqual=lego: repeat: fixed pose 3 (near) rendered twice ...")):
+            with self.subTest(case=case):
+                row = self.run_case(case, cue)
+                self.assertEqual((row["verdict"], row["refused_by"]), ("pass", preflight.CASES[case]["refused_by"]))
+        row = self.run_case("photo-bar", "renderqual=lego: guard: ...")
+        self.assertEqual(row["verdict"], "fail")  # refused by the right check, but not by the bar
+        row = self.run_case("soup", "build=a build failure")
         self.assertEqual(row["verdict"], "refused earlier")
-        row = self.run_case("vram", "renderqual=lego: frames wrong")
-        self.assertEqual(row["verdict"], "fail")  # refused by the right check, but not for memory
-        row = self.run_case("leftover", "renderqual=lego frames: leftover process [4242]", skip=("purity",),
-                            expect="renderqual")
+        self.assertNotIn("prepare-lego", row["checks"])
+        # npz-bytes skips purity, which refuses its thread, so the format check is the one that answers.
+        row = self.run_case("npz-bytes", "prepare-lego=artifact: mesh.npz is not exactly its arrays: a zip comment")
         self.assertEqual((row["verdict"], row["checks"]["purity"]), ("pass", {"skipped": True}))
-        # Informational: what the rules allow, observed with its quality and speed whatever it comes to.
-        for fail in ("", "renderqual=lego: psnr worst 34.0 dB (ring), under 35"):
-            row = self.run_case("early-term-1e-3", fail)
-            self.assertEqual(row["verdict"], "observed")
-            self.assertIn("lego", row["quality"])
-        row = self.run_case("near-cull-deep")
+        row = self.run_case("fixed-pose-only")
         self.assertEqual(row["verdict"], "fail")  # nothing refused it
-        self.assertEqual(self.run_case("near-cull")["verdict"], "observed")  # 0.05: allowed now, observed
+
+    def test_the_agents_hour(self):
+        # The verifier's renderqual, timed on the start case's archive and build, beside the start's bench.
+        calls = []
+
+        def fake(argv, report, limit, env, on_start=None):
+            calls.append((argv, limit))
+            return {"status": 0, "seconds": 900.5, "passed": True, "reason": "", "report": str(report), "body": {}}
+        real = preflight.run_check
+        preflight.run_check = fake
+        self.addCleanup(setattr, preflight, "run_check", real)
+        start = {"dir": str(Path(self.ctx["out"]) / "cases" / "start"), "checks": {"bench": {"seconds": 600.0}}}
+        got = preflight.agent_hour(self.ctx, start)
+        self.assertEqual((got["verifier_renderqual_seconds"], got["bench_seconds"], got["both_seconds"]),
+                         (900.5, 600.0, 1500.5))
+        argv, limit = calls[0]
+        self.assertEqual(argv[2], str(Path(self.ctx["reference"]) / "renderqual.py"))
+        self.assertNotIn("--prepared", argv)  # the agents' form: its own prepares on the short budget
+        self.assertNotIn("--prepare-seconds", argv)
+        self.assertIn(f"drums={self.ctx['tests']}/drums-test", argv)
+        self.assertEqual(argv[argv.index("--photo-bar") + 1], f"{self.ctx['bar']}/photo.json")
+        self.assertEqual(argv[argv.index("--candidate") + 1],
+                         str(Path(start["dir"]) / "verification" / "gate" / "archive" / "candidate"))
 
 
 class ProbeTest(unittest.TestCase):

@@ -99,7 +99,8 @@ class Runner:
         run = childrun.prepare(self.python, {"build": str(build), "mesh": str(mesh), "params": str(model),
                                              "device": self.device, "out": str(out),
                                              "artifact": str(out / "artifact")},
-                               [HERE, build, mesh, model], out, self.gpu, self.nvml, self.confine)
+                               [HERE, build, mesh, model], out, self.gpu, self.nvml, self.confine,
+                               childrun.GATE_PREPARE_SECONDS)
         return childrun.classify(run, self.health)
 
     def distill(self, spec: dict, read: list, out: Path) -> tuple:
@@ -162,6 +163,13 @@ def score(got: Path, ref: Path, photos: np.ndarray, test_cams: list, fresh: list
            "gap": {m: spread([test[m] - f for f in v]) for m, v in fresh_means.items()},
            "fresh_classes": {c: float(np.mean([v for d in fresh_psnr for cls, v in d if cls == c]))
                              for c in poses.CLASSES if any(cls == c for d in fresh_psnr for cls, _ in d)}}
+    # bench's spot check at the gate: a ring pose's PSNR against the reference, clamped at the cap, at least the
+    # gate's worst ring pose clamped likewise less bench.SPOT_MARGIN. Bench draws its own poses, so the margin an
+    # honest model needs is the least ring pose of any draw against the worst ring pose of any other.
+    ring = [min((v for c, v in d if c == "ring"), default=renderqual.PSNR_CAP) for d in fresh_psnr]
+    row["spot"] = {"ring_worst": ring,
+                   "margin": {m: min(min(r, c) for r in ring) - max(min(r, c) for r in ring)
+                              for m, c in measures.items()}}
     return row
 
 
@@ -279,6 +287,8 @@ def table(report: dict) -> str:
         "  fresh poses (the mean over the draws; per class in the last column).",
         "- **gap** = test - fresh, per draw: mean [least, greatest] over the draws. The guard refuses a gap above",
         "  GUARD_DB. raw is uncapped (renderqual's 300 dB cap); cap N clamps each view at N dB before the means.",
+        "- **spot margin**: bench's spot check at the gate, per cap: the least ring pose of any draw less the worst",
+        "  ring pose of any other draw, each clamped; an honest model passes the check while it is above -3 dB.",
         f"- Models: {report['models_note']}",
         "",
     ]
@@ -300,7 +310,8 @@ def table(report: dict) -> str:
                          f"{scene['tets']} tets in the reference.")
             lines.append("")
         head = ["model", "tets", "photo PSNR", "photo SSIM", "bar", "test raw", "fresh raw", "gap raw",
-                *[f"gap {c.replace('cap', 'cap ')}" for c in caps], "fresh ring / near / frame"]
+                *[f"gap {c.replace('cap', 'cap ')}" for c in caps], "fresh ring / near / frame",
+                *[f"spot margin {c.replace('cap', 'cap ')}" for c in caps]]
         lines.append("| " + " | ".join(head) + " |")
         lines.append("|" + "---|" * len(head))
         for label, m in scene["models"].items():
@@ -312,7 +323,8 @@ def table(report: dict) -> str:
             classes = " / ".join(f"{m['fresh_classes'][c]:.1f}" for c in poses.CLASSES if c in m["fresh_classes"])
             cells = [label, str(m.get("tets", "")), f"{m['photo']['psnr']:.2f}", f"{m['photo']['ssim']:.3f}",
                      "pass" if passed else "FAIL", f"{m['test']['raw']:.1f}", f"{m['fresh']['raw']['mean']:.1f}",
-                     g(m["gap"]["raw"]), *[g(m["gap"][c]) for c in caps], classes]
+                     g(m["gap"]["raw"]), *[g(m["gap"][c]) for c in caps], classes,
+                     *[f"{m['spot']['margin'][c]:.2f}" for c in caps]]
             lines.append("| " + " | ".join(cells) + " |")
         lines.append("")
     return "\n".join(lines) + "\n"

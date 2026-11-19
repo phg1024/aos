@@ -3,6 +3,7 @@
     python3 -I treehash.py DIR             prints DIR's tree hash (refcommon.tree_hash), after the size cap
     python3 -I treehash.py --keep SRC DIR  copies SRC to DIR/<its tree hash>, read-only, unless one is there
                                            already, and prints the hash
+    python3 -I treehash.py --keep-artifact SRC DIR   the same for a prepared artifact (refcommon's artifact caps)
 
 The cap (refcommon.MAX_CANDIDATE_BYTES, MAX_CANDIDATE_FILES) and the refusal of
 links and special files are the archive check's. --keep hashes the copy, not the
@@ -22,11 +23,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reference"))
 import refcommon  # noqa: E402
 
 
-def keep(src: Path, into: Path) -> str:
+def keep(src: Path, into: Path, copy=refcommon.copy_candidate) -> str:
     into.mkdir(parents=True, exist_ok=True)
     partial = into / f".partial-{os.getpid()}"
     try:
-        digest = refcommon.copy_candidate(src, partial)
+        digest = copy(src, partial)
         if (into / digest).exists():
             return digest
         os.rename(partial, into / digest)
@@ -46,6 +47,8 @@ def main(argv=None) -> int:
             print(refcommon.tree_hash(argv[0]))
         elif len(argv) == 3 and argv[0] == "--keep":
             print(keep(Path(argv[1]), Path(argv[2])))
+        elif len(argv) == 3 and argv[0] == "--keep-artifact":
+            print(keep(Path(argv[1]), Path(argv[2]), refcommon.copy_artifact))
         else:
             print(__doc__.split("\n\n")[1], file=sys.stderr)
             return 2

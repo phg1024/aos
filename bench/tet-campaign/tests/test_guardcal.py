@@ -122,8 +122,8 @@ class GuardCalTest(test_renderqual.Fixture):
         super().setUp()
         self.tests = {}
         for k, (name, _, _) in enumerate(self.scenes):
-            write_test_split(self.base / f"{name}-test", 3, k)
-            self.tests[name] = self.base / f"{name}-test"
+            write_test_split(self.base / f"{name}-gtest", 3, k)
+            self.tests[name] = self.base / f"{name}-gtest"
         self.four = [(n, m, o, self.tests[n]) for n, m, o in self.scenes]
 
     def calibrate(self, runner, **kw):
@@ -163,6 +163,9 @@ class GuardCalTest(test_renderqual.Fixture):
         self.assertAlmostEqual(col["gap"]["cap40"]["max"], 20 * math.log10(2), places=3)
         self.assertEqual(len(col["gap"]["raw"]["draws"]), 2)
         self.assertEqual(sorted(col["fresh_classes"]), ["frame", "near", "ring"])
+        # bench's spot check: every fresh pose 0.02 off, so the least ring pose of a draw is the worst of another.
+        self.assertAlmostEqual(col["spot"]["margin"]["raw"], 0.0, places=4)  # float32 rounding
+        self.assertEqual(len(col["spot"]["ring_worst"]), 2)
         self.assertLess(col["tets"], ref["tets"])
         # The ring-only control: right on the test cameras, 26 dB on fresh poses, so a gap the cap cannot hide.
         ring = lego["models"]["collapse-50+ring"]
@@ -239,7 +242,8 @@ class GuardCalTest(test_renderqual.Fixture):
         # its start model).
         stub = self.base / "stub.py"
         stub.write_text(f"#!{sys.executable}\n" + DISTILL_STUB.format(reference=str(CAMPAIGN / "reference"))
-                        + test_renderqual.STUB.format(reference=str(CAMPAIGN / "reference"), behaviour=""))
+                        + test_renderqual.STUB.format(reference=str(CAMPAIGN / "reference"), behaviour="",
+                                                    test_focal=test_renderqual.TEST_FOCAL))
         stub.chmod(0o755)
         calls = []
         runner = guardcal.Runner(python=str(stub), device="cpu", confine=test_renderqual.no_confinement(calls),
