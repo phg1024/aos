@@ -34,6 +34,9 @@ case $script:$STUB_REGATE in
   build.py:*) echo '{"passed": true}' > "$report" ;;
   renderqual.py:fail) echo '{"passed": false, "seed": 7, "refused_by": "ship: repeat", "reason": "ship: repeat: fixed pose 3 (near) rendered twice in one child differs, 41.00 dB, under 100", "scenes": {"ship": {"passed": false, "refused_by": "repeat", "psnr": {"worst": 112.0}, "repeat": {"worst": 41.0}}}}' > "$report" ;;
   renderqual.py:pass) echo '{"passed": true, "seed": 7, "scenes": {"ship": {"passed": true, "psnr": {"worst": 112.0}, "repeat": {"worst": 120.0}}}}' > "$report" ;;
+  # The candidate's render child crashed; the node check inside the check could not run.
+  renderqual.py:crash*) echo '{"passed": false, "seed": 7, "refused_by": "ship: frames", "reason": "ship: frames: candidate: exit status 1 and the node check failed right after", "infrastructure": "ship: frames: candidate: exit status 1 and the node check failed right after", "scenes": {"ship": {"passed": false, "refused_by": "frames", "infrastructure": "frames: candidate: exit status 1 and the node check failed right after"}}}' > "$report"
+    [[ $STUB_REGATE == crash-sick ]] && touch "$STUB_SICK" ;;
 esac
 exit 0
 STUB
@@ -583,16 +586,25 @@ drive STUB_AOS=accept AOS_TET_VARIANT=networked -- c21 1
 
 # A best its later round's verifier refused is re-gated before the next round: dethroned when the re-gate's
 # renderqual fails (the next round starts from the reference), left standing when it passes.
-for result in fail pass; do
+for result in fail pass crash crash-sick; do
   c=c24-$result
   drive STUB_AOS=accept -- $c 1
   drive STUB_AOS=budget -- $c 1
   : > "$T/regate.log"
-  drive STUB_AOS=accept STUB_REGATE=$result STUB_REGATE_LOG="$T/regate.log" -- $c 1
+  drive STUB_AOS=accept STUB_REGATE=$result STUB_REGATE_LOG="$T/regate.log" STUB_SICK="$T/sick" -- $c 1
+  rm -f "$T/sick"
   regate=$(python3 -c 'import json,sys; r=[json.loads(l) for l in open(sys.argv[1])]; g=[x for x in r if x["type"]=="regate"]
 s=[x for x in r if x["type"]=="round_start"]
 print(len(g), g[0]["round"], g[0]["after"], g[0]["outcome"], s[-1]["round"], s[-1]["from"])' "$S/campaigns/$c/ledger.jsonl" 2>/dev/null)
-  if [[ $result == fail ]]; then want="1 1 2 failed 3 reference"; else want="1 1 2 passed 3 rounds/01-1"; fi
+  # A crashed child: dethroned when the node check after the re-gate passed; on a node gone bad, infrastructure,
+  # the best standing, and the next job's node check stops the round (no round 3).
+  case $result in
+    fail|crash) want="1 1 2 failed 3 reference" ;;
+    pass) want="1 1 2 passed 3 rounds/01-1" ;;
+    crash-sick) want="1 1 2 infrastructure 2 rounds/01-1" ;;
+  esac
+  [[ $result == crash* ]] && ! grep -q '^card=' "$S/campaigns/$c/regates/1-after-2/health-after.txt" && want="no node check"
+  [[ $result == crash-sick ]] && (( status == 3 )) && status=0
   arts=$(field $c round_end 0 artifacts)
   if (( status == 0 )) && [[ $regate == "$want" ]] && grep -q "renderqual.py .*--scene drums:$S/frozen-hidden/drums/mesh.npz" "$T/regate.log" &&
      grep -q "renderqual.py .*--prepared lego=$S/campaigns/$c/regates/1-after-2/prepare-lego.json" "$T/regate.log" &&

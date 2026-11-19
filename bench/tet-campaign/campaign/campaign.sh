@@ -336,7 +336,7 @@ regate_best() {
     --scene "drums:$hidden/drums/mesh.npz:$hidden/drums/model.npz" \
     --photos "lego=$tests/lego-test" --photos "ficus=$tests/ficus-test" --photos "ship=$tests/ship-test" \
     --photos "drums=$tests/drums-test" --photo-bar "$bar/photo.json" --artifacts-dir "$campaign/artifacts" "${kept[@]}" \
-    --ledger "$campaign" \
+    --ledger "$campaign" --node-check-runs "$campaign/rounds" \
     --out "$rg" > "$rg/regate.json" 2> "$rg/regate.err" ||
     { cat "$rg/regate.err" >&2; exit 5; }
   result=$(ledger regate "$campaign" "$rg/regate.json") || exit 5

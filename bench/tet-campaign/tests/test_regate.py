@@ -85,7 +85,7 @@ class RegateTest(unittest.TestCase):
             return why if script == (why and why.split()[0]) else None
         return run
 
-    def regate(self, checks=regate.DEFAULT_CHECKS, round_=7, kept=True, **kw) -> dict:
+    def regate(self, checks=regate.DEFAULT_CHECKS, round_=7, kept=True, healthy=None, **kw) -> dict:
         self.out.mkdir()
         artifacts = {n: (self.kept / h, h) for n, h in self.arts.items()} if kept else {}
         args = regate.argparse.Namespace(round=round_, after=8 if round_ else None, candidate=str(self.cand),
@@ -93,7 +93,7 @@ class RegateTest(unittest.TestCase):
                                          scene=["lego:m:o", "ship:m2:o2"], out=str(self.out), checks=checks,
                                          photos=["lego=/t/lego-test", "ship=/t/ship-test"], artifacts=artifacts,
                                          photo_bar="/bar/photo.json")
-        record = regate.regate(args, runner=self.runner(**kw))
+        record = regate.regate(args, runner=self.runner(**kw), healthy=healthy)
         self.assertFalse((self.out / "build").exists())
         self.assertFalse((self.out / "candidate").exists())
         self.assertFalse((self.out / "prepared").exists())
@@ -150,6 +150,45 @@ class RegateTest(unittest.TestCase):
                 self.setUp()
                 r = self.regate(**kw)
                 self.assertEqual((r["outcome"], r["reason"], len(self.calls)), ("infrastructure", reason, calls))
+
+    def test_a_crashed_child_on_a_healthy_node_fails(self):
+        # The node check cannot run inside the check, so a candidate's child that exits non-zero reads as the node's;
+        # the node check after the re-gate decides. A defective best is dethroned only when the node was well.
+        crash = "ship: frames: candidate: exit status 1 and the node check failed right after"
+        rq = {"passed": False, "infrastructure": crash, "reason": crash, "refused_by": "ship: frames",
+              "scenes": {"ship": {"passed": False, "infrastructure": crash.split(": ", 1)[1]}}}
+        r = self.regate(build={"passed": True}, renderqual=rq, healthy=lambda: True)
+        self.assertEqual((r["outcome"], r["refused_by"]), ("failed", "renderqual (ship: frames)"))
+        self.assertEqual(r["reason"], f"renderqual: {crash} ({regate.NODE_CHECK_NOTE})")
+        self.assertEqual(r["node_check"], {"causes": {"renderqual": [crash]}, "after": "pass"})
+        for healthy, after in ((lambda: False, "fail"), (None, None)):
+            with self.subTest(after=after):
+                self.setUp()
+                r = self.regate(build={"passed": True}, renderqual=rq, healthy=healthy)
+                self.assertEqual((r["outcome"], r["reason"], r["node_check"]["after"]),
+                                 ("infrastructure", f"renderqual: {crash}", after))
+
+    def test_another_cause_stays_infrastructure(self):
+        # ficus's busy card beside ship's crash: infrastructure on the card, and the node check is not asked.
+        crash = "exit status 1 and the node check failed right after"
+        asked = []
+        rq = {"passed": False, "infrastructure": f"ship: frames: candidate: {crash}", "scenes": {
+            "ship": {"passed": False, "infrastructure": f"frames: candidate: {crash}"},
+            "ficus": {"passed": False, "infrastructure": "card busy: compute process [7]"}}}
+        r = self.regate(build={"passed": True}, renderqual=rq, healthy=lambda: asked.append(1) or True)
+        self.assertEqual((r["outcome"], r["reason"], asked, "node_check" in r),
+                         ("infrastructure", "renderqual: ficus: card busy: compute process [7]", [], False))
+
+    def test_the_node_check_is_health_sh(self):
+        ref = self.base / "code" / "reference"
+        (self.base / "code" / "node").mkdir(parents=True)
+        (self.base / "code" / "node" / "health.sh").write_text('echo "runs=$AOS_CH13_RUNS"; [[ -e $AOS_CH13_RUNS/well ]]\n')
+        (self.base / "runs").mkdir()
+        self.out.mkdir()
+        self.assertFalse(regate.node_check(ref, self.base / "runs", self.out))
+        (self.base / "runs" / "well").write_text("")
+        self.assertTrue(regate.node_check(ref, self.base / "runs", self.out))
+        self.assertEqual((self.out / "health-after.txt").read_text(), f"runs={self.base / 'runs'}\n")
 
     def test_every_check_post_hoc(self):
         # Every past best under the gate as it is now: the copy, purity, build, renderqual and speed, each with its

@@ -5,7 +5,7 @@ best under the gate as it is now (the post-hoc grade).
     python3 -I regate.py --candidate DIR --sha256 H --python PY --reference REF --frozen DIR \
         --scene NAME:MESH:MODEL [--scene ...] --photos NAME=TESTDIR ... --photo-bar FILE --out DIR \
         [--checks C,C,...] [--artifacts-dir DIR --artifact NAME=HASH ...] [--round R --after N]
-        [--ledger CAMPAIGN --of-round R | --force-pairing]
+        [--ledger CAMPAIGN --of-round R | --force-pairing] [--node-check-runs RUNS]
 
 DIR is a kept copy (candidates/<H>), and must still hash to H. The candidate and its kept artifacts must be the
 pair the campaign's ledger recorded for the round (--ledger, and --round or --of-round: the round's accepted
@@ -35,7 +35,12 @@ Prints the record (the ledger's, with --round and --after): {"candidate_sha256",
 {"seed", per scene "passed", "refused_by", "guard_gap", "repeat_worst"}, "speedup", "round", "after"}. outcome:
 "passed", every check passed; "failed", a check refused the candidate (the ledger dethrones it); "infrastructure"
 otherwise: a build that no longer builds, a check that did not finish, reported nothing or blamed the node (the
-best stands); a refusal outranks infrastructure. reason is the first check's of that outcome, and refused_by its
+best stands); a refusal outranks infrastructure. A check blames the node only through its node check, which cannot
+run inside it (no AOS_CH13_RUNS there): "exit status N and the node check failed right after" is the candidate's
+child failing, unless the node is unwell. So after the checks, if every cause of a check's infrastructure is that
+one, the node check runs here (code/node/health.sh, AOS_CH13_RUNS=RUNS, its output in OUT/health-after.txt): passed,
+that check failed the candidate, its reason kept and marked; failed, or not run (no --node-check-runs, the post-hoc
+grade by hand), it stays infrastructure. "node_check" records the causes and what the node check said. reason is the first check's of that outcome, and refused_by its
 check (renderqual's with its scene and what failed), which ledger.md shows: renderqual's reasons are the gate's,
 and may hold a hidden scene's numbers. Exit status: 0 printed, 1 the copy or a kept artifact is not what was kept,
 or not the pair the ledger recorded (a pipeline failure), 2 usage.
@@ -56,6 +61,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "reference"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import refcommon  # noqa: E402
+from outcome import NODE_CHECK  # noqa: E402
 
 CHECKS = ("archive", "purity", "build", "prepare", "renderqual", "speed")
 DEFAULT_CHECKS = ("build", "renderqual")
@@ -63,6 +69,7 @@ DEFAULT_CHECKS = ("build", "renderqual")
 POST_HOC = ("archive", "purity", "build", "renderqual", "speed")
 # The gate's own bounds (make_workflow.CHECKS), with room for a slow node.
 SECONDS = {"purity": 300.0, "build": 2400.0, "prepare": 4500.0, "renderqual": 4200.0, "speed": 3000.0}
+NODE_CHECK_NOTE = "node check unreachable in the check; the driver's node check after the re-gate passed"
 
 
 def run(argv: list, seconds: float) -> str | None:
@@ -98,6 +105,28 @@ def remove(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def causes_of(got: dict) -> list:
+    """A check report's infrastructure causes: its own, and (renderqual's, whose own names the first) each scene's."""
+    causes = [str(got["infrastructure"])] if got.get("infrastructure") else []
+    for scene, row in (got.get("scenes") or {}).items():
+        if isinstance(row, dict) and row.get("infrastructure"):
+            cause = f"{scene}: {row['infrastructure']}"
+            if cause not in causes:
+                causes.append(cause)
+    return causes
+
+
+def node_check(reference: Path, runs: Path, out: Path) -> bool:
+    """health.sh, as the driver runs it before a round: True if the node is well."""
+    with open(out / "health-after.txt", "wb") as f:
+        try:
+            return subprocess.run(["bash", str(Path(reference).parent / "node" / "health.sh")], stdout=f,
+                                  stderr=subprocess.STDOUT, env={**os.environ, "AOS_CH13_RUNS": str(runs)},
+                                  timeout=300).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+
 def kept_reports(out: Path, artifacts: dict, frozen: Path, candidate_sha256: str) -> dict:
     """{scene: a prepare report for its kept artifact}, as the gate's prepare check wrote one, on the gate's
     budget, bound to the kept candidate (the ledger records the two together; "kept": the build that made it is
@@ -114,7 +143,7 @@ def kept_reports(out: Path, artifacts: dict, frozen: Path, candidate_sha256: str
     return paths
 
 
-def regate(args, runner=run) -> dict:
+def regate(args, runner=run, healthy=None) -> dict:
     began = time.monotonic()
     record = {"candidate_sha256": args.sha256, "outcome": "passed", "reason": "", "refused_by": None, "checks": {},
               "artifacts": {name: digest for name, (_, digest) in args.artifacts.items()}, "renderqual": None,
@@ -128,14 +157,33 @@ def regate(args, runner=run) -> dict:
     scene_args = ["--frozen", args.frozen, *[a for s in args.scene for a in ("--scene", s)]]
     names = [s.split(":")[0] for s in args.scene]
 
+    kinds = {}  # check: (outcome, reason, refused_by), in the order they ran
+    node = {}  # check: its infrastructure causes, when each is the node check's
+
     def note(name: str, outcome: str, reason: str = "", refused_by: str | None = None) -> None:
         record["checks"][name] = {"passed": outcome == "passed", "reason": reason}
+        kinds[name] = (outcome, reason, refused_by)
+
+    def settle() -> None:
+        if node:
+            if healthy is not None:
+                well = healthy()
+            elif getattr(args, "node_check_runs", None):
+                well = node_check(Path(args.reference), Path(args.node_check_runs), out)
+            else:
+                well = None
+            record["node_check"] = {"causes": {n: c for n, c in node.items()},
+                                    "after": None if well is None else ("pass" if well else "fail")}
+            if well:
+                for name in node:
+                    _, reason, refused_by = kinds[name]
+                    kinds[name] = ("failed", f"{reason} ({NODE_CHECK_NOTE})", refused_by)
         # A refusal outranks infrastructure: a check that judged the candidate defective is not undone by
         # another that could not finish. The first check of the outcome that stands gives the reason.
         rank = {"passed": 0, "infrastructure": 1, "failed": 2}
-        if rank[outcome] > rank[record["outcome"]]:
-            record.update(outcome=outcome, reason=f"{name}: {reason}"[:600],
-                          refused_by=refused_by or name)
+        for name, (outcome, reason, refused_by) in kinds.items():
+            if rank[outcome] > rank[record["outcome"]]:
+                record.update(outcome=outcome, reason=f"{name}: {reason}"[:600], refused_by=refused_by or name)
 
     def command(name: str, script: str, *argv, seconds: str | None = None) -> dict:
         """The check's report, after noting how it went."""
@@ -145,7 +193,13 @@ def regate(args, runner=run) -> dict:
         if why or not got:
             note(name, "infrastructure", why or "no report")
         elif got.get("infrastructure"):
-            note(name, "infrastructure", str(got["infrastructure"]))
+            causes = causes_of(got)
+            if all(NODE_CHECK.search(c) for c in causes):
+                detail = got.get("refused_by")
+                node[name] = causes
+                note(name, "infrastructure", str(got["infrastructure"]), f"{name} ({detail})" if detail else None)
+            else:
+                note(name, "infrastructure", next(c for c in causes if not NODE_CHECK.search(c)))
         elif got.get("passed"):
             note(name, "passed")
         else:
@@ -204,6 +258,7 @@ def regate(args, runner=run) -> dict:
         remove(out / "build")
         remove(out / "candidate")
         remove(out / "prepared")
+        settle()
         record["seconds"] = round(time.monotonic() - began, 1)
 
 
@@ -252,6 +307,7 @@ def main(argv=None) -> int:
     ap.add_argument("--ledger", help="the campaign's directory, whose ledger pairs the candidate and its artifacts")
     ap.add_argument("--of-round", type=int, help="the round whose pair to check, by hand (the driver's is --round)")
     ap.add_argument("--force-pairing", action="store_true")
+    ap.add_argument("--node-check-runs", help="the campaign's rounds/, for health.sh after the checks (the driver's)")
     args = ap.parse_args(argv)
     names = [s.split(":")[0] for s in args.scene]
     wanted = dict(a.split("=", 1) for a in args.artifact if "=" in a)

@@ -124,6 +124,9 @@
       child that exited non-zero read as infrastructure, and was rerun instead of refused. The driver now runs the
       node check itself after each round, outside AOS; when it passes, such a failure refuses the round, with its
       cause kept and marked. A busy card, a signal from outside and the bench's drift stay infrastructure.</li>
+    <li><b>The re-gate follows the same rule.</b> Its checks run outside AOS but cannot run the node check either;
+      after them, the re-gate runs it itself, so a best whose child crashes on a healthy node is dethroned, not left
+      standing as infrastructure.</li>
     <li><b>The verifier runs its commands as given.</b> When one fails for a reason outside the candidate, it says
       so and fails, rather than run it again with arguments removed.</li>
     <li><b>Before the next live smoke:</b> one scripted round through AOS on the start (the preflight's layer B
