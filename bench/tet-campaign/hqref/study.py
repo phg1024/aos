@@ -20,7 +20,8 @@ what it measured:
    in a tet that was transparent (opacity under 0.01), blue otherwise (Book's check that refinement reaches
    structure the hull missed, and not empty space: fit.json also counts the points outside the visual hull).
 --iterations with --snapshots runs an arm longer (or shorter) than planned, recorded as an override; the
-refinement's schedule stays the arm's. Exit status: 0 measured, 1 a step failed (study.json says which),
+refinement's schedule stays the arm's. --renderer cuda trains with trainer.py's CUDA renderer, built into OUT/build
+(scores stay tetref's; fit.py cross-checks the two during the fit). Exit status: 0 measured, 1 a step failed (study.json says which),
 2 usage, 3 a quiet window is too near.
 """
 
@@ -87,7 +88,7 @@ ARMS = {
 
 
 def arm_plan(name: str, iterations: int | None = None, snapshots: list | None = None,
-             fit_seconds: float | None = None) -> dict:
+             fit_seconds: float | None = None, renderer: str | None = None) -> dict:
     """The arm's recipe overrides and limits, with any override applied and checked (fit.merged)."""
     import fit
     if name not in ARMS:
@@ -101,6 +102,9 @@ def arm_plan(name: str, iterations: int | None = None, snapshots: list | None = 
     if fit_seconds is not None:
         arm["fit_seconds"] = fit_seconds
         arm.setdefault("override", {})["fit_seconds"] = fit_seconds
+    if renderer is not None:
+        arm["recipe"]["renderer"] = renderer
+        arm.setdefault("override", {})["renderer"] = renderer
     arm["merged"] = fit.merged(arm["recipe"])
     arm.setdefault("test_views", None)
     arm.setdefault("train_views", 25)
@@ -229,7 +233,8 @@ def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str
         recipe_path = out / "recipe.json"
         recipe_path.write_text(json.dumps(arm["recipe"]))
         fit_cmd = [sys.executable, "-I", str(HERE / "fit.py"), "--scene-dir", str(scene_dir), "--out", str(fit_dir),
-                   "--recipe", str(recipe_path), "--seconds", str(arm["fit_seconds"]), "--device", device]
+                   "--recipe", str(recipe_path), "--seconds", str(arm["fit_seconds"]), "--device", device,
+                   "--build-dir", str(out / "build")]
         report["steps"]["fit"] = watched(fit_cmd, arm["fit_seconds"] + PAUSE_SECONDS)
         failed = report["steps"]["fit"]["exit"] != 0
     fit_log = json.loads((fit_dir / "fit.json").read_text()) if (fit_dir / "fit.json").exists() else None
@@ -313,10 +318,11 @@ def main(argv=None) -> int:
     ap.add_argument("--no-window-check", action="store_true")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--rescore", action="store_true", help="score OUT's fit again where a snapshot has no score")
+    ap.add_argument("--renderer", choices=("tetref", "cuda"), help="the training renderer (default the arm's: tetref)")
     args = ap.parse_args(argv)
     try:
         snaps = None if args.snapshots is None else [int(s) for s in args.snapshots.split(",") if s]
-        arm = arm_plan(args.arm, args.iterations, snaps, args.fit_seconds)
+        arm = arm_plan(args.arm, args.iterations, snaps, args.fit_seconds, args.renderer)
     except ValueError as e:
         print(f"study: {e}", file=sys.stderr)
         return 2

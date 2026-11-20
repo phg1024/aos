@@ -65,7 +65,14 @@ RECIPE = {
     "refine": None,
     "corner_at": None,
     "snapshots": [2500, 5000, 10000],
+    # The training renderer: tetref (autograd), or trainer.py's ("cuda"; "torch", its CPU twin, for tests). Every
+    # score is tetref's (score.py); with another renderer the fit renders CHECK_VIEW with both every
+    # crosscheck_every iterations and stops below CROSSCHECK_DB between them (a renderer defect).
+    "renderer": "tetref",
+    "crosscheck_every": 1000,
 }
+RENDERERS = ("tetref", "cuda", "torch")
+CROSSCHECK_DB = 60.0
 REFINE = {
     "every": 1500,
     "until": 9000,
@@ -118,6 +125,8 @@ def check(recipe: dict) -> None:
         raise ValueError("refine: 0 < every <= until < iterations, growth >= 1, budget positive")
     if r is not None and r["grad_sign"] not in ("more", "abs"):
         raise ValueError("refine: grad_sign is more or abs")
+    if recipe["renderer"] not in RENDERERS or recipe["crosscheck_every"] < 1:
+        raise ValueError(f"renderer is one of {RENDERERS}; crosscheck_every positive")
     c = recipe["corner_at"]
     if c is not None and not (0 < c < its and (r is None or c >= r["until"])):
         raise ValueError("corner_at must lie inside the run, after the last re-mesh")
@@ -190,8 +199,21 @@ class Fit:
             group["lr"] = self.recipe[key] * scale
 
     def render(self, camera: dict, params: dict | None = None):
+        params = params or tetloop.render_params(self.params, self.color)
+        if self.recipe["renderer"] == "tetref":
+            import tetref
+            return tetref.render(self.prepared, params, camera)
+        import trainer
+        return trainer.render(self.prepared, params, camera, backend=self.recipe["renderer"])
+
+    def crosscheck(self, camera: dict) -> float:
+        """PSNR between the training renderer's image and tetref's, of the current model at camera."""
         import tetref
-        return tetref.render(self.prepared, params or tetloop.render_params(self.params, self.color), camera)
+        with self.torch.no_grad():
+            params = tetloop.render_params(self.params, self.color)
+            a = self.render(camera, params).clamp(0, 1).double().cpu().numpy()
+            b = tetref.render(self.prepared, params, camera).clamp(0, 1).double().cpu().numpy()
+        return quality.psnr(a, b)
 
     def remap(self, index: np.ndarray, expand_corners: bool = False, footprint: np.ndarray | None = None,
               moments: str = "zero") -> None:
@@ -313,12 +335,20 @@ def fit_out(log: dict) -> Path:
     return Path(log["out"])
 
 
-def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds: float | None = None) -> dict:
+def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds: float | None = None,
+        build_dir: Path | None = None) -> dict:
     import torch
     t_start = time.perf_counter()
     out.mkdir(parents=True, exist_ok=True)
     log = {"format": FORMAT, "recipe": recipe, "scene": scene_dir.name, "out": str(out), "stages": [],
-           "remesh": [], "snapshots": [], "corner": None, "complete": False}
+           "remesh": [], "snapshots": [], "corner": None, "crosscheck": [], "complete": False}
+    if recipe["renderer"] == "cuda":
+        import trainer
+        if build_dir is None:
+            raise ValueError("the cuda renderer needs a build directory")
+        t0 = time.perf_counter()
+        trainer.load_extension(build_dir)
+        log["build_seconds"] = time.perf_counter() - t0
     write = lambda: (out / "fit.json").write_text(json.dumps(log, indent=1))  # noqa: E731
     train = blender.load_split(scene_dir, "train", recipe["size"])
     images = torch.as_tensor(train.images, device=device).float() / 255.0
@@ -407,6 +437,15 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         loss_value = loss.item()
         if not math.isfinite(loss_value):
             raise RuntimeError(f"loss is {loss_value} at iteration {it}")
+        if recipe["renderer"] != "tetref" and (it + 1) % recipe["crosscheck_every"] == 0:
+            t_pause = time.perf_counter()
+            db = fit.crosscheck(check_cam)
+            log["crosscheck"].append({"iteration": it + 1, "psnr": db, "tets": int(len(fit.mesh.tets)),
+                                      "color": fit.color})
+            write()
+            paused += time.perf_counter() - t_pause
+            if db < CROSSCHECK_DB:
+                raise RuntimeError(f"the training renderer is {db:.1f} dB from tetref at iteration {it + 1}")
         if it + 1 in snapshots:
             t_pause = time.perf_counter()
             snapshot(it + 1)
@@ -430,6 +469,7 @@ def main(argv=None) -> int:
     ap.add_argument("--recipe", required=True)
     ap.add_argument("--seconds", type=float)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--build-dir", help="where the cuda renderer is built (recipe renderer cuda)")
     args = ap.parse_args(argv)
     try:
         recipe = merged(json.loads(Path(args.recipe).read_text()))
@@ -441,7 +481,8 @@ def main(argv=None) -> int:
         print(f"fit: {out} holds a fit", file=sys.stderr)
         return 2
     try:
-        summary = run(Path(args.scene_dir), out, recipe, args.device, args.seconds)
+        summary = run(Path(args.scene_dir), out, recipe, args.device, args.seconds,
+                      Path(args.build_dir) if args.build_dir else None)
     except Exception as e:  # noqa: BLE001 - reported, then the run fails
         print(f"fit: {type(e).__name__}: {e}", file=sys.stderr)
         return 1

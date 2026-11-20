@@ -12,6 +12,8 @@ stays in node scratch and reports/tet-campaign/hqref/, never in reference/.
 | `lpips_score.py` | LPIPS-VGG of the renders in the gsplat env, both of the baseline's conventions |
 | `study.py` | one arm on one scene: window check, fit, scores, LPIPS, added-point figures, `study.json` |
 | `MOVING.md` | the design note for a CUDA trainer and moving vertices (stage 1 approved; stage 2 after Book's go) |
+| `trainer.py`, `cuda/` | stage 1: the training renderer on a fixed mesh, CUDA forward and backward to densities and colours (tet and corner layouts), and its plain-PyTorch twin for the CPU tests |
+| `calibrate.py` | stage 1's node check: the CUDA image against tetref's, its gradients against tetref's float64 autograd, a training step's time against tetref's |
 
 ## Running it on the node (eval)
 
@@ -27,6 +29,14 @@ Arms: `smoke` (600 iterations, about 15 min with scoring), `fixed-200k`, `fixed-
 lego and ship, then lego's four arms, an interim report, then ship's. A longer run of an arm:
 `--iterations 60000 --snapshots 10000,20000,30000,40000,50000 --fit-seconds 36000` (it must fit between the
 quiet windows: from 09:10 to 06:00).
+
+Stage 1's calibration (one job, before any arm trains with `--renderer cuda`; it builds the module first):
+
+```
+cd $S/code && TORCH_CUDA_ARCH_LIST=7.5 $S/envs/tet/bin/python -I hqref/calibrate.py \
+  --scene-dir $S/data/nerf_synthetic/lego --out $S/hqref/calib-1/calibrate.json --build-dir $S/hqref/calib-1/build \
+  --fitted $S/hqref/smoke-lego/fit/<mesh-....npz>:$S/hqref/smoke-lego/fit/model-000600.npz
+```
 
 study.py refuses to start (exit 3) when its planned span would cross a quiet window, and prints when it could
 start. It kills the fit past its limit plus 40 min, a snapshot's scoring past a limit that grows with its tets

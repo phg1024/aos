@@ -337,8 +337,40 @@ class FitTest(unittest.TestCase):
             self.assertIn("added_outside_hull", x)
             self.assertLessEqual(x["transparent_outside_hull"], min(x["added_outside_hull"], x["added_in_transparent_tets"]))
 
+    def test_the_torch_trainer_fits_and_crosschecks_with_tetref(self):
+        out = self.root / "trainer"
+        recipe = dict(self.recipe, renderer="torch", crosscheck_every=20)
+        self.fitmod.run(self.scene, out, recipe, "cpu")
+        log = json.loads((out / "fit.json").read_text())
+        self.assertTrue(log["complete"])
+        self.assertEqual([c["iteration"] for c in log["crosscheck"]], [20, 40, 60])
+        self.assertEqual([c["color"] for c in log["crosscheck"]], ["tet", "tet", "corner"])
+        for c in log["crosscheck"]:
+            self.assertGreater(c["psnr"], self.fitmod.CROSSCHECK_DB)
+        # The same seed, views and loss as the tetref fit, so the same remeshes to rounding.
+        self.assertEqual([x["added"] for x in log["remesh"]], [x["added"] for x in self.log["remesh"]])
+
+    def test_a_crosscheck_below_its_floor_stops_the_fit(self):
+        import trainer
+        real = trainer.render
+
+        def off(mesh, params, camera, background=1.0, backend="cuda"):
+            return real(mesh, params, camera, background, backend) * 0.5
+        trainer.render = off
+        try:
+            with self.assertRaisesRegex(RuntimeError, "from tetref"):
+                self.fitmod.run(self.scene, self.root / "off", dict(self.recipe, renderer="torch", crosscheck_every=5,
+                                                                    refine=None, corner_at=None), "cpu")
+        finally:
+            trainer.render = real
+
     def test_recipe_refusals(self):
         m = self.fitmod.merged
+        for bad in ({"renderer": "metal"}, {"crosscheck_every": 0}):
+            with self.assertRaises(ValueError):
+                m(bad)
+        with self.assertRaises(ValueError):
+            self.fitmod.run(self.scene, self.root / "nobuild", m({"renderer": "cuda"}), "cpu")
         with self.assertRaises(ValueError):
             m({"refine": {"grad_sign": "less"}})
         for bad in ({"nope": 1}, {"refine": {"nope": 1}}, {"snapshots": [20000]}, {"lr_final": 0},
@@ -370,6 +402,11 @@ class StudyPlanTest(unittest.TestCase):
         self.assertEqual(self.study.arm_plan("fixed-400k")["merged"]["points"], 400_000)
         self.assertIsNone(self.study.arm_plan("fixed-200k")["merged"]["refine"])
         self.assertEqual(self.study.arm_plan("refine")["merged"]["refine"]["moments"], "zero")
+
+    def test_the_renderer_override(self):
+        arm = self.study.arm_plan("refine", renderer="cuda")
+        self.assertEqual((arm["merged"]["renderer"], arm["override"]), ("cuda", {"renderer": "cuda"}))
+        self.assertEqual(self.study.arm_plan("refine")["merged"]["renderer"], "tetref")
 
     def test_overrides_are_checked_and_recorded(self):
         arm = self.study.arm_plan("refine", 60000, [20000, 40000], 36000)
@@ -494,3 +531,128 @@ class OutsideTheFreezeTest(unittest.TestCase):
             (code / "hqref" / "y.py").write_text("more")
             self.assertEqual(freezepkg.code_hashes(code), before)
             self.assertFalse(any(k.startswith("hqref/") for k in before))
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+class TrainerTest(unittest.TestCase):
+    """trainer.py's "torch" backend, the CUDA kernels' arithmetic: its image is tetref's and its hand-written
+    backward is tetref's autograd, in float64, in both layouts, for densities from transparent (the series branch
+    of B) to opaque, across band boundaries. The CUDA backend itself is checked against tetref on the card
+    (calibrate.py) and against this backend when a card is present (CudaTrainerTest)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        import trainer
+        from tetref import vectorized as tv
+        cls.torch, cls.trainer, cls.tv = torch, trainer, tv
+        cls.mesh = tetmesh.build(250, seed=5)
+        cls.m64 = tv.prepare(cls.mesh.vertices, cls.mesh.tets, dtype=torch.float64)
+        cls.cam = {"w2c": np.linalg.inv(blender.opengl_to_opencv(ring_camera_gl(0.7, elevation=0.2))),
+                   "K": blender.intrinsics(ANGLE, 26, 22), "width": 26, "height": 22}
+
+    def compare(self, density_mean, density_sd, key, band_rows, seed=0):
+        torch = self.torch
+        rng = np.random.default_rng(seed)
+        T = len(self.mesh.tets)
+        shape = (T, 4, 3) if key == "sh" else (T, 4, 4, 3)
+        base = {"density": rng.normal(density_mean, density_sd, T), key: rng.normal(0, 0.4, shape)}
+        w = torch.as_tensor(rng.normal(size=(22, 26, 3)))
+        grads, images = [], []
+        old = self.trainer.BAND_ROWS
+        self.trainer.BAND_ROWS = band_rows
+        try:
+            for which in ("tetref", "trainer"):
+                p = {k: torch.tensor(v, requires_grad=True) for k, v in base.items()}
+                img = (self.tv.render(self.m64, p, self.cam) if which == "tetref"
+                       else self.trainer.render(self.m64, p, self.cam, backend="torch"))
+                (img * w).sum().backward()
+                images.append(img.detach())
+                grads.append({k: v.grad for k, v in p.items()})
+        finally:
+            self.trainer.BAND_ROWS = old
+        torch.testing.assert_close(images[1], images[0], rtol=0, atol=1e-11)
+        for k in base:
+            scale = float(grads[0][k].abs().max())
+            self.assertGreater(scale, 0)
+            torch.testing.assert_close(grads[1][k], grads[0][k], rtol=0, atol=1e-10 * scale, msg=k)
+
+    def test_tet_layout_matches_tetref(self):
+        for mean, sd, rows in ((0.0, 1.5, 7), (-6.0, 1.0, 22), (4.0, 1.0, 5), (-1.0, 3.0, 1)):
+            with self.subTest(mean=mean, rows=rows):
+                self.compare(mean, sd, "sh", rows)
+
+    def test_corner_layout_matches_tetref(self):
+        # mean -6: tau far below SERIES_BELOW, B's series and its derivative; mean 4: opaque, closed forms.
+        for mean, sd, rows in ((0.0, 1.5, 7), (-6.0, 1.0, 22), (4.0, 1.0, 9)):
+            with self.subTest(mean=mean, rows=rows):
+                self.compare(mean, sd, "corner_sh", rows)
+
+    def test_linear_segment_derivative(self):
+        torch = self.torch
+        x = torch.tensor([1e-6, 1e-3, 9.99e-3, 1.001e-2, 0.3, 2.0, 30.0], dtype=torch.float64, requires_grad=True)
+        A, B = self.tv.linear_segment(x)
+        B.sum().backward()
+        torch.testing.assert_close(self.trainer.linear_segment_dB(x.detach()), x.grad, rtol=1e-6, atol=1e-9)
+
+    def test_refusals(self):
+        torch = self.torch
+        T = len(self.mesh.tets)
+        p = {"density": torch.zeros(T, dtype=torch.float64), "vertex_sh": torch.zeros(len(self.mesh.vertices), 4, 3)}
+        with self.assertRaises(ValueError):
+            self.trainer.render(self.m64, p, self.cam, backend="torch")
+        with self.assertRaises(ValueError):
+            self.trainer.render(self.m64, {"density": p["density"], "sh": torch.zeros(T, 4, 3)}, self.cam, backend="x")
+
+
+@unittest.skipUnless(HAVE_TORCH and importlib.util.find_spec("torch") and __import__("torch").cuda.is_available(),
+                     "needs the card and nvcc (the node)")
+class CudaTrainerTest(unittest.TestCase):
+    def test_cuda_matches_the_torch_backend(self):
+        import torch
+        import trainer
+        from tetref import vectorized as tv
+        with tempfile.TemporaryDirectory() as d:
+            trainer.load_extension(d)
+            mesh = tetmesh.build(2000, seed=5)
+            m = tv.prepare(mesh.vertices, mesh.tets, device="cuda")
+            cam = {"w2c": np.linalg.inv(blender.opengl_to_opencv(ring_camera_gl(0.7))),
+                   "K": blender.intrinsics(ANGLE, 64, 48), "width": 64, "height": 48}
+            rng = np.random.default_rng(0)
+            T = len(mesh.tets)
+            for key, shape in (("sh", (T, 4, 3)), ("corner_sh", (T, 4, 4, 3))):
+                base = {"density": rng.normal(0, 2, T), key: rng.normal(0, 0.4, shape)}
+                w = torch.as_tensor(rng.normal(size=(48, 64, 3)), dtype=torch.float32, device="cuda")
+                out = []
+                for backend in ("torch", "cuda"):
+                    p = {k: torch.tensor(v, dtype=torch.float32, device="cuda", requires_grad=True) for k, v in base.items()}
+                    img = trainer.render(m, p, cam, backend=backend)
+                    (img * w).sum().backward()
+                    out.append((img.detach(), {k: v.grad for k, v in p.items()}))
+                torch.testing.assert_close(out[1][0], out[0][0], rtol=1e-4, atol=1e-4)
+                for k in base:
+                    a, b = out[1][1][k], out[0][1][k]
+                    self.assertLess(float((a - b).norm() / b.norm()), 1e-4, k)
+
+
+class CalibrateHelpersTest(unittest.TestCase):
+    def test_metrics_and_cameras(self):
+        import calibrate
+        a = np.zeros((4, 4, 3))
+        b = a.copy()
+        b[0, 0, 0] = 0.5
+        m = calibrate.image_metrics(a, b)
+        self.assertEqual((m["max_abs"], m["bad_share"]), (0.5, 1 / 48))
+        g = calibrate.grad_metrics(np.array([1.0, 2.0, 3.0]), np.array([1.0, 2.0, 3.0]))
+        self.assertEqual((g["rel_l2"], g["bad_fraction"]), (0.0, 0.0))
+        g = calibrate.grad_metrics(np.array([1.0, 2.0, 4.0]), np.array([1.0, 2.0, 3.0]))
+        self.assertAlmostEqual(g["rel_l2"], 1 / math.sqrt(14))
+        self.assertAlmostEqual(g["bad_fraction"], 1 / 3)
+        cam = {"w2c": np.eye(4), "K": blender.intrinsics(ANGLE, 400, 400), "width": 400, "height": 400}
+        s = calibrate.scaled(cam, 200)
+        self.assertEqual((s["width"], s["height"]), (200, 200))
+        np.testing.assert_allclose(s["K"][:2], cam["K"][:2] / 2)
+        p = calibrate.random_params(10, 0)
+        c = calibrate.to_corner(p, 1)
+        self.assertEqual(c["corner_sh"].shape, (10, 4, 4, 3))
+        self.assertLess(np.abs(c["corner_sh"] - p["sh"][:, None]).max(), 1.0)

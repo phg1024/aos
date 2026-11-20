@@ -91,3 +91,20 @@ Two ways to build it:
     near where they belong, so travel should be short.
 - **Fallback.** If moving vertices does not pay, the CUDA forward and backward alone still give B and C
   4 to 6x more iterations or tets in the same time.
+
+## Stage 1 as built (2026-11-19)
+
+Book's go (2026-11-19): the CUDA forward and backward on a fixed mesh, for densities and the tet and corner colour
+layouts, now; stage 2 (vertex gradients, rebuilds) after lego's B/C numbers and stage 1's speed.
+- trainer.py, cuda/tettrain.{cpp,cu}: find_hits (the candidate pairs of a band of 100 rows, tetref's plane test,
+  count then write), tetref's "key" sort, one thread a pixel for the forward and for the backward. The backward
+  walks front to back with S_k = C_p - (contributions up to k), so it never divides by a transmittance. About 500
+  lines in all, far under the estimate above: stage 1 has no geometry gradient and no rebuild.
+- Its "torch" twin, the same arithmetic in PyTorch, matches tetref's image and tetref's float64 autograd to 1e-11 in
+  both layouts on the CPU tests, transparent to opaque, across band boundaries: the backward's formulas are right.
+  Whether the CUDA kernels compute them is the node's calibration (calibrate.py) and CudaTrainerTest's to say.
+- One change to the checks above: max_abs 1e-4 is not a usable bar. renderdiff measured tetref's own float32
+  face-plane ties at 0.0100 on single pixels (cal-f1), and a different summation order moves which tet a tie
+  falls to. calibrate.py judges the forward as renderdiff does, by PSNR (at least 60 dB, the in-fit floor) and
+  the share of channels off by more than 2/255 (at most 1e-4), and reports max_abs; the gradients by relative L2
+  (at most 1e-3) and gradcheck's bad_fraction (RTOL 1e-3, ATOL 1e-4 rms; at most 1e-3) against float64 tetref.
