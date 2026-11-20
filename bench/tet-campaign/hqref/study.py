@@ -16,9 +16,9 @@ what it measured:
    time and the figures (FIGURE_VIEWS). A snapshot whose scoring failed keeps its mesh and model, and
    --rescore scores it again (the fit is not rerun);
 4. with --gsplat-python: lpips_score.py over every snapshot's renders (the gsplat env, TORCH_HOME as given);
-5. for each re-mesh, the points it added drawn over the first figure view's photo (added-<stage>.png):
-   red in a tet that was transparent (opacity under 0.01), blue otherwise (Book's check that refinement reaches
-   structure the hull missed).
+5. for each re-mesh, the points it added drawn over each of ADDED_VIEWS' photos (added-<stage>-<view>.png): red
+   in a tet that was transparent (opacity under 0.01), blue otherwise (Book's check that refinement reaches
+   structure the hull missed, and not empty space: fit.json also counts the points outside the visual hull).
 --iterations with --snapshots runs an arm longer (or shorter) than planned, recorded as an override; the
 refinement's schedule stays the arm's. Exit status: 0 measured, 1 a step failed (study.json says which),
 2 usage, 3 a quiet window is too near.
@@ -61,6 +61,8 @@ LPIPS_SECONDS = 300
 # Beyond the fit's loop seconds: hull, re-meshes (scoring 100 views, Delaunay, transfer) and snapshots.
 PAUSE_SECONDS = 2400
 FIGURE_VIEWS = ("r_0", "r_50", "r_150")
+# The added-point figures: r_0 looks down on ship's deck; r_50 and r_100 see its rigging against the sky.
+ADDED_VIEWS = ("r_0", "r_50", "r_100")
 TIMING_VIEWS = 24
 FORMAT = "aos-ch13-hqref-study-1"
 
@@ -288,8 +290,10 @@ def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str
         flags = fit_dir / f"added-{x['stage']}-transparent.npy"
         if pts.exists() and flags.exists():
             (out / "figures").mkdir(exist_ok=True)
-            x["figure"] = added_figure(scene_dir, FIGURE_VIEWS[0], np.load(pts), np.load(flags), size,
-                                       out / "figures" / f"added-{x['stage']}.png")
+            names = {Path(n).stem for n in blender.load_split(scene_dir, "test", size, with_images=False).names}
+            x["figures"] = {v: added_figure(scene_dir, v, np.load(pts), np.load(flags), size,
+                                            out / "figures" / f"added-{x['stage']}-{v}.png")
+                            for v in ADDED_VIEWS if v in names}
     report["complete"] = True
     report["finished"] = datetime.now(windows.PACIFIC).isoformat()
     report["failed"] = bool(failed)

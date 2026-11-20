@@ -323,8 +323,24 @@ class FitTest(unittest.TestCase):
         log = json.loads((out / "fit.json").read_text())
         self.assertEqual((log["iterations_run"], log["snapshots"][-1]["truncated"]), (0, True))
 
+    def test_density_demand_counts_only_a_call_for_more_density(self):
+        import torch
+        g = torch.tensor([0.5, -0.25, 0.0, -2.0])
+        self.assertEqual(self.fitmod.density_demand(g, "more").tolist(), [0.0, 0.25, 0.0, 2.0])
+        self.assertEqual(self.fitmod.density_demand(g, "abs").tolist(), [0.5, 0.25, 0.0, 2.0])
+        with self.assertRaises(ValueError):
+            self.fitmod.density_demand(g, "less")
+        self.assertEqual(self.fitmod.merged({"refine": {}})["refine"]["grad_sign"], "more")
+
+    def test_remesh_records_points_outside_the_hull(self):
+        for x in self.log["remesh"]:
+            self.assertIn("added_outside_hull", x)
+            self.assertLessEqual(x["transparent_outside_hull"], min(x["added_outside_hull"], x["added_in_transparent_tets"]))
+
     def test_recipe_refusals(self):
         m = self.fitmod.merged
+        with self.assertRaises(ValueError):
+            m({"refine": {"grad_sign": "less"}})
         for bad in ({"nope": 1}, {"refine": {"nope": 1}}, {"snapshots": [20000]}, {"lr_final": 0},
                     {"refine": {"every": 9000, "until": 1500}}, {"corner_at": 5000, "refine": {}}):
             with self.assertRaises(ValueError, msg=str(bad)):
@@ -407,6 +423,7 @@ class StudyRunTest(unittest.TestCase):
                 return []
 
         old_nvml, old_arms, old_views = study.memcap.Nvml, dict(study.ARMS), study.FIGURE_VIEWS
+        self.assertEqual(study.ADDED_VIEWS, ("r_0", "r_50", "r_100"))
         study.memcap.Nvml = FakeNvml
         study.ARMS["tiny"] = {"recipe": {"size": SIZE, "iterations": 30, "points": 300, "snapshots": [15],
                                          "refine": {"every": 10, "until": 20, "score_views": 4}},
@@ -426,8 +443,11 @@ class StudyRunTest(unittest.TestCase):
                 self.assertIsNone(report["snapshots"][0]["score"].get("timing"))
                 self.assertEqual(len(report["fit"]["remesh"]), 2)
                 for x in report["fit"]["remesh"]:
-                    self.assertEqual(x["figure"]["points"], x["added"])
-                    self.assertTrue((out / "figures" / f"added-{x['stage']}.png").is_file())
+                    self.assertEqual(sorted(x["figures"]), ["r_0"])  # the ball's test split has no r_50 or r_100
+                    self.assertEqual(x["figures"]["r_0"]["points"], x["added"])
+                    self.assertTrue((out / "figures" / f"added-{x['stage']}-r_0.png").is_file())
+                    self.assertLessEqual(x["transparent_outside_hull"], x["added_outside_hull"])
+                    self.assertLessEqual(x["added_outside_hull"], x["added"])
                 self.assertTrue((out / "figures" / "r_0.png").is_file())
                 with np.load(out / "renders" / "test-000030.npz") as z:
                     self.assertEqual(z["images"].shape, (3, SIZE, SIZE, 3))

@@ -163,3 +163,14 @@ growth = 1 (re-mesh, nothing added) reproduced the fixed mesh to the bit, so the
 Zeroing the moments of every tet whose size changed (3DGS's practice for new Gaussians) ended 1.2 dB *above* the
 fixed mesh; scaling them by the size ratio (first moment by its square, second by its fourth power) tied it.
 REFINE's "moments" is "zero"; the other two remain for the record.
+
+## After the smoke (7904caf, 2026-11-19)
+
+Lego's first re-mesh put 25.5% of its 80k points in transparent tets scattered through empty space, and ship's
+did the same in the margin. The density part of the score was |dL/d density|; over a white background a
+transparent grey tet's gradient asks for *less* density, which it already nearly has, so empty space scored.
+The score now accumulates only the demand for more density, max(0, -dL/d density) each iteration
+(REFINE "grad_sign": "more"; "abs" stays for the record). fit.json counts the added points outside the visual
+hull (where no structure can be), and the added-point figures are drawn over r_0, r_50 and r_100, so ship's
+rigging is seen against the sky. On the CPU ball the first re-mesh's points outside the hull went from 26 of 90
+to 7 of 90.

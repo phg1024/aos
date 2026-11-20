@@ -73,10 +73,14 @@ REFINE = {
     "budget_mib": 6800,
     "max_tets": 10_000_000,
     "prune_opacity": 1.0 / 255.0,
-    # The score's two parts, each over its mean: the probe's error mass (visible tets) and the training
-    # gradient's accumulated |d loss / d density| (tets a ray crosses whose density should change, transparent
-    # ones included); grad_weight is the second's weight.
+    # The score's two parts, each over its mean: the probe's error mass (visible tets) and the training gradient
+    # on the raw density, accumulated over the stage's iterations (tets a ray crosses whose density should change,
+    # transparent ones included); grad_weight is the second's weight. grad_sign "more" accumulates only the part
+    # asking for more density, max(0, -d loss / d density) each iteration (density_demand); "abs" accumulated
+    # |d loss / d density|, which put a quarter of lego's smoke points in empty space (Book, 2026-11-19): over a
+    # white background a transparent grey tet's gradient asks for less density, which it already nearly has.
     "grad_weight": 1.0,
+    "grad_sign": "more",
     "score_views": 100,
     "dirichlet": 2.0,
     # Adam's moments of a split tet (Fit.remap): zeroed (3DGS's new Gaussians), scaled to its footprint, or copied.
@@ -112,6 +116,8 @@ def check(recipe: dict) -> None:
     r = recipe["refine"]
     if r is not None and not (0 < r["every"] <= r["until"] < its and r["growth"] >= 1 and r["budget_mib"] > 0):
         raise ValueError("refine: 0 < every <= until < iterations, growth >= 1, budget positive")
+    if r is not None and r["grad_sign"] not in ("more", "abs"):
+        raise ValueError("refine: grad_sign is more or abs")
     c = recipe["corner_at"]
     if c is not None and not (0 < c < its and (r is None or c >= r["until"])):
         raise ValueError("corner_at must lie inside the run, after the last re-mesh")
@@ -134,6 +140,16 @@ def combine_scores(probe: np.ndarray, grad: np.ndarray, grad_weight: float) -> n
         if m > 0 and w > 0:
             out += w * part / m
     return out
+
+
+def density_demand(grad, sign: str):
+    """What one iteration adds to a tet's density score from the gradient on its raw density: max(0, -grad), the
+    demand for more density ("more"), or |grad| ("abs")."""
+    if sign == "more":
+        return (-grad).clamp_min(0.0)
+    if sign == "abs":
+        return grad.abs()
+    raise ValueError(f"grad_sign is more or abs, not {sign!r}")
 
 
 def mesh_file(out: Path, mesh: tetmesh.TetMesh) -> Path:
@@ -242,7 +258,7 @@ def score(fit: Fit, train, images, views: list, gen_grad: np.ndarray, grad_weigh
 
 
 def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, peak_mib: float, check_cam: dict,
-                 log: dict) -> None:
+                 log: dict, region: np.ndarray | None = None) -> None:
     import torch
     r = recipe["refine"]
     t0 = time.perf_counter()
@@ -278,12 +294,19 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
         "points_after": len(new.vertices) - refine.CORNERS, "tets_before": int(len(mesh.tets)),
         "tets_after": int(len(new.tets)), "located": settled,
         "added_in_transparent_tets": int(transparent.sum()),
+        # Outside the visual hull no structure can be: points there are wasted (or seed floaters).
+        **({} if region is None else outside_hull(region, added, transparent)),
         # combine_scores gives the probe's part a sum of T (its mean is one), so this is the probe's share.
         "probe_share_of_score": float(len(s) / s.sum()) if probe.mean() > 0 and s.sum() > 0 else 0.0,
         "check_view": train.names[CHECK_VIEW], "check_psnr": quality.psnr(after, before),
         "mesh_sha256": new.meta["sha256"]})
     np.save(fit_out(log) / f"added-{stage}.npy", added.astype(np.float32))
     np.save(fit_out(log) / f"added-{stage}-transparent.npy", transparent)
+
+
+def outside_hull(region: np.ndarray, points: np.ndarray, transparent: np.ndarray) -> dict:
+    out = ~hull.lookup(region, hull.GRID, points) if len(points) else np.zeros(0, bool)
+    return {"added_outside_hull": int(out.sum()), "transparent_outside_hull": int((out & transparent).sum())}
 
 
 def fit_out(log: dict) -> Path:
@@ -300,7 +323,8 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     train = blender.load_split(scene_dir, "train", recipe["size"])
     images = torch.as_tensor(train.images, device=device).float() / 255.0
     t0 = time.perf_counter()
-    mesh = hull.build(scene_dir, scene_dir.name, recipe["points"], recipe["placement"])
+    region = hull.scene_hull(scene_dir)  # the visual hull: the object is inside it
+    mesh = hull.build(scene_dir, scene_dir.name, recipe["points"], recipe["placement"], hull=region)
     log["mesh_seconds"] = time.perf_counter() - t0
     fit = Fit(recipe, mesh, device)
     check_cam = tetloop.camera(train, CHECK_VIEW)
@@ -356,7 +380,7 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             peak = close_stage(it)
             t_pause = time.perf_counter()
             if it in refines:
-                remesh_stage(fit, train, images, recipe, len(log["remesh"]) + 1, grad_acc, peak, check_cam, log)
+                remesh_stage(fit, train, images, recipe, len(log["remesh"]) + 1, grad_acc, peak, check_cam, log, region)
                 grad_acc = torch.zeros(len(fit.mesh.tets), device=device)
             if it == recipe["corner_at"]:
                 fit.color = "corner"
@@ -377,8 +401,8 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         loss = (1.0 - lam) * (img - gt).abs().mean() + lam * (1.0 - tetloop.ssim_torch(img, gt))
         fit.optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        if fit.color == "tet" and fit.params["density"].grad is not None:
-            grad_acc += fit.params["density"].grad.abs()
+        if fit.color == "tet" and fit.params["density"].grad is not None and recipe["refine"] is not None:
+            grad_acc += density_demand(fit.params["density"].grad, recipe["refine"]["grad_sign"])
         fit.optimizer.step()
         loss_value = loss.item()
         if not math.isfinite(loss_value):
