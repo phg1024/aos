@@ -359,8 +359,19 @@ class StudyPlanTest(unittest.TestCase):
         arm = self.study.arm_plan("refine", 60000, [20000, 40000], 36000)
         self.assertEqual(arm["override"], {"iterations": 60000, "snapshots": [20000, 40000], "fit_seconds": 36000})
         self.assertEqual(arm["merged"]["iterations"], 60000)
-        self.assertEqual(self.study.planned_seconds(arm),
-                         36000 + self.study.PAUSE_SECONDS + 3 * self.study.SCORE_SECONDS)
+        st = self.study
+        scoring = 2 * st.score_limit(10_000_000, 225) + st.score_limit(10_000_000, 225 + 24 + 3) + 3 * st.LPIPS_SECONDS
+        self.assertAlmostEqual(st.planned_seconds(arm), 36000 + st.PAUSE_SECONDS + scoring)
+        self.assertAlmostEqual(st.planned_seconds(arm, rescore=True), scoring)
+
+    def test_score_limits_grow_with_the_mesh(self):
+        st = self.study
+        self.assertEqual(st.score_limit(100_000, 10), st.SCORE_BASE_SECONDS + 10 * st.SCORE_RENDER_MIN)
+        # Twice tetref's measured 244 ms a frame at 1.34M tets, about; and four million tets get 1.6 s a render.
+        self.assertAlmostEqual((st.score_limit(1_343_382, 1) - st.SCORE_BASE_SECONDS) / 0.244, 2.2, delta=0.1)
+        self.assertAlmostEqual(st.score_limit(4_000_000, 252), st.SCORE_BASE_SECONDS + 252 * 1.6)
+        arm = st.arm_plan("smoke")
+        self.assertEqual((st.snapshot_renders(arm, False), st.snapshot_renders(arm, True)), (50, 61))
         for bad in (("nope",), ("refine", 1000, None), ("refine", None, [5]), ("refine", 1000, [2000])):
             with self.assertRaises(ValueError, msg=str(bad)):
                 self.study.arm_plan(*bad)
@@ -420,8 +431,46 @@ class StudyRunTest(unittest.TestCase):
                 self.assertTrue((out / "figures" / "r_0.png").is_file())
                 with np.load(out / "renders" / "test-000030.npz") as z:
                     self.assertEqual(z["images"].shape, (3, SIZE, SIZE, 3))
-                self.assertEqual(study.run("tiny", scene, out / "again", study.arm_plan("tiny"), None, False, "cpu"), 0)
+                # A snapshot whose scoring failed is scored again by --rescore; the scored ones are kept as they are.
+                report["snapshots"][0]["score"] = None
+                kept = report["snapshots"][1]["score"]
+                (out / "study.json").write_text(json.dumps(report))
+                self.assertEqual(study.main(["--arm", "tiny", "--scene-dir", str(scene), "--out", str(out), "--rescore",
+                                             "--no-window-check", "--device", "cpu"]), 0)
+                again = json.loads((out / "study.json").read_text())
+                self.assertEqual(again["snapshots"][0]["score"]["test"]["views"], 3)
+                self.assertEqual(again["snapshots"][1]["score"], kept)
+                self.assertEqual(len(again["rescored"]), 1)
+                self.assertEqual(study.main(["--arm", "tiny", "--scene-dir", str(scene), "--out", str(out),
+                                             "--no-window-check"]), 2)  # exists
+                self.assertEqual(study.main(["--arm", "tiny", "--scene-dir", str(scene), "--out", str(out / "none"),
+                                             "--rescore", "--no-window-check"]), 2)  # nothing to rescore
         finally:
             study.memcap.Nvml, study.FIGURE_VIEWS = old_nvml, old_views
             study.ARMS.clear()
             study.ARMS.update(old_arms)
+
+
+class OutsideTheFreezeTest(unittest.TestCase):
+    """hqref/ holds test-photo scores and study code: never a CODE directory, so a synced hqref/ changes neither
+    freezepkg's manifest nor its --check (Book, 2026-11-19, before the new freeze)."""
+
+    def test_freezepkg_hashes_no_hqref_file(self):
+        import freezepkg
+        self.assertNotIn("hqref", freezepkg.CODE_DIRS)
+        self.assertFalse(any(f.startswith("hqref/") for f in freezepkg.CODE_FILES))
+        with tempfile.TemporaryDirectory() as d:
+            code = Path(d)
+            for sub in freezepkg.CODE_DIRS + ("hqref",):
+                (code / sub).mkdir()
+                (code / sub / "x.py").write_text(sub)
+            (code / "phase0" / "env").mkdir(parents=True)
+            (code / "phase0" / "env" / "versions.env").write_text("v")
+            (code / "workflows").mkdir()
+            for f in freezepkg.CODE_FILES:
+                if f.startswith("workflows/"):
+                    (code / f).write_text("{}")
+            before = freezepkg.code_hashes(code)
+            (code / "hqref" / "y.py").write_text("more")
+            self.assertEqual(freezepkg.code_hashes(code), before)
+            self.assertFalse(any(k.startswith("hqref/") for k in before))

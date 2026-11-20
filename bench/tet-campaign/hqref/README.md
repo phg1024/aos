@@ -11,6 +11,7 @@ stays in node scratch and reports/tet-campaign/hqref/, never in reference/.
 | `score.py` | one snapshot with tetref: test and train PSNR/SSIM, renders for LPIPS, frame time and peaks, figures |
 | `lpips_score.py` | LPIPS-VGG of the renders in the gsplat env, both of the baseline's conventions |
 | `study.py` | one arm on one scene: window check, fit, scores, LPIPS, added-point figures, `study.json` |
+| `MOVING.md` | the design note for a CUDA trainer and moving vertices (stage 1 approved; stage 2 after Book's go) |
 
 ## Running it on the node (eval)
 
@@ -28,5 +29,8 @@ lego and ship, then lego's four arms, an interim report, then ship's. A longer r
 quiet windows: from 09:10 to 06:00).
 
 study.py refuses to start (exit 3) when its planned span would cross a quiet window, and prints when it could
-start. It kills the fit past its limit plus 40 min, and any child over 8000 MiB of card memory (NVML).
+start. It kills the fit past its limit plus 40 min, a snapshot's scoring past a limit that grows with its tets
+(score_limit), and any child over 8000 MiB of card memory (NVML). A snapshot whose scoring failed keeps its
+mesh and model: the same command with `--rescore` and the same `--out` scores what has no score, without
+fitting again.
 Everything is written under `--out`; `study.json` after each step.

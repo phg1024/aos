@@ -6,13 +6,15 @@
 Run by hand on the node, as guardcal is, one card and nothing else on it; CUDA_VISIBLE_DEVICES is read, never set.
 OUT must not exist; everything is written under it, and OUT/study.json after each step, so a run cut short keeps
 what it measured:
-1. the quiet windows (node/windows.py): the arm's planned seconds (its fit limit and SCORE_SECONDS a snapshot)
-   must fit from now, or nothing runs (exit 3, with the wait printed);
+1. the quiet windows (node/windows.py): the arm's planned seconds (its fit limit, and each snapshot's scoring
+   limit at the arm's expected largest mesh) must fit from now, or nothing runs (exit 3, with the wait printed);
 2. the fit: fit.py in a child process group with the arm's recipe, its loop stopped at the arm's fit seconds,
    killed past those plus PAUSE_SECONDS (re-meshes and snapshots) or past LIMIT_MIB of card memory (memcap,
    NVML, the child's tree); PYTORCH_CUDA_ALLOC_CONF is tetloop's;
-3. each snapshot (fit.json): score.py in a child, watched the same way: test PSNR and SSIM, train PSNR, the
-   renders kept for LPIPS; the last snapshot also tetref's frame time and the figures (FIGURE_VIEWS);
+3. each snapshot (fit.json): score.py in a child, watched the same way and limited by score_limit (its tets and
+   renders): test PSNR and SSIM, train PSNR, the renders kept for LPIPS; the last snapshot also tetref's frame
+   time and the figures (FIGURE_VIEWS). A snapshot whose scoring failed keeps its mesh and model, and
+   --rescore scores it again (the fit is not rerun);
 4. with --gsplat-python: lpips_score.py over every snapshot's renders (the gsplat env, TORCH_HOME as given);
 5. for each re-mesh, the points it added drawn over the first figure view's photo (added-<stage>.png):
    red in a tet that was transparent (opacity under 0.01), blue otherwise (Book's check that refinement reaches
@@ -49,8 +51,13 @@ import windows  # noqa: E402
 
 LIMIT_MIB = 8000
 ALLOC_CONF = tetloop.ALLOC_CONF
-# A snapshot's scoring (200 test and 25 train renders, under a second each at the study's sizes) and its LPIPS.
-SCORE_SECONDS = 600
+# A snapshot's scoring limit (score_limit): SCORE_BASE_SECONDS for loading, preparing and saving, then per render
+# the larger of SCORE_RENDER_MIN and SCORE_PER_TET a tet: tetref took 244 ms a frame at 1.34M tets (1.8e-7 s a
+# tet), so the limit allows about twice that. LPIPS_SECONDS per snapshot's renders in the gsplat env.
+SCORE_BASE_SECONDS = 300
+SCORE_RENDER_MIN = 0.5
+SCORE_PER_TET = 4e-7
+LPIPS_SECONDS = 300
 # Beyond the fit's loop seconds: hull, re-meshes (scoring 100 views, Delaunay, transfer) and snapshots.
 PAUSE_SECONDS = 2400
 FIGURE_VIEWS = ("r_0", "r_50", "r_150")
@@ -61,19 +68,19 @@ ARMS = {
     # Lego and ship first (DESIGN.md): re-meshes at 200 and 400 with every train view scored, 40 test views.
     "smoke": {"recipe": {"iterations": 600, "snapshots": [300],
                          "refine": {"every": 200, "until": 400}},
-              "fit_seconds": 1200, "test_views": 40, "train_views": 10, "timing_views": 8},
+              "fit_seconds": 1200, "test_views": 40, "train_views": 10, "timing_views": 8, "expect_tets": 2_000_000},
     "fixed-200k": {"recipe": {"iterations": 20000, "snapshots": [2500, 5000, 10000, 15000]},
-                   "fit_seconds": 12600},
+                   "fit_seconds": 12600, "expect_tets": 1_400_000},
     "fixed-400k": {"recipe": {"points": 400_000, "iterations": 16000, "snapshots": [2000, 4000, 8000, 12000]},
-                   "fit_seconds": 12600},
+                   "fit_seconds": 12600, "expect_tets": 2_800_000},
     "refine": {"recipe": {"iterations": 20000, "snapshots": [3000, 6000, 9000, 12000, 16000], "refine": {}},
-               "fit_seconds": 14400},
+               "fit_seconds": 14400, "expect_tets": 10_000_000},
     # Linear colour holds about 1.8 times tet colour's memory a hit segment (Phase 1's profiles: c1's per-vertex
     # colour 243 bytes of PyTorch's peak a hit, h1's tet colour 137), so its mesh grows only to 4000 MiB in tet
     # colour before the switch.
     "refine-corner": {"recipe": {"iterations": 16000, "snapshots": [3000, 6000, 9000, 12000],
                                  "refine": {"budget_mib": 4000}, "corner_at": 9000},
-                      "fit_seconds": 14400},
+                      "fit_seconds": 14400, "expect_tets": 5_000_000},
 }
 
 
@@ -96,12 +103,27 @@ def arm_plan(name: str, iterations: int | None = None, snapshots: list | None = 
     arm.setdefault("test_views", None)
     arm.setdefault("train_views", 25)
     arm.setdefault("timing_views", TIMING_VIEWS)
+    arm.setdefault("expect_tets", arm["merged"]["refine"]["max_tets"] if arm["merged"]["refine"] else 3_000_000)
     return arm
 
 
-def planned_seconds(arm: dict) -> float:
-    snapshots = len(arm["merged"]["snapshots"]) + 1
-    return arm["fit_seconds"] + PAUSE_SECONDS + SCORE_SECONDS * snapshots
+def snapshot_renders(arm: dict, last: bool) -> int:
+    """The renders score.py makes of a snapshot: test, train, and on the last the timed frames and their warmup."""
+    import score
+    test = arm["test_views"] or 200
+    return test + arm["train_views"] + ((arm["timing_views"] + score.TIMING_WARMUP) if last else 0)
+
+
+def score_limit(tets: int, renders: int) -> float:
+    return SCORE_BASE_SECONDS + renders * max(SCORE_RENDER_MIN, SCORE_PER_TET * tets)
+
+
+def planned_seconds(arm: dict, rescore: bool = False) -> float:
+    """The arm's whole span for the window check: its fit (unless rescoring) and every snapshot's scoring and
+    LPIPS at the arm's expected largest mesh."""
+    n = len(arm["merged"]["snapshots"]) + 1
+    scoring = sum(score_limit(arm["expect_tets"], snapshot_renders(arm, k == n - 1)) for k in range(n))
+    return (0 if rescore else arm["fit_seconds"] + PAUSE_SECONDS) + scoring + LPIPS_SECONDS * n
 
 
 def child_env() -> dict:
@@ -171,11 +193,21 @@ def added_figure(scene_dir: Path, view: str, points: np.ndarray, transparent: np
 
 
 def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str | None, window_check: bool,
-        device: str = "cuda") -> int:
-    report = {"format": FORMAT, "arm": arm_name, "scene": scene_dir.name, "plan": arm, "steps": {},
-              "snapshots": [], "complete": False, "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", "")}
+        device: str = "cuda", rescore: bool = False) -> int:
+    """The arm on the scene into out; with rescore, out's fit again (it must hold one): every snapshot without a
+    score is scored, and LPIPS taken where it is missing, the rest of study.json kept."""
+    if rescore:
+        report = json.loads((out / "study.json").read_text())
+        if report["arm"] != arm_name or report["scene"] != scene_dir.name:
+            print(f"study: {out} holds {report['arm']} on {report['scene']}", file=sys.stderr)
+            return 2
+        arm = report["plan"]
+    else:
+        report = {"format": FORMAT, "arm": arm_name, "scene": scene_dir.name, "plan": arm, "steps": {},
+                  "snapshots": [], "complete": False, "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", "")}
     save = lambda: (out / "study.json").write_text(json.dumps(report, indent=1))  # noqa: E731
-    seconds = planned_seconds(arm)
+    fit_dir = out / "fit"
+    seconds = planned_seconds(arm, rescore)
     if window_check:
         now = datetime.now(windows.PACIFIC)
         start = windows.planned_start(now, seconds)
@@ -184,28 +216,38 @@ def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str
             print(f"study: {seconds:.0f} s would cross a quiet window; start after "
                   f"{start.astimezone(windows.PACIFIC):%Y-%m-%d %H:%M %Z} ({wait:.0f} s)", file=sys.stderr)
             return 3
-    out.mkdir(parents=True)
-    report["started"] = datetime.now(windows.PACIFIC).isoformat()
-    report["planned_seconds"] = seconds
-    save()
-    fit_dir = out / "fit"
-    recipe_path = out / "recipe.json"
-    recipe_path.write_text(json.dumps(arm["recipe"]))
-    fit_cmd = [sys.executable, "-I", str(HERE / "fit.py"), "--scene-dir", str(scene_dir), "--out", str(fit_dir),
-               "--recipe", str(recipe_path), "--seconds", str(arm["fit_seconds"]), "--device", device]
-    report["steps"]["fit"] = watched(fit_cmd, arm["fit_seconds"] + PAUSE_SECONDS)
+    if rescore:
+        report.setdefault("rescored", []).append(datetime.now(windows.PACIFIC).isoformat())
+        failed = report["steps"]["fit"]["exit"] != 0
+    else:
+        out.mkdir(parents=True)
+        report["started"] = datetime.now(windows.PACIFIC).isoformat()
+        report["planned_seconds"] = seconds
+        save()
+        recipe_path = out / "recipe.json"
+        recipe_path.write_text(json.dumps(arm["recipe"]))
+        fit_cmd = [sys.executable, "-I", str(HERE / "fit.py"), "--scene-dir", str(scene_dir), "--out", str(fit_dir),
+                   "--recipe", str(recipe_path), "--seconds", str(arm["fit_seconds"]), "--device", device]
+        report["steps"]["fit"] = watched(fit_cmd, arm["fit_seconds"] + PAUSE_SECONDS)
+        failed = report["steps"]["fit"]["exit"] != 0
     fit_log = json.loads((fit_dir / "fit.json").read_text()) if (fit_dir / "fit.json").exists() else None
     report["fit"] = None if fit_log is None else {k: fit_log.get(k) for k in (
         "stages", "remesh", "corner", "complete", "truncated", "iterations_run", "loop_seconds", "paused_seconds",
         "wall_seconds", "mesh_seconds")}
     save()
-    failed = report["steps"]["fit"]["exit"] != 0
     snaps = fit_log["snapshots"] if fit_log else []
     size = arm["merged"]["size"]
+    rows = {row["iteration"]: row for row in report["snapshots"]}
+    report["snapshots"] = []
     renders = []
     for k, snap in enumerate(snaps):
         last = k == len(snaps) - 1
         r = out / "renders" / f"test-{snap['iteration']:06d}.npz"
+        row = rows.get(snap["iteration"])
+        if row is not None and row.get("score") is not None:
+            report["snapshots"].append(row)
+            renders.append(r)
+            continue
         r.parent.mkdir(exist_ok=True)
         cmd = [sys.executable, "-I", str(HERE / "score.py"), "--scene-dir", str(scene_dir),
                "--mesh", str(fit_dir / snap["mesh"]), "--model", str(fit_dir / snap["model"]), "--renders", str(r),
@@ -215,20 +257,24 @@ def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str
         if last:
             cmd += ["--timing-views", str(arm["timing_views"]), "--figures", str(out / "figures"),
                     "--figure-views", ",".join(FIGURE_VIEWS)]
-        step = watched(cmd, SCORE_SECONDS)
-        row = dict(snap, score=step["stdout_json"], score_step={k: v for k, v in step.items() if k != "stdout_json"})
+        limit = score_limit(snap["tets"], snapshot_renders(arm, last))
+        step = watched(cmd, limit)
+        row = dict(snap, score=step["stdout_json"], score_limit_seconds=limit,
+                   score_step={k: v for k, v in step.items() if k != "stdout_json"})
         report["snapshots"].append(row)
         failed |= step["exit"] != 0
         if step["exit"] == 0:
             renders.append(r)
         save()
-    if gsplat_python and renders:
-        lp = out / "lpips.json"
+    missing = [r for r, row in zip(renders, [x for x in report["snapshots"] if x.get("score") is not None])
+               if "lpips" not in row]
+    if gsplat_python and missing:
+        lp = out / f"lpips-{len(report['steps']) - 1}.json"
         cmd = [gsplat_python, "-I", str(HERE / "lpips_score.py"), "--scene-dir", str(scene_dir), "--out", str(lp)]
-        for r in renders:
+        for r in missing:
             cmd += ["--renders", str(r)]
-        step = watched(cmd, SCORE_SECONDS * len(renders), env=dict(os.environ))
-        report["steps"]["lpips"] = {k: v for k, v in step.items() if k != "stdout_json"}
+        step = watched(cmd, LPIPS_SECONDS * len(missing), env=dict(os.environ))
+        report["steps"][lp.stem] = {k: v for k, v in step.items() if k != "stdout_json"}
         if step["exit"] == 0:
             values = json.loads(lp.read_text())
             for row in report["snapshots"]:
@@ -262,6 +308,7 @@ def main(argv=None) -> int:
     ap.add_argument("--fit-seconds", type=float)
     ap.add_argument("--no-window-check", action="store_true")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--rescore", action="store_true", help="score OUT's fit again where a snapshot has no score")
     args = ap.parse_args(argv)
     try:
         snaps = None if args.snapshots is None else [int(s) for s in args.snapshots.split(",") if s]
@@ -270,10 +317,11 @@ def main(argv=None) -> int:
         print(f"study: {e}", file=sys.stderr)
         return 2
     out = Path(args.out)
-    if out.exists():
-        print(f"study: {out} exists", file=sys.stderr)
+    if args.rescore != (out / "study.json").exists() or (not args.rescore and out.exists()):
+        print(f"study: {out} " + ("holds no study to rescore" if args.rescore else "exists"), file=sys.stderr)
         return 2
-    return run(args.arm, Path(args.scene_dir), out, arm, args.gsplat_python, not args.no_window_check, args.device)
+    return run(args.arm, Path(args.scene_dir), out, arm, args.gsplat_python, not args.no_window_check, args.device,
+               args.rescore)
 
 
 if __name__ == "__main__":

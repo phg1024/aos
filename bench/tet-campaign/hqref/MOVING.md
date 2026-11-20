@@ -1,0 +1,93 @@
+# Moving vertices: design note (no code yet)
+
+Book asked for this beside the study (2026-11-19). It covers what moving vertices would take; Book decides on
+building it once lego's B/C numbers are in. It is the lever both published methods that reach near-3DGS
+quality share (Radiant Foam: sites moved by gradient; Radiance Meshes: vertices moved, Delaunay rebuilt every
+10 steps). It needs a training renderer of its own, and that renderer is also the lever on iterations: every
+arm of the study is bound by `tetref`'s 0.4 to 0.6 s an iteration.
+
+## 1. A training renderer with vertex gradients
+
+What the gradient is. In a tet, a ray's segment is [t_in, t_out]. t_in is the largest (b_f - n_f . o) / (n_f . d)
+over the faces with n_f . d < 0, and t_out is the smallest over n_f . d > 0, where n_f, b_f are face f's
+outward plane. Within one topology, the selected faces are fixed, so t_in and t_out are smooth in the plane,
+and the plane is smooth in its three vertices. The segment's length l = t_out - t_in enters through
+x = sigma l, and the colour enters through the barycentric coordinates at the two ends (corner colour). So
+dL/dv = sum over segments of dL/dt_in dt_in/dv + dL/dt_out dt_out/dv, plus the colour terms. That is exact
+within a topology. Like Radiant Foam's and Radiance Meshes', it has no term for a ray that changes tets as a
+vertex moves (visibility). The losses those papers train show this suffices.
+
+Two ways to build it:
+- **Fused PyTorch.** Extend `tetref.vectorized`. Compute the face planes from the vertices under autograd every
+  step, keep each surviving segment's entry and exit face indices (the argmax and argmin `segments()` already
+  finds), and recompute t_in and t_out from the gathered planes with gradient. This is about 150 lines on top
+  of a copy of `tetref`, and it is the reference for checking the CUDA path. It is no faster than `tetref`,
+  and costs about 20% more memory a segment.
+- **CUDA, forward and backward** (the one to use for training). The forward is a band walk with per-pixel
+  compositing, the structure the Part 1 and Part 2 candidates converged on. It is written fresh as trusted
+  code: start2's kernels are a reviewed agent's work, a reference for ideas, not code to adopt. The backward
+  re-walks each pixel's sorted segments back to front, keeping the colour composited behind (as 3DGS's
+  backward does). It accumulates dL/dsigma and dL/dSH per tet and dL/dt_in and dL/dt_out per segment
+  (atomics), then a per-tet kernel turns those into dL/dplane and a per-vertex scatter into dL/dvertex.
+  - Target: **under 0.1 s an iteration** at about 2M tets and 400 px, against `tetref`'s 0.45. p2-tet-1's
+    best forward was 11.8x `tetref`'s render, and a backward is typically 2 to 3x a forward, so 4 to 6x
+    `tetref`'s step looks reachable. That is 100k iterations in 3 h, or a larger mesh in the same time.
+
+## 2. Delaunay rebuild cadence and inversion
+
+- **Steps.** Vertices take Adam steps with their own rate, small and decaying (Radiant Foam: 2e-4 to 2e-6
+  of a unit scene, cosine). Between rebuilds the topology is fixed. A moved mesh stops being Delaunay first,
+  which is harmless: it stays a valid conforming mesh. A tet inverts only later, and that is not harmless.
+- **No inversion, by construction.** At each rebuild, each vertex gets a step budget: a fraction (0.3) of
+  its smallest height over the faces opposite it in its star. Each Adam step is clipped to what is left of
+  that budget. A vertex can then never cross an opposite face, so no tet inverts between rebuilds. Every
+  step also checks the smallest signed volume on the card (one reduction). If it is ever not positive,
+  the step is undone and a rebuild runs at once (and is counted).
+- **Cadence.** Every 1 step after a densification, growing to every 100, as Radiant Foam does. Plus a rebuild
+  whenever more than 10% of the vertices have used their budget.
+- **Rebuild cost.** It is hidden by running it asynchronously. scipy's Qhull takes about 10 s at 300k points and about 60 s at 1.5M on the node's CPU.
+  A CPU thread triangulates a copy of the positions while training goes on with the old topology. The swap
+  happens at the next step: positions that moved meanwhile are kept (still inside their budgets), and the
+  new mesh's orientation is checked.
+- **Parameter transfer.** Parameters live on tets. Most tets survive a rebuild with the same four vertices
+  and are matched exactly, by the sorted vertex quadruple, keeping their parameters and Adam moments. Only
+  the tets the flips made new take the old tet under their centroid (the study's walk), with zeroed moments
+  (refine.py's finding).
+- **The end.** The last 2k iterations freeze the vertices (Radiant Foam's practice) after one final rebuild,
+  so the model is a Delaunay, conforming mesh on fixed vertices. That is what Part 2's prepare,
+  `artifact.py`'s checks and `tetref` take.
+
+## 3. How tetref still scores it, and how the two are checked
+
+- Every number reported for a model is `tetref`'s, through score.py, as in the study. The training renderer
+  never scores.
+- **Forward.** The CUDA forward against `tetref` on the same mesh and parameters, renderdiff's way. Unit
+  tests use small meshes against `spec.oracle_render`. A node check covers each study scene's mesh at random
+  poses, max abs difference at most 1e-4 (float32 order), the bar renderdiff set for candidates.
+- **Backward.** Against the fused-PyTorch path's autograd in float64 on small meshes, for density, SH and
+  vertices. Against central finite differences for vertices, away from topology changes (gradcheck's
+  method, with the tolerance gradcheck's calibration set).
+- **During a fit.** Every 1000 iterations one train view is rendered by both and the PSNR between them
+  is recorded. A drop below 60 dB stops the fit as a renderer defect.
+
+## 4. Trusted code and tests
+
+| part | estimate |
+| --- | --- |
+| CUDA forward (walk, sort, composite) and backward (re-walk, plane and vertex gradients) | 1,500 to 2,000 lines |
+| Python: autograd Function, build (torch cpp_extension, sm_75, the tet env's toolchain), vertex optimizer with step budgets, async rebuild and exact-match transfer | about 600 lines |
+| Fused-PyTorch reference with vertex gradients | about 150 lines |
+| Tests: oracle forward, float64 autograd and finite-difference backward, inversion guard, rebuild transfer (identity on unchanged tets), the async swap | about 700 lines |
+
+- **Build.** The trusted parent compiles it once per sync with fixed flags, in the tet env, as `build.py`
+  compiles candidates (no download: the toolchain is the env's). It lives in hqref/, never in reference/, so no
+  campaign agent sees it.
+- **Time.** About 3 to 4 days of Coder work, plus one node calibration job for the forward and backward
+  checks, before any study arm uses it.
+- **Risks.**
+  - Edge-grazing rays give noisy vertex gradients.
+  - A rebuild changes topology in a jump, so there may be a loss spike after each.
+  - The step budget may make vertices too slow where they need to travel far. Densification puts points
+    near where they belong, so travel should be short.
+- **Fallback.** If moving vertices does not pay, the CUDA forward and backward alone still give B and C
+  4 to 6x more iterations or tets in the same time.
