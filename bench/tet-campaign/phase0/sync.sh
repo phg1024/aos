@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Puts the Phase 0 code on the node. Usage: AOS_CH13_HOST=<ssh name> AOS_CH13_SCRATCH=<abs path> sync.sh
 # Copies phase0, phase1, node, reference and campaign to <scratch>/code, which job.sh and campaign.sh run from,
+# hqref (the high-quality reference's sizing study, run by hand: hqref/study.py; never part of a freeze),
 # the honest candidate (honest/, which build.py builds like any candidate),
 # tests beside them (for the checks that need the gsplat env: cd <scratch>/code &&
 # ../envs/gsplat/bin/python -I -m unittest discover -s tests -p test_phase0.py; the other test files
@@ -23,7 +24,7 @@ if [[ -n $(git -C $repo status --porcelain --untracked-files=no) ]]; then
     { echo "sync: the tracked tree has changes; commit them, or set AOS_SYNC_DIRTY=1 to sync it marked dirty" >&2; exit 2; }
   dirty=true
 fi
-dirs=(phase0 phase1 node reference campaign honest tests)
+dirs=(phase0 phase1 node reference campaign honest hqref tests)
 templates=(workflows/tet-round.json workflows/tet-round-research.json)
 if [[ $dirty == true ]]; then
   src=$campaign templates=(${templates/#/$repo/})

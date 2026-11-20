@@ -821,7 +821,7 @@ NOW=2026-11-11T03:30:00-08:00 refuse_submit "a campaign round that would cross a
 # ssh run here and rsync copying here (the host stripped): COMMIT names HEAD and the synced tree is HEAD, an
 # untracked file left behind; a tracked change is refused; AOS_SYNC_DIRTY=1 copies the working tree, marked.
 R=$T/syncrepo
-for d in phase0 phase1 node reference campaign honest tests; do
+for d in phase0 phase1 node reference campaign honest hqref tests; do
   mkdir -p "$R/bench/tet-campaign/$d"
   echo "# $d" > "$R/bench/tet-campaign/$d/keep.py"
 done
@@ -843,7 +843,8 @@ got=$(cat "$T/synced/code/COMMIT" 2>/dev/null)
 [[ $got == "{\"commit\": \"$head\", \"dirty\": false}" ]]
 outcome "sync.sh: a clean tree's COMMIT names HEAD, not dirty" "$([[ $? == 0 ]] || echo "COMMIT: $got $(cat "$T/out")")"
 bad=
-[[ -f $T/synced/code/campaign/tracked.py && -f $T/synced/code/honest/keep.py && -f $T/synced/code/workflows/tet-round.json &&
+[[ -f $T/synced/code/campaign/tracked.py && -f $T/synced/code/honest/keep.py && -f $T/synced/code/hqref/keep.py &&
+   -f $T/synced/code/workflows/tet-round.json &&
    -f $T/synced/code/workflows/tet-round-research.json ]] ||
   bad="the tracked files did not arrive: $(cd "$T/synced/code" && find . -type f | sort | tr '\n' ' ')"
 [[ -e $T/synced/code/campaign/draft.py ]] && bad="$bad; the untracked campaign/draft.py was synced"

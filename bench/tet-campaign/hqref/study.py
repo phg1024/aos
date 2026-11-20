@@ -1,0 +1,280 @@
+"""The high-quality reference sizing study on the card: one arm on one scene a run (DESIGN.md).
+
+    <tet env>/bin/python -I study.py --arm NAME --scene-dir DIR --out DIR
+        [--gsplat-python PY] [--iterations N --snapshots A,B,...] [--fit-seconds N] [--no-window-check]
+
+Run by hand on the node, as guardcal is, one card and nothing else on it; CUDA_VISIBLE_DEVICES is read, never set.
+OUT must not exist; everything is written under it, and OUT/study.json after each step, so a run cut short keeps
+what it measured:
+1. the quiet windows (node/windows.py): the arm's planned seconds (its fit limit and SCORE_SECONDS a snapshot)
+   must fit from now, or nothing runs (exit 3, with the wait printed);
+2. the fit: fit.py in a child process group with the arm's recipe, its loop stopped at the arm's fit seconds,
+   killed past those plus PAUSE_SECONDS (re-meshes and snapshots) or past LIMIT_MIB of card memory (memcap,
+   NVML, the child's tree); PYTORCH_CUDA_ALLOC_CONF is tetloop's;
+3. each snapshot (fit.json): score.py in a child, watched the same way: test PSNR and SSIM, train PSNR, the
+   renders kept for LPIPS; the last snapshot also tetref's frame time and the figures (FIGURE_VIEWS);
+4. with --gsplat-python: lpips_score.py over every snapshot's renders (the gsplat env, TORCH_HOME as given);
+5. for each re-mesh, the points it added drawn over the first figure view's photo (added-<stage>.png):
+   red in a tet that was transparent (opacity under 0.01), blue otherwise (Book's check that refinement reaches
+   structure the hull missed).
+--iterations with --snapshots runs an arm longer (or shorter) than planned, recorded as an override; the
+refinement's schedule stays the arm's. Exit status: 0 measured, 1 a step failed (study.json says which),
+2 usage, 3 a quiet window is too near.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+CODE = HERE.parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(CODE / "reference"))
+sys.path.insert(0, str(CODE / "node"))
+
+import blender  # noqa: E402
+import memcap  # noqa: E402
+import tetloop  # noqa: E402
+import windows  # noqa: E402
+
+LIMIT_MIB = 8000
+ALLOC_CONF = tetloop.ALLOC_CONF
+# A snapshot's scoring (200 test and 25 train renders, under a second each at the study's sizes) and its LPIPS.
+SCORE_SECONDS = 600
+# Beyond the fit's loop seconds: hull, re-meshes (scoring 100 views, Delaunay, transfer) and snapshots.
+PAUSE_SECONDS = 2400
+FIGURE_VIEWS = ("r_0", "r_50", "r_150")
+TIMING_VIEWS = 24
+FORMAT = "aos-ch13-hqref-study-1"
+
+ARMS = {
+    # Lego and ship first (DESIGN.md): re-meshes at 200 and 400 with every train view scored, 40 test views.
+    "smoke": {"recipe": {"iterations": 600, "snapshots": [300],
+                         "refine": {"every": 200, "until": 400}},
+              "fit_seconds": 1200, "test_views": 40, "train_views": 10, "timing_views": 8},
+    "fixed-200k": {"recipe": {"iterations": 20000, "snapshots": [2500, 5000, 10000, 15000]},
+                   "fit_seconds": 12600},
+    "fixed-400k": {"recipe": {"points": 400_000, "iterations": 16000, "snapshots": [2000, 4000, 8000, 12000]},
+                   "fit_seconds": 12600},
+    "refine": {"recipe": {"iterations": 20000, "snapshots": [3000, 6000, 9000, 12000, 16000], "refine": {}},
+               "fit_seconds": 14400},
+    # Linear colour holds about 1.8 times tet colour's memory a hit segment (Phase 1's profiles: c1's per-vertex
+    # colour 243 bytes of PyTorch's peak a hit, h1's tet colour 137), so its mesh grows only to 4000 MiB in tet
+    # colour before the switch.
+    "refine-corner": {"recipe": {"iterations": 16000, "snapshots": [3000, 6000, 9000, 12000],
+                                 "refine": {"budget_mib": 4000}, "corner_at": 9000},
+                      "fit_seconds": 14400},
+}
+
+
+def arm_plan(name: str, iterations: int | None = None, snapshots: list | None = None,
+             fit_seconds: float | None = None) -> dict:
+    """The arm's recipe overrides and limits, with any override applied and checked (fit.merged)."""
+    import fit
+    if name not in ARMS:
+        raise ValueError(f"arm is one of {sorted(ARMS)}, not {name!r}")
+    if (iterations is None) != (snapshots is None):
+        raise ValueError("--iterations and --snapshots go together")
+    arm = json.loads(json.dumps(ARMS[name]))
+    if iterations is not None:
+        arm["recipe"].update(iterations=iterations, snapshots=snapshots)
+        arm["override"] = {"iterations": iterations, "snapshots": snapshots}
+    if fit_seconds is not None:
+        arm["fit_seconds"] = fit_seconds
+        arm.setdefault("override", {})["fit_seconds"] = fit_seconds
+    arm["merged"] = fit.merged(arm["recipe"])
+    arm.setdefault("test_views", None)
+    arm.setdefault("train_views", 25)
+    arm.setdefault("timing_views", TIMING_VIEWS)
+    return arm
+
+
+def planned_seconds(arm: dict) -> float:
+    snapshots = len(arm["merged"]["snapshots"]) + 1
+    return arm["fit_seconds"] + PAUSE_SECONDS + SCORE_SECONDS * snapshots
+
+
+def child_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+    env["PYTORCH_CUDA_ALLOC_CONF"] = ALLOC_CONF
+    return env
+
+
+def watched(cmd: list, seconds: float, env: dict | None = None, limit_mib: float = LIMIT_MIB) -> dict:
+    """cmd in a child process group, its card memory watched (killed over limit_mib) and killed past seconds:
+    {"exit", "timed_out", "wall_seconds", "nvml", "stdout_json", "stderr_tail"}."""
+    nvml = memcap.Nvml()
+    handle = nvml.card(os.environ.get("CUDA_VISIBLE_DEVICES", ""))
+    t0 = time.perf_counter()
+    child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                             env=env or child_env())
+
+    def kill():
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    with memcap.Watch(lambda: nvml.processes(handle), root_pid=child.pid, limit_mib=limit_mib, on_over=kill) as watch:
+        try:
+            stdout, stderr = child.communicate(timeout=max(1.0, seconds))
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            kill()
+            stdout, stderr = child.communicate()
+            timed_out = True
+    result = {"exit": child.returncode, "timed_out": timed_out, "wall_seconds": time.perf_counter() - t0,
+              "nvml": watch.result(), "stderr_tail": stderr[-3000:]}
+    try:
+        result["stdout_json"] = json.loads(stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        result["stdout_json"] = None
+    return result
+
+
+def project(points: np.ndarray, camera: dict) -> np.ndarray:
+    """[n, 2] pixel coordinates (column, row) of world points; NaN behind the camera."""
+    w2c = np.asarray(camera["w2c"], np.float64)
+    K = np.asarray(camera["K"], np.float64)
+    p = np.asarray(points, np.float64) @ w2c[:3, :3].T + w2c[:3, 3]
+    z = p[:, 2:3]
+    uv = (p[:, :2] / np.where(z > 0, z, np.nan)) * [K[0, 0], K[1, 1]] + [K[0, 2], K[1, 2]]
+    return uv - 0.5  # pixel (row i, column j) has its centre at (j + 0.5, i + 0.5)
+
+
+def added_figure(scene_dir: Path, view: str, points: np.ndarray, transparent: np.ndarray, size: int, path: Path) -> dict:
+    """The test view's photo, dimmed, with each added point a pixel: red if its tet was transparent, blue if not."""
+    from PIL import Image
+    data = blender.load_split(scene_dir, "test", size)
+    import visuals
+    i = visuals.view_index(data.names, view)
+    img = (0.35 * data.images[i].astype(np.float64) + 0.65 * 255).astype(np.uint8)
+    uv = project(points, tetloop.camera(data, i))
+    col, row = np.rint(uv[:, 0]), np.rint(uv[:, 1])
+    ok = np.isfinite(col) & np.isfinite(row) & (col >= 0) & (col < size) & (row >= 0) & (row < size)
+    for flag, rgb in ((False, (40, 80, 230)), (True, (230, 30, 30))):
+        sel = ok & (np.asarray(transparent, bool) == flag)
+        img[row[sel].astype(int), col[sel].astype(int)] = rgb
+    Image.fromarray(img, "RGB").save(path, format="PNG", optimize=True)
+    return {"view": view, "points": int(len(points)), "in_view": int(ok.sum()),
+            "transparent": int(np.asarray(transparent, bool).sum())}
+
+
+def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str | None, window_check: bool,
+        device: str = "cuda") -> int:
+    report = {"format": FORMAT, "arm": arm_name, "scene": scene_dir.name, "plan": arm, "steps": {},
+              "snapshots": [], "complete": False, "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", "")}
+    save = lambda: (out / "study.json").write_text(json.dumps(report, indent=1))  # noqa: E731
+    seconds = planned_seconds(arm)
+    if window_check:
+        now = datetime.now(windows.PACIFIC)
+        start = windows.planned_start(now, seconds)
+        wait = (start - now).total_seconds()
+        if wait > 1:
+            print(f"study: {seconds:.0f} s would cross a quiet window; start after "
+                  f"{start.astimezone(windows.PACIFIC):%Y-%m-%d %H:%M %Z} ({wait:.0f} s)", file=sys.stderr)
+            return 3
+    out.mkdir(parents=True)
+    report["started"] = datetime.now(windows.PACIFIC).isoformat()
+    report["planned_seconds"] = seconds
+    save()
+    fit_dir = out / "fit"
+    recipe_path = out / "recipe.json"
+    recipe_path.write_text(json.dumps(arm["recipe"]))
+    fit_cmd = [sys.executable, "-I", str(HERE / "fit.py"), "--scene-dir", str(scene_dir), "--out", str(fit_dir),
+               "--recipe", str(recipe_path), "--seconds", str(arm["fit_seconds"]), "--device", device]
+    report["steps"]["fit"] = watched(fit_cmd, arm["fit_seconds"] + PAUSE_SECONDS)
+    fit_log = json.loads((fit_dir / "fit.json").read_text()) if (fit_dir / "fit.json").exists() else None
+    report["fit"] = None if fit_log is None else {k: fit_log.get(k) for k in (
+        "stages", "remesh", "corner", "complete", "truncated", "iterations_run", "loop_seconds", "paused_seconds",
+        "wall_seconds", "mesh_seconds")}
+    save()
+    failed = report["steps"]["fit"]["exit"] != 0
+    snaps = fit_log["snapshots"] if fit_log else []
+    size = arm["merged"]["size"]
+    renders = []
+    for k, snap in enumerate(snaps):
+        last = k == len(snaps) - 1
+        r = out / "renders" / f"test-{snap['iteration']:06d}.npz"
+        r.parent.mkdir(exist_ok=True)
+        cmd = [sys.executable, "-I", str(HERE / "score.py"), "--scene-dir", str(scene_dir),
+               "--mesh", str(fit_dir / snap["mesh"]), "--model", str(fit_dir / snap["model"]), "--renders", str(r),
+               "--train-views", str(arm["train_views"]), "--device", device]
+        if arm["test_views"]:
+            cmd += ["--test-views", str(arm["test_views"])]
+        if last:
+            cmd += ["--timing-views", str(arm["timing_views"]), "--figures", str(out / "figures"),
+                    "--figure-views", ",".join(FIGURE_VIEWS)]
+        step = watched(cmd, SCORE_SECONDS)
+        row = dict(snap, score=step["stdout_json"], score_step={k: v for k, v in step.items() if k != "stdout_json"})
+        report["snapshots"].append(row)
+        failed |= step["exit"] != 0
+        if step["exit"] == 0:
+            renders.append(r)
+        save()
+    if gsplat_python and renders:
+        lp = out / "lpips.json"
+        cmd = [gsplat_python, "-I", str(HERE / "lpips_score.py"), "--scene-dir", str(scene_dir), "--out", str(lp)]
+        for r in renders:
+            cmd += ["--renders", str(r)]
+        step = watched(cmd, SCORE_SECONDS * len(renders), env=dict(os.environ))
+        report["steps"]["lpips"] = {k: v for k, v in step.items() if k != "stdout_json"}
+        if step["exit"] == 0:
+            values = json.loads(lp.read_text())
+            for row in report["snapshots"]:
+                v = values.get(f"test-{row['iteration']:06d}.npz")
+                if v:
+                    row["lpips"] = {"views": v["views"], "lpips_vgg": v["lpips_vgg"], "lpips_vgg_3dgs": v["lpips_vgg_3dgs"]}
+        failed |= step["exit"] != 0
+        save()
+    for x in (report["fit"] or {}).get("remesh") or []:
+        pts = fit_dir / f"added-{x['stage']}.npy"
+        flags = fit_dir / f"added-{x['stage']}-transparent.npy"
+        if pts.exists() and flags.exists():
+            (out / "figures").mkdir(exist_ok=True)
+            x["figure"] = added_figure(scene_dir, FIGURE_VIEWS[0], np.load(pts), np.load(flags), size,
+                                       out / "figures" / f"added-{x['stage']}.png")
+    report["complete"] = True
+    report["finished"] = datetime.now(windows.PACIFIC).isoformat()
+    report["failed"] = bool(failed)
+    save()
+    return 1 if failed else 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--arm", required=True)
+    ap.add_argument("--scene-dir", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--gsplat-python")
+    ap.add_argument("--iterations", type=int)
+    ap.add_argument("--snapshots")
+    ap.add_argument("--fit-seconds", type=float)
+    ap.add_argument("--no-window-check", action="store_true")
+    ap.add_argument("--device", default="cuda")
+    args = ap.parse_args(argv)
+    try:
+        snaps = None if args.snapshots is None else [int(s) for s in args.snapshots.split(",") if s]
+        arm = arm_plan(args.arm, args.iterations, snaps, args.fit_seconds)
+    except ValueError as e:
+        print(f"study: {e}", file=sys.stderr)
+        return 2
+    out = Path(args.out)
+    if out.exists():
+        print(f"study: {out} exists", file=sys.stderr)
+        return 2
+    return run(args.arm, Path(args.scene_dir), out, arm, args.gsplat_python, not args.no_window_check, args.device)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

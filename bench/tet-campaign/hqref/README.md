@@ -1,0 +1,32 @@
+# hqref: sizing a high-quality tet reference for Part 2
+
+Study code for decision 19 (DESIGN.md has the recipes and the plan). Not part of any freeze: hqref/ is outside
+freezepkg's CODE_DIRS and is never mounted into a round. Its numbers include test-photo scores, so its output
+stays in node scratch and reports/tet-campaign/hqref/, never in reference/.
+
+| file | what |
+| --- | --- |
+| `refine.py` | numpy/scipy: score-proportional selection, points inside tets, star-only pruning, the neighbour walk, re-mesh and transfer index |
+| `fit.py` | one fit: tetloop's loss and views, LR decay, re-meshes with Adam moments carried (zeroed for split tets), the corner switch, snapshots |
+| `score.py` | one snapshot with tetref: test and train PSNR/SSIM, renders for LPIPS, frame time and peaks, figures |
+| `lpips_score.py` | LPIPS-VGG of the renders in the gsplat env, both of the baseline's conventions |
+| `study.py` | one arm on one scene: window check, fit, scores, LPIPS, added-point figures, `study.json` |
+
+## Running it on the node (eval)
+
+One card, nothing else on it, by hand as guardcal is. With `S=<scratch>`, after `sync.sh`:
+
+```
+cd $S/code && TORCH_HOME=$S/torch-home $S/envs/tet/bin/python -I hqref/study.py --arm smoke \
+  --scene-dir $S/data/nerf_synthetic/lego --out $S/hqref/smoke-lego --gsplat-python $S/envs/gsplat/bin/python
+```
+
+Arms: `smoke` (600 iterations, about 15 min with scoring), `fixed-200k`, `fixed-400k`, `refine`,
+`refine-corner` (about 2.5 to 4 h of fit each, plus about 30 min of scoring). The order Book set: smoke on
+lego and ship, then lego's four arms, an interim report, then ship's. A longer run of an arm:
+`--iterations 60000 --snapshots 10000,20000,30000,40000,50000 --fit-seconds 36000` (it must fit between the
+quiet windows: from 09:10 to 06:00).
+
+study.py refuses to start (exit 3) when its planned span would cross a quiet window, and prints when it could
+start. It kills the fit past its limit plus 40 min, and any child over 8000 MiB of card memory (NVML).
+Everything is written under `--out`; `study.json` after each step.

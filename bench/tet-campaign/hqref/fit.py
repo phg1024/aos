@@ -1,0 +1,429 @@
+"""One reference fit for the high-quality sizing study: tetloop's loss, views and model format, with a
+learning-rate decay, optional error-driven refinement of the mesh (refine.py) and an optional switch to corner
+colour. Study code (DESIGN.md), not a gate check: no candidate runs here, only tetref.
+
+    python3 -I fit.py --scene-dir DIR --out DIR --recipe RECIPE.json [--seconds N] [--device cuda]
+
+RECIPE.json holds the fields of RECIPE that differ (study.py writes it). The fit:
+- builds the scene's hull mesh (hull.build, the scene's own seed) at recipe "points" with "placement";
+- trains on the train views, one a step, in tetloop's order (a permutation per pass, seeded), with tetloop's loss
+  ((1 - ssim_lambda) L1 + ssim_lambda (1 - SSIM)) and Adam on the raw densities, the SH DC terms and the
+  linear terms, each rate times lr_final ** (iteration / iterations): an exponential decay to lr_final of it;
+- with "refine", at every refine.every iterations from refine.every to refine.until: scores the tets (score()),
+  adds refine.growth less one times the points (fewer when the last stage's peak reserved memory was near
+  refine.budget_mib, none past refine.max_tets), prunes vertices whose star is below refine.prune_opacity,
+  re-meshes and carries density, colour and Adam's moments over (refine.remesh); renders train view
+  CHECK_VIEW before and after, and records their PSNR (the transfer check), the stage's step time and peaks;
+- with "corner_at", at that iteration copies each tet's SH to its four corners (spec "corner") and goes on
+  in that layout, the colour moments copied with it;
+- at each of "snapshots" (and at the end) writes model-<iteration>.npz (tetloop's format: tetloop.load_model and
+  tetloop.evaluate read it) beside the mesh it was fitted on, mesh-<first 12 of its sha256>.npz;
+- stops at --seconds of loop time if it gets there first, writing the last model as a snapshot marked
+  "truncated".
+A snapshot inside the run is the run's state at that iteration, under a rate already decayed for the full
+length: not the result of a shorter fit. Every stage, snapshot and re-mesh goes to OUT/fit.json as it happens,
+and the summary is printed as one JSON line. Exit status: 0 fitted, 1 failed, 2 usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "reference"))
+
+import blender  # noqa: E402
+import hull  # noqa: E402
+import quality  # noqa: E402
+import refine  # noqa: E402
+import tetloop  # noqa: E402
+import tetmesh  # noqa: E402
+from tetref import spec  # noqa: E402
+
+RECIPE = {
+    "iterations": 20000,
+    "size": blender.SIZE,
+    "lr_density": tetloop.RECIPE["lr_density"],
+    "lr_sh0": tetloop.RECIPE["lr_sh0"],
+    "lr_sh1": tetloop.RECIPE["lr_sh1"],
+    "lr_final": 0.1,
+    "adam_eps": tetloop.RECIPE["adam_eps"],
+    "init_density": tetloop.RECIPE["init_density"],
+    "init_color": tetloop.RECIPE["init_color"],
+    "ssim_lambda": tetloop.RECIPE["ssim_lambda"],
+    "seed": 0,
+    "points": hull.POINTS,
+    "placement": dict(hull.PLACEMENT),
+    "refine": None,
+    "corner_at": None,
+    "snapshots": [2500, 5000, 10000],
+}
+REFINE = {
+    "every": 1500,
+    "until": 9000,
+    "growth": 1.4,
+    "budget_mib": 6800,
+    "max_tets": 10_000_000,
+    "prune_opacity": 1.0 / 255.0,
+    # The score's two parts, each over its mean: the probe's error mass (visible tets) and the training
+    # gradient's accumulated |d loss / d density| (tets a ray crosses whose density should change, transparent
+    # ones included); grad_weight is the second's weight.
+    "grad_weight": 1.0,
+    "score_views": 100,
+    "dirichlet": 2.0,
+    # Adam's moments of a split tet (Fit.remap): zeroed (3DGS's new Gaussians), scaled to its footprint, or copied.
+    # On the CPU ball (test_hqref, 40 px, 150 points refined to about 6k tets, 480 iterations) copied moments
+    # trailed a fixed 600-point mesh by 1.5 dB test, scaled ones tied it, zeroed ones led it by 1.2 dB.
+    "moments": "zero",
+}
+CHECK_VIEW = 0
+FORMAT = "aos-ch13-hqref-fit-1"
+
+
+def merged(overrides: dict) -> dict:
+    """RECIPE with overrides; refine, when given, over REFINE. Unknown keys are refused."""
+    unknown = set(overrides) - set(RECIPE)
+    if unknown:
+        raise ValueError(f"unknown recipe fields: {sorted(unknown)}")
+    recipe = json.loads(json.dumps(dict(RECIPE, **overrides)))
+    if recipe["refine"] is not None:
+        bad = set(recipe["refine"]) - set(REFINE)
+        if bad:
+            raise ValueError(f"unknown refine fields: {sorted(bad)}")
+        recipe["refine"] = dict(REFINE, **recipe["refine"])
+    check(recipe)
+    return recipe
+
+
+def check(recipe: dict) -> None:
+    its = recipe["iterations"]
+    if its < 1 or not 0 < recipe["lr_final"] <= 1:
+        raise ValueError("iterations must be positive and lr_final in (0, 1]")
+    if any(not 0 < s < its for s in recipe["snapshots"]):
+        raise ValueError("snapshots must lie inside the run")
+    r = recipe["refine"]
+    if r is not None and not (0 < r["every"] <= r["until"] < its and r["growth"] >= 1 and r["budget_mib"] > 0):
+        raise ValueError("refine: 0 < every <= until < iterations, growth >= 1, budget positive")
+    c = recipe["corner_at"]
+    if c is not None and not (0 < c < its and (r is None or c >= r["until"])):
+        raise ValueError("corner_at must lie inside the run, after the last re-mesh")
+
+
+def refine_at(recipe: dict) -> list:
+    r = recipe["refine"]
+    return [] if r is None else list(range(r["every"], r["until"] + 1, r["every"]))
+
+
+def lr_scale(recipe: dict, it: int) -> float:
+    return recipe["lr_final"] ** (it / recipe["iterations"])
+
+
+def combine_scores(probe: np.ndarray, grad: np.ndarray, grad_weight: float) -> np.ndarray:
+    """probe / mean(probe) + grad_weight grad / mean(grad), a mean of zero contributing nothing."""
+    out = np.zeros(len(probe))
+    for part, w in ((np.asarray(probe, np.float64), 1.0), (np.asarray(grad, np.float64), grad_weight)):
+        m = part.mean() if len(part) else 0.0
+        if m > 0 and w > 0:
+            out += w * part / m
+    return out
+
+
+def mesh_file(out: Path, mesh: tetmesh.TetMesh) -> Path:
+    path = out / f"mesh-{mesh.meta['sha256'][:12]}.npz"
+    if not path.exists():
+        tetmesh.save(mesh, path)
+    return path
+
+
+class Fit:
+    """The run's state: mesh, prepared mesh, params (leaf tensors) and the optimizer."""
+
+    def __init__(self, recipe: dict, mesh: tetmesh.TetMesh, device: str):
+        import torch
+        self.torch, self.recipe, self.device = torch, recipe, device
+        self.color = "tet"
+        self.set_mesh(mesh)
+        init = tetloop.initial_params(len(mesh.tets), dict(recipe, color="tet"))
+        self.params = {k: torch.tensor(v, device=device, requires_grad=True) for k, v in init.items()}
+        self.optimizer = self.new_optimizer()
+
+    def set_mesh(self, mesh: tetmesh.TetMesh) -> None:
+        import tetref
+        torch = self.torch
+        self.mesh = mesh
+        self.prepared = tetref.prepare(torch.as_tensor(mesh.vertices, device=self.device),
+                                       torch.as_tensor(mesh.tets, dtype=torch.long, device=self.device),
+                                       device=self.device)
+
+    def new_optimizer(self):
+        r = self.recipe
+        return self.torch.optim.Adam([{"params": [self.params["density"]], "lr": r["lr_density"]},
+                                      {"params": [self.params["sh0"]], "lr": r["lr_sh0"]},
+                                      {"params": [self.params["sh1"]], "lr": r["lr_sh1"]}], eps=r["adam_eps"])
+
+    def set_lr(self, scale: float) -> None:
+        for group, key in zip(self.optimizer.param_groups, ("lr_density", "lr_sh0", "lr_sh1")):
+            group["lr"] = self.recipe[key] * scale
+
+    def render(self, camera: dict, params: dict | None = None):
+        import tetref
+        return tetref.render(self.prepared, params or tetloop.render_params(self.params, self.color), camera)
+
+    def remap(self, index: np.ndarray, expand_corners: bool = False, footprint: np.ndarray | None = None,
+              moments: str = "zero") -> None:
+        """New leaf params (and Adam's moments) indexed by index along the tets; with expand_corners, the
+        colours copied to the four corners as well (the switch to corner colour). footprint [T_new] is each new
+        tet's size over its source tet's: a tet's gradient grows with the pixels it covers, about its size
+        squared, so with moments "scaled" the first moment is multiplied by footprint^2 and the second by
+        footprint^4, which keeps Adam's step m / sqrt(v) and sets the moments to the gradients the smaller tet
+        will see (inherited unscaled, a split tet's second moment, its parent's, holds its steps small for
+        about 1 / (1 - beta2) iterations); "zero" clears them where footprint is not 1 (3DGS's new Gaussians);
+        "copy" copies them as they are."""
+        torch = self.torch
+        idx = None if index is None else torch.as_tensor(index, dtype=torch.long, device=self.device)
+        if moments not in ("scaled", "zero", "copy"):
+            raise ValueError(f"moments is scaled, zero or copy, not {moments!r}")
+        f = None if footprint is None else torch.as_tensor(footprint, dtype=torch.float32, device=self.device)
+
+        def scale(t, power: int):
+            if f is None or moments == "copy":
+                return t
+            w = (f ** power) if moments == "scaled" else (f == 1.0).float()
+            return t * w.reshape(-1, *([1] * (t.dim() - 1)))
+
+        def move(t, colour: bool):
+            t = t.detach()[idx] if idx is not None else t.detach()
+            if expand_corners and colour:
+                t = t[:, None].expand(-1, 4, *t.shape[1:]).contiguous()
+            return t
+
+        old_state = {k: self.optimizer.state.get(p, {}) for k, p in self.params.items()}
+        new = {k: move(p, k != "density").clone().requires_grad_(True) for k, p in self.params.items()}
+        self.params = new
+        self.optimizer = self.new_optimizer()
+        for k, p in self.params.items():
+            st = old_state[k]
+            if st:
+                self.optimizer.state[p] = {"step": st["step"].clone(),
+                                           "exp_avg": scale(move(st["exp_avg"], k != "density"), 2),
+                                           "exp_avg_sq": scale(move(st["exp_avg_sq"], k != "density"), 4)}
+
+    def to_numpy(self) -> dict:
+        return {k: v.detach().cpu().numpy() for k, v in tetloop.render_params(self.params, self.color).items()}
+
+
+def score(fit: Fit, train, images, views: list, gen_grad: np.ndarray, grad_weight: float) -> tuple:
+    """(score [T], probe [T]): per tet, its visibility-weighted error over views, from one probe render per
+    view: the model's densities with every colour grey 0.5 (SH all zero, so nothing clamps); the loss
+    sum_p e_p mean_c(probe_p) with e_p the model's own per-pixel L1 error (detached); its gradient on the
+    probe's DC terms is C0 sum_p e_p w_tp per channel, non-negative. Combined with gen_grad (combine_scores)."""
+    torch = fit.torch
+    T = len(fit.mesh.tets)
+    density = fit.params["density"].detach()
+    probe_total = torch.zeros(T, dtype=torch.float64, device=fit.device)
+    for i in views:
+        cam = tetloop.camera(train, i)
+        with torch.no_grad():
+            err = (fit.render(cam) - images[i]).abs().mean(-1, keepdim=True)
+        probe = torch.zeros((T, 4, 3), device=fit.device, requires_grad=True)
+        img = fit.render(cam, {"density": density, "sh": probe})
+        (err * img).mean(-1).sum().backward()
+        probe_total += probe.grad[:, 0, :].sum(-1).double().clamp_min(0.0)
+    probe_np = probe_total.cpu().numpy()
+    return combine_scores(probe_np, gen_grad, grad_weight), probe_np
+
+
+def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, peak_mib: float, check_cam: dict,
+                 log: dict) -> None:
+    import torch
+    r = recipe["refine"]
+    t0 = time.perf_counter()
+    gen = np.random.default_rng([recipe["seed"], stage])
+    views = sorted(gen.permutation(len(train.names))[:min(r["score_views"], len(train.names))].tolist())
+    s, probe = score(fit, train, images, views, grad_acc.cpu().numpy(), r["grad_weight"])
+    t_score = time.perf_counter() - t0
+    mesh = fit.mesh
+    sigma = spec.softplus(fit.params["density"].detach().cpu().numpy())
+    tet_op = refine.opacity(sigma, refine.tet_scale(mesh.vertices, mesh.tets))
+    inside = len(mesh.vertices) - refine.CORNERS
+    k = refine.growth_points(inside, len(mesh.tets), peak_mib, r["growth"], r["budget_mib"], r["max_tets"])
+    picked = refine.select(s, k, gen)
+    added = refine.sample_in_tets(mesh.vertices, mesh.tets, picked, gen, r["dirichlet"])
+    drop = refine.prunable(mesh.vertices, mesh.tets, tet_op, r["prune_opacity"])
+    with torch.no_grad():
+        before = fit.render(check_cam).clamp(0, 1).double().cpu().numpy()
+    t1 = time.perf_counter()
+    new, index, settled = refine.remesh(mesh, added, drop)
+    t_mesh = time.perf_counter() - t1
+    footprint = refine.tet_scale(new.vertices, new.tets) / refine.tet_scale(mesh.vertices, mesh.tets)[index]
+    footprint = np.minimum(footprint, 1.0)  # a tet that grew (a pruned star) keeps its moments
+    footprint[np.isclose(footprint, 1.0, rtol=1e-6)] = 1.0
+    fit.set_mesh(new)
+    fit.remap(index, footprint=footprint, moments=r["moments"])
+    with torch.no_grad():
+        after = fit.render(check_cam).clamp(0, 1).double().cpu().numpy()
+    transparent = tet_op[picked] < 0.01 if len(picked) else np.zeros(0, bool)
+    log["remesh"].append({
+        "stage": stage, "views_scored": len(views), "score_seconds": t_score, "mesh_seconds": t_mesh,
+        "seconds": time.perf_counter() - t0, "peak_reserved_mib_before": peak_mib,
+        "points_before": inside, "added": int(len(picked)), "pruned": int(drop.sum()),
+        "points_after": len(new.vertices) - refine.CORNERS, "tets_before": int(len(mesh.tets)),
+        "tets_after": int(len(new.tets)), "located": settled,
+        "added_in_transparent_tets": int(transparent.sum()),
+        # combine_scores gives the probe's part a sum of T (its mean is one), so this is the probe's share.
+        "probe_share_of_score": float(len(s) / s.sum()) if probe.mean() > 0 and s.sum() > 0 else 0.0,
+        "check_view": train.names[CHECK_VIEW], "check_psnr": quality.psnr(after, before),
+        "mesh_sha256": new.meta["sha256"]})
+    np.save(fit_out(log) / f"added-{stage}.npy", added.astype(np.float32))
+    np.save(fit_out(log) / f"added-{stage}-transparent.npy", transparent)
+
+
+def fit_out(log: dict) -> Path:
+    return Path(log["out"])
+
+
+def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds: float | None = None) -> dict:
+    import torch
+    t_start = time.perf_counter()
+    out.mkdir(parents=True, exist_ok=True)
+    log = {"format": FORMAT, "recipe": recipe, "scene": scene_dir.name, "out": str(out), "stages": [],
+           "remesh": [], "snapshots": [], "corner": None, "complete": False}
+    write = lambda: (out / "fit.json").write_text(json.dumps(log, indent=1))  # noqa: E731
+    train = blender.load_split(scene_dir, "train", recipe["size"])
+    images = torch.as_tensor(train.images, device=device).float() / 255.0
+    t0 = time.perf_counter()
+    mesh = hull.build(scene_dir, scene_dir.name, recipe["points"], recipe["placement"])
+    log["mesh_seconds"] = time.perf_counter() - t0
+    fit = Fit(recipe, mesh, device)
+    check_cam = tetloop.camera(train, CHECK_VIEW)
+    cuda = str(device).startswith("cuda")
+    refines = set(refine_at(recipe))
+    snapshots = set(recipe["snapshots"])
+    gen = torch.Generator().manual_seed(recipe["seed"])
+    views = len(train.names)
+    lam = recipe["ssim_lambda"]
+    grad_acc = torch.zeros(len(mesh.tets), device=device)
+    stage, stage_start, stage_t = 0, 0, time.perf_counter()
+    loop_seconds, loss_value, order, truncated = 0.0, math.nan, None, False
+    if cuda:
+        torch.cuda.reset_peak_memory_stats()
+    t_loop = time.perf_counter()
+    paused = 0.0  # re-mesh and snapshot time, outside the loop's seconds
+
+    def close_stage(it: int) -> float:
+        nonlocal stage_t
+        if cuda:
+            torch.cuda.synchronize()
+        now = time.perf_counter()
+        entry = {"stage": stage, "from": stage_start, "to": it, "tets": int(len(fit.mesh.tets)),
+                 "color": fit.color, "seconds": now - stage_t,
+                 "seconds_per_iteration": (now - stage_t) / max(1, it - stage_start),
+                 "torch_peak_allocated_mib": torch.cuda.max_memory_allocated() / 2 ** 20 if cuda else None,
+                 "torch_peak_reserved_mib": torch.cuda.max_memory_reserved() / 2 ** 20 if cuda else None}
+        log["stages"].append(entry)
+        return entry["torch_peak_reserved_mib"] or 0.0
+
+    def snapshot(it: int, mark: str | None = None) -> None:
+        if log["snapshots"] and log["snapshots"][-1]["iteration"] == it:
+            log["snapshots"][-1]["truncated"] = mark == "truncated"
+            write()
+            return
+        path = out / f"model-{it:06d}.npz"
+        tetloop.save_model(path, fit.to_numpy(), {"recipe": recipe, "iterations": it, "mesh_sha256": fit.mesh.meta["sha256"],
+                                                  "scene": scene_dir.name, "renderer": "tetref", "study": FORMAT})
+        log["snapshots"].append({"iteration": it, "model": path.name, "mesh": mesh_file(out, fit.mesh).name,
+                                 "tets": int(len(fit.mesh.tets)), "vertices": int(len(fit.mesh.vertices)),
+                                 "color": fit.color, "loop_seconds": time.perf_counter() - t_loop - paused,
+                                 "wall_seconds": time.perf_counter() - t_start, "last_loss": loss_value,
+                                 "truncated": mark == "truncated"})
+        write()
+
+    write()
+    it = 0
+    for it in range(recipe["iterations"]):
+        if seconds is not None and time.perf_counter() - t_loop - paused > seconds:
+            truncated = True
+            break
+        if it in refines or it == recipe["corner_at"]:
+            peak = close_stage(it)
+            t_pause = time.perf_counter()
+            if it in refines:
+                remesh_stage(fit, train, images, recipe, len(log["remesh"]) + 1, grad_acc, peak, check_cam, log)
+                grad_acc = torch.zeros(len(fit.mesh.tets), device=device)
+            if it == recipe["corner_at"]:
+                fit.color = "corner"
+                fit.remap(None, expand_corners=True)
+                log["corner"] = {"iteration": it, "tets": int(len(fit.mesh.tets))}
+            write()
+            if cuda:
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+            paused += time.perf_counter() - t_pause
+            stage, stage_start, stage_t = stage + 1, it, time.perf_counter()
+        if it % views == 0:
+            order = torch.randperm(views, generator=gen).tolist()
+        i = order[it % views]
+        fit.set_lr(lr_scale(recipe, it))
+        img = fit.render(tetloop.camera(train, i))
+        gt = images[i]
+        loss = (1.0 - lam) * (img - gt).abs().mean() + lam * (1.0 - tetloop.ssim_torch(img, gt))
+        fit.optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        if fit.color == "tet" and fit.params["density"].grad is not None:
+            grad_acc += fit.params["density"].grad.abs()
+        fit.optimizer.step()
+        loss_value = loss.item()
+        if not math.isfinite(loss_value):
+            raise RuntimeError(f"loss is {loss_value} at iteration {it}")
+        if it + 1 in snapshots:
+            t_pause = time.perf_counter()
+            snapshot(it + 1)
+            paused += time.perf_counter() - t_pause
+    else:
+        it = recipe["iterations"]
+    close_stage(it)
+    loop_seconds = time.perf_counter() - t_loop - paused
+    snapshot(it, "truncated" if truncated else None)
+    log.update(complete=True, iterations_run=it, truncated=truncated, loop_seconds=loop_seconds,
+               paused_seconds=paused, wall_seconds=time.perf_counter() - t_start)
+    write()
+    return {k: log[k] for k in ("iterations_run", "truncated", "loop_seconds", "paused_seconds", "wall_seconds")} | {
+        "snapshots": [s["model"] for s in log["snapshots"]], "tets": int(len(fit.mesh.tets))}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--scene-dir", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--recipe", required=True)
+    ap.add_argument("--seconds", type=float)
+    ap.add_argument("--device", default="cuda")
+    args = ap.parse_args(argv)
+    try:
+        recipe = merged(json.loads(Path(args.recipe).read_text()))
+    except (OSError, ValueError) as e:
+        print(f"fit: {e}", file=sys.stderr)
+        return 2
+    out = Path(args.out)
+    if (out / "fit.json").exists():
+        print(f"fit: {out} holds a fit", file=sys.stderr)
+        return 2
+    try:
+        summary = run(Path(args.scene_dir), out, recipe, args.device, args.seconds)
+    except Exception as e:  # noqa: BLE001 - reported, then the run fails
+        print(f"fit: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(summary))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
