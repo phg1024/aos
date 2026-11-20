@@ -346,9 +346,9 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         import trainer
         if build_dir is None:
             raise ValueError("the cuda renderer needs a build directory")
-        t0 = time.perf_counter()
+        built = Path(build_dir) / "build.json"
+        log["build"] = json.loads(built.read_text()) if built.exists() else trainer.build(build_dir)
         trainer.load_extension(build_dir)
-        log["build_seconds"] = time.perf_counter() - t0
     write = lambda: (out / "fit.json").write_text(json.dumps(log, indent=1))  # noqa: E731
     train = blender.load_split(scene_dir, "train", recipe["size"])
     images = torch.as_tensor(train.images, device=device).float() / 255.0

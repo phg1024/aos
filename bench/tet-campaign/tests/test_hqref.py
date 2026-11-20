@@ -613,6 +613,7 @@ class CudaTrainerTest(unittest.TestCase):
         import trainer
         from tetref import vectorized as tv
         with tempfile.TemporaryDirectory() as d:
+            trainer.build(d)
             trainer.load_extension(d)
             mesh = tetmesh.build(2000, seed=5)
             m = tv.prepare(mesh.vertices, mesh.tets, device="cuda")
@@ -656,3 +657,75 @@ class CalibrateHelpersTest(unittest.TestCase):
         c = calibrate.to_corner(p, 1)
         self.assertEqual(c["corner_sh"].shape, (10, 4, 4, 3))
         self.assertLess(np.abs(c["corner_sh"] - p["sh"][:, None]).max(), 1.0)
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+class TrainerBuildTest(unittest.TestCase):
+    """The build's environment and refusals; the build itself needs nvcc and a card (calibrate.py on the node)."""
+
+    def fake_env(self, root: Path, with_nvcc: bool = True) -> str:
+        prefix = root / "env"
+        (prefix / "bin").mkdir(parents=True)
+        if with_nvcc:
+            nvcc = prefix / "bin" / "nvcc"
+            nvcc.write_text("#!/bin/sh\necho 'Cuda compilation tools, release 12.8, V12.8.93'\n")
+            nvcc.chmod(0o755)
+        return str(prefix)
+
+    def test_the_environment_is_a_candidate_builds(self):
+        import trainer
+        env = trainer.build_env("/opt/env", Path("/b/work"))
+        self.assertEqual(env["PATH"], "/opt/env/bin:/usr/bin:/bin")
+        self.assertEqual((env["CUDA_HOME"], env["TORCH_CUDA_ARCH_LIST"], env["MAX_JOBS"]), ("/opt/env", "7.5", "3"))
+        for k in ("HOME", "TMPDIR", "TORCH_EXTENSIONS_DIR", "CUDA_CACHE_PATH", "TRITON_CACHE_DIR"):
+            self.assertTrue(env[k].startswith("/b/work/"), k)
+
+    def test_it_refuses_an_nvcc_not_the_envs(self):
+        import trainer
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(RuntimeError, "not the env's"):
+                trainer.build(Path(d) / "b", prefix=self.fake_env(Path(d), with_nvcc=False))
+            self.assertFalse((Path(d) / "b" / "build.json").exists())
+
+    def test_a_failed_build_is_recorded_and_raises(self):
+        import build as refbuild
+        import trainer
+        with tempfile.TemporaryDirectory() as d:
+            prefix = self.fake_env(Path(d))
+            seen = {}
+            real = refbuild.run_child
+
+            def fake_run(argv, env, preexec, log, limit):
+                seen.update(argv=argv, env=env, limit=limit)
+                log.write_text("nvcc fatal: something\n")
+                return 1, 0.5
+            refbuild.run_child = fake_run
+            try:
+                with self.assertRaisesRegex(RuntimeError, "exited 1"):
+                    trainer.build(Path(d) / "b", prefix=prefix)
+            finally:
+                refbuild.run_child = real
+            failed = json.loads((Path(d) / "b" / "build.failed.json").read_text())
+            self.assertEqual(failed["toolchain"]["nvcc"], "Cuda compilation tools, release 12.8, V12.8.93")
+            self.assertEqual(failed["sources"], trainer.sources_sha256())
+            self.assertEqual(seen["argv"][-2:], ["--build", str((Path(d) / "b" / "ext").resolve())])
+            self.assertEqual(seen["env"]["CUDA_HOME"], prefix)
+            self.assertIn("nvcc fatal", failed["log_tail"])
+            self.assertFalse((Path(d) / "b" / "build.json").exists())
+
+    def test_load_refuses_a_build_of_other_sources(self):
+        import trainer
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "build.json").write_text(json.dumps({"format": trainer.BUILD_FORMAT, "sources": {"x": "y"}}))
+            old = trainer._ext
+            trainer._ext = None
+            try:
+                with self.assertRaisesRegex(RuntimeError, "other sources"):
+                    trainer.load_extension(d)
+            finally:
+                trainer._ext = old
+
+    def test_the_child_entry_refuses_other_arguments(self):
+        import subprocess
+        r = subprocess.run([sys.executable, "-I", str(CAMPAIGN / "hqref" / "trainer.py")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)

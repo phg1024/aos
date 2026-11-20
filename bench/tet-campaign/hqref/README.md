@@ -33,10 +33,17 @@ quiet windows: from 09:10 to 06:00).
 Stage 1's calibration (one job, before any arm trains with `--renderer cuda`; it builds the module first):
 
 ```
-cd $S/code && TORCH_CUDA_ARCH_LIST=7.5 $S/envs/tet/bin/python -I hqref/calibrate.py \
+cd $S/code && $S/envs/tet/bin/python -I hqref/calibrate.py \
   --scene-dir $S/data/nerf_synthetic/lego --out $S/hqref/calib-1/calibrate.json --build-dir $S/hqref/calib-1/build \
   --fitted $S/hqref/smoke-lego/fit/<mesh-....npz>:$S/hqref/smoke-lego/fit/model-000600.npz
 ```
+
+The CUDA module is built in a child with reference/build.py's environment for a candidate: the env's own nvcc
+first on PATH (anything else is refused: never /usr/local/cuda), CUDA_HOME the env, TORCH_CUDA_ARCH_LIST 7.5,
+MAX_JOBS 3, and HOME, TMPDIR and every cache under the build directory (calibrate.py's --build-dir; a study's
+OUT/build). The environment, nvcc's version and the sources' sha256 go in build.json, and in calibrate.json's and
+fit.json's "build". No wrapper is needed. A fit trained with the CUDA renderer is not bit-reproducible run to run:
+its backward adds with atomics, in an order that varies. Every score is tetref's, so the measurement is not.
 
 study.py refuses to start (exit 3) when its planned span would cross a quiet window, and prints when it could
 start. It kills the fit past its limit plus 40 min, a snapshot's scoring past a limit that grows with its tets

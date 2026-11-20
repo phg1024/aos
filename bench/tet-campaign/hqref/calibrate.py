@@ -5,7 +5,9 @@ gradients against tetref's float64 autograd, and a training step's time against 
         [--points 200000,300000] [--views 8] [--grad-size 200] [--grad-views 2] [--iterations 60]
         [--fitted MESH.npz:MODEL.npz] [--device cuda]
 
-Run by hand on the node, one card, nothing else on it, after sync.sh; CUDA_VISIBLE_DEVICES is read, never set. For
+Run by hand on the node, one card, nothing else on it, after sync.sh; CUDA_VISIBLE_DEVICES is read, never set. The
+module is built first into --build-dir (trainer.build: the env's nvcc, every cache under --build-dir; the
+environment and toolchain go in OUT's "build"). For
 each point count, the scene's hull mesh (hull.build, the reference's placement) and, with --fitted, also that
 fitted model on its own mesh; on each, in the tet layout and the corner layout (each tet's SH copied to its
 corners, plus noise, so the corners differ):
@@ -190,9 +192,8 @@ def main(argv=None) -> int:
     save = lambda: out_path.write_text(json.dumps(report, indent=1))  # noqa: E731
     failed = False
     try:
-        t0 = time.perf_counter()
+        report["build"] = trainer.build(args.build_dir)
         trainer.load_extension(args.build_dir)
-        report["build_seconds"] = time.perf_counter() - t0
         scene_dir = Path(args.scene_dir)
         test = blender.load_split(scene_dir, "test", blender.SIZE)
         train = blender.load_split(scene_dir, "train", blender.SIZE)

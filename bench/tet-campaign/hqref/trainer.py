@@ -20,12 +20,17 @@ segments is this module's (Composite), band by band of BAND_ROWS pixel rows:
    dL/dsigma_t += dL/dtau_k l_k; dL/dc_t += g T_k (1 - exp(-tau_k)), or dL/dcorner_tj += g T_k [(A - B) lam_in_j
    + B lam_out_j]. Walking forward needs no division by a transmittance, so an opaque pixel loses no precision.
 The CUDA path keeps per hit only the tet, the entry and the length (12 bytes; tetref's autograd keeps about 130)
-and recomputes the rest. Its forward must match tetref's image (renderdiff's 1e-4) and its gradients the
-float64 autograd of tetref (calibrate.py); the "torch" path is the same arithmetic, for the CPU tests.
+and recomputes the rest. Its forward is judged against tetref's image as renderdiff judges (PSNR, the share of
+channels off by more than 2/255) and its gradients against tetref's float64 autograd (calibrate.py); the "torch"
+path is the same arithmetic, for the CPU tests. The backward's atomic adds make a CUDA fit not bit-reproducible
+run to run (the order of the additions varies); every score is tetref's, so the measurement is not affected.
+build() compiles the module in a child with reference/build.py's environment (the env's nvcc, every cache under the
+build directory) and records it; load_extension() imports it after checking its sources.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -43,20 +48,80 @@ EXTENSION = "hqref_tettrain"
 SOURCES = ("cuda/tettrain.cpp", "cuda/tettrain.cu")
 CUDA_FLAGS = ["-O3", "-std=c++17", "-lineinfo"]
 CXX_FLAGS = ["-O3", "-std=c++17"]
+BUILD_SECONDS = 900.0
+BUILD_FORMAT = "aos-ch13-hqref-build-1"
 _ext = None
 
 
-def load_extension(build_dir: str | os.PathLike, verbose: bool = False):
-    """Builds (once per build_dir, ninja) and imports the CUDA module, for TORCH_CUDA_ARCH_LIST as given."""
+def sources_sha256() -> dict:
+    import hashlib
+    return {s: hashlib.sha256((HERE / s).read_bytes()).hexdigest() for s in SOURCES}
+
+
+def build_env(prefix: str, work: Path) -> dict:
+    """The build child's whole environment: reference/build.py's child_env (a candidate's): the env's toolchain
+    first on PATH, CUDA_HOME the env, TORCH_CUDA_ARCH_LIST 7.5, MAX_JOBS 3, and HOME, TMPDIR and every cache under
+    work, so nothing is built with /usr/local/cuda and nothing lands under $HOME."""
+    import build
+    return build.child_env(prefix, work)
+
+
+def build(build_dir: str | os.PathLike, prefix: str | None = None, limit: float = BUILD_SECONDS) -> dict:
+    """Compiles the module into build_dir (which must not hold one) in a child of its own session, with
+    build_env(), killed past limit; refuses unless the env's own nvcc is the one that child's PATH finds.
+    Writes and returns build_dir/build.json: the environment, the toolchain (build.toolchain), the sources'
+    sha256, the seconds, and the log's file. RuntimeError when the build fails."""
+    import shutil
+    import build as refbuild
+    build_dir = Path(build_dir).resolve()
+    prefix = prefix or sys.prefix
+    if (build_dir / "build.json").exists():
+        raise RuntimeError(f"{build_dir} holds a build")
+    work = build_dir / "work"
+    env = build_env(prefix, work)
+    nvcc = shutil.which("nvcc", path=env["PATH"])
+    if nvcc is None or Path(nvcc).resolve() != Path(prefix, "bin", "nvcc").resolve():
+        raise RuntimeError(f"the build would use nvcc {nvcc!r}, not the env's {prefix}/bin/nvcc")
+    for d in (env["HOME"], env["TMPDIR"], env["TORCH_EXTENSIONS_DIR"], env["CUDA_CACHE_PATH"],
+              env["TRITON_CACHE_DIR"], build_dir / "ext"):
+        Path(d).mkdir(parents=True, exist_ok=True)
+    record = {"format": BUILD_FORMAT, "env": {k: v for k, v in env.items() if k != "CUDA_VISIBLE_DEVICES"},
+              "toolchain": refbuild.toolchain(prefix), "sources": sources_sha256(), "flags": {
+                  "cxx": CXX_FLAGS, "cuda": CUDA_FLAGS}, "log": "build.log"}
+    status, seconds = refbuild.run_child([sys.executable, "-I", str(Path(__file__).resolve()), "--build",
+                                          str(build_dir / "ext")], env, None, build_dir / "build.log", limit)
+    record.update(status=status, seconds=seconds)
+    if status != 0:
+        tail = (build_dir / "build.log").read_text(errors="replace")[-3000:]
+        record["log_tail"] = tail
+        (build_dir / "build.failed.json").write_text(json.dumps(record, indent=1))
+        raise RuntimeError(f"the build {'timed out' if status is None else f'exited {status}'}: {tail[-500:]}")
+    (build_dir / "build.json").write_text(json.dumps(record, indent=1))
+    return record
+
+
+def load_extension(build_dir: str | os.PathLike):
+    """Imports the module build() wrote into build_dir, after checking that it was built from these sources."""
     global _ext
     if _ext is None:
-        from torch.utils import cpp_extension
-        build_dir = Path(build_dir)
-        build_dir.mkdir(parents=True, exist_ok=True)
-        _ext = cpp_extension.load(name=EXTENSION, sources=[str(HERE / s) for s in SOURCES], extra_cflags=CXX_FLAGS,
-                                  extra_cuda_cflags=CUDA_FLAGS, build_directory=str(build_dir), with_cuda=True,
-                                  verbose=verbose)
+        import importlib
+        build_dir = Path(build_dir).resolve()
+        record = json.loads((build_dir / "build.json").read_text())
+        if record.get("format") != BUILD_FORMAT or record.get("sources") != sources_sha256():
+            raise RuntimeError(f"{build_dir} was built from other sources")
+        sys.path.insert(0, str(build_dir / "ext"))
+        _ext = importlib.import_module(EXTENSION)
     return _ext
+
+
+def build_child(ext_dir: str) -> int:
+    """The build's child (build() runs it): cpp_extension.load with the fixed flags into ext_dir, which also
+    imports the module, so a module that does not link fails here."""
+    from torch.utils import cpp_extension
+    cpp_extension.load(name=EXTENSION, sources=[str(HERE / s) for s in SOURCES], extra_cflags=CXX_FLAGS,
+                       extra_cuda_cflags=CUDA_FLAGS, build_directory=ext_dir, with_cuda=True, verbose=True)
+    print(f"trainer: built {EXTENSION}", flush=True)
+    return 0
 
 
 def prepare(vertices, tets, device=None, dtype=torch.float32) -> dict:
@@ -226,7 +291,7 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
     if backend not in ("cuda", "torch"):
         raise ValueError(f"backend is cuda or torch, not {backend!r}")
     if backend == "cuda" and _ext is None:
-        raise RuntimeError("load_extension() first")
+        raise RuntimeError("build() and load_extension() first")
     density = params["density"]
     kind = spec.color_kind(params)
     if kind == "vertex":
@@ -241,3 +306,10 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
     rgb = tv.colors(mesh, params["sh"], origin) if kind == "tet" else tv.corner_colors(mesh, params, kind, origin)
     return Composite.apply(sigma.contiguous(), rgb.contiguous(), mesh, origin.contiguous(), dirs.contiguous(), boxes,
                            W, H, float(background), backend)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--build":
+        sys.exit(build_child(sys.argv[2]))
+    print("trainer: run as build()'s child only: trainer.py --build EXT_DIR", file=sys.stderr)
+    sys.exit(2)
