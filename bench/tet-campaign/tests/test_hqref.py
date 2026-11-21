@@ -574,6 +574,42 @@ class StudyPlanTest(unittest.TestCase):
             self.assertEqual(m[k], t[k], name)
             self.assertGreaterEqual(self.study.ARMS[name]["fit_seconds"], self.study.ARMS["refine-cuda"]["fit_seconds"])
 
+    def test_the_jitter_arms_differ_from_refine_cuda_jitter_in_one_field(self):
+        st = self.study
+        jit = st.arm_plan("refine-cuda-jitter")["merged"]
+        self.assertEqual(st._JIT, st.ARMS["refine-cuda-jitter"]["recipe"])
+        for name, cuda_arm in (("refine-jit-tv-lo", "refine-cuda-tv-lo"), ("refine-jit-tv-hi", "refine-cuda-tv-hi"),
+                               ("refine-jit-sh1lo", "refine-cuda-sh1lo"), ("refine-jit-vertex", "refine-cuda-vertex"),
+                               ("refine-jit-move", "refine-move")):
+            m = st.arm_plan(name)["merged"]
+            c = st.arm_plan(cuda_arm)["merged"]
+            diff = {k for k in m if m[k] != jit[k]}
+            self.assertEqual(len(diff), 1, (name, diff))
+            # its non-jitter twin changes the same one field, to the same value, against refine-cuda
+            self.assertEqual({k for k in c if c[k] != m[k]}, {"jitter"}, name)
+            self.assertTrue(m["jitter"], name)
+            self.assertEqual(st.ARMS[name]["fit_seconds"], st.ARMS[cuda_arm]["fit_seconds"], name)
+
+    def test_a_longer_jitter_run_by_override(self):
+        """Book (2026-11-21): refine-cuda-jitter at 40k by the overrides. The rate decays over the 40k (to lr_final at
+        the end, sqrt(lr_final) at 20k), the re-meshes stay at 1500 to 9000, and it fits between the windows."""
+        import fit
+        import windows
+        st = self.study
+        arm = st.arm_plan("refine-cuda-jitter", 40000, [10000, 20000, 30000], 12000)
+        m = arm["merged"]
+        self.assertEqual((m["iterations"], m["snapshots"], arm["fit_seconds"]), (40000, [10000, 20000, 30000], 12000))
+        self.assertEqual(fit.refine_at(m), fit.refine_at(st.arm_plan("refine-cuda-jitter")["merged"]))
+        self.assertEqual(fit.refine_at(m), [1500, 3000, 4500, 6000, 7500, 9000])
+        self.assertAlmostEqual(fit.lr_scale(m, 40000), m["lr_final"])
+        self.assertAlmostEqual(fit.lr_scale(m, 20000), math.sqrt(m["lr_final"]))
+        self.assertEqual({k for k in m if m[k] != st.arm_plan("refine-cuda-jitter")["merged"][k]},
+                         {"iterations", "snapshots"})
+        plan = st.planned_seconds(arm)
+        self.assertLess(plan, 5 * 3600)
+        start = windows.planned_start(windows.datetime(2026, 11, 21, 9, 15, tzinfo=windows.PACIFIC), plan)
+        self.assertEqual(start.astimezone(windows.PACIFIC).hour, 9)
+
     def test_the_renderer_override(self):
         arm = self.study.arm_plan("refine", renderer="cuda")
         self.assertEqual((arm["merged"]["renderer"], arm["override"]), ("cuda", {"renderer": "cuda"}))

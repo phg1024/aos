@@ -145,6 +145,21 @@ ARMS.update({
     "refine-cuda-sh1lo": {"recipe": dict(_CUDA, lr_sh1=0.0005), "fit_seconds": 6000, "expect_tets": 6_000_000},
     "refine-cuda-vertex": {"recipe": dict(_CUDA, color="vertex"), "fit_seconds": 9000, "expect_tets": 6_000_000},
 })
+# Jitter in the base recipe (Book, 2026-11-21): refine-cuda-jitter-lego (5f68038) tested 28.95, +1.04 over
+# refine-cuda, its train-test gap 4.95 dB against 12.72 (gsplat's 4.07), still rising at 20k. What TV, SH1 or vertex
+# colour do to an overfit model is not what they do to a jittered one, so every later arm is _JIT plus its one field;
+# the refine-cuda-* arms above stay, unscheduled. refine-jit-move's cap is refine-move's. The run length is measured on
+# refine-cuda-jitter itself with the overrides (README).
+_JIT = dict(_CUDA, jitter=True)
+ARMS.update({
+    "refine-jit-tv-lo": {"recipe": dict(_JIT, tv={"density": 2.5e-3, "color": 2.5e-3}), "fit_seconds": 6000,
+                         "expect_tets": 6_000_000},
+    "refine-jit-tv-hi": {"recipe": dict(_JIT, tv={"density": 1e-2, "color": 1e-2}), "fit_seconds": 6000,
+                         "expect_tets": 6_000_000},
+    "refine-jit-sh1lo": {"recipe": dict(_JIT, lr_sh1=0.0005), "fit_seconds": 6000, "expect_tets": 6_000_000},
+    "refine-jit-vertex": {"recipe": dict(_JIT, color="vertex"), "fit_seconds": 9000, "expect_tets": 6_000_000},
+    "refine-jit-move": {"recipe": dict(_JIT, vertices={}), "fit_seconds": 9000, "expect_tets": 6_000_000},
+})
 
 
 def arm_plan(name: str, iterations: int | None = None, snapshots: list | None = None,
