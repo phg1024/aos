@@ -96,6 +96,7 @@ REFINE = {
     "moments": "zero",
 }
 CHECK_VIEW = 0
+GROWTH_BLOCKED = 1.05
 FORMAT = "aos-ch13-hqref-fit-1"
 
 
@@ -292,8 +293,8 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
     sigma = spec.softplus(fit.params["density"].detach().cpu().numpy())
     tet_op = refine.opacity(sigma, refine.tet_scale(mesh.vertices, mesh.tets))
     inside = len(mesh.vertices) - refine.CORNERS
-    k = refine.growth_points(inside, len(mesh.tets), peak_mib, r["growth"], r["budget_mib"], r["max_tets"])
-    picked = refine.select(s, k, gen)
+    plan = refine.growth_plan(inside, len(mesh.tets), peak_mib, r["growth"], r["budget_mib"], r["max_tets"])
+    picked = refine.select(s, plan["add"], gen)
     added = refine.sample_in_tets(mesh.vertices, mesh.tets, picked, gen, r["dirichlet"])
     drop = refine.prunable(mesh.vertices, mesh.tets, tet_op, r["prune_opacity"])
     with torch.no_grad():
@@ -313,6 +314,10 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
         "stage": stage, "views_scored": len(views), "score_seconds": t_score, "mesh_seconds": t_mesh,
         "seconds": time.perf_counter() - t0, "peak_reserved_mib_before": peak_mib,
         "points_before": inside, "added": int(len(picked)), "pruned": int(drop.sum()),
+        "growth": plan["g"], "growth_reason": plan["reason"],
+        # The budget held this stage under GROWTH_BLOCKED: refine-corner-lego's 4000 MiB against its first stage's
+        # 4792 never grew at all (Book, 2026-11-20); fit.json's "warnings" says so too.
+        "growth_blocked": plan["g"] < GROWTH_BLOCKED,
         "points_after": len(new.vertices) - refine.CORNERS, "tets_before": int(len(mesh.tets)),
         "tets_after": int(len(new.tets)), "located": settled,
         "added_in_transparent_tets": int(transparent.sum()),
@@ -322,13 +327,32 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
         "probe_share_of_score": float(len(s) / s.sum()) if probe.mean() > 0 and s.sum() > 0 else 0.0,
         "check_view": train.names[CHECK_VIEW], "check_psnr": quality.psnr(after, before),
         "mesh_sha256": new.meta["sha256"]})
+    if plan["g"] < GROWTH_BLOCKED:
+        log.setdefault("warnings", []).append(
+            f"re-mesh {stage}: growth {plan['g']:.3f} ({plan['reason']}): peak {peak_mib:.0f} MiB against a budget of "
+            f"{r['budget_mib']} MiB")
     np.save(fit_out(log) / f"added-{stage}.npy", added.astype(np.float32))
     np.save(fit_out(log) / f"added-{stage}-transparent.npy", transparent)
 
 
-def outside_hull(region: np.ndarray, points: np.ndarray, transparent: np.ndarray) -> dict:
+def outside_hull(region: np.ndarray, points: np.ndarray, transparent: np.ndarray, distance=None) -> dict:
+    """Added points outside the visual hull (hull.lookup on the 128^3 carved hull, no margin), and how far outside:
+    the quantiles of their voxels' distance to the hull's boundary (hull.surface_distance, in voxels; 0.5 is the
+    first voxel out), for the transparent ones and for the rest. distance, if given, is surface_distance(region)."""
     out = ~hull.lookup(region, hull.GRID, points) if len(points) else np.zeros(0, bool)
-    return {"added_outside_hull": int(out.sum()), "transparent_outside_hull": int((out & transparent).sum())}
+    res = {"added_outside_hull": int(out.sum()), "transparent_outside_hull": int((out & transparent).sum())}
+    if out.any():
+        if distance is None:
+            distance = hull.surface_distance(region, hull.GRID)
+        n, e = hull.GRID, tetmesh.EXTENT
+        idx = np.clip(np.floor((np.asarray(points)[out] + e) / (2 * e) * n).astype(np.int64), 0, n - 1)
+        d = distance[(idx[:, 2] * n + idx[:, 1]) * n + idx[:, 0]]
+        tr = np.asarray(transparent, bool)[out]
+        for name, sel in (("transparent", tr), ("opaque", ~tr)):
+            if sel.any():
+                q = np.quantile(d[sel], [0.5, 0.9, 0.99])
+                res[f"outside_voxels_{name}"] = {"p50": float(q[0]), "p90": float(q[1]), "p99": float(q[2])}
+    return res
 
 
 def fit_out(log: dict) -> Path:

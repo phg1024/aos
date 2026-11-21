@@ -49,6 +49,12 @@ SOURCES = ("cuda/tettrain.cpp", "cuda/tettrain.cu")
 CUDA_FLAGS = ["-O3", "-std=c++17", "-lineinfo"]
 CXX_FLAGS = ["-O3", "-std=c++17"]
 BUILD_SECONDS = 900.0
+# How the CUDA backward forms "behind" = C - (contributions up to k) (tettrain.cu's prefix_mode): "float" (stage 1),
+# "kahan" (a compensated prefix) or "double" (C recomputed and the prefix kept in double). calib-1's fitted case
+# missed gradcheck's bad_fraction (3.2e-3 against 1e-3) in "float"; calib-2 measures all three against tetref's own
+# float32 error, and the default follows Book's rule on its result.
+PREFIX_MODES = {"float": 0, "kahan": 1, "double": 2}
+PREFIX = "float"
 BUILD_FORMAT = "aos-ch13-hqref-build-1"
 _ext = None
 
@@ -322,13 +328,13 @@ class Composite(torch.autograd.Function):
             bands.append((row0, starts, tet.int() if backend == "cuda" else tet, t_in, length, img))
             out.append(img)
         ctx.save_for_backward(sigma, rgb, normals, offsets, heights)
-        ctx.extra = (origin, dirs, W, bands, backend)
+        ctx.extra = (origin, dirs, W, bands, backend, background)
         return torch.cat(out).reshape(H, W, 3)
 
     @staticmethod
     def backward(ctx, grad_image):
         sigma, rgb, normals, offsets, heights = ctx.saved_tensors
-        origin, dirs, W, bands, backend = ctx.extra
+        origin, dirs, W, bands, backend, background = ctx.extra
         geom = any(ctx.needs_input_grad[2:5])
         mesh = {"normals": normals, "offsets": offsets, "heights": heights}
         grad = grad_image.reshape(-1, 3).contiguous()
@@ -340,7 +346,8 @@ class Composite(torch.autograd.Function):
                 empty = sigma.new_empty(0)
                 _ext.composite_backward(starts, tet, t_in, length, sigma, rgb, normals, offsets, heights, origin, dirs,
                                         row0 * W, img, g, grad_sigma, grad_rgb,
-                                        *(grad_geo if geom else (empty, empty, empty)), geom)
+                                        *(grad_geo if geom else (empty, empty, empty)), geom, background,
+                                        PREFIX_MODES[PREFIX])
             else:
                 r = torch_backward(mesh, origin, dirs, row0, W, starts, tet, t_in, length, sigma, rgb, img, g, geom)
                 grad_sigma += r[0]

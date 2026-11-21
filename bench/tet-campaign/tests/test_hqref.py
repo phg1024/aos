@@ -138,6 +138,36 @@ class MeshPiecesTest(unittest.TestCase):
         lam = refine.barycentric(m.vertices, m.tets, index, refine.centroids(new.vertices, new.tets))
         self.assertTrue((lam.min(1) >= -1e-9).all())
 
+    def test_growth_plan_says_what_bound_it(self):
+        self.assertEqual(refine.growth_plan(1000, 6500, None, 1.4, 6800, 10 ** 9), {"add": 400, "g": 1.4, "reason": "growth"})
+        p = refine.growth_plan(1000, 6500, 6800 / 1.2, 1.4, 6800, 10 ** 9)
+        self.assertEqual((p["add"], p["reason"]), (200, "budget"))
+        p = refine.growth_plan(1000, 6500, 4792, 1.4, 4000, 10 ** 9)  # refine-corner-lego's first stage
+        self.assertEqual((p["add"], p["reason"]), (0, "budget"))
+        self.assertLess(p["g"], 1.0)
+        p = refine.growth_plan(1000, 6552, None, 1.4, 6800, 8000)
+        self.assertEqual(p["reason"], "max_tets")
+
+    def test_match_tets(self):
+        m = self.mesh
+        perm = np.random.default_rng(0).permutation(len(m.tets))
+        shuffled = m.tets[perm][:, [2, 0, 3, 1]]  # other order of tets and of each tet's vertices
+        self.assertEqual(refine.match_tets(m.tets, shuffled).tolist(), perm.tolist())
+        other = np.array([[0, 1, 2, 99999]])
+        self.assertEqual(refine.match_tets(m.tets, other).tolist(), [-1])
+        self.assertEqual(refine.match_tets(m.tets[:0], m.tets[:3]).tolist(), [-1, -1, -1])
+
+    def test_heights_and_budgets(self):
+        a = 0.7
+        reg = np.array([[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]], np.float64) * a / (2 * math.sqrt(2))
+        np.testing.assert_allclose(refine.tet_heights(reg, np.array([[0, 1, 2, 3]])), [[a * math.sqrt(2 / 3)] * 4])
+        m = self.mesh
+        b = refine.vertex_budgets(m.vertices, m.tets, 0.3)
+        h = refine.tet_heights(m.vertices, m.tets).min(1)
+        v = refine.CORNERS + 3
+        np.testing.assert_allclose(b[v], 0.3 * h[(m.tets == v).any(1)].min())
+        self.assertTrue((b > 0).all())
+
     def test_growth_points(self):
         self.assertEqual(refine.growth_points(1000, 6500, None, 1.4, 6800, 10 ** 9), 400)
         self.assertEqual(refine.growth_points(1000, 6500, 6800 / 1.2, 1.4, 6800, 10 ** 9), 200)
@@ -335,6 +365,12 @@ class FitTest(unittest.TestCase):
     def test_remesh_records_points_outside_the_hull(self):
         for x in self.log["remesh"]:
             self.assertIn("added_outside_hull", x)
+            self.assertIn(x["growth_reason"], ("growth", "budget", "max_tets"))
+            self.assertFalse(x["growth_blocked"])
+            for name in ("transparent", "opaque"):
+                q = x.get(f"outside_voxels_{name}")
+                if q:
+                    self.assertTrue(0 < q["p50"] <= q["p90"] <= q["p99"])
             self.assertLessEqual(x["transparent_outside_hull"], min(x["added_outside_hull"], x["added_in_transparent_tets"]))
 
     def test_the_torch_trainer_fits_and_crosschecks_with_tetref(self):
@@ -398,7 +434,14 @@ class StudyPlanTest(unittest.TestCase):
             self.assertGreater(arm["fit_seconds"], 0)
         refine_corner = self.study.arm_plan("refine-corner")["merged"]
         self.assertEqual((refine_corner["corner_at"], refine_corner["refine"]["until"]), (9000, 9000))
-        self.assertEqual(refine_corner["refine"]["budget_mib"], 4000)  # room for corner colour's 1.7x
+        self.assertEqual(refine_corner["refine"]["budget_mib"], 5600)  # room for corner colour's measured 1.21x
+        with self.assertRaisesRegex(ValueError, "never grow"):
+            old = self.study.ARMS["refine"]
+            self.study.ARMS["refine"] = dict(old, recipe=dict(old["recipe"], refine={"budget_mib": 4000}))
+            try:
+                self.study.arm_plan("refine")
+            finally:
+                self.study.ARMS["refine"] = old
         self.assertEqual(self.study.arm_plan("fixed-400k")["merged"]["points"], 400_000)
         self.assertIsNone(self.study.arm_plan("fixed-200k")["merged"]["refine"])
         self.assertEqual(self.study.arm_plan("refine")["merged"]["refine"]["moments"], "zero")
@@ -662,6 +705,67 @@ class CalibrateHelpersTest(unittest.TestCase):
             self.assertEqual(tuple(m.shape), (22, 24))
         finally:
             calibrate.GRAZING = old
+
+    @unittest.skipUnless(HAVE_TORCH, "needs torch")
+    def test_visibility_and_where_bad(self):
+        import calibrate
+        mesh = tetmesh.build(150, seed=4)
+        cam = {"w2c": np.linalg.inv(blender.opengl_to_opencv(ring_camera_gl(0.5))), "K": blender.intrinsics(ANGLE, 24, 22),
+               "width": 24, "height": 22}
+        T = len(mesh.tets)
+        clear = {"density": np.full(T, -30.0), "sh": np.zeros((T, 4, 3))}
+        vis = calibrate.tet_visibility(mesh, clear, cam, "cpu")
+        self.assertTrue(((vis == 0) | (np.abs(vis - 1) < 1e-9)).all())  # transparent: every hit tet sees T = 1
+        self.assertTrue((vis > 0).any())
+        dense = {"density": np.full(T, 8.0), "sh": np.zeros((T, 4, 3))}
+        vis2 = calibrate.tet_visibility(mesh, dense, cam, "cpu")
+        self.assertLess(np.median(vis2[vis2 > 0]), 1e-3)  # behind opaque tets most see almost nothing
+        b = np.array([1.0, 1e-9, 0.5, 2.0])
+        a = b.copy()
+        a[1] = 0.1  # far off on a tiny element
+        w = calibrate.where_bad(a, b, np.array([1.0, 0.0, 0.3, 1.0]))
+        self.assertEqual((w["bad"], w["elements"]), (1, 4))
+        self.assertEqual(sum(w["log10_g_bad"]), 1)
+        self.assertEqual(w["visibility_bad"][0], 1)  # its tet is unseen (visibility 0)
+        self.assertEqual(sum(w["visibility_all"]), 4)
+        w3 = calibrate.where_bad(np.zeros((2, 3)), np.ones((2, 3)), np.array([1.0, 0.5]))
+        self.assertEqual(w3["bad"], 6)
+
+    @unittest.skipUnless(HAVE_TORCH, "needs torch")
+    def test_the_control_and_the_truth(self):
+        import calibrate
+        mesh = tetmesh.build(150, seed=4)
+        cam = {"w2c": np.linalg.inv(blender.opengl_to_opencv(ring_camera_gl(0.5))), "K": blender.intrinsics(ANGLE, 16, 16),
+               "width": 16, "height": 16}
+        p = calibrate.random_params(len(mesh.tets), 0)
+        w = np.random.default_rng(0).normal(size=(16, 16, 3))
+        ref = calibrate.gradients("geomref64", mesh, p, cam, w, "cpu")
+        ctl = calibrate.gradients("tetref32", mesh, p, cam, w, "cpu")
+        self.assertIn("vertices", ref)
+        self.assertNotIn("vertices", ctl)
+        m = calibrate.grad_metrics(ctl["density"], ref["density"])
+        self.assertLess(m["rel_l2"], 1e-4)  # float32 against float64 on an easy mesh
+
+    def test_prefix_decision(self):
+        import calibrate
+
+        def case(**modes):
+            return {"grad": {"modes": {m: {"passed_strict": v[0], "passed_control": v[1]} for m, v in modes.items()}}}
+
+        def speed(f, k, d):
+            return {"speed": {"cuda-float": {"seconds_per_iteration": f}, "cuda-kahan": {"seconds_per_iteration": k},
+                              "cuda-double": {"seconds_per_iteration": d}}}
+        # Only double is strict, but it costs 30%: the cheapest control-passing mode (float) is chosen.
+        r = {"cases": [case(float=(False, True), kahan=(False, True), double=(True, True)), speed(0.1, 0.105, 0.13)]}
+        d = calibrate.prefix_decision(r)
+        self.assertEqual(d["choice"], "float")
+        self.assertAlmostEqual(d["modes"]["double"]["cost_vs_float"], 1.3)
+        # Kahan strict at 5%: kept regardless.
+        r = {"cases": [case(float=(False, True), kahan=(True, True), double=(True, True)), speed(0.1, 0.105, 0.13)]}
+        self.assertEqual(calibrate.prefix_decision(r)["choice"], "kahan")
+        # Nothing passes: no choice.
+        r = {"cases": [case(float=(False, False), kahan=(False, False), double=(False, False)), speed(0.1, 0.1, 0.1)]}
+        self.assertIsNone(calibrate.prefix_decision(r)["choice"])
 
     def test_metrics_and_cameras(self):
         import calibrate

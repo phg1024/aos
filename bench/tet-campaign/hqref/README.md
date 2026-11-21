@@ -13,6 +13,7 @@ stays in node scratch and reports/tet-campaign/hqref/, never in reference/.
 | `study.py` | one arm on one scene: window check, fit, scores, LPIPS, added-point figures, `study.json` |
 | `MOVING.md` | the design note for a CUDA trainer and moving vertices (stage 1 approved; stage 2 after Book's go) |
 | `trainer.py`, `cuda/` | stage 1: the training renderer on a fixed mesh, CUDA forward and backward to densities and colours (tet and corner layouts), and its plain-PyTorch twin for the CPU tests |
+| `GENERALISE.md` | the design note on the train-test gap after refine-lego, its levers ranked |
 | `geomref.py` | stage 2's reference: tetref's image with gradients to the vertices, plain PyTorch, any dtype |
 | `calibrate.py` | stage 1's node check: the CUDA image against tetref's, its gradients against tetref's float64 autograd, a training step's time against tetref's |
 

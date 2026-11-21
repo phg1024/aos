@@ -208,6 +208,10 @@ __device__ __forceinline__ void plane_grads(const Seg* s, bool corner, int64_t t
   for (int c = 0; c < 3; ++c) atomicAdd(grad_normals + 12 * t + 3 * exit_ + c, -gb * xout[c]);
 }
 
+// prefix_mode: how "behind" = C - (contributions up to k) is formed. 0: float, with C the forward's image (stage 1);
+// 1: the prefix summed with Kahan's compensation, C still the forward's; 2: C recomputed in double in a first pass
+// over the pixel's run, and the prefix and the transmittance in double, so the difference loses nothing when the
+// pixel is opaque (C and the prefix both near the pixel's colour, behind near 0).
 __global__ void backward_kernel(int64_t P, const int64_t* __restrict__ starts, const int* __restrict__ tet,
                                 const float* __restrict__ t_in, const float* __restrict__ length,
                                 const float* __restrict__ sigma, const float* __restrict__ rgb, bool corner,
@@ -216,25 +220,52 @@ __global__ void backward_kernel(int64_t P, const int64_t* __restrict__ starts, c
                                 const float* __restrict__ dirs, int64_t pix0, const float* __restrict__ image,
                                 const float* __restrict__ grad_image, float* __restrict__ grad_sigma,
                                 float* __restrict__ grad_rgb, bool geom, float* __restrict__ grad_normals,
-                                float* __restrict__ grad_offsets, float* __restrict__ grad_heights) {
+                                float* __restrict__ grad_offsets, float* __restrict__ grad_heights,
+                                float background, int prefix_mode) {
   int64_t p = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
   if (p >= P) return;
   float g[3] = {grad_image[3 * p], grad_image[3 * p + 1], grad_image[3 * p + 2]};
   if (g[0] == 0.f && g[1] == 0.f && g[2] == 0.f) return;
   const float* d = dirs + 3 * (pix0 + p);
   float C[3] = {image[3 * p], image[3 * p + 1], image[3 * p + 2]};
-  float logT = 0.f, prefix[3] = {0.f, 0.f, 0.f};
+  double C64[3] = {0.0, 0.0, 0.0};
   Seg s;
+  if (prefix_mode == 2) {
+    double lt = 0.0;
+    for (int64_t k = starts[p]; k < starts[p + 1]; ++k) {
+      int64_t t = tet[k];
+      float tau = sigma[t] * length[k];
+      seg_colour(&s, corner, t, tau, t_in[k], length[k], rgb, normals, offsets, heights, ox, oy, oz, d);
+      double T = exp(-lt);
+      for (int c = 0; c < 3; ++c) C64[c] += T * (double)s.own[c];
+      lt += (double)tau;
+    }
+    for (int c = 0; c < 3; ++c) C64[c] += (double)background * exp(-lt);
+  }
+  float logT = 0.f, prefix[3] = {0.f, 0.f, 0.f}, comp[3] = {0.f, 0.f, 0.f};
+  double logT64 = 0.0, prefix64[3] = {0.0, 0.0, 0.0};
   for (int64_t k = starts[p]; k < starts[p + 1]; ++k) {
     int64_t t = tet[k];
     float len = length[k];
     float tau = sigma[t] * len;
-    float T = expf(-logT);
+    float T = prefix_mode == 2 ? (float)exp(-logT64) : expf(-logT);
     seg_colour(&s, corner, t, tau, t_in[k], len, rgb, normals, offsets, heights, ox, oy, oz, d);
     float dtau = 0.f;
     for (int c = 0; c < 3; ++c) {
-      prefix[c] += T * s.own[c];
-      float behind = C[c] - prefix[c];  // everything behind k, the background included
+      float behind;  // everything behind k, the background included
+      if (prefix_mode == 2) {
+        prefix64[c] += exp(-logT64) * (double)s.own[c];
+        behind = (float)(C64[c] - prefix64[c]);
+      } else if (prefix_mode == 1) {
+        float y = T * s.own[c] - comp[c];
+        float sum = prefix[c] + y;
+        comp[c] = (sum - prefix[c]) - y;
+        prefix[c] = sum;
+        behind = C[c] - prefix[c];
+      } else {
+        prefix[c] += T * s.own[c];
+        behind = C[c] - prefix[c];
+      }
       dtau += g[c] * (T * s.down[c] - behind);
     }
     atomicAdd(grad_sigma + t, dtau * len);
@@ -250,6 +281,7 @@ __global__ void backward_kernel(int64_t P, const int64_t* __restrict__ starts, c
     if (geom) plane_grads(&s, corner, t, dtau * sigma[t], T, g, t_in[k], len, rgb, normals, offsets, heights, ox,
                           oy, oz, d, grad_normals, grad_offsets, grad_heights);
     logT += tau;
+    logT64 += (double)tau;
   }
 }
 
@@ -346,7 +378,7 @@ void composite_backward(torch::Tensor starts, torch::Tensor tet, torch::Tensor t
                         torch::Tensor heights, torch::Tensor origin, torch::Tensor dirs, int64_t pix0,
                         torch::Tensor image, torch::Tensor grad_image, torch::Tensor grad_sigma,
                         torch::Tensor grad_rgb, torch::Tensor grad_normals, torch::Tensor grad_offsets,
-                        torch::Tensor grad_heights, bool geom) {
+                        torch::Tensor grad_heights, bool geom, double background, int64_t prefix_mode) {
   check_composite(starts, tet, t_in, length, sigma, rgb, normals, offsets, heights, dirs);
   CHECK_INPUT(image, torch::kFloat32);
   CHECK_INPUT(grad_image, torch::kFloat32);
@@ -360,6 +392,7 @@ void composite_backward(torch::Tensor starts, torch::Tensor tet, torch::Tensor t
     TORCH_CHECK(grad_normals.sizes() == normals.sizes() && grad_offsets.sizes() == offsets.sizes() &&
                     grad_heights.sizes() == heights.sizes(), "plane gradient shapes");
   }
+  TORCH_CHECK(prefix_mode >= 0 && prefix_mode <= 2, "prefix_mode is 0 (float), 1 (kahan) or 2 (double)");
   const at::cuda::OptionalCUDAGuard guard(sigma.device());
   auto o = origin.to(torch::kCPU, torch::kFloat32);
   int64_t P = starts.size(0) - 1;
@@ -371,6 +404,6 @@ void composite_backward(torch::Tensor starts, torch::Tensor tet, torch::Tensor t
       o[2].item<float>(), dirs.data_ptr<float>(), pix0, image.data_ptr<float>(), grad_image.data_ptr<float>(),
       grad_sigma.data_ptr<float>(), grad_rgb.data_ptr<float>(), geom,
       geom ? grad_normals.data_ptr<float>() : nullptr, geom ? grad_offsets.data_ptr<float>() : nullptr,
-      geom ? grad_heights.data_ptr<float>() : nullptr);
+      geom ? grad_heights.data_ptr<float>() : nullptr, (float)background, (int)prefix_mode);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

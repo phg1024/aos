@@ -126,3 +126,17 @@ geomref.py is the reference: tetref's image, its hits and faces chosen without g
 recomputed from its two planes with gradient. On the CPU in float64 its image is tetref's to 0.0, and its vertex
 gradients match central finite differences (36 coordinates a layout, seeds 2 to 4: none off by 1e-4, median
 1.5e-7 to 2.3e-7); trainer's hand-written plane backward matches geomref's autograd to about 1e-12.
+
+## After calib-1 (2026-11-20)
+
+calib-1 (64ecd04): the forward matched tetref at about 117 dB, and a step ran 4.07 times tetref's (0.097 s at 200k
+points). On the fitted smoke mesh the gradients missed gradcheck's bad_fraction, 3.2e-3 against 1e-3, while their
+relative L2 passed. Book's guess: tets behind opaque surfaces, where behind = C - prefix cancels in float32 and the
+true gradient is near ATOL. calib-2 measures it three ways (calibrate.py):
+- the control, tetref's own float32 autograd against float64, the arms' training renderer today;
+- where the bad elements sit (log10 |g64| and the tet's largest entry transmittance, bad against all);
+- the backward's prefix in three modes (trainer.PREFIX, tettrain.cu's prefix_mode): float (stage 1), a Kahan
+  compensated prefix, and double (C recomputed in double in a first pass over the pixel, the prefix in double),
+  each with its seconds a step.
+Book's rule, applied by prefix_decision(): a mode trains arms if its rel L2 is at most 1e-3 and its bad_fraction at
+most tetref32's on every case; one that passes 1e-3 for under 10% more time a step is kept regardless.

@@ -65,6 +65,9 @@ FIGURE_VIEWS = ("r_0", "r_50", "r_150")
 # The added-point figures: r_0 looks down on ship's deck; r_50 and r_100 see its rigging against the sky.
 ADDED_VIEWS = ("r_0", "r_50", "r_100")
 TIMING_VIEWS = 24
+# A refine budget below this cannot grow the reference's first mesh at all: fixed-200k-lego's measured peak, 4792 MiB
+# reserved at 1.34M tets (64ecd04).
+MIN_BUDGET_MIB = 4800
 FORMAT = "aos-ch13-hqref-study-1"
 
 ARMS = {
@@ -78,11 +81,12 @@ ARMS = {
                    "fit_seconds": 12600, "expect_tets": 2_800_000},
     "refine": {"recipe": {"iterations": 20000, "snapshots": [3000, 6000, 9000, 12000, 16000], "refine": {}},
                "fit_seconds": 14400, "expect_tets": 10_000_000},
-    # Linear colour holds about 1.8 times tet colour's memory a hit segment (Phase 1's profiles: c1's per-vertex
-    # colour 243 bytes of PyTorch's peak a hit, h1's tet colour 137), so its mesh grows only to 4000 MiB in tet
-    # colour before the switch.
+    # Corner colour's peak: refine-corner-lego (64ecd04) went from 4806 to 5832 MiB reserved at the switch on its
+    # 1.22M-tet mesh, 1.21 times (not Phase 1's 1.8 per hit segment: per-tet arrays dominate). Its mesh grows to
+    # 5600 MiB in tet colour, about 6800 after the switch. Its first budget, 4000 MiB, was below the first stage's
+    # 4792 MiB peak, so it never grew (MIN_BUDGET_MIB now refuses that).
     "refine-corner": {"recipe": {"iterations": 16000, "snapshots": [3000, 6000, 9000, 12000],
-                                 "refine": {"budget_mib": 4000}, "corner_at": 9000},
+                                 "refine": {"budget_mib": 5600}, "corner_at": 9000},
                       "fit_seconds": 14400, "expect_tets": 5_000_000},
 }
 
@@ -106,6 +110,10 @@ def arm_plan(name: str, iterations: int | None = None, snapshots: list | None = 
         arm["recipe"]["renderer"] = renderer
         arm.setdefault("override", {})["renderer"] = renderer
     arm["merged"] = fit.merged(arm["recipe"])
+    r = arm["merged"]["refine"]
+    if r is not None and r["budget_mib"] < MIN_BUDGET_MIB:
+        raise ValueError(f"refine budget {r['budget_mib']} MiB is under the first mesh's peak ({MIN_BUDGET_MIB}): "
+                         "it would never grow")
     arm.setdefault("test_views", None)
     arm.setdefault("train_views", 25)
     arm.setdefault("timing_views", TIMING_VIEWS)

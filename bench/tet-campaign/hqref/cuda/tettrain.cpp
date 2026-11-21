@@ -15,7 +15,7 @@ void composite_backward(torch::Tensor starts, torch::Tensor tet, torch::Tensor t
                         torch::Tensor heights, torch::Tensor origin, torch::Tensor dirs, int64_t pix0,
                         torch::Tensor image, torch::Tensor grad_image, torch::Tensor grad_sigma,
                         torch::Tensor grad_rgb, torch::Tensor grad_normals, torch::Tensor grad_offsets,
-                        torch::Tensor grad_heights, bool geom);
+                        torch::Tensor grad_heights, bool geom, double background, int64_t prefix_mode);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("find_hits", &find_hits, "a band's (pixel, tet) hits: local pixel, tet, entry, length");

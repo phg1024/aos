@@ -142,13 +142,59 @@ def remesh(mesh: tetmesh.TetMesh, add: np.ndarray, drop: np.ndarray) -> tuple:
     return new, index, float(settled.mean()) if len(settled) else 1.0
 
 
-def growth_points(inside_points: int, tets: int, peak_mib: float | None, growth: float, budget_mib: float,
-                  max_tets: int) -> int:
-    """How many points a stage adds: the inside points times min(growth, budget / peak) less one, so that
-    a stage whose peak was near the budget grows little, and no more than the tets per point now allow
-    under max_tets."""
+def growth_plan(inside_points: int, tets: int, peak_mib: float | None, growth: float, budget_mib: float,
+                max_tets: int) -> dict:
+    """How many points a stage adds, and what bounded it: {"add", "g" (the factor taken), "reason"}. The factor is
+    min(growth, budget / peak), so a stage whose peak was near the budget grows little ("budget" when that binds,
+    "growth" otherwise), and no more than the tets per point now allow under max_tets ("max_tets")."""
     g = growth if not peak_mib else min(growth, budget_mib / peak_mib)
-    want = int(round(inside_points * (g - 1.0)))
+    reason = "budget" if peak_mib and budget_mib / peak_mib < growth else "growth"
+    want = max(0, int(round(inside_points * (g - 1.0))))
     per_point = tets / max(1, inside_points + CORNERS)
     room = int((max_tets / per_point) - (inside_points + CORNERS)) if per_point > 0 else want
-    return max(0, min(want, room))
+    if room < want:
+        want, reason = max(0, room), "max_tets"
+    return {"add": want, "g": float(g), "reason": reason}
+
+
+def growth_points(inside_points: int, tets: int, peak_mib: float | None, growth: float, budget_mib: float,
+                  max_tets: int) -> int:
+    """growth_plan's count alone."""
+    return growth_plan(inside_points, tets, peak_mib, growth, budget_mib, max_tets)["add"]
+
+
+def match_tets(old_tets: np.ndarray, new_tets: np.ndarray) -> np.ndarray:
+    """[T_new] int64: the old tet with the same four vertices (in any order) as each new tet, or -1. Vertex indices
+    must mean the same points in both (a rebuild of the same vertex set)."""
+    def keys(tets):
+        s = np.sort(np.asarray(tets, np.int64), axis=1)
+        return np.ascontiguousarray(s).view(np.dtype((np.void, s.dtype.itemsize * 4))).ravel()
+    old, new = keys(old_tets), keys(new_tets)
+    if len(old) == 0:
+        return np.full(len(new), -1, np.int64)
+    order = np.argsort(old, kind="stable")
+    pos = np.minimum(np.searchsorted(old[order], new), len(old) - 1)
+    found = old[order][pos] == new
+    return np.where(found, order[pos], -1).astype(np.int64)
+
+
+def tet_heights(vertices: np.ndarray, tets: np.ndarray) -> np.ndarray:
+    """[T, 4]: each vertex's height over its opposite face, 3 V / (that face's area)."""
+    p = np.asarray(vertices, np.float64)[np.asarray(tets)]
+    vol = np.abs(tetmesh.signed_volumes(vertices, tets))
+    out = np.empty((len(p), 4))
+    for i in range(4):
+        a, b, c = (p[:, j] for j in range(4) if j != i)
+        area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+        out[:, i] = 3.0 * vol / area
+    return out
+
+
+def vertex_budgets(vertices: np.ndarray, tets: np.ndarray, fraction: float) -> np.ndarray:
+    """[V]: fraction of the smallest height (any vertex over its opposite face) among the tets around each vertex;
+    0 for a vertex in no tet. How far a vertex may move from where the last rebuild left it."""
+    hmin = tet_heights(vertices, tets).min(axis=1)
+    out = np.full(len(vertices), np.inf)
+    np.minimum.at(out, np.asarray(tets).reshape(-1), np.repeat(hmin, 4))
+    out[~np.isfinite(out)] = 0.0
+    return fraction * out
