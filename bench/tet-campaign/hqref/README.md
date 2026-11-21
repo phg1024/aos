@@ -30,7 +30,7 @@ cd $S/code && TORCH_HOME=$S/torch-home $S/envs/tet/bin/python -I hqref/study.py 
 ```
 
 Arms: `smoke` (600 iterations, about 15 min with scoring), `fixed-200k`, `fixed-400k`, `refine`,
-`refine-corner` (about 2.5 to 4 h of fit each, plus about 30 min of scoring). The generalisation arms
+`refine-corner` (about 2.5 to 4 h of fit each, plus about 10 min of scoring). The generalisation arms
 (GENERALISE.md), each refine's recipe with train views r_5, r_15, ..., r_95 held out of training and scored apart
 (train / held-out / test PSNR): `refine-holdout` (their baseline), `refine-tv-hi` and `refine-tv-lo` (a smoothness
 penalty across faces at 1e-2 and 2.5e-3), `refine-sh1lo` (SH1 at a tenth of its rate), `refine-vertex` (one colour
@@ -76,8 +76,8 @@ fit.json's "build". No wrapper is needed. A fit trained with the CUDA renderer i
 its backward adds with atomics, in an order that varies. Every score is tetref's, so the measurement is not.
 
 study.py refuses to start (exit 3) when its planned span would cross a quiet window, and prints when it could
-start. It kills the fit past its limit plus 40 min, a snapshot's scoring past a limit that grows with its tets
-(score_limit), and any child over 8000 MiB of card memory (NVML). A snapshot whose scoring failed keeps its
+start. It kills the fit past its limit plus 20 min, a snapshot's scoring past a limit from measured times
+(score_limit: its renders, tets and colour layout), and any child over 8000 MiB of card memory (NVML). A snapshot whose scoring failed keeps its
 mesh and model: the same command with `--rescore` and the same `--out` scores what has no score, without
 fitting again.
 Everything is written under `--out`; `study.json` after each step.

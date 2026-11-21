@@ -52,15 +52,24 @@ import windows  # noqa: E402
 
 LIMIT_MIB = 8000
 ALLOC_CONF = tetloop.ALLOC_CONF
-# A snapshot's scoring limit (score_limit): SCORE_BASE_SECONDS for loading, preparing and saving, then per render
-# the larger of SCORE_RENDER_MIN and SCORE_PER_TET a tet: tetref took 244 ms a frame at 1.34M tets (1.8e-7 s a
-# tet), so the limit allows about twice that. LPIPS_SECONDS per snapshot's renders in the gsplat env.
-SCORE_BASE_SECONDS = 300
-SCORE_RENDER_MIN = 0.5
-SCORE_PER_TET = 4e-7
-LPIPS_SECONDS = 300
-# Beyond the fit's loop seconds: hull, re-meshes (scoring 100 views, Delaunay, transfer) and snapshots.
-PAUSE_SECONDS = 2400
+# A snapshot's scoring limit (score_limit), from the measured scoring of lego's arms (Book, 2026-11-21): a step's
+# wall was 43 to 75 s for 225 or 252 renders, about 0.3 s a render whatever the mesh (fixed-200k at 1.34M tets 68 s,
+# refine-holdout at 5.49M 69 s; tetref's frame itself 243 and 226 ms), plus a few seconds to start; corner colour
+# took 1.3 times tet colour's (refine-corner-lego, 43 s against 56 at 1.22M tets). The limit is SCORE_MARGIN times
+# SCORE_BASE_SECONDS plus, per render, SCORE_PER_RENDER and SCORE_PER_TET a tet, times COLOR_FACTOR for the corner
+# and vertex layouts: at 6M tets in tet colour, 166 s a snapshot.
+SCORE_MARGIN = 1.5
+SCORE_BASE_SECONDS = 30
+SCORE_PER_RENDER = 0.3
+SCORE_PER_TET = 1e-8
+COLOR_FACTOR = {"tet": 1.0, "corner": 1.5, "vertex": 1.5}
+# LPIPS in the gsplat env, one step over the snapshots: measured 17 s for 2 snapshots (smoke2), 75 to 91 s for 5 or 6.
+LPIPS_BASE_SECONDS = 30
+LPIPS_SECONDS = 15
+# Beyond the fit's loop seconds: hull, re-meshes (scoring 100 views, Delaunay, transfer) and snapshots. Measured 400 s
+# on refine-holdout-lego (7790 s wall, 7390 s loop) with tetref's probe; three times that, since the CUDA arms' re-meshes
+# at 6M tets and refine-move's rebuilds are not measured yet.
+PAUSE_SECONDS = 1200
 FIGURE_VIEWS = ("r_0", "r_50", "r_150")
 # The added-point figures: r_0 looks down on ship's deck; r_50 and r_100 see its rigging against the sky.
 ADDED_VIEWS = ("r_0", "r_50", "r_100")
@@ -175,16 +184,26 @@ def snapshot_renders(arm: dict, last: bool) -> int:
     return test + arm["train_views"] + ((arm["timing_views"] + score.TIMING_WARMUP) if last else 0)
 
 
-def score_limit(tets: int, renders: int) -> float:
-    return SCORE_BASE_SECONDS + renders * max(SCORE_RENDER_MIN, SCORE_PER_TET * tets)
+def score_limit(tets: int, renders: int, color: str = "tet") -> float:
+    return SCORE_MARGIN * COLOR_FACTOR[color] * (SCORE_BASE_SECONDS + renders * (SCORE_PER_RENDER + SCORE_PER_TET * tets))
+
+
+def lpips_limit(snapshots: int) -> float:
+    return SCORE_MARGIN * (LPIPS_BASE_SECONDS + LPIPS_SECONDS * snapshots)
+
+
+def last_color(merged: dict) -> str:
+    """The layout the arm's snapshots end in (the corner switch, or its own colour): the costlier one to score."""
+    return "corner" if merged["corner_at"] is not None else merged["color"]
 
 
 def planned_seconds(arm: dict, rescore: bool = False) -> float:
-    """The arm's whole span for the window check: its fit (unless rescoring) and every snapshot's scoring and
-    LPIPS at the arm's expected largest mesh."""
+    """The arm's whole span for the window check, the sum of its children's limits: its fit (unless rescoring), every
+    snapshot's scoring at the arm's expected largest mesh and in its last layout, and LPIPS."""
     n = len(arm["merged"]["snapshots"]) + 1
-    scoring = sum(score_limit(arm["expect_tets"], snapshot_renders(arm, k == n - 1)) for k in range(n))
-    return (0 if rescore else arm["fit_seconds"] + PAUSE_SECONDS) + scoring + LPIPS_SECONDS * n
+    color = last_color(arm["merged"])
+    scoring = sum(score_limit(arm["expect_tets"], snapshot_renders(arm, k == n - 1), color) for k in range(n))
+    return (0 if rescore else arm["fit_seconds"] + PAUSE_SECONDS) + scoring + lpips_limit(n)
 
 
 def child_env() -> dict:
@@ -320,7 +339,7 @@ def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str
         if last:
             cmd += ["--timing-views", str(arm["timing_views"]), "--figures", str(out / "figures"),
                     "--figure-views", ",".join(FIGURE_VIEWS)]
-        limit = score_limit(snap["tets"], snapshot_renders(arm, last))
+        limit = score_limit(snap["tets"], snapshot_renders(arm, last), snap.get("color") or "tet")
         step = watched(cmd, limit)
         row = dict(snap, score=step["stdout_json"], score_limit_seconds=limit,
                    score_step={k: v for k, v in step.items() if k != "stdout_json"})
@@ -336,7 +355,7 @@ def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str
         cmd = [gsplat_python, "-I", str(HERE / "lpips_score.py"), "--scene-dir", str(scene_dir), "--out", str(lp)]
         for r in missing:
             cmd += ["--renders", str(r)]
-        step = watched(cmd, LPIPS_SECONDS * len(missing), env=dict(os.environ))
+        step = watched(cmd, lpips_limit(len(missing)), env=dict(os.environ))
         report["steps"][lp.stem] = {k: v for k, v in step.items() if k != "stdout_json"}
         if step["exit"] == 0:
             values = json.loads(lp.read_text())

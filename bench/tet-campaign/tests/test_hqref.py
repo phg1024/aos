@@ -584,21 +584,39 @@ class StudyPlanTest(unittest.TestCase):
         self.assertEqual(arm["override"], {"iterations": 60000, "snapshots": [20000, 40000], "fit_seconds": 36000})
         self.assertEqual(arm["merged"]["iterations"], 60000)
         st = self.study
-        scoring = 2 * st.score_limit(10_000_000, 225) + st.score_limit(10_000_000, 225 + 24 + 3) + 3 * st.LPIPS_SECONDS
+        scoring = 2 * st.score_limit(10_000_000, 225) + st.score_limit(10_000_000, 225 + 24 + 3) + st.lpips_limit(3)
         self.assertAlmostEqual(st.planned_seconds(arm), 36000 + st.PAUSE_SECONDS + scoring)
         self.assertAlmostEqual(st.planned_seconds(arm, rescore=True), scoring)
 
     def test_score_limits_grow_with_the_mesh(self):
         st = self.study
-        self.assertEqual(st.score_limit(100_000, 10), st.SCORE_BASE_SECONDS + 10 * st.SCORE_RENDER_MIN)
-        # Twice tetref's measured 244 ms a frame at 1.34M tets, about; and four million tets get 1.6 s a render.
-        self.assertAlmostEqual((st.score_limit(1_343_382, 1) - st.SCORE_BASE_SECONDS) / 0.244, 2.2, delta=0.1)
-        self.assertAlmostEqual(st.score_limit(4_000_000, 252), st.SCORE_BASE_SECONDS + 252 * 1.6)
+        self.assertLess(st.score_limit(100_000, 10), st.score_limit(6_000_000, 10))
+        # Every measured scoring step (lego's arms, wall seconds) is under its limit by at least 1.4x.
+        for tets, renders, color, wall in ((5_487_885, 225, "tet", 69), (5_487_885, 252, "tet", 75),
+                                           (1_343_382, 225, "tet", 68), (1_343_382, 252, "tet", 74),
+                                           (1_218_761, 225, "corner", 56), (1_218_761, 252, "corner", 61),
+                                           (1_744_425, 50, "tet", 21), (2_386_825, 61, "tet", 22)):
+            self.assertGreater(st.score_limit(tets, renders, color), 1.4 * wall, (tets, renders, color))
+        for snapshots, wall in ((2, 17), (5, 75), (6, 91)):
+            self.assertGreater(st.lpips_limit(snapshots), 1.4 * wall)
+        self.assertEqual(st.last_color(st.arm_plan("refine-corner")["merged"]), "corner")
+        self.assertEqual(st.last_color(st.arm_plan("refine-cuda-vertex")["merged"]), "vertex")
         arm = st.arm_plan("smoke")
         self.assertEqual((st.snapshot_renders(arm, False), st.snapshot_renders(arm, True)), (50, 61))
         for bad in (("nope",), ("refine", 1000, None), ("refine", None, [5]), ("refine", 1000, [2000])):
             with self.assertRaises(ValueError, msg=str(bad)):
                 self.study.arm_plan(*bad)
+
+    def test_the_cuda_arms_plan_under_three_and_a_half_hours(self):
+        """Book (2026-11-21): planned spans from measured scoring, so a CUDA arm leaves the night's gaps usable."""
+        st = self.study
+        for name in ("refine-cuda", "refine-cuda-jitter", "refine-cuda-tv-lo", "refine-cuda-tv-hi", "refine-cuda-sh1lo"):
+            self.assertLess(st.planned_seconds(st.arm_plan(name)), 3.5 * 3600, name)
+        self.assertLess(st.planned_seconds(st.arm_plan("refine-move")), 3.5 * 3600)
+        self.assertLess(st.planned_seconds(st.arm_plan("refine-cuda-vertex")), 3.6 * 3600)
+        # The plan is the sum of the children's limits: fit plus pause, each snapshot's scoring, LPIPS.
+        arm = st.arm_plan("refine-cuda")
+        self.assertGreater(st.planned_seconds(arm), arm["fit_seconds"] + st.PAUSE_SECONDS)
 
     def test_a_ten_hour_lego_run_fits_between_the_windows(self):
         import windows
