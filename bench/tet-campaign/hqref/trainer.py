@@ -212,7 +212,28 @@ def torch_forward(mesh, origin, dirs, row0, W, starts, tet, t_in, length, sigma,
     return image + background * torch.exp(-total).to(rgb.dtype)[:, None]
 
 
-def torch_backward(mesh, origin, dirs, row0, W, starts, tet, t_in, length, sigma, rgb, image, grad_image):
+def entry_exit(normals, offsets, origin, d, tet):
+    """The entry face, the exit face and whether the entry was clamped to 0, of rays d through tets tet: tetref's
+    plane test (geomref.faces), first index on a tie as torch's max and min give it."""
+    n = normals[tet]
+    nd = (n * d[:, None, :]).sum(-1)
+    room = offsets[tet] - (n * origin).sum(-1)
+    ratio = room / torch.where(nd == 0, torch.ones_like(nd), nd)
+    inf = torch.full_like(ratio, float("inf"))
+    t_in, entry = torch.where(nd < 0, ratio, -inf).max(1)
+    _, exit_ = torch.where(nd > 0, ratio, inf).min(1)
+    return entry, exit_, t_in <= 0, nd
+
+
+def torch_backward(mesh, origin, dirs, row0, W, starts, tet, t_in, length, sigma, rgb, image, grad_image,
+                   geom: bool = False):
+    """(grad_sigma, grad_rgb) and, with geom, the gradients to the planes: (grad_normals [T, 4, 3],
+    grad_offsets [T, 4], grad_heights [T, 4]). A hit's entry and exit are t = (b - n . o) / (n . d) of its entry
+    and exit faces, so dt/db = 1 / (n . d) and dt/dn = -x / (n . d), x = o + t d the point on the ray; the length
+    is t_exit - t_entry, and tau = sigma length, so dL/dlength = dL/dtau sigma. In the corner layout each face's
+    barycentric coordinate at t is (b - n . o - t n . d) / h: dlam/dt = -(n . d) / h, dlam/db = 1 / h,
+    dlam/dn = -x / h, dlam/dh = -lam / h, and dL/dlam_f = T (A - B) g . C_f at the entry, T B g . C_f at the exit.
+    A clamped entry (the camera inside the tet) is 0, with no gradient."""
     n_pixels = len(starts) - 1
     pix, excl, _ = _scan(sigma[tet] * length, starts, n_pixels)
     tau, own, d_own, alpha, lin = _per_segment(mesh, origin, dirs, pix + row0 * W, tet, t_in, length, sigma, rgb)
@@ -232,14 +253,52 @@ def torch_backward(mesh, origin, dirs, row0, W, starts, tet, t_in, length, sigma
         a_b, b, lam_in, lam_out = lin
         w = (T * a_b)[:, None] * lam_in + (T * b)[:, None] * lam_out  # [M, 4]
         grad_rgb = torch.zeros_like(rgb).index_add(0, tet, w[:, :, None] * g[:, None, :])
-    return grad_sigma, grad_rgb
+    if not geom:
+        return grad_sigma, grad_rgb
+    normals, offsets, heights = mesh["normals"], mesh["offsets"], mesh["heights"]
+    Tn = len(sigma)
+    d = dirs[pix + row0 * W]
+    entry, exit_, clamped, nd = entry_exit(normals, offsets, origin, d, tet)
+    x_in = origin + t_in[:, None] * d
+    x_out = origin + (t_in + length)[:, None] * d
+    d_len = d_tau * sigma[tet]
+    dt_in, dt_out = -d_len, d_len.clone()
+    g_n = torch.zeros(Tn * 4, 3, dtype=rgb.dtype, device=rgb.device)
+    g_b = torch.zeros(Tn * 4, dtype=rgb.dtype, device=rgb.device)
+    g_h = torch.zeros(Tn * 4, dtype=rgb.dtype, device=rgb.device)
+    if lin is not None:
+        a_b, b, lam_in, lam_out = lin
+        h = heights[tet]
+        gc = (g[:, None, :] * rgb[tet]).sum(-1)  # [M, 4]: g . C_f
+        dli = (T * a_b)[:, None] * gc
+        dlo = (T * b)[:, None] * gc
+        dt_in = dt_in + (dli * (-nd / h)).sum(1)
+        dt_out = dt_out + (dlo * (-nd / h)).sum(1)
+        flat = (tet[:, None] * 4 + torch.arange(4, device=tet.device)).reshape(-1)
+        g_b.index_add_(0, flat, ((dli + dlo) / h).reshape(-1))
+        g_n.index_add_(0, flat, (-(dli[..., None] * x_in[:, None, :] + dlo[..., None] * x_out[:, None, :])
+                                 / h[..., None]).reshape(-1, 3))
+        g_h.index_add_(0, flat, (-(dli * lam_in + dlo * lam_out) / h).reshape(-1))
+    nd_e = nd.gather(1, entry[:, None])[:, 0]
+    nd_x = nd.gather(1, exit_[:, None])[:, 0]
+    gb_e = torch.where(clamped, torch.zeros_like(dt_in), dt_in / nd_e)
+    gb_x = dt_out / nd_x
+    g_b.index_add_(0, tet * 4 + entry, gb_e)
+    g_n.index_add_(0, tet * 4 + entry, -gb_e[:, None] * x_in)
+    g_b.index_add_(0, tet * 4 + exit_, gb_x)
+    g_n.index_add_(0, tet * 4 + exit_, -gb_x[:, None] * x_out)
+    return grad_sigma, grad_rgb, (g_n.reshape(Tn, 4, 3), g_b.reshape(Tn, 4), g_h.reshape(Tn, 4))
 
 
 # --- the compositing Function -------------------------------------------------------------------------------
 
 class Composite(torch.autograd.Function):
+    """The image from sigma [T], the colours ([T, 3] or [T, 4, 3]) and the planes (normals [T, 4, 3], offsets
+    [T, 4], heights [T, 4]); differentiable in all five (the planes' gradients only when one of them needs one)."""
+
     @staticmethod
-    def forward(ctx, sigma, rgb, mesh, origin, dirs, boxes, W, H, background, backend):
+    def forward(ctx, sigma, rgb, normals, offsets, heights, origin, dirs, boxes, W, H, background, backend):
+        mesh = {"normals": normals, "offsets": offsets, "heights": heights}
         bands = []
         out = []
         for row0 in range(0, H, BAND_ROWS):
@@ -247,9 +306,8 @@ class Composite(torch.autograd.Function):
             n_pixels = (row1 - row0) * W
             if backend == "cuda":
                 x0, width, y0, count = band_boxes(*boxes, row0, row1)
-                offsets = torch.cat([count.new_zeros(1), torch.cumsum(count, 0)])
-                pix, tet, t_in, length = _ext.find_hits(mesh["normals"], mesh["offsets"], origin, dirs, x0, width,
-                                                        y0, offsets, row0, W)
+                cand = torch.cat([count.new_zeros(1), torch.cumsum(count, 0)])
+                pix, tet, t_in, length = _ext.find_hits(normals, offsets, origin, dirs, x0, width, y0, cand, row0, W)
                 pix, tet = pix.long(), tet.long()
             else:
                 pix, tet, t_in, length = torch_hits(mesh, origin, dirs, *boxes, row0, row1, W)
@@ -257,55 +315,84 @@ class Composite(torch.autograd.Function):
             pix, tet, t_in, length = pix[o], tet[o], t_in[o], length[o]
             starts = starts_of(pix, n_pixels)
             if backend == "cuda":
-                img = _ext.composite_forward(starts, tet.int(), t_in, length, sigma, rgb, mesh["normals"],
-                                             mesh["offsets"], mesh["heights"], origin, dirs, row0 * W, background)
+                img = _ext.composite_forward(starts, tet.int(), t_in, length, sigma, rgb, normals, offsets, heights,
+                                             origin, dirs, row0 * W, background)
             else:
                 img = torch_forward(mesh, origin, dirs, row0, W, starts, tet, t_in, length, sigma, rgb, background)
             bands.append((row0, starts, tet.int() if backend == "cuda" else tet, t_in, length, img))
             out.append(img)
-        ctx.save_for_backward(sigma, rgb)
-        ctx.extra = (mesh, origin, dirs, W, bands, backend)
-        image = torch.cat(out).reshape(H, W, 3)
-        return image
+        ctx.save_for_backward(sigma, rgb, normals, offsets, heights)
+        ctx.extra = (origin, dirs, W, bands, backend)
+        return torch.cat(out).reshape(H, W, 3)
 
     @staticmethod
     def backward(ctx, grad_image):
-        sigma, rgb = ctx.saved_tensors
-        mesh, origin, dirs, W, bands, backend = ctx.extra
+        sigma, rgb, normals, offsets, heights = ctx.saved_tensors
+        origin, dirs, W, bands, backend = ctx.extra
+        geom = any(ctx.needs_input_grad[2:5])
+        mesh = {"normals": normals, "offsets": offsets, "heights": heights}
         grad = grad_image.reshape(-1, 3).contiguous()
         grad_sigma, grad_rgb = torch.zeros_like(sigma), torch.zeros_like(rgb)
+        grad_geo = [torch.zeros_like(normals), torch.zeros_like(offsets), torch.zeros_like(heights)] if geom else None
         for row0, starts, tet, t_in, length, img in bands:
             g = grad[row0 * W: row0 * W + len(starts) - 1]
             if backend == "cuda":
-                _ext.composite_backward(starts, tet, t_in, length, sigma, rgb, mesh["normals"], mesh["offsets"],
-                                        mesh["heights"], origin, dirs, row0 * W, img, g, grad_sigma, grad_rgb)
+                empty = sigma.new_empty(0)
+                _ext.composite_backward(starts, tet, t_in, length, sigma, rgb, normals, offsets, heights, origin, dirs,
+                                        row0 * W, img, g, grad_sigma, grad_rgb,
+                                        *(grad_geo if geom else (empty, empty, empty)), geom)
             else:
-                gs, gr = torch_backward(mesh, origin, dirs, row0, W, starts, tet, t_in, length, sigma, rgb, img, g)
-                grad_sigma += gs
-                grad_rgb += gr
-        return grad_sigma, grad_rgb, None, None, None, None, None, None, None, None
+                r = torch_backward(mesh, origin, dirs, row0, W, starts, tet, t_in, length, sigma, rgb, img, g, geom)
+                grad_sigma += r[0]
+                grad_rgb += r[1]
+                if geom:
+                    for acc, part in zip(grad_geo, r[2]):
+                        acc += part
+        gn, gb, gh = grad_geo if geom else (None, None, None)
+        return grad_sigma, grad_rgb, gn, gb, gh, None, None, None, None, None, None, None
 
 
-def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACKGROUND, backend: str = "cuda"):
-    """[H, W, 3] as tetref.render, differentiable in params (the density and the colour layout's SH)."""
+def _check(params: dict, backend: str):
     if backend not in ("cuda", "torch"):
         raise ValueError(f"backend is cuda or torch, not {backend!r}")
     if backend == "cuda" and _ext is None:
         raise RuntimeError("build() and load_extension() first")
-    density = params["density"]
     kind = spec.color_kind(params)
     if kind == "vertex":
         raise ValueError("the trainer renders the tet and corner layouts")
-    dtype, device = density.dtype, density.device
-    if backend == "cuda" and dtype != torch.float32:
+    if backend == "cuda" and params["density"].dtype != torch.float32:
         raise ValueError("the CUDA path is float32")
+    return kind
+
+
+def _composite(mesh: dict, fixed: dict, params: dict, kind: str, camera: dict, background: float, backend: str):
+    density = params["density"]
+    dtype, device = density.dtype, density.device
     W, H = int(camera["width"]), int(camera["height"])
     origin, dirs, w2c, K = tv.camera_rays(camera, dtype, device)
-    boxes = tv.screen_boxes(mesh, w2c, K, W, H)
+    boxes = tv.screen_boxes(fixed, w2c, K, W, H)
     sigma = torch.nn.functional.softplus(density)
     rgb = tv.colors(mesh, params["sh"], origin) if kind == "tet" else tv.corner_colors(mesh, params, kind, origin)
-    return Composite.apply(sigma.contiguous(), rgb.contiguous(), mesh, origin.contiguous(), dirs.contiguous(), boxes,
-                           W, H, float(background), backend)
+    return Composite.apply(sigma.contiguous(), rgb.contiguous(), mesh["normals"].contiguous(),
+                           mesh["offsets"].contiguous(), mesh["heights"].contiguous(), origin.contiguous(),
+                           dirs.contiguous(), boxes, W, H, float(background), backend)
+
+
+def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACKGROUND, backend: str = "cuda"):
+    """[H, W, 3] as tetref.render on a prepared (fixed) mesh, differentiable in params."""
+    kind = _check(params, backend)
+    return _composite(mesh, mesh, params, kind, camera, background, backend)
+
+
+def render_geom(vertices, tets, params: dict, camera: dict, background: float = spec.BACKGROUND,
+                backend: str = "cuda"):
+    """[H, W, 3] as geomref.render: differentiable in params and in vertices [V, 3] (the planes, heights and
+    centroids are computed from them under autograd; the hits, entries and exits are chosen without gradient)."""
+    import geomref
+    kind = _check(params, backend)
+    mesh = geomref.planes(vertices.to(params["density"].dtype), tets)
+    fixed = {k: (v.detach() if torch.is_tensor(v) else v) for k, v in mesh.items()}
+    return _composite(mesh, fixed, params, kind, camera, background, backend)
 
 
 if __name__ == "__main__":

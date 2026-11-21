@@ -634,9 +634,35 @@ class CudaTrainerTest(unittest.TestCase):
                 for k in base:
                     a, b = out[1][1][k], out[0][1][k]
                     self.assertLess(float((a - b).norm() / b.norm()), 1e-4, k)
+                # Stage 2: the plane backward, through to the vertices.
+                vg = []
+                for backend in ("torch", "cuda"):
+                    v = torch.tensor(mesh.vertices, dtype=torch.float32, device="cuda", requires_grad=True)
+                    p = {k: torch.tensor(x, dtype=torch.float32, device="cuda") for k, x in base.items()}
+                    (trainer.render_geom(v, mesh.tets, p, cam, backend=backend) * w).sum().backward()
+                    vg.append(v.grad)
+                self.assertLess(float((vg[1] - vg[0]).norm() / vg[0].norm()), 1e-4)
 
 
 class CalibrateHelpersTest(unittest.TestCase):
+    @unittest.skipUnless(HAVE_TORCH, "needs torch")
+    def test_grazing_pixels(self):
+        import calibrate
+        mesh = tetmesh.build(150, seed=4)
+        cam = {"w2c": np.linalg.inv(blender.opengl_to_opencv(ring_camera_gl(0.5))), "K": blender.intrinsics(ANGLE, 24, 22),
+               "width": 24, "height": 22}
+        old = calibrate.GRAZING
+        try:
+            calibrate.GRAZING = 0.0
+            self.assertFalse(calibrate.grazing_pixels(mesh, cam, "cpu").any())
+            calibrate.GRAZING = 1e9  # every hit: every pixel the mesh covers, which is all of them (the cube)
+            self.assertTrue(calibrate.grazing_pixels(mesh, cam, "cpu").all())
+            calibrate.GRAZING = 0.01
+            m = calibrate.grazing_pixels(mesh, cam, "cpu")
+            self.assertEqual(tuple(m.shape), (22, 24))
+        finally:
+            calibrate.GRAZING = old
+
     def test_metrics_and_cameras(self):
         import calibrate
         a = np.zeros((4, 4, 3))
@@ -729,3 +755,114 @@ class TrainerBuildTest(unittest.TestCase):
         import subprocess
         r = subprocess.run([sys.executable, "-I", str(CAMPAIGN / "hqref" / "trainer.py")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+class GeometryTest(unittest.TestCase):
+    """Stage 2's vertex gradients: geomref.render is tetref's image, its params' gradients are tetref's, and its
+    vertex gradients are central finite differences of its own image (float64); trainer.render_geom's hand-written
+    plane backward ("torch") is geomref's autograd, in both layouts and every density regime."""
+
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        import geomref
+        import trainer
+        from tetref import vectorized as tv
+        cls.torch, cls.geomref, cls.trainer, cls.tv = torch, geomref, trainer, tv
+        cls.mesh = tetmesh.build(150, seed=4)
+        cls.cam = {"w2c": np.linalg.inv(blender.opengl_to_opencv(ring_camera_gl(0.5, elevation=0.3))),
+                   "K": blender.intrinsics(ANGLE, 24, 22), "width": 24, "height": 22}
+
+    def params(self, key, mean, seed):
+        torch = self.torch
+        rng = np.random.default_rng(seed)
+        T = len(self.mesh.tets)
+        shape = (T, 4, 3) if key == "sh" else (T, 4, 4, 3)
+        return {"density": torch.tensor(rng.normal(mean, 1.5, T)), key: torch.tensor(rng.normal(0, 0.4, shape))}
+
+    def test_the_image_and_param_gradients_are_tetrefs(self):
+        torch, tv = self.torch, self.tv
+        w = torch.as_tensor(np.random.default_rng(9).normal(size=(22, 24, 3)))
+        for key in ("sh", "corner_sh"):
+            base = self.params(key, 0.0, 1)
+            grads = []
+            for which in ("tetref", "geomref"):
+                p = {k: v.clone().requires_grad_(True) for k, v in base.items()}
+                if which == "tetref":
+                    img = tv.render(tv.prepare(self.mesh.vertices, self.mesh.tets, dtype=torch.float64), p, self.cam)
+                else:
+                    img = self.geomref.render(torch.tensor(self.mesh.vertices, dtype=torch.float64), self.mesh.tets,
+                                              p, self.cam)
+                (img * w).sum().backward()
+                grads.append((img.detach(), {k: v.grad for k, v in p.items()}))
+            torch.testing.assert_close(grads[1][0], grads[0][0], rtol=0, atol=1e-12)
+            for k in base:
+                torch.testing.assert_close(grads[1][1][k], grads[0][1][k], rtol=1e-10, atol=1e-12)
+
+    def test_vertex_gradients_are_finite_differences(self):
+        torch = self.torch
+        rng = np.random.default_rng(2)
+        w = torch.as_tensor(rng.normal(size=(22, 24, 3)))
+        V = len(self.mesh.vertices)
+        for key in ("sh", "corner_sh"):
+            p = self.params(key, 0.0, 3)
+            v = torch.tensor(self.mesh.vertices, dtype=torch.float64, requires_grad=True)
+            (self.geomref.render(v, self.mesh.tets, p, self.cam) * w).sum().backward()
+            pairs = []
+            eps = 1e-6
+            for vi in rng.choice(np.arange(8, V), 12, replace=False):
+                for c in range(3):
+                    vv = self.mesh.vertices.astype(np.float64)
+                    f = []
+                    for s in (eps, -eps):
+                        x = vv.copy()
+                        x[vi, c] += s
+                        f.append(float((self.geomref.render(torch.tensor(x), self.mesh.tets, p, self.cam) * w).sum()))
+                    pairs.append((float(v.grad[vi, c]), (f[0] - f[1]) / (2 * eps)))
+            a, fd = np.array(pairs).T
+            rel = np.abs(a - fd) / (np.abs(fd) + 1e-6 * np.abs(fd).max())
+            self.assertGreater(np.abs(fd).max(), 0)
+            # A finite step can move a ray across an edge, which the within-topology derivative leaves out: one of
+            # the 36 may miss. Measured (seeds 2 to 4, both layouts): none missed, the median 1.5e-7 to 2.3e-7, the
+            # largest 1.5e-5; the median's bar keeps a broad regression from hiding under the allowance.
+            misses = int((rel >= 1e-4).sum())
+            self.assertLessEqual(misses, 1, f"{key}: {misses} of {len(rel)} coordinates miss")
+            self.assertLess(np.median(rel), 1e-6, key)
+
+    def test_the_hand_written_plane_backward_is_geomrefs(self):
+        torch = self.torch
+        w = torch.as_tensor(np.random.default_rng(5).normal(size=(22, 24, 3)))
+        old = self.trainer.BAND_ROWS
+        self.trainer.BAND_ROWS = 7
+        try:
+            for key in ("sh", "corner_sh"):
+                for mean in (0.0, -6.0, 4.0):
+                    base = self.params(key, mean, 6)
+                    out = []
+                    for which in ("geomref", "torch"):
+                        v = torch.tensor(self.mesh.vertices, dtype=torch.float64, requires_grad=True)
+                        p = {k: x.clone().requires_grad_(True) for k, x in base.items()}
+                        img = (self.geomref.render(v, self.mesh.tets, p, self.cam) if which == "geomref"
+                               else self.trainer.render_geom(v, self.mesh.tets, p, self.cam, backend="torch"))
+                        (img * w).sum().backward()
+                        out.append((img.detach(), v.grad, {k: x.grad for k, x in p.items()}))
+                    with self.subTest(key=key, mean=mean):
+                        torch.testing.assert_close(out[1][0], out[0][0], rtol=0, atol=1e-11)
+                        scale = float(out[0][1].abs().max())
+                        torch.testing.assert_close(out[1][1], out[0][1], rtol=0, atol=1e-10 * scale)
+                        for k in base:
+                            s = float(out[0][2][k].abs().max())
+                            torch.testing.assert_close(out[1][2][k], out[0][2][k], rtol=0, atol=1e-10 * s)
+        finally:
+            self.trainer.BAND_ROWS = old
+
+    def test_fixed_planes_ask_for_no_plane_gradient(self):
+        """render() on a prepared mesh: the planes need no gradient, so the backward skips them (the fast path)."""
+        torch = self.torch
+        m = self.tv.prepare(self.mesh.vertices, self.mesh.tets, dtype=torch.float64)
+        p = {k: v.requires_grad_(True) for k, v in self.params("sh", 0.0, 7).items()}
+        img = self.trainer.render(m, p, self.cam, backend="torch")
+        img.sum().backward()
+        self.assertFalse(m["normals"].requires_grad)
+        self.assertIsNotNone(p["density"].grad)

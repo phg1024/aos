@@ -108,3 +108,21 @@ layouts, now; stage 2 (vertex gradients, rebuilds) after lego's B/C numbers and 
   falls to. calibrate.py judges the forward as renderdiff does, by PSNR (at least 60 dB, the in-fit floor) and
   the share of channels off by more than 2/255 (at most 1e-4), and reports max_abs; the gradients by relative L2
   (at most 1e-3) and gradcheck's bad_fraction (RTOL 1e-3, ATOL 1e-4 rms; at most 1e-3) against float64 tetref.
+
+## Stage 2, steps 1 and 2 as built (2026-11-20)
+
+Book's go (2026-11-20), and review of these changes to the design above:
+1. The CUDA backward returns gradients to the planes alone (normals [T, 4, 3], offsets [T, 4], heights [T, 4]);
+   the planes from the vertices (geomref.planes) and the colours' view directions stay under PyTorch's autograd,
+   which carries them to the vertices. There is no per-vertex scatter in CUDA. Per segment, with x = o + t d:
+   dt/db = 1 / (n . d), dt/dn = -x / (n . d), dL/dlength = dL/dtau sigma; corner barycentrics add
+   dlam/dt = -(n . d) / h, dlam/db = 1 / h, dlam/dn = -x / h, dlam/dh = -lam / h.
+2. The backward chooses each hit's entry and exit faces again as find_hits did, so a hit stays 12 bytes.
+3. Composite takes the planes as inputs and computes their gradients only when one needs a gradient, so a fixed
+   mesh keeps stage 1's path.
+4. calibrate.py checks the vertex gradients (trainer.render_geom in float32 against geomref in float64), and
+   reports them again on the pixels whose ray grazes an edge (a hit under 1% of its tet's smallest height).
+geomref.py is the reference: tetref's image, its hits and faces chosen without gradient, each hit's entry and exit
+recomputed from its two planes with gradient. On the CPU in float64 its image is tetref's to 0.0, and its vertex
+gradients match central finite differences (36 coordinates a layout, seeds 2 to 4: none off by 1e-4, median
+1.5e-7 to 2.3e-7); trainer's hand-written plane backward matches geomref's autograd to about 1e-12.

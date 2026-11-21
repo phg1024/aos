@@ -1,7 +1,8 @@
 // The training renderer's kernels: trainer.py's "torch" backend, one pixel or one candidate pair a thread, float32.
 // find_hits: tetref.segments' plane test on every candidate pair of a band (two passes: count, then write).
 // composite_forward / composite_backward: one thread a pixel over its sorted run of segments; the backward walks
-// front to back again and accumulates into grad_sigma [T] and grad_rgb ([T, 3] or [T, 4, 3]) with atomics.
+// front to back again and accumulates into grad_sigma [T] and grad_rgb ([T, 3] or [T, 4, 3]) with atomics, and with
+// geom into the planes' gradients (grad_normals [T, 4, 3], grad_offsets [T, 4], grad_heights [T, 4]).
 #include <torch/extension.h>
 
 #include <ATen/cuda/CUDAContext.h>
@@ -159,6 +160,54 @@ __global__ void forward_kernel(int64_t P, const int64_t* __restrict__ starts, co
   for (int c = 0; c < 3; ++c) out[3 * p + c] = acc[c] + left;
 }
 
+// trainer.torch_backward's geometry part for one segment: the gradients to its tet's planes. dlen = dL/dtau sigma.
+// t = (b - n . o) / (n . d) for the entry and the exit face: dt/db = 1 / (n . d), dt/dn = -x / (n . d), x = o + t d.
+// Corner layout: lam_f(t) = (b_f - n_f . o - t n_f . d) / h_f, with dL/dlam_f = T (A - B) g . C_f at the entry and
+// T B g . C_f at the exit. The entry and exit faces are chosen again as segment() chose them (first on a tie).
+__device__ __forceinline__ void plane_grads(const Seg* s, bool corner, int64_t t, float dlen, float T, const float* g,
+                                            float tin, float len, const float* __restrict__ rgb,
+                                            const float* __restrict__ normals, const float* __restrict__ offsets,
+                                            const float* __restrict__ heights, float ox, float oy, float oz,
+                                            const float* d, float* __restrict__ grad_normals,
+                                            float* __restrict__ grad_offsets, float* __restrict__ grad_heights) {
+  float nd[4], best_in = -INFINITY, best_out = INFINITY;
+  int entry = 0, exit_ = 0;
+  for (int f = 0; f < 4; ++f) {
+    const float* nf = normals + 12 * t + 3 * f;
+    nd[f] = nf[0] * d[0] + nf[1] * d[1] + nf[2] * d[2];
+    float room = offsets[4 * t + f] - (nf[0] * ox + nf[1] * oy + nf[2] * oz);
+    float ratio = room / (nd[f] == 0.f ? 1.f : nd[f]);
+    if (nd[f] < 0.f && ratio > best_in) { best_in = ratio; entry = f; }
+    if (nd[f] > 0.f && ratio < best_out) { best_out = ratio; exit_ = f; }
+  }
+  bool clamped = best_in <= 0.f;
+  float tout = tin + len;
+  float xin[3] = {ox + tin * d[0], oy + tin * d[1], oz + tin * d[2]};
+  float xout[3] = {ox + tout * d[0], oy + tout * d[1], oz + tout * d[2]};
+  float dt_in = -dlen, dt_out = dlen;
+  if (corner) {
+    for (int f = 0; f < 4; ++f) {
+      const float* cf = rgb + 12 * t + 3 * f;
+      float gc = g[0] * cf[0] + g[1] * cf[1] + g[2] * cf[2];
+      float dli = T * s->a_b * gc, dlo = T * s->b * gc;
+      float h = heights[4 * t + f];
+      dt_in += dli * (-nd[f] / h);
+      dt_out += dlo * (-nd[f] / h);
+      atomicAdd(grad_offsets + 4 * t + f, (dli + dlo) / h);
+      for (int c = 0; c < 3; ++c) atomicAdd(grad_normals + 12 * t + 3 * f + c, -(dli * xin[c] + dlo * xout[c]) / h);
+      atomicAdd(grad_heights + 4 * t + f, -(dli * s->lin[f] + dlo * s->lout[f]) / h);
+    }
+  }
+  if (!clamped) {
+    float gb = dt_in / nd[entry];
+    atomicAdd(grad_offsets + 4 * t + entry, gb);
+    for (int c = 0; c < 3; ++c) atomicAdd(grad_normals + 12 * t + 3 * entry + c, -gb * xin[c]);
+  }
+  float gb = dt_out / nd[exit_];
+  atomicAdd(grad_offsets + 4 * t + exit_, gb);
+  for (int c = 0; c < 3; ++c) atomicAdd(grad_normals + 12 * t + 3 * exit_ + c, -gb * xout[c]);
+}
+
 __global__ void backward_kernel(int64_t P, const int64_t* __restrict__ starts, const int* __restrict__ tet,
                                 const float* __restrict__ t_in, const float* __restrict__ length,
                                 const float* __restrict__ sigma, const float* __restrict__ rgb, bool corner,
@@ -166,7 +215,8 @@ __global__ void backward_kernel(int64_t P, const int64_t* __restrict__ starts, c
                                 const float* __restrict__ heights, float ox, float oy, float oz,
                                 const float* __restrict__ dirs, int64_t pix0, const float* __restrict__ image,
                                 const float* __restrict__ grad_image, float* __restrict__ grad_sigma,
-                                float* __restrict__ grad_rgb) {
+                                float* __restrict__ grad_rgb, bool geom, float* __restrict__ grad_normals,
+                                float* __restrict__ grad_offsets, float* __restrict__ grad_heights) {
   int64_t p = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
   if (p >= P) return;
   float g[3] = {grad_image[3 * p], grad_image[3 * p + 1], grad_image[3 * p + 2]};
@@ -197,6 +247,8 @@ __global__ void backward_kernel(int64_t P, const int64_t* __restrict__ starts, c
         for (int c = 0; c < 3; ++c) atomicAdd(grad_rgb + 12 * t + 3 * f + c, w * g[c]);
       }
     }
+    if (geom) plane_grads(&s, corner, t, dtau * sigma[t], T, g, t_in[k], len, rgb, normals, offsets, heights, ox,
+                          oy, oz, d, grad_normals, grad_offsets, grad_heights);
     logT += tau;
   }
 }
@@ -293,13 +345,21 @@ void composite_backward(torch::Tensor starts, torch::Tensor tet, torch::Tensor t
                         torch::Tensor sigma, torch::Tensor rgb, torch::Tensor normals, torch::Tensor offsets,
                         torch::Tensor heights, torch::Tensor origin, torch::Tensor dirs, int64_t pix0,
                         torch::Tensor image, torch::Tensor grad_image, torch::Tensor grad_sigma,
-                        torch::Tensor grad_rgb) {
+                        torch::Tensor grad_rgb, torch::Tensor grad_normals, torch::Tensor grad_offsets,
+                        torch::Tensor grad_heights, bool geom) {
   check_composite(starts, tet, t_in, length, sigma, rgb, normals, offsets, heights, dirs);
   CHECK_INPUT(image, torch::kFloat32);
   CHECK_INPUT(grad_image, torch::kFloat32);
   CHECK_INPUT(grad_sigma, torch::kFloat32);
   CHECK_INPUT(grad_rgb, torch::kFloat32);
   TORCH_CHECK(grad_rgb.sizes() == rgb.sizes() && grad_sigma.sizes() == sigma.sizes(), "gradient shapes");
+  if (geom) {
+    CHECK_INPUT(grad_normals, torch::kFloat32);
+    CHECK_INPUT(grad_offsets, torch::kFloat32);
+    CHECK_INPUT(grad_heights, torch::kFloat32);
+    TORCH_CHECK(grad_normals.sizes() == normals.sizes() && grad_offsets.sizes() == offsets.sizes() &&
+                    grad_heights.sizes() == heights.sizes(), "plane gradient shapes");
+  }
   const at::cuda::OptionalCUDAGuard guard(sigma.device());
   auto o = origin.to(torch::kCPU, torch::kFloat32);
   int64_t P = starts.size(0) - 1;
@@ -309,6 +369,8 @@ void composite_backward(torch::Tensor starts, torch::Tensor tet, torch::Tensor t
       sigma.data_ptr<float>(), rgb.data_ptr<float>(), rgb.dim() == 3, normals.data_ptr<float>(),
       offsets.data_ptr<float>(), heights.data_ptr<float>(), o[0].item<float>(), o[1].item<float>(),
       o[2].item<float>(), dirs.data_ptr<float>(), pix0, image.data_ptr<float>(), grad_image.data_ptr<float>(),
-      grad_sigma.data_ptr<float>(), grad_rgb.data_ptr<float>());
+      grad_sigma.data_ptr<float>(), grad_rgb.data_ptr<float>(), geom,
+      geom ? grad_normals.data_ptr<float>() : nullptr, geom ? grad_offsets.data_ptr<float>() : nullptr,
+      geom ? grad_heights.data_ptr<float>() : nullptr);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

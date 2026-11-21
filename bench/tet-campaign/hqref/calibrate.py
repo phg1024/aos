@@ -16,11 +16,14 @@ corners, plus noise, so the corners differ):
    it passes at PSNR >= FORWARD_DB and that share <= BAD_SHARE (renderdiff's measures; tetref's own float32
    face-plane ties reach 0.01 on single pixels, so max_abs is reported, not judged);
 2. gradients: --grad-views test cameras at --grad-size pixels (K scaled), loss sum(image * w) with fixed random w,
-   trainer (float32) against tetref's autograd in float64 on the same parameters: for the densities and the
-   colours, the relative L2 error and gradcheck's bad_fraction (|a - b| > RTOL |b| + ATOL rms(b)); it passes at
-   rel_l2 <= GRAD_REL_L2 and bad_fraction <= GRAD_BAD;
-3. speed: --iterations training steps (tetloop's loss on the train views in order, Adam), after WARMUP, with tetref
-   and with the trainer, in the tet layout: seconds per step and PyTorch's peaks.
+   trainer.render_geom (float32) against geomref's autograd in float64 on the same parameters (geomref is tetref's
+   image, with vertex gradients): for the densities, the colours and the vertices, the relative L2 error and
+   gradcheck's bad_fraction (|a - b| > RTOL |b| + ATOL rms(b)); it passes at rel_l2 <= GRAD_REL_L2 and
+   bad_fraction <= GRAD_BAD. Beside it, reported and not judged, the vertex gradient again with w on the pixels
+   whose ray grazes an edge alone (a hit shorter than GRAZING of its tet's smallest height): MOVING.md's risk;
+3. speed: --iterations training steps (tetloop's loss on the train views in order, Adam), after WARMUP, with tetref,
+   with the trainer, and with the trainer and vertex gradients (cuda-geom; the vertices are not stepped), in the
+   tet layout: seconds per step and PyTorch's peaks.
 Random parameters are drawn for the hull meshes: raw densities N(-1, 2.5) (about a third of the tets past
 opacity 0.5), SH N(0, 0.3). OUT.json is written after each step. Exit status: 0 every check passed, 1 a check
 failed or a step erred (OUT says which), 2 usage.
@@ -55,6 +58,7 @@ BAD_SHARE = 1e-4
 GRAD_REL_L2 = 1e-3
 GRAD_BAD = 1e-3
 RTOL, ATOL = 1e-3, 1e-4  # gradcheck's
+GRAZING = 0.01  # a hit shorter than this of its tet's smallest height grazes an edge (reported, not judged)
 WARMUP = 5
 FORMAT = "aos-ch13-hqref-calibrate-1"
 
@@ -92,8 +96,29 @@ def scaled(camera: dict, size: int) -> dict:
     return dict(camera, K=K, width=size, height=int(round(camera["height"] * s)))
 
 
+def grazing_pixels(mesh: tetmesh.TetMesh, camera: dict, device: str):
+    """[H, W] bool: pixels whose ray has an edge-grazing hit, one whose segment is shorter than GRAZING of its tet's
+    smallest height (tetref's plane test in float64): MOVING.md's named risk for the vertex gradient."""
+    import torch
+    from tetref import vectorized as tv
+    import refine
+    m = tv.prepare(mesh.vertices, mesh.tets, dtype=torch.float64, device=device)
+    hmin = torch.as_tensor(refine.tet_heights(mesh.vertices, mesh.tets).min(axis=1), device=device)
+    W, H = int(camera["width"]), int(camera["height"])
+    origin, dirs, w2c, K = tv.camera_rays(camera, torch.float64, device)
+    c0, c1, r0, r1 = tv.screen_boxes(m, w2c, K, W, H)
+    mask = torch.zeros(H * W, dtype=torch.bool, device=device)
+    with torch.no_grad():
+        for row0 in range(0, H, tv.CHUNK_ROWS):
+            pix, tet = tv.band_pairs(c0, c1, r0, r1, row0, min(row0 + tv.CHUNK_ROWS, H), W)
+            _, length, hit = tv.segments(m, origin, dirs, pix, tet)
+            mask[pix[hit & (length < GRAZING * hmin[tet])]] = True
+    return mask.reshape(H, W)
+
+
 def check_model(mesh: tetmesh.TetMesh, params: dict, test, args, device: str) -> dict:
     import torch
+    import geomref
     import tetref
     import trainer
     out = {"tets": int(len(mesh.tets))}
@@ -110,24 +135,43 @@ def check_model(mesh: tetmesh.TetMesh, params: dict, test, args, device: str) ->
     out["forward"] = {"views": rows, "psnr_min": min(r["psnr"] for r in rows),
                       "bad_share_max": max(r["bad_share"] for r in rows), "max_abs": max(r["max_abs"] for r in rows)}
     out["forward"]["passed"] = out["forward"]["psnr_min"] >= FORWARD_DB and out["forward"]["bad_share_max"] <= BAD_SHARE
-    m64 = tetref.prepare(mesh.vertices, mesh.tets, dtype=torch.float64, device=device)
     key = [k for k in params if k != "density"][0]
     rng = np.random.default_rng(1)
     grows = []
     for i in range(min(args.grad_views, len(test.names))):
         cam = scaled(tetloop.camera(test, i), args.grad_size)
         w = rng.normal(size=(cam["height"], cam["width"], 3))
-        grads = {}
-        for name, mesh_, dtype in (("trainer", m32, torch.float32), ("tetref64", m64, torch.float64)):
-            p = {k: torch.tensor(np.asarray(v), dtype=dtype, device=device, requires_grad=True) for k, v in params.items()}
-            img = (trainer.render(mesh_, p, cam, backend="cuda") if name == "trainer" else tetref.render(mesh_, p, cam))
-            (img * torch.as_tensor(w, dtype=dtype, device=device)).sum().backward()
-            grads[name] = {k: v.grad.double().cpu().numpy() for k, v in p.items()}
-            del p, img
-        grows.append({k: grad_metrics(grads["trainer"][k], grads["tetref64"][k]) for k in ("density", key)})
+        graze = grazing_pixels(mesh, cam, device).cpu().numpy()
+        row = {"grazing_pixels": int(graze.sum())}
+        # Stage 2: the vertices too, trainer.render_geom (float32) against geomref (float64 autograd); once with w
+        # over the whole image (judged) and once with w on the grazing pixels alone (reported).
+        for part, weight in (("all", w), ("grazing", w * graze[..., None])):
+            if part == "grazing" and not graze.any():
+                row["grazing"] = None
+                continue
+            grads = {}
+            for name, dtype in (("trainer", torch.float32), ("geomref64", torch.float64)):
+                v = torch.tensor(mesh.vertices, dtype=dtype, device=device, requires_grad=True)
+                p = {k: torch.tensor(np.asarray(x), dtype=dtype, device=device, requires_grad=True)
+                     for k, x in params.items()}
+                img = (trainer.render_geom(v, mesh.tets, p, cam, backend="cuda") if name == "trainer"
+                       else geomref.render(v, mesh.tets, p, cam))
+                (img * torch.as_tensor(weight, dtype=dtype, device=device)).sum().backward()
+                grads[name] = {k: x.grad.double().cpu().numpy() for k, x in p.items()}
+                grads[name]["vertices"] = v.grad.double().cpu().numpy()
+                del p, img, v
+            metrics = {k: grad_metrics(grads["trainer"][k], grads["geomref64"][k]) for k in ("density", key, "vertices")}
+            if part == "all":
+                row.update(metrics)
+            else:
+                row["grazing"] = metrics["vertices"]
+        grows.append(row)
+    judged = ("density", key, "vertices")
     out["grad"] = {"views": grows, "size": args.grad_size,
-                   "rel_l2_max": max(g[k]["rel_l2"] for g in grows for k in g),
-                   "bad_fraction_max": max(g[k]["bad_fraction"] for g in grows for k in g)}
+                   "rel_l2_max": max(g[k]["rel_l2"] for g in grows for k in judged),
+                   "bad_fraction_max": max(g[k]["bad_fraction"] for g in grows for k in judged),
+                   "grazing_vertices_rel_l2_max": max((g["grazing"]["rel_l2"] for g in grows if g.get("grazing")),
+                                                      default=None)}
     out["grad"]["passed"] = out["grad"]["rel_l2_max"] <= GRAD_REL_L2 and out["grad"]["bad_fraction_max"] <= GRAD_BAD
     return out
 
@@ -137,9 +181,12 @@ def speed(mesh: tetmesh.TetMesh, train, args, device: str) -> dict:
     import fit
     images = torch.as_tensor(train.images, device=device).float() / 255.0
     out = {}
-    for renderer in ("tetref", "cuda"):
-        recipe = fit.merged({"renderer": renderer})
+    for renderer in ("tetref", "cuda", "cuda-geom"):
+        recipe = fit.merged({"renderer": renderer.split("-")[0]})
         f = fit.Fit(recipe, mesh, device)
+        verts = None
+        if renderer == "cuda-geom":  # the step with vertex gradients (stage 2), the vertices left in place
+            verts = torch.tensor(mesh.vertices, device=device, requires_grad=True)
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         t0 = None
@@ -148,7 +195,12 @@ def speed(mesh: tetmesh.TetMesh, train, args, device: str) -> dict:
                 torch.cuda.synchronize()
                 t0 = time.perf_counter()
             i = it % len(train.names)
-            img = f.render(tetloop.camera(train, i))
+            cam = tetloop.camera(train, i)
+            if verts is None:
+                img = f.render(cam)
+            else:
+                import trainer
+                img = trainer.render_geom(verts, mesh.tets, tetloop.render_params(f.params, f.color), cam)
             gt = images[i]
             loss = 0.8 * (img - gt).abs().mean() + 0.2 * (1.0 - tetloop.ssim_torch(img, gt))
             f.optimizer.zero_grad(set_to_none=True)
@@ -162,6 +214,7 @@ def speed(mesh: tetmesh.TetMesh, train, args, device: str) -> dict:
         del f, img, loss
         torch.cuda.empty_cache()
     out["speedup"] = out["tetref"]["seconds_per_iteration"] / out["cuda"]["seconds_per_iteration"]
+    out["speedup_geom"] = out["tetref"]["seconds_per_iteration"] / out["cuda-geom"]["seconds_per_iteration"]
     return out
 
 
