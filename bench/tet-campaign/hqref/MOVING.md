@@ -163,3 +163,48 @@ the in-fit cross-check against tetref 132 to 158 dB. study.py's refine-move is r
 max_tets 6M, near refine-lego's 5.75M) with moving vertices, so the pair differs only in the motion; refine-cuda
 against refine-holdout shows the renderer and its growth. Both wait for Book's review of calib-2 and the holdout
 baseline. Each rebuild logs its lag (iterations between asking and applying: Qhull's pace).
+
+## After calib-2 (2026-11-20)
+
+Book's review of calib-2 (d4cefb0):
+- **PREFIX stays "float".** Kahan and double agree with it to three figures on every case, so the backward's
+  C - prefix is not where the gradients lose. The cancellation guess after calib-1 was wrong.
+- **The CUDA trainer is approved for fixed-vertex training** (densities and colours): every case passes Book's rule,
+  rel L2 at most 1e-3 and bad_fraction no worse than tetref32's. refine-cuda and refine-cuda-jitter may run.
+- **The vertex gradients did not pass** (rel L2 3.0e-3 on hull-200k, 2.5e-2 on hull-300k, 6.3e-3 fitted;
+  bad_fraction 3.3e-3 to 7.5e-3), and calib-2 had no float32 control for them. refine-move stays held.
+
+**The CPU repro** (scratch, before any card time). Uniform cube meshes of 2k, 8k and 30k points (13k to 200k tets),
+120 px, densities N(0, 1.5), w random, against geomref in float64:
+
+| points | geomref32 rel L2 / bad | torch twin, float32 | float32 choice, float64 arithmetic | local coordinates, float32 |
+|---|---|---|---|---|
+| 2000 | 1.84e-2 / 9.0e-3 | 1.84e-2 / 9.0e-3 | 1.9e-3 / 5.6e-3 | 1.84e-2 / 8.8e-3 |
+| 8000 | 9.1e-4 / 5.5e-3 | 9.1e-4 / 5.6e-3 | 9.2e-5 / 1.6e-3 | 7.9e-4 / 4.5e-3 |
+| 30000 | 9.4e-4 / 4.0e-3 | not run | 3.4e-4 / 1.4e-3 | 7.7e-4 / 3.4e-3 |
+
+- **Plain float32 autograd has the same error.** geomref32, PyTorch's own autograd of the formulas, misses by as much
+  as the trainer's hand-written backward (its torch twin, the CUDA kernels' arithmetic), to three figures. So the
+  kernel is at float32's precision; calib-3 measures that on the card with geomref32 as the control.
+- **rel L2 is one vertex.** At 2k points the ten worst vertices hold 99.98% of the squared error, and the worst one's
+  error is its whole gradient (10.85 of 10.88). That is why rel L2 jumps between views and meshes (2.5e-2 on one
+  hull-300k view, 9e-3 on the other) without scaling with tet size: the 8x is an outlier, not a trend. Their stars
+  are mostly ordinary tets (star quality mostly 0.02 to 0.2, against a median tet of 0.44), not slivers.
+- **About half the bad fraction is the hit choice.** Choosing the hits and the entry and exit faces in float32 and
+  computing everything else in float64 already gives 1.4e-3 to 5.6e-3 bad: a ray near an edge takes the other
+  face, a one-sided derivative from the other side. The rest is float32 arithmetic in the entry, exit and composite;
+  the planes in float32 alone cost less.
+- **Local coordinates do not fix it** (Book's hypothesis). Entry and exit measured from a point on the ray beside
+  the tet, each plane through a vertex of its face (n . (a - o_local)), in float32: bad_fraction falls by 2% to 19%,
+  rel L2 unchanged at 2k. Translating the whole scene by 25 units does make it worse (bad 0.9% to 5.7%), so absolute
+  coordinates matter at that scale, but at ours (|x| up to about 4) they are not the cause.
+- **Why it is probably harmless to training.** The errors are float32 rounding on a gradient Adam rescales per
+  coordinate, taken from one view a step: the step-to-step change in the gradient is of order 100%, against
+  errors over the ATOL of 1e-4 rms on under 1% of vertices. The guard and the budgets bound any one step. That is
+  an argument, not a measurement: refine-move against refine-cuda measures it.
+
+calib-3 (calibrate.py, format calibrate-3): the vertex cases alone (--grad-only --prefix-modes float) at hull-200k,
+hull-300k and fitted, with geomref32 as the vertices' control. The vertices pass at rel L2 and bad_fraction each
+at most VERTEX_MARGIN (1.5, Book's to set) times geomref32's, since the CUDA and PyTorch sums run in different
+orders and rel L2 is outlier-dominated. Per vertex, where_bad by visibility and by star edge length, and the ten
+worst vertices' share of the squared error.

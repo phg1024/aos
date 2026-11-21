@@ -37,7 +37,9 @@ penalty across faces at 1e-2 and 2.5e-3), `refine-sh1lo` (SH1 at a tenth of its 
 per mesh vertex, shared by its tets). `refine-cuda` is refine-holdout on the CUDA trainer (max_tets 6M) and `refine-move` is
 refine-cuda with moving vertices (MOVING.md); both only after Book has reviewed calib-2. `refine-cuda-jitter` is
 refine-cuda with sub-pixel ray jitter (BAR.md lever 1), one field changed; lever 2 (a random background) has no arm
-after its ball check. The order Book set: smoke on
+after its ball check. `refine-cuda-tv-lo`, `refine-cuda-tv-hi`, `refine-cuda-sh1lo` and `refine-cuda-vertex` are the
+generalisation arms on the CUDA trainer (refine-cuda plus each one field), which replace the tetref ones in the
+queue (Book, after calib-2). The order Book set: smoke on
 lego and ship, then lego's four arms, an interim report, then ship's. A longer run of an arm:
 `--iterations 60000 --snapshots 10000,20000,30000,40000,50000 --fit-seconds 36000` (it must fit between the
 quiet windows: from 09:10 to 06:00).
@@ -56,6 +58,14 @@ Stage 1's calibration (one job, before any arm trains with `--renderer cuda`; it
 cd $S/code && $S/envs/tet/bin/python -I hqref/calibrate.py \
   --scene-dir $S/data/nerf_synthetic/lego --out $S/hqref/calib-1/calibrate.json --build-dir $S/hqref/calib-1/build \
   --fitted $S/hqref/smoke-lego/fit/<mesh-....npz>:$S/hqref/smoke-lego/fit/model-000600.npz
+```
+
+calib-3, the vertex gradients alone against geomref32 (their float32 control), after calib-2:
+
+```
+cd $S/code && $S/envs/tet/bin/python -I hqref/calibrate.py --grad-only --prefix-modes float \
+  --scene-dir $S/data/nerf_synthetic/lego --out $S/hqref/calib-3/calibrate.json --build-dir $S/hqref/calib-3/build \
+  --fitted $S/hqref/smoke2-lego/fit/<mesh-....npz>:$S/hqref/smoke2-lego/fit/model-000600.npz
 ```
 
 The CUDA module is built in a child with reference/build.py's environment for a candidate: the env's own nvcc

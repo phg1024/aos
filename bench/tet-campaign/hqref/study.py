@@ -122,6 +122,20 @@ ARMS.update({
     "refine-cuda-jitter": {"recipe": dict(_REFINE, refine={"max_tets": 6_000_000}, renderer="cuda", jitter=True),
                            "fit_seconds": 6000, "expect_tets": 6_000_000},
 })
+# The generalisation arms on the CUDA trainer (Book, 2026-11-20, after calib-2 approved it for fixed vertices): each is
+# refine-cuda plus its one field, about 2 h a fit instead of 4.75 with tetref. The tetref arms above stay, unscheduled;
+# refine-holdout against refine-cuda links the two. refine-cuda-vertex renders through the corner path (the vertex
+# colours gathered to the corners), measured at 1.21x the memory and unmeasured in time on the card, so its cap is
+# 9000 s; a fit truncated before 20k voids its comparison, as for refine-move.
+_CUDA = dict(_REFINE, refine={"max_tets": 6_000_000}, renderer="cuda")
+ARMS.update({
+    "refine-cuda-tv-lo": {"recipe": dict(_CUDA, tv={"density": 2.5e-3, "color": 2.5e-3}), "fit_seconds": 6000,
+                          "expect_tets": 6_000_000},
+    "refine-cuda-tv-hi": {"recipe": dict(_CUDA, tv={"density": 1e-2, "color": 1e-2}), "fit_seconds": 6000,
+                          "expect_tets": 6_000_000},
+    "refine-cuda-sh1lo": {"recipe": dict(_CUDA, lr_sh1=0.0005), "fit_seconds": 6000, "expect_tets": 6_000_000},
+    "refine-cuda-vertex": {"recipe": dict(_CUDA, color="vertex"), "fit_seconds": 9000, "expect_tets": 6_000_000},
+})
 
 
 def arm_plan(name: str, iterations: int | None = None, snapshots: list | None = None,

@@ -559,6 +559,21 @@ class StudyPlanTest(unittest.TestCase):
             self.assertEqual(self.study.ARMS[name]["fit_seconds"], self.study.ARMS["refine-cuda"]["fit_seconds"])
         self.assertEqual((cuda["jitter"], cuda["background"]), (False, "white"))
 
+    def test_the_cuda_generalisation_arms_differ_from_refine_cuda_in_one_field(self):
+        cuda = self.study.arm_plan("refine-cuda")["merged"]
+        for name, tetref_arm in (("refine-cuda-tv-lo", "refine-tv-lo"), ("refine-cuda-tv-hi", "refine-tv-hi"),
+                                 ("refine-cuda-sh1lo", "refine-sh1lo"), ("refine-cuda-vertex", "refine-vertex")):
+            m = self.study.arm_plan(name)["merged"]
+            t = self.study.arm_plan(tetref_arm)["merged"]
+            diff = {k for k in m if m[k] != cuda[k]}
+            self.assertEqual(len(diff), 1, (name, diff))
+            # the same one field, at the same value, as its tetref arm against refine-holdout
+            base = self.study.arm_plan("refine-holdout")["merged"]
+            self.assertEqual(diff, {k for k in t if t[k] != base[k]}, name)
+            k = diff.pop()
+            self.assertEqual(m[k], t[k], name)
+            self.assertGreaterEqual(self.study.ARMS[name]["fit_seconds"], self.study.ARMS["refine-cuda"]["fit_seconds"])
+
     def test_the_renderer_override(self):
         arm = self.study.arm_plan("refine", renderer="cuda")
         self.assertEqual((arm["merged"]["renderer"], arm["override"]), ("cuda", {"renderer": "cuda"}))
@@ -909,6 +924,7 @@ class CalibrateHelpersTest(unittest.TestCase):
     @unittest.skipUnless(HAVE_TORCH, "needs torch")
     def test_the_control_and_the_truth(self):
         import calibrate
+        import torch
         mesh = tetmesh.build(150, seed=4)
         cam = {"w2c": np.linalg.inv(blender.opengl_to_opencv(ring_camera_gl(0.5))), "K": blender.intrinsics(ANGLE, 16, 16),
                "width": 16, "height": 16}
@@ -920,6 +936,14 @@ class CalibrateHelpersTest(unittest.TestCase):
         self.assertNotIn("vertices", ctl)
         m = calibrate.grad_metrics(ctl["density"], ref["density"])
         self.assertLess(m["rel_l2"], 1e-4)  # float32 against float64 on an easy mesh
+        vctl = calibrate.gradients("geomref32", mesh, p, cam, w, "cpu")
+        mv = calibrate.grad_metrics(vctl["vertices"], ref["vertices"])
+        self.assertGreater(mv["rel_l2"], 0)  # float32, not the truth itself
+        self.assertLess(mv["rel_l2"], 0.1)
+        torch.testing.assert_close(torch.as_tensor(vctl["density"]), torch.as_tensor(ref["density"]), rtol=1e-3,
+                                   atol=1e-4 * float(np.abs(ref["density"]).max()))
+        with self.assertRaises(ValueError):
+            calibrate.gradients("geomref16", mesh, p, cam, w, "cpu")
 
     def test_prefix_decision(self):
         import calibrate
@@ -941,6 +965,46 @@ class CalibrateHelpersTest(unittest.TestCase):
         # Nothing passes: no choice.
         r = {"cases": [case(float=(False, False), kahan=(False, False), double=(False, False)), speed(0.1, 0.1, 0.1)]}
         self.assertIsNone(calibrate.prefix_decision(r)["choice"])
+        # calib-3: --grad-only --prefix-modes float, no speed cases: float alone is decided.
+        d = calibrate.prefix_decision({"cases": [case(float=(False, True))]})
+        self.assertEqual((list(d["modes"]), d["choice"]), (["float"], "float"))
+
+    def test_the_vertex_rule(self):
+        """calib-3's verdict: the params against tetref32 as on calib-2, the vertices against geomref32 within
+        VERTEX_MARGIN (or under the strict bar)."""
+        import calibrate
+
+        def g(rel, bad):
+            return {"rel_l2": rel, "bad_fraction": bad}
+        grad = {"tetref32_bad_fraction_max": 4e-3, "geomref32_rel_l2_max": 3e-3, "geomref32_bad_fraction_max": 4e-3}
+        ok = [{"density": g(1e-4, 3e-3), "sh": g(1e-4, 2e-3), "vertices": g(4e-3, 5e-3)}]
+        r = calibrate.judge(ok, "sh", grad)
+        self.assertTrue(r["params_passed_control"] and r["vertices_passed_control"] and r["passed_control"])
+        self.assertFalse(r["passed_strict"])
+        worse = [dict(ok[0], vertices=g(5e-3, 5e-3))]  # 1.67x geomref32's rel L2
+        r = calibrate.judge(worse, "sh", grad)
+        self.assertTrue(r["params_passed_control"])
+        self.assertFalse(r["vertices_passed_control"] or r["passed_control"])
+        tiny = dict(grad, geomref32_rel_l2_max=1e-5, geomref32_bad_fraction_max=1e-5)
+        self.assertTrue(calibrate.judge([dict(ok[0], vertices=g(9e-4, 9e-4))], "sh", tiny)["vertices_passed_control"])
+        bad_params = [dict(ok[0], density=g(1e-4, 5e-3))]
+        self.assertFalse(calibrate.judge(bad_params, "sh", grad)["params_passed_control"])
+
+    def test_vertex_where_bad(self):
+        import calibrate
+        mesh = tetmesh.build(60, seed=2)
+        V = len(mesh.vertices)
+        rng = np.random.default_rng(0)
+        b = rng.normal(size=(V, 3))
+        a = b.copy()
+        a[5] += 10.0  # one vertex far off: all of the error
+        a[7, 0] += 0.01 * abs(b[7, 0]) + 1.0  # a second, smaller
+        vis = np.ones(len(mesh.tets))
+        w = calibrate.vertex_where_bad(mesh, a, b, vis)
+        self.assertEqual(sum(w["size_all"]), V)
+        self.assertEqual(sum(w["size_bad"]), 2)
+        self.assertGreater(w["top_share"], 0.99)
+        self.assertEqual(w["visibility_all"][-1], 3 * V)  # every star sees visibility 1
 
     def test_metrics_and_cameras(self):
         import calibrate

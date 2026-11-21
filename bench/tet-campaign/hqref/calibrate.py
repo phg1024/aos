@@ -23,13 +23,19 @@ corners, plus noise, so the corners differ):
    + ATOL rms(b)); per mode, where the bad elements sit (where_bad: histograms of log10 |g64| and of the tet's
    largest entry transmittance, bad against all); and, reported, the vertex gradient again with w on the pixels
    whose ray grazes an edge alone (a hit under GRAZING of its tet's smallest height). A mode passes strictly at
-   rel_l2 <= GRAD_REL_L2 and bad_fraction <= GRAD_BAD, or against the control at rel_l2 <= GRAD_REL_L2 and
-   bad_fraction <= tetref32's; prefix_decision() applies Book's rule over all cases (calibrate.json "prefix");
+   rel_l2 <= GRAD_REL_L2 and bad_fraction <= GRAD_BAD, or against the controls: the densities and colours at
+   rel_l2 <= GRAD_REL_L2 and bad_fraction <= tetref32's (Book's rule on calib-2, "params_passed_control"), and the
+   vertices no worse than geomref32's, geomref's autograd in float32 (calib-3, Book 2026-11-20: the vertex
+   gradients' float32 control): rel_l2 and bad_fraction each at most VERTEX_MARGIN times geomref32's, or under the
+   strict bar. For the vertices also where_bad per vertex (its star's largest visibility, its star's mean edge
+   against the mesh's median) and the share of the squared error in the ten worst vertices (outliers or broad);
+   prefix_decision() applies Book's rule over all cases (calibrate.json "prefix");
 3. speed: --iterations training steps (tetloop's loss on the train views in order, Adam), after WARMUP, with tetref,
    and with the trainer without and with vertex gradients (cuda, cuda-geom; the vertices are not stepped), each in
    every prefix mode, in the tet layout: seconds per step, the speedup over tetref and PyTorch's peaks.
 Random parameters are drawn for the hull meshes: raw densities N(-1, 2.5) (about a third of the tets past
-opacity 0.5), SH N(0, 0.3). OUT.json is written after each step. Exit status: 0 every check passed, 1 a check
+opacity 0.5), SH N(0, 0.3). --grad-only skips 1 and 3 (calib-3: the gradients alone), --prefix-modes checks only
+the modes named. OUT.json is written after each step. Exit status: 0 every check passed, 1 a check
 failed or a step erred (OUT says which), 2 usage.
 """
 
@@ -64,7 +70,11 @@ GRAD_BAD = 1e-3
 RTOL, ATOL = 1e-3, 1e-4  # gradcheck's
 GRAZING = 0.01  # a hit shorter than this of its tet's smallest height grazes an edge (reported, not judged)
 WARMUP = 5
-FORMAT = "aos-ch13-hqref-calibrate-2"
+# The vertex gradients against geomref32 (calib-3): CUDA and geomref sum in different orders, and the vertex error is
+# dominated by a few vertices (the CPU repro, MOVING.md), so "no worse" allows this factor. Book sets it.
+VERTEX_MARGIN = 1.5
+SIZE_BINS = [0.0, 0.25, 0.5, 1.0, 2.0, 4.0, np.inf]  # a vertex's star mean edge over the mesh's median
+FORMAT = "aos-ch13-hqref-calibrate-3"
 
 
 def random_params(T: int, seed: int) -> dict:
@@ -126,19 +136,22 @@ def check_model(mesh: tetmesh.TetMesh, params: dict, test, args, device: str) ->
     import tetref
     import trainer
     out = {"tets": int(len(mesh.tets))}
+    modes = getattr(args, "prefix_modes", None) or list(trainer.PREFIX_MODES)
     m32 = tetref.prepare(torch.as_tensor(mesh.vertices, device=device),
                          torch.as_tensor(mesh.tets, dtype=torch.long, device=device), device=device)
     p32 = {k: torch.as_tensor(v, device=device) for k, v in params.items()}
     rows = []
     with torch.no_grad():
-        for i in range(min(args.views, len(test.names))):
+        for i in range(0 if getattr(args, "grad_only", False) else min(args.views, len(test.names))):
             cam = tetloop.camera(test, i)
             a = trainer.render(m32, p32, cam, backend="cuda").double().cpu().numpy()
             b = tetref.render(m32, p32, cam).double().cpu().numpy()
             rows.append(image_metrics(a, b))
-    out["forward"] = {"views": rows, "psnr_min": min(r["psnr"] for r in rows),
-                      "bad_share_max": max(r["bad_share"] for r in rows), "max_abs": max(r["max_abs"] for r in rows)}
-    out["forward"]["passed"] = out["forward"]["psnr_min"] >= FORWARD_DB and out["forward"]["bad_share_max"] <= BAD_SHARE
+    if rows:
+        out["forward"] = {"views": rows, "psnr_min": min(r["psnr"] for r in rows),
+                          "bad_share_max": max(r["bad_share"] for r in rows), "max_abs": max(r["max_abs"] for r in rows)}
+        out["forward"]["passed"] = (out["forward"]["psnr_min"] >= FORWARD_DB
+                                    and out["forward"]["bad_share_max"] <= BAD_SHARE)
     key = [k for k in params if k != "density"][0]
     rng = np.random.default_rng(1)
     grows = []
@@ -155,7 +168,11 @@ def check_model(mesh: tetmesh.TetMesh, params: dict, test, args, device: str) ->
         control = gradients("tetref32", mesh, params, cam, w, device)
         row["tetref32"] = {k: grad_metrics(control[k], ref["all"][k]) for k in ("density", key)}
         vis = tet_visibility(mesh, params, cam, device)
-        for mode in trainer.PREFIX_MODES:
+        # The vertices' control: geomref itself in float32 (calib-3).
+        vcontrol = gradients("geomref32", mesh, params, cam, w, device)["vertices"]
+        row["geomref32"] = {"vertices": grad_metrics(vcontrol, ref["all"]["vertices"]),
+                            "where_bad": vertex_where_bad(mesh, vcontrol, ref["all"]["vertices"], vis)}
+        for mode in modes:
             trainer.PREFIX = mode
             got = {part: gradients("trainer", mesh, params, cam, wt, device) for part, wt in weights.items()
                    if wt is not None}
@@ -163,33 +180,48 @@ def check_model(mesh: tetmesh.TetMesh, params: dict, test, args, device: str) ->
             if "grazing" in got:
                 m["grazing"] = grad_metrics(got["grazing"]["vertices"], ref["grazing"]["vertices"])
             m["where_bad"] = {k: where_bad(got["all"][k], ref["all"][k], vis) for k in ("density", key)}
+            m["where_bad"]["vertices"] = vertex_where_bad(mesh, got["all"]["vertices"], ref["all"]["vertices"], vis)
             row["modes"][mode] = m
         trainer.PREFIX = "float"
         grows.append(row)
-    judged = ("density", key, "vertices")
     out["grad"] = {"views": grows, "size": args.grad_size,
                    "tetref32_bad_fraction_max": max(g["tetref32"][k]["bad_fraction"] for g in grows
                                                     for k in ("density", key)),
                    "tetref32_rel_l2_max": max(g["tetref32"][k]["rel_l2"] for g in grows for k in ("density", key)),
-                   "modes": {}}
-    for mode in trainer.PREFIX_MODES:
-        mm = [g["modes"][mode] for g in grows]
-        out["grad"]["modes"][mode] = {
-            "rel_l2_max": max(m[k]["rel_l2"] for m in mm for k in judged),
-            "bad_fraction_max": max(m[k]["bad_fraction"] for m in mm for k in judged),
-            "grazing_vertices_rel_l2_max": max((m["grazing"]["rel_l2"] for m in mm if "grazing" in m), default=None)}
-        r = out["grad"]["modes"][mode]
-        r["passed_strict"] = r["rel_l2_max"] <= GRAD_REL_L2 and r["bad_fraction_max"] <= GRAD_BAD
-        r["passed_control"] = (r["rel_l2_max"] <= GRAD_REL_L2
-                               and r["bad_fraction_max"] <= out["grad"]["tetref32_bad_fraction_max"])
+                   "geomref32_rel_l2_max": max(g["geomref32"]["vertices"]["rel_l2"] for g in grows),
+                   "geomref32_bad_fraction_max": max(g["geomref32"]["vertices"]["bad_fraction"] for g in grows),
+                   "vertex_margin": VERTEX_MARGIN, "modes": {}}
+    out["grad"]["modes"] = {mode: judge([g["modes"][mode] for g in grows], key, out["grad"]) for mode in modes}
     out["grad"]["passed"] = any(r["passed_strict"] or r["passed_control"] for r in out["grad"]["modes"].values())
     return out
 
 
+def judge(mm: list, key: str, grad: dict) -> dict:
+    """One prefix mode's verdict over its views: strict (every gradient under GRAD_REL_L2 and GRAD_BAD), and
+    against the controls (the params: rel_l2 under GRAD_REL_L2, bad_fraction at most tetref32's; the vertices:
+    rel_l2 and bad_fraction each under the strict bar or at most VERTEX_MARGIN times geomref32's)."""
+    params, judged = ("density", key), ("density", key, "vertices")
+    r = {"rel_l2_max": max(m[k]["rel_l2"] for m in mm for k in judged),
+         "bad_fraction_max": max(m[k]["bad_fraction"] for m in mm for k in judged),
+         "params_rel_l2_max": max(m[k]["rel_l2"] for m in mm for k in params),
+         "params_bad_fraction_max": max(m[k]["bad_fraction"] for m in mm for k in params),
+         "vertices_rel_l2_max": max(m["vertices"]["rel_l2"] for m in mm),
+         "vertices_bad_fraction_max": max(m["vertices"]["bad_fraction"] for m in mm),
+         "grazing_vertices_rel_l2_max": max((m["grazing"]["rel_l2"] for m in mm if "grazing" in m), default=None)}
+    r["passed_strict"] = r["rel_l2_max"] <= GRAD_REL_L2 and r["bad_fraction_max"] <= GRAD_BAD
+    r["params_passed_control"] = (r["params_rel_l2_max"] <= GRAD_REL_L2
+                                  and r["params_bad_fraction_max"] <= grad["tetref32_bad_fraction_max"])
+    r["vertices_passed_control"] = (
+        r["vertices_rel_l2_max"] <= max(GRAD_REL_L2, VERTEX_MARGIN * grad["geomref32_rel_l2_max"])
+        and r["vertices_bad_fraction_max"] <= max(GRAD_BAD, VERTEX_MARGIN * grad["geomref32_bad_fraction_max"]))
+    r["passed_control"] = r["params_passed_control"] and r["vertices_passed_control"]
+    return r
+
+
 def gradients(which: str, mesh: tetmesh.TetMesh, params: dict, cam: dict, weight, device: str) -> dict:
     """{param: gradient (float64 numpy)} of sum(image * weight): "trainer" (render_geom, CUDA, float32, with the
-    vertices), "geomref64" (float64 autograd, with the vertices) or "tetref32" (tetref's autograd, float32, on the
-    prepared mesh: the params only)."""
+    vertices), "geomref64" (float64 autograd, with the vertices), "geomref32" (the same in float32: the vertex
+    gradients' control) or "tetref32" (tetref's autograd, float32, on the prepared mesh: the params only)."""
     import torch
     import geomref
     import tetref
@@ -197,6 +229,8 @@ def gradients(which: str, mesh: tetmesh.TetMesh, params: dict, cam: dict, weight
     dtype = torch.float64 if which == "geomref64" else torch.float32
     p = {k: torch.tensor(np.asarray(x), dtype=dtype, device=device, requires_grad=True) for k, x in params.items()}
     v = None
+    if which not in ("trainer", "geomref64", "geomref32", "tetref32"):
+        raise ValueError(f"unknown gradient source {which!r}")
     if which == "tetref32":
         m = tetref.prepare(torch.as_tensor(mesh.vertices, device=device),
                            torch.as_tensor(mesh.tets, dtype=torch.long, device=device), device=device)
@@ -261,6 +295,38 @@ def where_bad(a: np.ndarray, b: np.ndarray, vis: np.ndarray) -> dict:
             "visibility_all": np.histogram(tv_, T_BINS)[0].tolist()}
 
 
+def vertex_where_bad(mesh: tetmesh.TetMesh, a: np.ndarray, b: np.ndarray, vis: np.ndarray) -> dict:
+    """where_bad for the vertex gradients [V, 3], each vertex placed by its star's largest tet visibility; plus,
+    bad against all, by its star's mean edge length over the mesh's median (SIZE_BINS), and the share of the
+    squared error in the TOP worst vertices."""
+    V = len(mesh.vertices)
+    vvis = np.zeros(V)
+    for k in range(4):
+        np.maximum.at(vvis, mesh.tets[:, k], vis)
+    P = mesh.vertices[mesh.tets]
+    edges = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+    total, count = np.zeros(V), np.zeros(V)
+    for i, j in edges:
+        length = np.linalg.norm(P[:, i] - P[:, j], axis=1)
+        for v in (i, j):
+            np.add.at(total, mesh.tets[:, v], length)
+            np.add.at(count, mesh.tets[:, v], 1)
+    size = total / np.maximum(count, 1)
+    rel = size / np.median(size[count > 0])
+    out = where_bad(a, b, vvis)
+    a2, b2 = np.asarray(a, np.float64).reshape(V, -1), np.asarray(b, np.float64).reshape(V, -1)
+    rms = float(np.sqrt(np.mean(b2 * b2))) if b2.size else 0.0
+    bad = (np.abs(a2 - b2) > RTOL * np.abs(b2) + ATOL * rms).any(axis=1)
+    err2 = ((a2 - b2) ** 2).sum(axis=1)
+    out.update(size_bins=SIZE_BINS[1:-1], size_bad=np.histogram(rel[bad], SIZE_BINS)[0].tolist(),
+               size_all=np.histogram(rel, SIZE_BINS)[0].tolist(),
+               top_share=float(np.sort(err2)[-TOP:].sum() / err2.sum()) if err2.sum() > 0 else 0.0)
+    return out
+
+
+TOP = 10
+
+
 def speed(mesh: tetmesh.TetMesh, train, args, device: str) -> dict:
     import torch
     import fit
@@ -316,11 +382,11 @@ def prefix_decision(report: dict) -> dict:
     cases = [c for c in report["cases"] if "grad" in c]
     speeds = [c["speed"] for c in report["cases"] if c.get("speed")]
     out = {}
-    for mode in ("float", "kahan", "double"):
+    for mode in [m for m in ("float", "kahan", "double") if cases and all(m in c["grad"]["modes"] for c in cases)]:
         ok_control = bool(cases) and all(c["grad"]["modes"][mode]["passed_control"] for c in cases)
         ok_strict = bool(cases) and all(c["grad"]["modes"][mode]["passed_strict"] for c in cases)
         cost = max((sp[f"cuda-{mode}"]["seconds_per_iteration"] / sp["cuda-float"]["seconds_per_iteration"]
-                    for sp in speeds), default=None)
+                    for sp in speeds if f"cuda-{mode}" in sp), default=None)
         out[mode] = {"passes_control": ok_control, "passes_strict": ok_strict, "cost_vs_float": cost}
     strict = [m for m, r in out.items() if r["passes_strict"] and (r["cost_vs_float"] or 1.0) < 1.10]
     control = [m for m, r in out.items() if r["passes_control"]]
@@ -340,6 +406,8 @@ def main(argv=None) -> int:
     ap.add_argument("--iterations", type=int, default=60)
     ap.add_argument("--fitted")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--grad-only", action="store_true", help="the gradients alone: no forward, no speed (calib-3)")
+    ap.add_argument("--prefix-modes", default="", help="comma list of trainer.PREFIX_MODES to check (default all)")
     args = ap.parse_args(argv)
     out_path = Path(args.out)
     if out_path.exists():
@@ -348,9 +416,14 @@ def main(argv=None) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     import torch
     import trainer
+    args.prefix_modes = [m for m in args.prefix_modes.split(",") if m] or list(trainer.PREFIX_MODES)
+    if set(args.prefix_modes) - set(trainer.PREFIX_MODES):
+        print(f"calibrate: prefix modes are {trainer.PREFIX_MODES}", file=sys.stderr)
+        return 2
     report = {"format": FORMAT, "scene": Path(args.scene_dir).name, "args": vars(args), "cases": [],
               "thresholds": {"forward_db": FORWARD_DB, "bad_level": BAD_LEVEL, "bad_share": BAD_SHARE,
-                             "grad_rel_l2": GRAD_REL_L2, "grad_bad": GRAD_BAD, "rtol": RTOL, "atol": ATOL},
+                             "grad_rel_l2": GRAD_REL_L2, "grad_bad": GRAD_BAD, "rtol": RTOL, "atol": ATOL,
+                             "vertex_margin": VERTEX_MARGIN},
               "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""), "torch": torch.__version__}
     save = lambda: out_path.write_text(json.dumps(report, indent=1))  # noqa: E731
     failed = False
@@ -381,13 +454,13 @@ def main(argv=None) -> int:
             report["cases"].append(case)
             try:
                 case.update(check_model(mesh, p, test, args, args.device))
-                failed |= not (case["forward"]["passed"] and case["grad"]["passed"])
+                failed |= not (case.get("forward", {"passed": True})["passed"] and case["grad"]["passed"])
             except Exception as e:  # noqa: BLE001 - reported, then the rest goes on
                 case["error"] = f"{type(e).__name__}: {e}"
                 failed = True
             torch.cuda.empty_cache()
             save()
-        if name.startswith("hull-"):
+        if name.startswith("hull-") and not args.grad_only:
             case = {"model": name, "speed": None}
             report["cases"].append(case)
             try:
