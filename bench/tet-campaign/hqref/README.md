@@ -16,6 +16,8 @@ stays in node scratch and reports/tet-campaign/hqref/, never in reference/.
 | `GENERALISE.md` | the design note on the train-test gap after refine-lego, its levers ranked |
 | `geomref.py` | stage 2's reference: tetref's image with gradients to the vertices, plain PyTorch, any dtype |
 | `moving.py` | stage 2 step 3: the vertices move by gradient between Delaunay rebuilds (budgets, guard, async rebuilds, exact-match transfer, freeze) |
+| `BAR.md` | the design note on what decision 20's 1 dB bar would take, levers ranked by gain per card-hour |
+| `errsplit.py` | numpy/Pillow: where a fit's test error is (outside the mask, at edges, flat inside), from score.py's renders |
 | `calibrate.py` | stage 1's node check: the CUDA image against tetref's, its gradients against tetref's float64 autograd, a training step's time against tetref's |
 
 ## Running it on the node (eval)
@@ -33,10 +35,20 @@ Arms: `smoke` (600 iterations, about 15 min with scoring), `fixed-200k`, `fixed-
 (train / held-out / test PSNR): `refine-holdout` (their baseline), `refine-tv-hi` and `refine-tv-lo` (a smoothness
 penalty across faces at 1e-2 and 2.5e-3), `refine-sh1lo` (SH1 at a tenth of its rate), `refine-vertex` (one colour
 per mesh vertex, shared by its tets). `refine-cuda` is refine-holdout on the CUDA trainer (max_tets 6M) and `refine-move` is
-refine-cuda with moving vertices (MOVING.md); both only after Book has reviewed calib-2. The order Book set: smoke on
+refine-cuda with moving vertices (MOVING.md); both only after Book has reviewed calib-2. `refine-cuda-jitter` is
+refine-cuda with sub-pixel ray jitter (BAR.md lever 1), one field changed; lever 2 (a random background) has no arm
+after its ball check. The order Book set: smoke on
 lego and ship, then lego's four arms, an interim report, then ship's. A longer run of an arm:
 `--iterations 60000 --snapshots 10000,20000,30000,40000,50000 --fit-seconds 36000` (it must fit between the
 quiet windows: from 09:10 to 06:00).
+
+Where a fit's test error is (CPU only, any python with numpy and Pillow, under a minute a renders file):
+
+```
+cd $S/code && $S/envs/tet/bin/python -I hqref/errsplit.py --scene-dir $S/data/nerf_synthetic/lego \
+  --renders $S/hqref/refine-lego/renders/test-012000.npz --renders $S/hqref/refine-lego/renders/test-020000.npz \
+  --out $S/hqref/refine-lego/errsplit --figure-views r_0,r_50,r_150
+```
 
 Stage 1's calibration (one job, before any arm trains with `--renderer cuda`; it builds the module first):
 

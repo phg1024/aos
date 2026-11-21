@@ -372,12 +372,44 @@ def _check(params: dict, backend: str):
     return kind
 
 
+def jittered_rays(camera: dict, offsets, dtype, device):
+    """tetref.camera_rays with each pixel's ray through (column + 0.5 + dx, row + 0.5 + dy) instead of its centre,
+    offsets [H, W, 2] (dx, dy) in [-0.5, 0.5]: training only (BAR.md lever 1). Every score renders the centres."""
+    w2c = torch.as_tensor(camera["w2c"], dtype=torch.float64, device=device)
+    K = torch.as_tensor(camera["K"], dtype=torch.float64, device=device)
+    W, H = int(camera["width"]), int(camera["height"])
+    off = torch.as_tensor(offsets, dtype=torch.float64, device=device)
+    if off.shape != (H, W, 2) or float(off.abs().max()) > 0.5:
+        raise ValueError(f"jitter is [{H}, {W}, 2] in [-0.5, 0.5]")
+    c2w = torch.linalg.inv(w2c)
+    ii, jj = torch.meshgrid(torch.arange(H, dtype=torch.float64, device=device) + 0.5,
+                            torch.arange(W, dtype=torch.float64, device=device) + 0.5, indexing="ij")
+    jj, ii = jj + off[..., 0], ii + off[..., 1]
+    cam = torch.stack([(jj - K[0, 2]) / K[0, 0], (ii - K[1, 2]) / K[1, 1], torch.ones_like(jj)], -1).reshape(-1, 3)
+    d = cam @ c2w[:3, :3].T
+    d = d / d.norm(dim=-1, keepdim=True)
+    return c2w[:3, 3].to(dtype), d.to(dtype), w2c, K
+
+
+def widened(boxes, W: int, H: int):
+    """Screen boxes one pixel wider on every side: a ray up to half a pixel off its centre can reach a tet whose
+    box holds the neighbouring centre only. The extra candidates fail the plane test, so the image is exact."""
+    c0, c1, r0, r1 = boxes
+    return (c0 - 1).clamp(min=0), (c1 + 1).clamp(max=W - 1), (r0 - 1).clamp(min=0), (r1 + 1).clamp(max=H - 1)
+
+
 def _composite(mesh: dict, fixed: dict, params: dict, kind: str, camera: dict, background: float, backend: str):
+    """With camera["jitter"] ([H, W, 2] offsets, see jittered_rays) each pixel's ray goes through its offset point."""
     density = params["density"]
     dtype, device = density.dtype, density.device
     W, H = int(camera["width"]), int(camera["height"])
-    origin, dirs, w2c, K = tv.camera_rays(camera, dtype, device)
-    boxes = tv.screen_boxes(fixed, w2c, K, W, H)
+    jitter = camera.get("jitter")
+    if jitter is None:
+        origin, dirs, w2c, K = tv.camera_rays(camera, dtype, device)
+        boxes = tv.screen_boxes(fixed, w2c, K, W, H)
+    else:
+        origin, dirs, w2c, K = jittered_rays(camera, jitter, dtype, device)
+        boxes = widened(tv.screen_boxes(fixed, w2c, K, W, H), W, H)
     sigma = torch.nn.functional.softplus(density)
     rgb = tv.colors(mesh, params["sh"], origin) if kind == "tet" else tv.corner_colors(mesh, params, kind, origin)
     return Composite.apply(sigma.contiguous(), rgb.contiguous(), mesh["normals"].contiguous(),

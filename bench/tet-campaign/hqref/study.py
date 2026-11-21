@@ -115,6 +115,12 @@ ARMS.update({
                     "fit_seconds": 6000, "expect_tets": 6_000_000},
     "refine-move": {"recipe": dict(_REFINE, refine={"max_tets": 6_000_000}, renderer="cuda", vertices={}),
                     "fit_seconds": 9000, "expect_tets": 6_000_000},
+    # BAR.md lever 1 (Book, 2026-11-20): refine-cuda with sub-pixel ray jitter, one field changed, after the CPU
+    # ball's sign check (BAR.md "Ball checks": test +1.19 dB, held-out +1.31 over refine, every one of 4 seeds). Jitter
+    # costs no render time. Lever 2, the random background, lost 1.22 dB test on the same ball, so it has no arm
+    # (Book's rule: an arm only on a positive sign); fit.py keeps it ("background": "random") and its tests.
+    "refine-cuda-jitter": {"recipe": dict(_REFINE, refine={"max_tets": 6_000_000}, renderer="cuda", jitter=True),
+                           "fit_seconds": 6000, "expect_tets": 6_000_000},
 })
 
 

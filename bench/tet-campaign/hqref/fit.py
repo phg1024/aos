@@ -22,6 +22,9 @@ RECIPE.json holds the fields of RECIPE that differ (study.py writes it). The fit
   rebuilds in a thread with exact-match transfer, the freeze for the last freeze_last iterations), rendering with
   the trainer's vertex gradients; the probe, the transfer check, the cross-check and the snapshots read the mesh
   synced to the current positions; log "vertices" holds the rebuilds, guard_undos, swap_reverts and revert_share;
+- with "jitter", each step's rays pass through uniform random points of their pixels; with background "random",
+  each step's photo (premultiplied()) and render are over one random grey; both in training only, each from a
+  generator of its own, so the view order is unchanged;
 - stops at --seconds of loop time if it gets there first, writing the last model as a snapshot marked
   "truncated" (a moving fit is frozen first, so it ends on a Delaunay mesh).
 A snapshot inside the run is the run's state at that iteration, under a rate already decayed for the full
@@ -87,6 +90,13 @@ RECIPE = {
     # on the mean, over interior faces, of the squared difference of the two tets' raw densities and of their SH
     # (tet colour only), added to the loss.
     "tv": None,
+    # Sub-pixel ray jitter (BAR.md lever 1): each training step's rays go through a uniform random point of their
+    # pixel, not its centre (trainer.jittered_rays). Scores, the probe and the cross-check render the centres.
+    "jitter": False,
+    # The training background (BAR.md lever 2): "white", or "random": each step one grey level b, uniform in
+    # [0, 1], the photo composited over it from its alpha (premultiplied()) and the model rendered over it.
+    # Scores, the probe and the cross-check stay on white. Both need the trainer (renderer cuda or torch).
+    "background": "white",
 }
 # Every tenth train view, from the sixth: r_5, r_15, ..., r_95 of NeRF synthetic's 100.
 HOLDOUT = list(range(5, 100, 10))
@@ -158,6 +168,10 @@ def check(recipe: dict) -> None:
         raise ValueError("moving vertices need the trainer's vertex gradients: renderer cuda (or torch)")
     if recipe["vertices"] is not None and recipe["vertices"]["freeze_last"] >= its:
         raise ValueError("vertices: freeze_last must leave some iterations to move in")
+    if not isinstance(recipe["jitter"], bool) or recipe["background"] not in ("white", "random"):
+        raise ValueError("jitter is true or false; background is white or random")
+    if (recipe["jitter"] or recipe["background"] != "white") and recipe["renderer"] == "tetref":
+        raise ValueError("jitter and a random background need the trainer: renderer cuda (or torch)")
     if recipe["color"] not in ("tet", "vertex"):
         raise ValueError("color is tet or vertex (corner_at switches tet to corner)")
     c = recipe["corner_at"]
@@ -265,17 +279,21 @@ class Fit:
         if self.moving():
             self.motion.sync()
 
-    def render(self, camera: dict, params: dict | None = None, fixed: bool = False):
+    def render(self, camera: dict, params: dict | None = None, fixed: bool = False,
+               background: float = spec.BACKGROUND):
         """The training renderer's image; with the vertices moving, through their gradients unless fixed (the
-        planes as last synced: the probe, the transfer check and the cross-check, which must not touch them)."""
+        planes as last synced: the probe, the transfer check and the cross-check, which must not touch them).
+        camera["jitter"] and another background reach the trainer only (check() refuses them with tetref)."""
         params = params or tetloop.render_params(self.params, self.color)
         if self.moving() and not fixed:
-            return self.motion.render(camera, params)
+            return self.motion.render(camera, params, background)
         if self.recipe["renderer"] == "tetref":
             import tetref
+            if "jitter" in camera or background != spec.BACKGROUND:
+                raise ValueError("tetref renders pixel centres on white")
             return tetref.render(self.prepared, params, camera)
         import trainer
-        return trainer.render(self.prepared, params, camera, backend=self.recipe["renderer"])
+        return trainer.render(self.prepared, params, camera, background, backend=self.recipe["renderer"])
 
     def crosscheck(self, camera: dict) -> float:
         """PSNR between the training renderer's image and tetref's, of the current model at camera."""
@@ -474,6 +492,27 @@ def outside_hull(region: np.ndarray, points: np.ndarray, transparent: np.ndarray
     return res
 
 
+def premultiplied(scene_dir: Path, split: str, size: int):
+    """The split's photos as premultiplied colour [N, size, size, 3] and alpha [N, size, size, 1], float32, box-averaged
+    from the RGBA files as blender.composite_and_downsample averages them (not rounded): over a background b the
+    photo is colour + b (1 - alpha), and over white it is blender's image before its rounding to 8 bits."""
+    from PIL import Image
+    _, frames = blender.read_frames(scene_dir, split)
+    colours, alphas = [], []
+    for frame in frames:
+        with Image.open(Path(scene_dir) / (frame["file_path"].removeprefix("./") + ".png")) as im:
+            x = np.asarray(im.convert("RGBA")).astype(np.float64) / 255.0
+        h, w, _ = x.shape
+        if h % size or w % size:
+            raise ValueError(f"{w}x{h} is not a multiple of {size}")
+        fy, fx = h // size, w // size
+        pm = np.concatenate([x[..., :3] * x[..., 3:4], x[..., 3:4]], axis=2)
+        pm = pm.reshape(size, fy, size, fx, 4).mean(axis=(1, 3))
+        colours.append(pm[..., :3].astype(np.float32))
+        alphas.append(pm[..., 3:].astype(np.float32))
+    return np.stack(colours), np.stack(alphas)
+
+
 def fit_out(log: dict) -> Path:
     return Path(log["out"])
 
@@ -495,6 +534,9 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     write = lambda: (out / "fit.json").write_text(json.dumps(log, indent=1))  # noqa: E731
     train = blender.load_split(scene_dir, "train", recipe["size"])
     images = torch.as_tensor(train.images, device=device).float() / 255.0
+    if recipe["background"] == "random":
+        colour, alpha = premultiplied(scene_dir, "train", recipe["size"])
+        colour, alpha = torch.as_tensor(colour, device=device), torch.as_tensor(alpha, device=device)
     t0 = time.perf_counter()
     region = hull.scene_hull(scene_dir)  # the visual hull: the object is inside it
     mesh = hull.build(scene_dir, scene_dir.name, recipe["points"], recipe["placement"], hull=region)
@@ -509,6 +551,9 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     refines = set(refine_at(recipe))
     snapshots = set(recipe["snapshots"])
     gen = torch.Generator().manual_seed(recipe["seed"])
+    # Their own streams, so that the view order is the same with them as without.
+    jitter_gen = torch.Generator().manual_seed(recipe["seed"] + 1)
+    background_gen = torch.Generator().manual_seed(recipe["seed"] + 2)
     held = set(recipe["holdout"])
     if any(v >= len(train.names) for v in held):
         raise ValueError(f"holdout names views past the split's {len(train.names)}")
@@ -581,8 +626,16 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             order = torch.randperm(views, generator=gen).tolist()
         i = fitted[order[it % views]]
         fit.set_lr(lr_scale(recipe, it))
-        img = fit.render(tetloop.camera(train, i))
-        gt = images[i]
+        cam = tetloop.camera(train, i)
+        if recipe["jitter"]:
+            cam["jitter"] = torch.rand((train.height, train.width, 2), generator=jitter_gen, dtype=torch.float64) - 0.5
+        if recipe["background"] == "random":
+            b = float(torch.rand((), generator=background_gen, dtype=torch.float64))
+            img = fit.render(cam, background=b)
+            gt = colour[i] + b * (1.0 - alpha[i])
+        else:
+            img = fit.render(cam)
+            gt = images[i]
         loss = (1.0 - lam) * (img - gt).abs().mean() + lam * (1.0 - tetloop.ssim_torch(img, gt))
         if recipe["tv"] is not None and fit.color == "tet":
             loss = loss + tv_penalty(fit.params, fit.pairs, recipe["tv"])

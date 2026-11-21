@@ -35,6 +35,7 @@ import numpy as np
 
 import refine
 import tetmesh
+from tetref import spec
 
 EDGE = 2 * tetmesh.EXTENT
 VERTICES = {
@@ -136,9 +137,10 @@ class Motion:
 
     # --- rendering and stepping ----------------------------------------------------------------------------------
 
-    def render(self, camera: dict, params: dict):
+    def render(self, camera: dict, params: dict, background: float = spec.BACKGROUND):
         import trainer
-        return trainer.render_geom(self.verts, self.tets, params, camera, backend=self.fit.recipe["renderer"])
+        return trainer.render_geom(self.verts, self.tets, params, camera, background,
+                                   backend=self.fit.recipe["renderer"])
 
     def volumes(self, verts):
         p = verts.double()[self.tets]

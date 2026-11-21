@@ -4,6 +4,11 @@ Decision 19 (user, 2026-11-19): Part 2's campaigns run on a reference model wort
 proposes candidate recipes and the sizing study that chooses between them. Book reviews it before any
 four-scene fit.
 
+**The bar (decision 20, user, 2026-11-20).** Each scene's test PSNR within 1 dB of gsplat's p1 row at 400 px:
+lego >= 34.70, ficus >= 32.23, ship >= 30.58, drums >= 25.78. Train photos only: no distillation from gsplat
+renders and no initialisation from its Gaussians. It replaces the earlier aim of about 2 dB. BAR.md says what
+else the 1 dB bar would take.
+
 ## Where the current reference loses
 
 The Part 1 reference (`reference/freeze-size.json`): hull shell 0.9, 200k points (1.34M tets), one density and
@@ -131,9 +136,10 @@ times. They are measured with the real tools for the proposed recipe only, befor
 
 ## Expectation, stated before the data
 
-A and B together should recover a good part of the gap. My guess for lego is 29 to 31 dB. Within 2 dB of
-gsplat (33.7 on lego) probably needs moving vertices or C, and may not fit 3 h on the 2080 Ti with
-`tetref`. The study's curves (snapshot PSNR against time) show where each arm flattens.
+A and B together should recover a good part of the gap. My guess for lego is 29 to 31 dB. The bar, within
+1 dB of gsplat (34.70 on lego, decision 20; this said 2 dB before), probably needs moving vertices or C, and
+may not fit 3 h on the 2080 Ti with `tetref`.
+The study's curves (snapshot PSNR against time) show where each arm flattens.
 
 ## Where the code lives
 

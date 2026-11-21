@@ -424,6 +424,37 @@ class FitTest(unittest.TestCase):
         self.assertNotIn("r_1", sc["train"]["names"])
         self.assertEqual(sc["train"]["views"], 14)
 
+    def test_premultiplied_over_white_is_blenders_image(self):
+        train = blender.load_split(self.scene, "train", SIZE)
+        colour, alpha = self.fitmod.premultiplied(self.scene, "train", SIZE)
+        self.assertEqual(colour.shape, train.images.shape)
+        self.assertEqual(alpha.shape, train.images.shape[:3] + (1,))
+        self.assertTrue(((alpha >= 0) & (alpha <= 1)).all() and (alpha.min() < 0.01) and (alpha.max() > 0.99))
+        white = colour + (1.0 - alpha)
+        np.testing.assert_allclose(white, train.images / 255.0, rtol=0, atol=0.5 / 255 + 1e-6)
+
+    def test_jitter_and_random_background_fit(self):
+        """Each on the torch trainer: the fit completes, its view order is the plain fit's (their own generators),
+        and the cross-check (centres, white) still holds. A run is the plain torch run when neither is on."""
+        recipe = dict(self.recipe, renderer="torch", crosscheck_every=20, refine=None, corner_at=None,
+                      snapshots=[20])
+        logs = {}
+        for name, over in (("plain", {}), ("jitter", {"jitter": True}), ("bg", {"background": "random"})):
+            out = self.root / f"lever-{name}"
+            self.fitmod.run(self.scene, out, self.fitmod.merged(dict(recipe, **over)), "cpu")
+            logs[name] = json.loads((out / "fit.json").read_text())
+            self.assertTrue(logs[name]["complete"], name)
+            for c in logs[name]["crosscheck"]:
+                self.assertGreater(c["psnr"], self.fitmod.CROSSCHECK_DB, name)
+        import tetloop
+        models = {n: tetloop.load_model(self.root / f"lever-{n}" / logs[n]["snapshots"][-1]["model"])[0]
+                  for n in logs}
+        for n in ("jitter", "bg"):
+            self.assertFalse(np.allclose(models[n]["density"], models["plain"]["density"]), n)
+        with self.assertRaisesRegex(ValueError, "pixel centres"):
+            fit = self.fitmod.Fit(dict(self.recipe, renderer="tetref"), tetmesh.build(60, seed=1), "cpu")
+            fit.render(dict(tetloop.camera(blender.load_split(self.scene, "train", SIZE), 0), jitter=None))
+
     def test_the_tv_penalty(self):
         import torch
         pairs = torch.as_tensor(self.fitmod.face_pairs(np.array([[1, -1, 2, -1], [0, -1, -1, -1], [0, -1, -1, -1]])))
@@ -442,6 +473,11 @@ class FitTest(unittest.TestCase):
                     {"color": "corner"}, {"color": "vertex", "corner_at": 50, "refine": {"until": 40, "every": 20}}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 m(bad)
+        for bad in ({"jitter": True}, {"background": "random"}, {"background": "black"}, {"jitter": 1},
+                    {"renderer": "torch", "background": "grey"}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                m(bad)
+        self.assertTrue(m({"jitter": True, "renderer": "torch"})["jitter"])
         for bad in ({"renderer": "metal"}, {"crosscheck_every": 0}):
             with self.assertRaises(ValueError):
                 m(bad)
@@ -512,6 +548,16 @@ class StudyPlanTest(unittest.TestCase):
         self.assertEqual({k for k in cuda["refine"] if cuda["refine"][k] != base["refine"][k]}, {"max_tets"})
         self.assertEqual((cuda["renderer"], cuda["refine"]["max_tets"]), ("cuda", 6_000_000))
         self.assertLess(self.study.ARMS["refine-cuda"]["fit_seconds"], self.study.ARMS["refine-move"]["fit_seconds"])
+
+    def test_the_bar_arms_differ_from_refine_cuda_in_one_field(self):
+        cuda = self.study.arm_plan("refine-cuda")["merged"]
+        self.assertNotIn("refine-cuda-bg", self.study.ARMS)  # the ball's sign was negative (BAR.md)
+        for name, diff in (("refine-cuda-jitter", {"jitter": True}),):
+            m = self.study.arm_plan(name)["merged"]
+            self.assertEqual({k for k in m if m[k] != cuda[k]}, set(diff), name)
+            self.assertEqual({k: m[k] for k in diff}, diff, name)
+            self.assertEqual(self.study.ARMS[name]["fit_seconds"], self.study.ARMS["refine-cuda"]["fit_seconds"])
+        self.assertEqual((cuda["jitter"], cuda["background"]), (False, "white"))
 
     def test_the_renderer_override(self):
         arm = self.study.arm_plan("refine", renderer="cuda")
@@ -722,6 +768,53 @@ class TrainerTest(unittest.TestCase):
         torch.testing.assert_close(out[1][0], out[0][0], rtol=0, atol=1e-11)
         for k in base:
             torch.testing.assert_close(out[1][1][k], out[0][1][k], rtol=0, atol=1e-10 * float(out[0][1][k].abs().max()))
+
+    def test_jitter_is_a_shifted_principal_point(self):
+        """One offset for every pixel is the camera with its principal point moved the other way, which tetref
+        renders: the jittered rays and the widened boxes give the image and gradients exactly (BAR.md lever 1).
+        At +-0.5 a pixel's ray reaches tets whose boxes hold only the neighbouring centre."""
+        torch = self.torch
+        rng = np.random.default_rng(6)
+        T = len(self.mesh.tets)
+        base = {"density": rng.normal(0.5, 1.5, T), "sh": rng.normal(0, 0.4, (T, 4, 3))}
+        w = torch.as_tensor(rng.normal(size=(22, 26, 3)))
+        for dx, dy in ((0.5, -0.5), (-0.5, 0.31), (0.0, 0.0)):
+            out = []
+            for which in ("tetref", "trainer"):
+                p = {k: torch.tensor(v, requires_grad=True) for k, v in base.items()}
+                if which == "tetref":
+                    K = np.array(self.cam["K"], dtype=np.float64)
+                    K[0, 2] -= dx
+                    K[1, 2] -= dy
+                    img = self.tv.render(self.m64, p, dict(self.cam, K=K))
+                else:
+                    jit = torch.tensor([dx, dy], dtype=torch.float64).expand(22, 26, 2)
+                    img = self.trainer.render(self.m64, p, dict(self.cam, jitter=jit), backend="torch")
+                (img * w).sum().backward()
+                out.append((img.detach(), {k: v.grad for k, v in p.items()}))
+            torch.testing.assert_close(out[1][0], out[0][0], rtol=0, atol=1e-11)
+            for k in base:
+                torch.testing.assert_close(out[1][1][k], out[0][1][k], rtol=0,
+                                           atol=1e-10 * float(out[0][1][k].abs().max()))
+        # Without widening, the shifted rays miss tets: the widening is what makes it exact.
+        c0, c1, r0, r1 = self.trainer.widened((torch.tensor([0, 5, 30]), torch.tensor([25, 4, 31]),
+                                               torch.tensor([0, 3, 0]), torch.tensor([21, 3, -1])), 26, 22)
+        self.assertEqual((c0.tolist(), c1.tolist(), r0.tolist(), r1.tolist()),
+                         ([0, 4, 29], [25, 5, 25], [0, 2, 0], [21, 4, 0]))
+
+    def test_random_jitter_moves_the_image_and_is_refused_out_of_range(self):
+        torch = self.torch
+        T = len(self.mesh.tets)
+        p = {"density": torch.full((T,), 1.0, dtype=torch.float64),
+             "sh": torch.as_tensor(np.random.default_rng(1).normal(0, 0.4, (T, 4, 3)))}
+        plain = self.trainer.render(self.m64, p, self.cam, backend="torch")
+        jit = torch.rand((22, 26, 2), generator=torch.Generator().manual_seed(0), dtype=torch.float64) - 0.5
+        moved = self.trainer.render(self.m64, p, dict(self.cam, jitter=jit), backend="torch")
+        self.assertGreater(float((moved - plain).abs().max()), 1e-3)
+        self.assertLess(float((moved - plain).abs().mean()), 0.1)
+        for bad in (torch.full((22, 26, 2), 0.6, dtype=torch.float64), torch.zeros(22, 26, 3)):
+            with self.assertRaises(ValueError):
+                self.trainer.render(self.m64, p, dict(self.cam, jitter=bad), backend="torch")
 
     def test_refusals(self):
         torch = self.torch
@@ -1043,6 +1136,29 @@ class GeometryTest(unittest.TestCase):
         finally:
             self.trainer.BAND_ROWS = old
 
+    def test_jittered_vertex_gradients_are_geomrefs_at_a_shifted_principal_point(self):
+        torch = self.torch
+        w = torch.as_tensor(np.random.default_rng(8).normal(size=(22, 24, 3)))
+        dx, dy = -0.5, 0.5
+        K = np.array(self.cam["K"], dtype=np.float64)
+        K[0, 2] -= dx
+        K[1, 2] -= dy
+        for key in ("sh", "corner_sh"):
+            base = self.params(key, 0.0, 6)
+            out = []
+            for which in ("geomref", "torch"):
+                v = torch.tensor(self.mesh.vertices, dtype=torch.float64, requires_grad=True)
+                p = {k: x.clone().requires_grad_(True) for k, x in base.items()}
+                if which == "geomref":
+                    img = self.geomref.render(v, self.mesh.tets, p, dict(self.cam, K=K))
+                else:
+                    jit = torch.tensor([dx, dy], dtype=torch.float64).expand(22, 24, 2)
+                    img = self.trainer.render_geom(v, self.mesh.tets, p, dict(self.cam, jitter=jit), backend="torch")
+                (img * w).sum().backward()
+                out.append((img.detach(), v.grad))
+            torch.testing.assert_close(out[1][0], out[0][0], rtol=0, atol=1e-11)
+            torch.testing.assert_close(out[1][1], out[0][1], rtol=0, atol=1e-10 * float(out[0][1].abs().max()))
+
     def test_fixed_planes_ask_for_no_plane_gradient(self):
         """render() on a prepared mesh: the planes need no gradient, so the backward skips them (the fast path)."""
         torch = self.torch
@@ -1052,6 +1168,85 @@ class GeometryTest(unittest.TestCase):
         img.sum().backward()
         self.assertFalse(m["normals"].requires_grad)
         self.assertIsNotNone(p["density"].grad)
+
+
+class ErrSplitTest(unittest.TestCase):
+    """errsplit.py (numpy and Pillow): disjoint classes that cover the image, and error put in one class lands there."""
+
+    @classmethod
+    def setUpClass(cls):
+        import errsplit
+        cls.es = errsplit
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.scene = Path(cls.tmp.name) / "box"
+        (cls.scene / "test").mkdir(parents=True)
+        from PIL import Image
+        frames = []
+        for k in range(2):
+            rgba = np.zeros((40, 40, 4), np.uint8)
+            rgba[..., :3] = 255
+            rgba[10:30, 14 + k:34 + k, :3] = 128  # a flat grey square, fully opaque, on transparent white
+            rgba[10:30, 14 + k:34 + k, 3] = 255
+            Image.fromarray(rgba, "RGBA").save(cls.scene / "test" / f"r_{k}.png")
+            frames.append({"file_path": f"./test/r_{k}", "transform_matrix": np.eye(4).tolist()})
+        (cls.scene / "transforms_test.json").write_text(json.dumps({"camera_angle_x": ANGLE, "frames": frames}))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def photos(self):
+        data = blender.load_split(self.scene, "test", 20)
+        a = self.es.alphas(self.scene, "test", 20, data.names)
+        return data, data.images.astype(np.float64) / 255.0, np.stack([a[n] for n in data.names])
+
+    def test_classes(self):
+        _, photos, a = self.photos()
+        cls = self.es.classes(photos[0], a[0])
+        names = self.es.CLASSES
+        self.assertEqual(set(np.unique(cls)), {0, 1, 2})
+        self.assertEqual(cls[0, 0], names.index("outside"))
+        self.assertEqual(cls[10, 12], names.index("inside"))  # the square's middle, 3 px from its border
+        self.assertEqual(cls[5, 7], names.index("edges"))  # on the border
+        self.assertEqual(cls[5, 4], names.index("edges"))  # within EDGE_RADIUS of it
+        self.assertEqual(cls[5, 3], names.index("outside"))
+
+    def test_error_lands_in_its_class(self):
+        _, photos, a = self.photos()
+        for name, (r, c) in (("outside", (1, 1)), ("inside", (10, 12)), ("edges", (5, 7))):
+            renders = photos.copy()
+            renders[:, r, c] -= 0.2
+            res = self.es.split(photos, renders, a)
+            got = res["classes"][name]
+            self.assertAlmostEqual(got["error_share"], 1.0, msg=name)
+            self.assertAlmostEqual(got["psnr_without"], self.es.PSNR_CAP, msg=name)
+            self.assertAlmostEqual(got["gain_db"], self.es.PSNR_CAP - res["psnr"], msg=name)
+            self.assertAlmostEqual(sum(x["pixel_share"] for x in res["classes"].values()), 1.0)
+            self.assertAlmostEqual(res["outside_darker_share"], 1.0 if name == "outside" else 0.0)
+            # each view's PSNR is quality.psnr's: an MSE of 0.04 over one pixel of 400
+            self.assertAlmostEqual(res["psnr"], -10 * math.log10(0.04 / 400), places=6)
+
+    def test_run_writes_the_report_and_figures(self):
+        data, photos, _ = self.photos()
+        out = Path(self.tmp.name) / "out"
+        renders = Path(self.tmp.name) / "test-000100.npz"
+        imgs = data.images.copy()
+        imgs[:, 0:3, 0:3] = 200
+        np.savez(renders, names=np.array(data.names), images=imgs)
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(self.es.main(["--scene-dir", str(self.scene), "--renders", str(renders), "--out",
+                                           str(out), "--figure-views", "r_1"]), 0)
+        self.assertIn("test-000100.npz", json.loads(printed.getvalue()))
+        rep = json.loads((out / "errsplit.json").read_text())
+        res = rep["renders"]["test-000100.npz"]
+        self.assertEqual(res["names"], ["r_0", "r_1"])
+        self.assertAlmostEqual(res["classes"]["outside"]["error_share"], 1.0)
+        self.assertTrue((out / "r_1-test-000100.png").exists())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.es.main(["--scene-dir", str(self.scene), "--renders", str(out / "nope.npz"),
+                                           "--out", str(out)]), 1)
 
 
 @unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
