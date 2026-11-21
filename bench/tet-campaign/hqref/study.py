@@ -103,6 +103,18 @@ ARMS.update({
                      "expect_tets": 10_000_000},
     "refine-sh1lo": {"recipe": dict(_REFINE, lr_sh1=0.0005), "fit_seconds": 14400, "expect_tets": 10_000_000},
     "refine-vertex": {"recipe": dict(_REFINE, color="vertex"), "fit_seconds": 14400, "expect_tets": 10_000_000},
+    # Stage 2 (MOVING.md), as a pair that differs only in "vertices" (Book, 2026-11-20). refine-cuda is refine-holdout
+    # on the CUDA trainer with max_tets 6M: its memory a hit is far below tetref's, so its growth runs at 1.4x a
+    # stage to the cap where tetref's was budget-held, and the cap keeps it near refine-lego's 5.75M; against
+    # refine-holdout it shows what the renderer and that growth do to a fit (calib-2's question, end to end).
+    # refine-move is refine-cuda with the vertices moving. fit_seconds is about twice the expected fit: calib-1
+    # measured 0.097 s a step at 1.34M tets and 0.119 at 2M, so about 0.15 at 6M and 20k steps in about 3000 s;
+    # moving adds the geometry backward and the swaps (budgets, transfer), about 1.5x. Neither runs before Book has
+    # reviewed calib-2 and refine-holdout is in.
+    "refine-cuda": {"recipe": dict(_REFINE, refine={"max_tets": 6_000_000}, renderer="cuda"),
+                    "fit_seconds": 6000, "expect_tets": 6_000_000},
+    "refine-move": {"recipe": dict(_REFINE, refine={"max_tets": 6_000_000}, renderer="cuda", vertices={}),
+                    "fit_seconds": 9000, "expect_tets": 6_000_000},
 })
 
 

@@ -18,8 +18,12 @@ RECIPE.json holds the fields of RECIPE that differ (study.py writes it). The fit
   in that layout, the colour moments copied with it;
 - at each of "snapshots" (and at the end) writes model-<iteration>.npz (tetloop's format: tetloop.load_model and
   tetloop.evaluate read it) beside the mesh it was fitted on, mesh-<first 12 of its sha256>.npz;
+- with "vertices", moves the vertices between Delaunay rebuilds (moving.Motion: step budgets, the inversion guard,
+  rebuilds in a thread with exact-match transfer, the freeze for the last freeze_last iterations), rendering with
+  the trainer's vertex gradients; the probe, the transfer check, the cross-check and the snapshots read the mesh
+  synced to the current positions; log "vertices" holds the rebuilds, guard_undos, swap_reverts and revert_share;
 - stops at --seconds of loop time if it gets there first, writing the last model as a snapshot marked
-  "truncated".
+  "truncated" (a moving fit is frozen first, so it ends on a Delaunay mesh).
 A snapshot inside the run is the run's state at that iteration, under a rate already decayed for the full
 length: not the result of a shorter fit. Every stage, snapshot and re-mesh goes to OUT/fit.json as it happens,
 and the summary is printed as one JSON line. Exit status: 0 fitted, 1 failed, 2 usage.
@@ -76,6 +80,9 @@ RECIPE = {
     # The colour layout trained (spec.COLORS): one SH set per tet ("tet") or per mesh vertex, shared by the tets
     # around it and interpolated inside each ("vertex", GENERALISE.md lever 3). corner_at switches "tet" to "corner".
     "color": "tet",
+    # Moving vertices (stage 2 step 3, moving.py): None, or moving.VERTICES' fields over it. Needs a training
+    # renderer with vertex gradients (cuda, or torch for tests).
+    "vertices": None,
     # A smoothness penalty across shared faces (GENERALISE.md lever 2): None, or {"density": weight, "color": weight}
     # on the mean, over interior faces, of the squared difference of the two tets' raw densities and of their SH
     # (tet colour only), added to the loss.
@@ -118,6 +125,8 @@ def merged(overrides: dict) -> dict:
     if unknown:
         raise ValueError(f"unknown recipe fields: {sorted(unknown)}")
     recipe = json.loads(json.dumps(dict(RECIPE, **overrides)))
+    import moving
+    recipe["vertices"] = moving.merged(recipe["vertices"])
     if recipe["refine"] is not None:
         bad = set(recipe["refine"]) - set(REFINE)
         if bad:
@@ -145,6 +154,10 @@ def check(recipe: dict) -> None:
         raise ValueError("holdout: distinct view indices")
     if recipe["renderer"] not in RENDERERS or recipe["crosscheck_every"] < 1:
         raise ValueError(f"renderer is one of {RENDERERS}; crosscheck_every positive")
+    if recipe["vertices"] is not None and recipe["renderer"] == "tetref":
+        raise ValueError("moving vertices need the trainer's vertex gradients: renderer cuda (or torch)")
+    if recipe["vertices"] is not None and recipe["vertices"]["freeze_last"] >= its:
+        raise ValueError("vertices: freeze_last must leave some iterations to move in")
     if recipe["color"] not in ("tet", "vertex"):
         raise ValueError("color is tet or vertex (corner_at switches tet to corner)")
     c = recipe["corner_at"]
@@ -218,6 +231,8 @@ class Fit:
         import torch
         self.torch, self.recipe, self.device = torch, recipe, device
         self.color = recipe.get("color", "tet")
+        self.motion = None  # moving.Motion, when the vertices move
+        self.per_tet = {}  # other per-tet tensors remap() carries (the refinement's density demand)
         self.set_mesh(mesh)
         init = tetloop.initial_params(len(mesh.tets), dict(recipe, color=self.color), len(mesh.vertices))
         self.params = {k: torch.tensor(v, device=device, requires_grad=True) for k, v in init.items()}
@@ -242,8 +257,20 @@ class Fit:
         for group, key in zip(self.optimizer.param_groups, ("lr_density", "lr_sh0", "lr_sh1")):
             group["lr"] = self.recipe[key] * scale
 
-    def render(self, camera: dict, params: dict | None = None):
+    def moving(self) -> bool:
+        return self.motion is not None and self.motion.active
+
+    def sync(self) -> None:
+        """The mesh and prepared planes at the vertices' current positions (a no-op when they do not move)."""
+        if self.moving():
+            self.motion.sync()
+
+    def render(self, camera: dict, params: dict | None = None, fixed: bool = False):
+        """The training renderer's image; with the vertices moving, through their gradients unless fixed (the
+        planes as last synced: the probe, the transfer check and the cross-check, which must not touch them)."""
         params = params or tetloop.render_params(self.params, self.color)
+        if self.moving() and not fixed:
+            return self.motion.render(camera, params)
         if self.recipe["renderer"] == "tetref":
             import tetref
             return tetref.render(self.prepared, params, camera)
@@ -253,6 +280,7 @@ class Fit:
     def crosscheck(self, camera: dict) -> float:
         """PSNR between the training renderer's image and tetref's, of the current model at camera."""
         import tetref
+        self.sync()
         with self.torch.no_grad():
             params = tetloop.render_params(self.params, self.color)
             a = self.render(camera, params).clamp(0, 1).double().cpu().numpy()
@@ -292,6 +320,8 @@ class Fit:
         old_state = {k: self.optimizer.state.get(p, {}) for k, p in self.params.items()}
         new = {k: move(p, k != "density").clone().requires_grad_(True) for k, p in self.params.items()}
         self.params = new
+        if idx is not None:
+            self.per_tet = {k: v[idx] for k, v in self.per_tet.items()}
         self.optimizer = self.new_optimizer()
         for k, p in self.params.items():
             st = old_state[k]
@@ -344,9 +374,9 @@ def score(fit: Fit, train, images, views: list, gen_grad: np.ndarray, grad_weigh
     for i in views:
         cam = tetloop.camera(train, i)
         with torch.no_grad():
-            err = (fit.render(cam) - images[i]).abs().mean(-1, keepdim=True)
+            err = (fit.render(cam, fixed=True) - images[i]).abs().mean(-1, keepdim=True)
         probe = torch.zeros((T, 4, 3), device=fit.device, requires_grad=True)
-        img = fit.render(cam, {"density": density, "sh": probe})
+        img = fit.render(cam, {"density": density, "sh": probe}, fixed=True)
         (err * img).mean(-1).sum().backward()
         probe_total += probe.grad[:, 0, :].sum(-1).double().clamp_min(0.0)
     probe_np = probe_total.cpu().numpy()
@@ -372,7 +402,7 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
     added, lam = refine.sample_in_tets(mesh.vertices, mesh.tets, picked, gen, r["dirichlet"], with_barycentrics=True)
     drop = refine.prunable(mesh.vertices, mesh.tets, tet_op, r["prune_opacity"])
     with torch.no_grad():
-        before = fit.render(check_cam).clamp(0, 1).double().cpu().numpy()
+        before = fit.render(check_cam, fixed=True).clamp(0, 1).double().cpu().numpy()
     t1 = time.perf_counter()
     new, index, settled = refine.remesh(mesh, added, drop)
     t_mesh = time.perf_counter() - t1
@@ -390,7 +420,7 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
         fill = {k: np.einsum("kj,kj...->k...", lam, fit_params_np(fit, k)[corners]) for k in ("sh0", "sh1")}
         fit.remap_vertices(vmap, fill)
     with torch.no_grad():
-        after = fit.render(check_cam).clamp(0, 1).double().cpu().numpy()
+        after = fit.render(check_cam, fixed=True).clamp(0, 1).double().cpu().numpy()
     transparent = tet_op[picked] < 0.01 if len(picked) else np.zeros(0, bool)
     log["remesh"].append({
         "stage": stage, "views_scored": len(views), "score_seconds": t_score, "mesh_seconds": t_mesh,
@@ -416,6 +446,8 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
             f"{r['budget_mib']} MiB")
     np.save(fit_out(log) / f"added-{stage}.npy", added.astype(np.float32))
     np.save(fit_out(log) / f"added-{stage}-transparent.npy", transparent)
+    kept = np.arange(refine.CORNERS, len(mesh.vertices))[~drop[refine.CORNERS:]]
+    return kept, int(len(picked))
 
 
 def fit_params_np(fit: Fit, key: str) -> np.ndarray:
@@ -468,6 +500,10 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     mesh = hull.build(scene_dir, scene_dir.name, recipe["points"], recipe["placement"], hull=region)
     log["mesh_seconds"] = time.perf_counter() - t0
     fit = Fit(recipe, mesh, device)
+    if recipe["vertices"] is not None:
+        import moving
+        fit.motion = moving.Motion(fit, recipe["vertices"], recipe["iterations"], log)
+    freeze_at = (recipe["iterations"] - recipe["vertices"]["freeze_last"]) if recipe["vertices"] else None
     check_cam = tetloop.camera(train, CHECK_VIEW)
     cuda = str(device).startswith("cuda")
     refines = set(refine_at(recipe))
@@ -479,7 +515,7 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     fitted = [v for v in range(len(train.names)) if v not in held]
     views = len(fitted)
     lam = recipe["ssim_lambda"]
-    grad_acc = torch.zeros(len(mesh.tets), device=device)
+    fit.per_tet["grad_acc"] = torch.zeros(len(mesh.tets), device=device)
     stage, stage_start, stage_t = 0, 0, time.perf_counter()
     loop_seconds, loss_value, order, truncated = 0.0, math.nan, None, False
     if cuda:
@@ -525,8 +561,12 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             peak = close_stage(it)
             t_pause = time.perf_counter()
             if it in refines:
-                remesh_stage(fit, train, images, recipe, len(log["remesh"]) + 1, grad_acc, peak, check_cam, log, region)
-                grad_acc = torch.zeros(len(fit.mesh.tets), device=device)
+                fit.sync()
+                kept, added = remesh_stage(fit, train, images, recipe, len(log["remesh"]) + 1,
+                                           fit.per_tet["grad_acc"], peak, check_cam, log, region)
+                fit.per_tet["grad_acc"] = torch.zeros(len(fit.mesh.tets), device=device)
+                if fit.moving():
+                    fit.motion.after_remesh(kept, added, it)
             if it == recipe["corner_at"]:
                 fit.color = "corner"
                 fit.remap(None, expand_corners=True)
@@ -551,8 +591,15 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         # Density is per tet in every layout, so the demand accumulates whenever refinement is on (refine-vertex
         # included; the corner layout comes after the last re-mesh).
         if fit.params["density"].grad is not None and recipe["refine"] is not None:
-            grad_acc += density_demand(fit.params["density"].grad, recipe["refine"]["grad_sign"])
+            fit.per_tet["grad_acc"] += density_demand(fit.params["density"].grad, recipe["refine"]["grad_sign"])
         fit.optimizer.step()
+        if fit.moving():  # the vertices' step (and any rebuild): training time, inside the loop's seconds
+            rebuilds = len(log["vertices"]["rebuilds"])
+            fit.motion.step(it)
+            if it + 1 == freeze_at:
+                fit.motion.freeze(it + 1)
+            if len(log["vertices"]["rebuilds"]) != rebuilds:
+                write()
         loss_value = loss.item()
         if not math.isfinite(loss_value):
             raise RuntimeError(f"loss is {loss_value} at iteration {it}")
@@ -567,12 +614,19 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
                 raise RuntimeError(f"the training renderer is {db:.1f} dB from tetref at iteration {it + 1}")
         if it + 1 in snapshots:
             t_pause = time.perf_counter()
+            fit.sync()
             snapshot(it + 1)
             paused += time.perf_counter() - t_pause
     else:
         it = recipe["iterations"]
     close_stage(it)
     loop_seconds = time.perf_counter() - t_loop - paused
+    if fit.motion is not None:
+        if fit.moving():  # truncated before the freeze: end on a Delaunay mesh all the same
+            fit.motion.freeze(it)
+        fit.motion.close()
+        v = log["vertices"]
+        v["revert_share"] = v["swap_reverts"] / max(1, len(v["rebuilds"]))
     snapshot(it, "truncated" if truncated else None)
     log.update(complete=True, iterations_run=it, truncated=truncated, loop_seconds=loop_seconds,
                paused_seconds=paused, wall_seconds=time.perf_counter() - t_start)

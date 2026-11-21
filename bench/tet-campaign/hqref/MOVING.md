@@ -140,3 +140,26 @@ true gradient is near ATOL. calib-2 measures it three ways (calibrate.py):
   each with its seconds a step.
 Book's rule, applied by prefix_decision(): a mode trains arms if its rel L2 is at most 1e-3 and its bad_fraction at
 most tetref32's on every case; one that passes 1e-3 for under 10% more time a step is kept regardless.
+
+## Step 3 as built (2026-11-20)
+
+moving.py's Motion, in fit.py under recipe "vertices" (renderer cuda, or torch for tests), as planned above with
+Book's three additions:
+- the rate is lr x EDGE (Radiant Foam's 2e-4 is for a unit scene; the cube's edge is 3.0), logged as lr_scaled;
+- a swap whose new tets are not all positive at the current positions puts the vertices back where the rebuild
+  triangulated them; swap_reverts counts those apart from guard_undos, and revert_share is their share of rebuilds;
+- a rebuild with no motion reproduces the mesh, the image, every parameter and every Adam moment bit for bit
+  (test_hqref's MovingTest).
+Everything else as planned: corners fixed, vertices kept inside the cube, budgets 0.3 of the smallest height around
+each vertex, the signed-volume guard after every step, rebuilds asked every 1 to 100 iterations (doubling) or when
+10% of budgets are used, Qhull in a thread, tets with the same four vertices keeping their parameters and moments,
+the others taking the old tet under their centroid with zeroed moments, the freeze 2000 iterations before the end.
+Refinement and motion together: a re-mesh syncs the mesh to the current positions first, maps the vertices'
+moments to the kept vertices (the added ones at zero), drops any rebuild in flight and starts the cadence again.
+The density demand refinement accumulates is carried through every rebuild with the tets (Fit.per_tet).
+On the CPU ball (40 px, refine, 480 iterations, freeze_last 60): test 28.94 dB fixed, 29.59 moving (sync rebuilds),
+29.42 (async); the train-test gap 1.86 then about 2.5 dB, to watch; 31 to 34 rebuilds, no guard undo, no revert;
+the in-fit cross-check against tetref 132 to 158 dB. study.py's refine-move is refine-cuda (refine-holdout on the CUDA trainer,
+max_tets 6M, near refine-lego's 5.75M) with moving vertices, so the pair differs only in the motion; refine-cuda
+against refine-holdout shows the renderer and its growth. Both wait for Book's review of calib-2 and the holdout
+baseline. Each rebuild logs its lag (iterations between asking and applying: Qhull's pace).

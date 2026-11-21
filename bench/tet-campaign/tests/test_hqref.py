@@ -500,6 +500,19 @@ class StudyPlanTest(unittest.TestCase):
                              {k: v for k, v in base.items() if k not in diff}, name)
         self.assertAlmostEqual(base["lr_sh1"] * 0.1, 0.0005)
 
+    def test_refine_move_differs_from_refine_cuda_only_in_its_vertices(self):
+        base = self.study.arm_plan("refine-holdout")["merged"]
+        cuda = self.study.arm_plan("refine-cuda")["merged"]
+        move = self.study.arm_plan("refine-move")["merged"]
+        self.assertEqual({k for k in move if move[k] != cuda[k]}, {"vertices"})
+        self.assertIsNone(cuda["vertices"])
+        self.assertTrue(move["vertices"]["async"])
+        # refine-cuda against refine-holdout: the renderer and the cap on growth, nothing else.
+        self.assertEqual({k for k in cuda if cuda[k] != base[k]}, {"renderer", "refine"})
+        self.assertEqual({k for k in cuda["refine"] if cuda["refine"][k] != base["refine"][k]}, {"max_tets"})
+        self.assertEqual((cuda["renderer"], cuda["refine"]["max_tets"]), ("cuda", 6_000_000))
+        self.assertLess(self.study.ARMS["refine-cuda"]["fit_seconds"], self.study.ARMS["refine-move"]["fit_seconds"])
+
     def test_the_renderer_override(self):
         arm = self.study.arm_plan("refine", renderer="cuda")
         self.assertEqual((arm["merged"]["renderer"], arm["override"]), ("cuda", {"renderer": "cuda"}))
@@ -1039,3 +1052,139 @@ class GeometryTest(unittest.TestCase):
         img.sum().backward()
         self.assertFalse(m["normals"].requires_grad)
         self.assertIsNotNone(p["density"].grad)
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+class MovingTest(unittest.TestCase):
+    """Stage 2 step 3 (moving.py): budgets, the inversion guard, rebuilds and their transfer, the freeze."""
+
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        import fit
+        import moving
+        cls.torch, cls.fitmod, cls.moving = torch, fit, moving
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name)
+        cls.scene = write_ball_scene(cls.root)
+        cls.recipe = fit.merged({"size": SIZE, "iterations": 60, "points": 300, "snapshots": [30],
+                                 "lr_density": 0.1, "lr_sh0": 0.05, "lr_sh1": 0.02, "renderer": "torch",
+                                 "crosscheck_every": 30, "vertices": {"freeze_last": 10, "async": False}})
+        # A mesh that is its own Delaunay triangulation at float32 vertices, so a rebuild of it at rest is exact.
+        m = tetmesh.build(200, seed=3)
+        cls.mesh = moving.triangulate(m.vertices, tetmesh.EXTENT)
+        cls.train = blender.load_split(cls.scene, "train", SIZE)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def new_fit(self, **vertices):
+        recipe = dict(self.recipe, vertices=self.moving.merged(dict(self.recipe["vertices"], **vertices)))
+        f = self.fitmod.Fit(recipe, self.mesh, "cpu")
+        log = {}
+        f.motion = self.moving.Motion(f, recipe["vertices"], recipe["iterations"], log)
+        return f, log
+
+    def step(self, f, it=0):
+        import tetloop
+        img = f.render(tetloop.camera(self.train, it % len(self.train.names)))
+        gt = self.torch.as_tensor(self.train.images[it % len(self.train.names)]).float() / 255.0
+        f.optimizer.zero_grad(set_to_none=True)
+        ((img - gt).abs().mean()).backward()
+        f.optimizer.step()
+        f.motion.step(it)
+
+    def test_the_rate_is_scaled_to_the_cube(self):
+        f, log = self.new_fit()
+        self.assertAlmostEqual(log["vertices"]["lr_scaled"], 2e-4 * 2 * tetmesh.EXTENT)
+        self.assertEqual(log["vertices"]["edge"], 3.0)
+
+    def test_a_rebuild_at_rest_changes_nothing(self):
+        """Zero motion: the rebuilt mesh, the image, every param and every moment, bit for bit."""
+        torch = self.torch
+        import tetloop
+        f, log = self.new_fit()
+        for p in f.params.values():
+            p.grad = torch.randn_like(p)
+        f.optimizer.step()
+        cam = tetloop.camera(self.train, 0)
+        with torch.no_grad():
+            before = f.render(cam).clone()
+        params = {k: v.detach().clone() for k, v in f.params.items()}
+        moments = {k: {m: f.optimizer.state[p][m].clone() for m in ("exp_avg", "exp_avg_sq")} for k, p in f.params.items()}
+        tets = f.mesh.tets.copy()
+        f.motion.rebuild_now(1)
+        self.assertEqual(log["vertices"]["rebuilds"][-1]["matched"], 1.0)
+        self.assertEqual(log["vertices"]["rebuilds"][-1]["lag_iterations"], 0)  # asked and applied at once
+        np.testing.assert_array_equal(f.mesh.tets, tets)
+        with torch.no_grad():
+            self.assertTrue(torch.equal(f.render(cam), before))
+        for k, p in f.params.items():
+            self.assertTrue(torch.equal(p.detach(), params[k]), k)
+            for m in ("exp_avg", "exp_avg_sq"):
+                self.assertTrue(torch.equal(f.optimizer.state[p][m], moments[k][m]), (k, m))
+
+    def test_steps_stay_inside_their_budgets_and_the_cube(self):
+        torch = self.torch
+        f, log = self.new_fit(lr=5e-2, rebuild_min=1000, rebuild_max=1000, rebuild_used=1.0)
+        for it in range(5):
+            self.step(f, it)
+            d = (f.motion.verts.detach() - f.motion.anchor).norm(dim=1)
+            self.assertTrue(bool((d <= f.motion.budgets * (1 + 1e-5) + 1e-7).all()))
+            self.assertTrue(bool((f.motion.verts.detach().abs() <= tetmesh.EXTENT).all()))
+            self.assertTrue(torch.equal(f.motion.verts.detach()[:8], f.motion.anchor[:8]))  # corners fixed
+
+    def test_the_guard_undoes_an_inverting_step(self):
+        torch = self.torch
+        f, log = self.new_fit(budget=50.0, lr=1.0, rebuild_min=1000, rebuild_max=1000, rebuild_used=1.0)
+        for it in range(6):
+            self.step(f, it)
+            self.assertTrue(bool((f.motion.volumes(f.motion.verts.detach()) > 0).all()))
+        self.assertGreater(log["vertices"]["guard_undos"], 0)
+
+    def test_a_swap_inverted_at_the_current_positions_reverts(self):
+        torch = self.torch
+        f, log = self.new_fit()
+        snap = f.motion.positions().copy()
+        new = self.moving.triangulate(snap, tetmesh.EXTENT)
+        with torch.no_grad():  # move an inside vertex far past its star, as no budget would allow
+            f.motion.verts[8] = -f.motion.verts[8]
+        f.motion.swap(new, snap, 0, 1, 0.0)
+        self.assertEqual(log["vertices"]["swap_reverts"], 1)
+        self.assertTrue(log["vertices"]["rebuilds"][-1]["reverted"])
+        np.testing.assert_array_equal(f.motion.positions(), snap)
+        self.assertTrue((tetmesh.signed_volumes(f.mesh.vertices, f.mesh.tets) > 0).all())
+
+    def test_a_fit_moves_rebuilds_freezes_and_ends_delaunay(self):
+        import tetloop
+        out = self.root / "fit"
+        self.fitmod.run(self.scene, out, self.recipe, "cpu")
+        log = json.loads((out / "fit.json").read_text())
+        v = log["vertices"]
+        self.assertTrue(log["complete"])
+        self.assertGreater(len(v["rebuilds"]), 2)
+        self.assertEqual(v["freeze"]["iteration"], 50)
+        self.assertIn("revert_share", v)
+        snap = log["snapshots"][-1]
+        mesh = tetmesh.load(out / snap["mesh"])
+        self.assertTrue((tetmesh.signed_volumes(mesh.vertices, mesh.tets) > 0).all())
+        again = self.moving.triangulate(mesh.vertices, tetmesh.EXTENT)
+        self.assertTrue((refine.match_tets(mesh.tets, again.tets) >= 0).all())  # the final mesh is Delaunay
+        first = tetmesh.load(out / log["snapshots"][0]["mesh"])  # no refinement here: the same vertex set
+        self.assertEqual(len(first.vertices), len(mesh.vertices))
+        moved = np.abs(mesh.vertices - first.vertices).max(axis=1)
+        self.assertGreater(moved.max(), 0.0)
+        self.assertEqual(moved[:refine.CORNERS].max(), 0.0)  # the cube's corners stay put
+        for c in log["crosscheck"]:
+            self.assertGreater(c["psnr"], self.fitmod.CROSSCHECK_DB)
+        self.assertGreater(tetloop.evaluate(__import__("tetref"), self.scene, out / snap["mesh"], out / snap["model"],
+                                            "test", "cpu")["psnr"], 10.0)
+
+    def test_refusals(self):
+        m = self.fitmod.merged
+        for bad in ({"vertices": {}, "renderer": "tetref"}, {"vertices": {"nope": 1}, "renderer": "torch"},
+                    {"vertices": {"freeze_last": 20000}, "renderer": "torch"},
+                    {"vertices": {"budget": 0}, "renderer": "torch"}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                m(bad)

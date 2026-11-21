@@ -15,6 +15,7 @@ stays in node scratch and reports/tet-campaign/hqref/, never in reference/.
 | `trainer.py`, `cuda/` | stage 1: the training renderer on a fixed mesh, CUDA forward and backward to densities and colours (tet and corner layouts), and its plain-PyTorch twin for the CPU tests |
 | `GENERALISE.md` | the design note on the train-test gap after refine-lego, its levers ranked |
 | `geomref.py` | stage 2's reference: tetref's image with gradients to the vertices, plain PyTorch, any dtype |
+| `moving.py` | stage 2 step 3: the vertices move by gradient between Delaunay rebuilds (budgets, guard, async rebuilds, exact-match transfer, freeze) |
 | `calibrate.py` | stage 1's node check: the CUDA image against tetref's, its gradients against tetref's float64 autograd, a training step's time against tetref's |
 
 ## Running it on the node (eval)
@@ -31,7 +32,8 @@ Arms: `smoke` (600 iterations, about 15 min with scoring), `fixed-200k`, `fixed-
 (GENERALISE.md), each refine's recipe with train views r_5, r_15, ..., r_95 held out of training and scored apart
 (train / held-out / test PSNR): `refine-holdout` (their baseline), `refine-tv-hi` and `refine-tv-lo` (a smoothness
 penalty across faces at 1e-2 and 2.5e-3), `refine-sh1lo` (SH1 at a tenth of its rate), `refine-vertex` (one colour
-per mesh vertex, shared by its tets). The order Book set: smoke on
+per mesh vertex, shared by its tets). `refine-cuda` is refine-holdout on the CUDA trainer (max_tets 6M) and `refine-move` is
+refine-cuda with moving vertices (MOVING.md); both only after Book has reviewed calib-2. The order Book set: smoke on
 lego and ship, then lego's four arms, an interim report, then ship's. A longer run of an arm:
 `--iterations 60000 --snapshots 10000,20000,30000,40000,50000 --fit-seconds 36000` (it must fit between the
 quiet windows: from 09:10 to 06:00).
