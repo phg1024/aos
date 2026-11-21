@@ -2,8 +2,8 @@
 
     image = render(vertices, tets, params, camera)   # [H, W, 3], differentiable in vertices and params
 
-vertices [V, 3] (a leaf with requires_grad, or not), tets [T, 4] positively oriented, params as tetref's ("sh" or
-"corner_sh"). It is tetref.vectorized's render with three changes, and the same image:
+vertices [V, 3] (a leaf with requires_grad, or not), tets [T, 4] positively oriented, params as tetref's ("sh",
+"corner_sh" or "vertex_sh"). It is tetref.vectorized's render with three changes, and the same image:
 1. The mesh's face planes, heights and centroids (planes()) are computed from the vertices under autograd every
    call, as tetref.prepare computes them.
 2. Under no_grad, as tetref does, the screen boxes, the candidate pairs and the plane test pick each hit and,
@@ -93,8 +93,6 @@ def render(vertices, tets, params: dict, camera: dict, background: float = spec.
     """[H, W, 3] in params' dtype: tetref's image, differentiable in vertices and params."""
     density = params["density"]
     kind = spec.color_kind(params)
-    if kind == "vertex":
-        raise ValueError("the geometry reference renders the tet and corner layouts")
     dtype, device = density.dtype, density.device
     vertices = vertices.to(dtype)
     mesh = planes(vertices, tets)

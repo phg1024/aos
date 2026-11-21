@@ -27,7 +27,11 @@ cd $S/code && TORCH_HOME=$S/torch-home $S/envs/tet/bin/python -I hqref/study.py 
 ```
 
 Arms: `smoke` (600 iterations, about 15 min with scoring), `fixed-200k`, `fixed-400k`, `refine`,
-`refine-corner` (about 2.5 to 4 h of fit each, plus about 30 min of scoring). The order Book set: smoke on
+`refine-corner` (about 2.5 to 4 h of fit each, plus about 30 min of scoring). The generalisation arms
+(GENERALISE.md), each refine's recipe with train views r_5, r_15, ..., r_95 held out of training and scored apart
+(train / held-out / test PSNR): `refine-holdout` (their baseline), `refine-tv-hi` and `refine-tv-lo` (a smoothness
+penalty across faces at 1e-2 and 2.5e-3), `refine-sh1lo` (SH1 at a tenth of its rate), `refine-vertex` (one colour
+per mesh vertex, shared by its tets). The order Book set: smoke on
 lego and ship, then lego's four arms, an interim report, then ship's. A longer run of an arm:
 `--iterations 60000 --snapshots 10000,20000,30000,40000,50000 --fit-seconds 36000` (it must fit between the
 quiet windows: from 09:10 to 06:00).

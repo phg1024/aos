@@ -36,7 +36,9 @@ is written in the worktree. Its tests and calib-2 come first.
 
 - **Penalty.** lambda times the mean, over interior faces, of (s_i - s_j)^2 on the raw densities and of
   |SH_i - SH_j|^2 on the colours, where i and j are the two tets sharing the face (from the mesh's neighbours).
-  It is computed on the card in one gather per step, and costs about nothing next to the render.
+  It is computed on the card in one gather per step, and costs about nothing next to the render. Its gradient
+  also enters the density demand refinement accumulates; at lego's sizes it is orders of magnitude below the data
+  term per tet, so it is left in (Book, 2026-11-20).
 - **Edge-aware, if uniform blurs edges.** Weight each face by exp(-|c_i - c_j| / kappa), with c the tets' current
   DC colour, detached. Faces across an image edge then pay little.
 - **Arm.** refine + TV on lego, two values of lambda (1e-3 and 1e-2 of the loss scale), on tetref. No CUDA is

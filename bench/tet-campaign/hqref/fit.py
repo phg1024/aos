@@ -70,7 +70,19 @@ RECIPE = {
     # crosscheck_every iterations and stops below CROSSCHECK_DB between them (a renderer defect).
     "renderer": "tetref",
     "crosscheck_every": 1000,
+    # Train views held out of training (indices into the train split), for the train / held-out / test PSNR every
+    # new arm reports (score.py): HOLDOUT, the same ten for all, or none.
+    "holdout": [],
+    # The colour layout trained (spec.COLORS): one SH set per tet ("tet") or per mesh vertex, shared by the tets
+    # around it and interpolated inside each ("vertex", GENERALISE.md lever 3). corner_at switches "tet" to "corner".
+    "color": "tet",
+    # A smoothness penalty across shared faces (GENERALISE.md lever 2): None, or {"density": weight, "color": weight}
+    # on the mean, over interior faces, of the squared difference of the two tets' raw densities and of their SH
+    # (tet colour only), added to the loss.
+    "tv": None,
 }
+# Every tenth train view, from the sixth: r_5, r_15, ..., r_95 of NeRF synthetic's 100.
+HOLDOUT = list(range(5, 100, 10))
 RENDERERS = ("tetref", "cuda", "torch")
 CROSSCHECK_DB = 60.0
 REFINE = {
@@ -95,7 +107,7 @@ REFINE = {
     # trailed a fixed 600-point mesh by 1.5 dB test, scaled ones tied it, zeroed ones led it by 1.2 dB.
     "moments": "zero",
 }
-CHECK_VIEW = 0
+CHECK_VIEW = 0  # a fitted view whatever the holdout: HOLDOUT starts at 5
 GROWTH_BLOCKED = 1.05
 FORMAT = "aos-ch13-hqref-fit-1"
 
@@ -126,9 +138,18 @@ def check(recipe: dict) -> None:
         raise ValueError("refine: 0 < every <= until < iterations, growth >= 1, budget positive")
     if r is not None and r["grad_sign"] not in ("more", "abs"):
         raise ValueError("refine: grad_sign is more or abs")
+    tv = recipe["tv"]
+    if tv is not None and (set(tv) != {"density", "color"} or min(tv.values()) < 0):
+        raise ValueError("tv: {\"density\": weight, \"color\": weight}, both at least 0")
+    if len(set(recipe["holdout"])) != len(recipe["holdout"]) or any(i < 0 for i in recipe["holdout"]):
+        raise ValueError("holdout: distinct view indices")
     if recipe["renderer"] not in RENDERERS or recipe["crosscheck_every"] < 1:
         raise ValueError(f"renderer is one of {RENDERERS}; crosscheck_every positive")
+    if recipe["color"] not in ("tet", "vertex"):
+        raise ValueError("color is tet or vertex (corner_at switches tet to corner)")
     c = recipe["corner_at"]
+    if c is not None and recipe["color"] != "tet":
+        raise ValueError("corner_at switches the tet layout only")
     if c is not None and not (0 < c < its and (r is None or c >= r["until"])):
         raise ValueError("corner_at must lie inside the run, after the last re-mesh")
 
@@ -162,6 +183,27 @@ def density_demand(grad, sign: str):
     raise ValueError(f"grad_sign is more or abs, not {sign!r}")
 
 
+def face_pairs(neighbors: np.ndarray) -> np.ndarray:
+    """[F, 2]: each interior face once, as the two tets that share it (t < its neighbour)."""
+    n = np.asarray(neighbors, np.int64)
+    t = np.repeat(np.arange(len(n)), 4)
+    other = n.reshape(-1)
+    keep = other > t
+    return np.stack([t[keep], other[keep]], 1)
+
+
+def tv_penalty(params: dict, pairs, weights: dict):
+    """weights["density"] mean((s_i - s_j)^2) + weights["color"] mean(|SH_i - SH_j|^2) over the face pairs; the
+    colour term in the tet layout only (sh0 and sh1 per tet)."""
+    i, j = pairs[:, 0], pairs[:, 1]
+    d = params["density"]
+    out = weights["density"] * ((d[i] - d[j]) ** 2).mean()
+    if weights["color"] > 0 and params["sh0"].dim() == 3 and params["sh0"].shape[0] == len(d):
+        for k in ("sh0", "sh1"):
+            out = out + weights["color"] * ((params[k][i] - params[k][j]) ** 2).sum((-1, -2)).mean()
+    return out
+
+
 def mesh_file(out: Path, mesh: tetmesh.TetMesh) -> Path:
     path = out / f"mesh-{mesh.meta['sha256'][:12]}.npz"
     if not path.exists():
@@ -175,9 +217,9 @@ class Fit:
     def __init__(self, recipe: dict, mesh: tetmesh.TetMesh, device: str):
         import torch
         self.torch, self.recipe, self.device = torch, recipe, device
-        self.color = "tet"
+        self.color = recipe.get("color", "tet")
         self.set_mesh(mesh)
-        init = tetloop.initial_params(len(mesh.tets), dict(recipe, color="tet"))
+        init = tetloop.initial_params(len(mesh.tets), dict(recipe, color=self.color), len(mesh.vertices))
         self.params = {k: torch.tensor(v, device=device, requires_grad=True) for k, v in init.items()}
         self.optimizer = self.new_optimizer()
 
@@ -185,6 +227,7 @@ class Fit:
         import tetref
         torch = self.torch
         self.mesh = mesh
+        self.pairs = torch.as_tensor(face_pairs(mesh.neighbors), device=self.device)
         self.prepared = tetref.prepare(torch.as_tensor(mesh.vertices, device=self.device),
                                        torch.as_tensor(mesh.tets, dtype=torch.long, device=self.device),
                                        device=self.device)
@@ -232,13 +275,15 @@ class Fit:
             raise ValueError(f"moments is scaled, zero or copy, not {moments!r}")
         f = None if footprint is None else torch.as_tensor(footprint, dtype=torch.float32, device=self.device)
 
-        def scale(t, power: int):
-            if f is None or moments == "copy":
+        def scale(t, power: int, colour: bool = False):
+            if f is None or moments == "copy" or (colour and self.color == "vertex"):
                 return t
             w = (f ** power) if moments == "scaled" else (f == 1.0).float()
             return t * w.reshape(-1, *([1] * (t.dim() - 1)))
 
         def move(t, colour: bool):
+            if colour and self.color == "vertex":  # per vertex: remap_vertices moves them
+                return t.detach()
             t = t.detach()[idx] if idx is not None else t.detach()
             if expand_corners and colour:
                 t = t[:, None].expand(-1, 4, *t.shape[1:]).contiguous()
@@ -252,8 +297,36 @@ class Fit:
             st = old_state[k]
             if st:
                 self.optimizer.state[p] = {"step": st["step"].clone(),
-                                           "exp_avg": scale(move(st["exp_avg"], k != "density"), 2),
-                                           "exp_avg_sq": scale(move(st["exp_avg_sq"], k != "density"), 4)}
+                                           "exp_avg": scale(move(st["exp_avg"], k != "density"), 2, k != "density"),
+                                           "exp_avg_sq": scale(move(st["exp_avg_sq"], k != "density"), 4,
+                                                               k != "density")}
+
+    def remap_vertices(self, vmap: np.ndarray, fill: dict) -> None:
+        """The vertex layout's colours after a re-mesh: new vertex i keeps old vertex vmap[i]'s SH and moments, or,
+        where vmap is -1, takes fill[key] (in order) with its moments zeroed."""
+        torch = self.torch
+        vm = torch.as_tensor(np.asarray(vmap), dtype=torch.long, device=self.device)
+        new_rows = vm < 0
+        old_state = {k: self.optimizer.state.get(p, {}) for k, p in self.params.items()}
+        params = dict(self.params)
+        for k in ("sh0", "sh1"):
+            t = self.params[k].detach()[vm.clamp(min=0)].clone()
+            t[new_rows] = torch.as_tensor(np.asarray(fill[k]), dtype=t.dtype, device=self.device)
+            params[k] = t.requires_grad_(True)
+        params["density"] = self.params["density"]
+        self.params = params
+        self.optimizer = self.new_optimizer()
+        for k, p in self.params.items():
+            st = old_state[k]
+            if not st:
+                continue
+            if k == "density":
+                self.optimizer.state[p] = st
+                continue
+            keep = (~new_rows).to(p.dtype).reshape(-1, *([1] * (p.dim() - 1)))
+            self.optimizer.state[p] = {"step": st["step"].clone(),
+                                       "exp_avg": st["exp_avg"][vm.clamp(min=0)] * keep,
+                                       "exp_avg_sq": st["exp_avg_sq"][vm.clamp(min=0)] * keep}
 
     def to_numpy(self) -> dict:
         return {k: v.detach().cpu().numpy() for k, v in tetloop.render_params(self.params, self.color).items()}
@@ -286,7 +359,8 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
     r = recipe["refine"]
     t0 = time.perf_counter()
     gen = np.random.default_rng([recipe["seed"], stage])
-    views = sorted(gen.permutation(len(train.names))[:min(r["score_views"], len(train.names))].tolist())
+    fitted = [v for v in range(len(train.names)) if v not in set(recipe["holdout"])]
+    views = sorted(np.asarray(fitted)[gen.permutation(len(fitted))[:min(r["score_views"], len(fitted))]].tolist())
     s, probe = score(fit, train, images, views, grad_acc.cpu().numpy(), r["grad_weight"])
     t_score = time.perf_counter() - t0
     mesh = fit.mesh
@@ -295,7 +369,7 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
     inside = len(mesh.vertices) - refine.CORNERS
     plan = refine.growth_plan(inside, len(mesh.tets), peak_mib, r["growth"], r["budget_mib"], r["max_tets"])
     picked = refine.select(s, plan["add"], gen)
-    added = refine.sample_in_tets(mesh.vertices, mesh.tets, picked, gen, r["dirichlet"])
+    added, lam = refine.sample_in_tets(mesh.vertices, mesh.tets, picked, gen, r["dirichlet"], with_barycentrics=True)
     drop = refine.prunable(mesh.vertices, mesh.tets, tet_op, r["prune_opacity"])
     with torch.no_grad():
         before = fit.render(check_cam).clamp(0, 1).double().cpu().numpy()
@@ -307,6 +381,14 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
     footprint[np.isclose(footprint, 1.0, rtol=1e-6)] = 1.0
     fit.set_mesh(new)
     fit.remap(index, footprint=footprint, moments=r["moments"])
+    if fit.color == "vertex":
+        # refine.remesh's vertices: the corners, the kept old ones in order, then the added ones, whose colour is
+        # the old vertices' interpolated at the barycentric coordinates each was drawn at.
+        kept = np.arange(refine.CORNERS, len(mesh.vertices))[~drop[refine.CORNERS:]]
+        vmap = np.concatenate([np.arange(refine.CORNERS), kept, np.full(len(picked), -1)])
+        corners = mesh.tets[picked]  # [k, 4] old vertex indices
+        fill = {k: np.einsum("kj,kj...->k...", lam, fit_params_np(fit, k)[corners]) for k in ("sh0", "sh1")}
+        fit.remap_vertices(vmap, fill)
     with torch.no_grad():
         after = fit.render(check_cam).clamp(0, 1).double().cpu().numpy()
     transparent = tet_op[picked] < 0.01 if len(picked) else np.zeros(0, bool)
@@ -315,6 +397,7 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
         "seconds": time.perf_counter() - t0, "peak_reserved_mib_before": peak_mib,
         "points_before": inside, "added": int(len(picked)), "pruned": int(drop.sum()),
         "growth": plan["g"], "growth_reason": plan["reason"],
+        "density_demand_sum": float(grad_acc.sum()),
         # The budget held this stage under GROWTH_BLOCKED: refine-corner-lego's 4000 MiB against its first stage's
         # 4792 never grew at all (Book, 2026-11-20); fit.json's "warnings" says so too.
         "growth_blocked": plan["g"] < GROWTH_BLOCKED,
@@ -333,6 +416,10 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
             f"{r['budget_mib']} MiB")
     np.save(fit_out(log) / f"added-{stage}.npy", added.astype(np.float32))
     np.save(fit_out(log) / f"added-{stage}-transparent.npy", transparent)
+
+
+def fit_params_np(fit: Fit, key: str) -> np.ndarray:
+    return fit.params[key].detach().cpu().numpy()
 
 
 def outside_hull(region: np.ndarray, points: np.ndarray, transparent: np.ndarray, distance=None) -> dict:
@@ -386,7 +473,11 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     refines = set(refine_at(recipe))
     snapshots = set(recipe["snapshots"])
     gen = torch.Generator().manual_seed(recipe["seed"])
-    views = len(train.names)
+    held = set(recipe["holdout"])
+    if any(v >= len(train.names) for v in held):
+        raise ValueError(f"holdout names views past the split's {len(train.names)}")
+    fitted = [v for v in range(len(train.names)) if v not in held]
+    views = len(fitted)
     lam = recipe["ssim_lambda"]
     grad_acc = torch.zeros(len(mesh.tets), device=device)
     stage, stage_start, stage_t = 0, 0, time.perf_counter()
@@ -448,14 +539,18 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             stage, stage_start, stage_t = stage + 1, it, time.perf_counter()
         if it % views == 0:
             order = torch.randperm(views, generator=gen).tolist()
-        i = order[it % views]
+        i = fitted[order[it % views]]
         fit.set_lr(lr_scale(recipe, it))
         img = fit.render(tetloop.camera(train, i))
         gt = images[i]
         loss = (1.0 - lam) * (img - gt).abs().mean() + lam * (1.0 - tetloop.ssim_torch(img, gt))
+        if recipe["tv"] is not None and fit.color == "tet":
+            loss = loss + tv_penalty(fit.params, fit.pairs, recipe["tv"])
         fit.optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        if fit.color == "tet" and fit.params["density"].grad is not None and recipe["refine"] is not None:
+        # Density is per tet in every layout, so the demand accumulates whenever refinement is on (refine-vertex
+        # included; the corner layout comes after the last re-mesh).
+        if fit.params["density"].grad is not None and recipe["refine"] is not None:
             grad_acc += density_demand(fit.params["density"].grad, recipe["refine"]["grad_sign"])
         fit.optimizer.step()
         loss_value = loss.item()

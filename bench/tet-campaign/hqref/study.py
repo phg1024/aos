@@ -89,6 +89,21 @@ ARMS = {
                                  "refine": {"budget_mib": 5600}, "corner_at": 9000},
                       "fit_seconds": 14400, "expect_tets": 5_000_000},
 }
+# The next lego arms (Book, 2026-11-20; GENERALISE.md): refine's recipe, each with the same ten train views held out
+# (fit.HOLDOUT) so train, held-out and test PSNR are all reported; refine-holdout is refine itself on that split,
+# every other arm's baseline. TV weights from the CPU ball (test_hqref's 40 px ball, refine, 480 iterations): 1e-2
+# clearly visible (train -1.45 dB), 2.5e-3 its quarter (held-out +1.1 dB, test +0.8 dB over none).
+HOLDOUT = [5, 15, 25, 35, 45, 55, 65, 75, 85, 95]
+_REFINE = {"iterations": 20000, "snapshots": [3000, 6000, 9000, 12000, 16000], "refine": {}, "holdout": HOLDOUT}
+ARMS.update({
+    "refine-holdout": {"recipe": dict(_REFINE), "fit_seconds": 14400, "expect_tets": 10_000_000},
+    "refine-tv-hi": {"recipe": dict(_REFINE, tv={"density": 1e-2, "color": 1e-2}), "fit_seconds": 14400,
+                     "expect_tets": 10_000_000},
+    "refine-tv-lo": {"recipe": dict(_REFINE, tv={"density": 2.5e-3, "color": 2.5e-3}), "fit_seconds": 14400,
+                     "expect_tets": 10_000_000},
+    "refine-sh1lo": {"recipe": dict(_REFINE, lr_sh1=0.0005), "fit_seconds": 14400, "expect_tets": 10_000_000},
+    "refine-vertex": {"recipe": dict(_REFINE, color="vertex"), "fit_seconds": 14400, "expect_tets": 10_000_000},
+})
 
 
 def arm_plan(name: str, iterations: int | None = None, snapshots: list | None = None,
@@ -266,7 +281,8 @@ def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str
         r.parent.mkdir(exist_ok=True)
         cmd = [sys.executable, "-I", str(HERE / "score.py"), "--scene-dir", str(scene_dir),
                "--mesh", str(fit_dir / snap["mesh"]), "--model", str(fit_dir / snap["model"]), "--renders", str(r),
-               "--train-views", str(arm["train_views"]), "--device", device]
+               "--train-views", str(arm["train_views"]), "--device", device,
+               "--holdout", ",".join(str(v) for v in arm["merged"]["holdout"])]
         if arm["test_views"]:
             cmd += ["--test-views", str(arm["test_views"])]
         if last:

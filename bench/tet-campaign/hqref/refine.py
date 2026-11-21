@@ -62,12 +62,14 @@ def select(score: np.ndarray, k: int, rng) -> np.ndarray:
     return np.sort(positive[top])
 
 
-def sample_in_tets(vertices: np.ndarray, tets: np.ndarray, picked: np.ndarray, rng, alpha: float = 2.0) -> np.ndarray:
+def sample_in_tets(vertices: np.ndarray, tets: np.ndarray, picked: np.ndarray, rng, alpha: float = 2.0,
+                   with_barycentrics: bool = False):
     """[len(picked), 3] float64: a point inside each picked tet, at Dirichlet(alpha, alpha, alpha, alpha)
-    barycentric coordinates."""
+    barycentric coordinates (also returned, [len(picked), 4], with with_barycentrics)."""
     lam = rng.dirichlet([alpha] * 4, size=len(picked))
     corners = np.asarray(vertices, np.float64)[np.asarray(tets)[picked]]  # [k, 4, 3]
-    return np.einsum("kj,kjc->kc", lam, corners)
+    points = np.einsum("kj,kjc->kc", lam, corners)
+    return (points, lam) if with_barycentrics else points
 
 
 def prunable(vertices: np.ndarray, tets: np.ndarray, tet_opacity: np.ndarray, threshold: float) -> np.ndarray:

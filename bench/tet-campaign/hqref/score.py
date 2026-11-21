@@ -7,7 +7,8 @@
 - test: PSNR and SSIM per view (quality.py, float64, the render clamped to [0, 1]: tetloop.evaluate's way)
   over the first N test views (all 200 by default); the renders go to OUT.npz as uint8 with their view names,
   for lpips_score.py;
-- train: the same over the first N train views (default 25), for the train-test gap;
+- train: the same over the first N train views (default 25) that the fit trained on, for the train-test gap;
+- with --holdout (train view indices the fit held out): the same over those views, "heldout";
 - with --timing-views N: tetref's time per frame at the data's size over the first N test poses, under
   no_grad, each synchronized, after TIMING_WARMUP frames; PyTorch's peaks over those frames alone;
 - with --figures: visuals.comparison (truth | render | error) of each named test view, as <view>.png.
@@ -38,7 +39,7 @@ TIMING_WARMUP = 3
 
 def score(scene_dir: Path, mesh_path: Path, model_path: Path, renders: Path, test_views: int | None = None,
           train_views: int = 25, timing_views: int = 0, figures: Path | None = None, figure_views=(),
-          device: str = "cuda") -> dict:
+          device: str = "cuda", holdout=()) -> dict:
     import torch
     import tetref
 
@@ -54,12 +55,13 @@ def score(scene_dir: Path, mesh_path: Path, model_path: Path, renders: Path, tes
     out = {"model": model_path.name, "tets": int(len(mesh.tets)), "vertices": int(len(mesh.vertices)),
            "color": meta.get("color"), "iteration": meta.get("iterations")}
 
-    def run(split: str, n: int | None, keep: bool) -> dict:
+    def run(split: str, n: int | None, keep: bool, only=None) -> dict:
         data = blender.load_split(scene_dir, split, size)
-        count = len(data.names) if n is None else min(n, len(data.names))
+        index = list(range(len(data.names))) if only is None else [i for i in only if i < len(data.names)]
+        count = len(index) if n is None else min(n, len(index))
         psnrs, ssims, imgs = [], [], []
         with torch.no_grad():
-            for i in range(count):
+            for i in index[:count]:
                 img = tetref.render(prepared, params, tetloop.camera(data, i)).clamp(0.0, 1.0).double().cpu().numpy()
                 gt = data.images[i].astype(np.float64) / 255.0
                 psnrs.append(quality.psnr(img, gt))
@@ -72,13 +74,19 @@ def score(scene_dir: Path, mesh_path: Path, model_path: Path, renders: Path, tes
                         visuals.write_png(figures / f"{view}.png", visuals.comparison(data.images[i], img))
         if keep:
             with open(renders, "wb") as f:
-                np.savez(f, names=np.array(data.names[:count]), images=np.stack(imgs))
-        return {"views": count, "psnr": float(np.mean(psnrs)), "ssim": float(np.mean(ssims)), "psnr_per_view": psnrs,
+                np.savez(f, names=np.array([data.names[i] for i in index[:count]]), images=np.stack(imgs))
+        return {"views": count, "names": [Path(data.names[i]).stem for i in index[:count]], "psnr": float(np.mean(psnrs)), "ssim": float(np.mean(ssims)), "psnr_per_view": psnrs,
                 "ssim_per_view": ssims}
 
     t0 = time.perf_counter()
     out["test"] = run("test", test_views, True)
-    out["train"] = run("train", train_views, False)
+    held = sorted(set(holdout))
+    if held:
+        n_train = len(blender.load_split(scene_dir, "train", size, with_images=False).names)
+        out["train"] = run("train", train_views, False, [i for i in range(n_train) if i not in set(held)])
+        out["heldout"] = run("train", None, False, held)
+    else:
+        out["train"] = run("train", train_views, False)
     out["score_seconds"] = time.perf_counter() - t0
     if timing_views:
         data = blender.load_split(scene_dir, "test", size, with_images=False)
@@ -115,11 +123,13 @@ def main(argv=None) -> int:
     ap.add_argument("--figures")
     ap.add_argument("--figure-views", default="")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--holdout", default="", help="comma list of train view indices the fit held out")
     args = ap.parse_args(argv)
     try:
         result = score(Path(args.scene_dir), Path(args.mesh), Path(args.model), Path(args.renders), args.test_views,
                        args.train_views, args.timing_views, Path(args.figures) if args.figures else None,
-                       tuple(v for v in args.figure_views.split(",") if v), args.device)
+                       tuple(v for v in args.figure_views.split(",") if v), args.device,
+                       [int(v) for v in args.holdout.split(",") if v])
     except Exception as e:  # noqa: BLE001 - reported, then the run fails
         print(f"score: {type(e).__name__}: {e}", file=sys.stderr)
         return 1

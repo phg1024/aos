@@ -400,8 +400,48 @@ class FitTest(unittest.TestCase):
         finally:
             trainer.render = real
 
+    def test_holdout_tv_and_vertex_colour(self):
+        import score
+        out = self.root / "variants"
+        recipe = dict(self.recipe, holdout=[1, 5], tv={"density": 1e-2, "color": 1e-2}, color="vertex",
+                      corner_at=None, renderer="torch")
+        self.fitmod.run(self.scene, out, recipe, "cpu")
+        log = json.loads((out / "fit.json").read_text())
+        self.assertTrue(log["complete"])
+        for x in log["remesh"]:
+            self.assertGreater(x["check_psnr"], 25.0)  # vertex colours interpolated onto the added points
+            # The density demand accumulates in the vertex layout too (Book's review of the arms patch): without it
+            # refine-vertex would score by the probe alone and differ from its baseline in its rule as well.
+            self.assertGreater(x["density_demand_sum"], 0.0)
+        snap = log["snapshots"][-1]
+        import tetloop
+        params, meta = tetloop.load_model(out / snap["model"])
+        mesh = tetmesh.load(out / snap["mesh"])
+        self.assertEqual(params["vertex_sh"].shape, (len(mesh.vertices), 4, 3))
+        sc = score.score(self.scene, out / snap["mesh"], out / snap["model"], self.root / "v.npz", train_views=None,
+                         device="cpu", holdout=[1, 5])
+        self.assertEqual(sc["heldout"]["names"], ["r_1", "r_5"])
+        self.assertNotIn("r_1", sc["train"]["names"])
+        self.assertEqual(sc["train"]["views"], 14)
+
+    def test_the_tv_penalty(self):
+        import torch
+        pairs = torch.as_tensor(self.fitmod.face_pairs(np.array([[1, -1, 2, -1], [0, -1, -1, -1], [0, -1, -1, -1]])))
+        self.assertEqual(pairs.tolist(), [[0, 1], [0, 2]])  # each shared face once
+        p = {"density": torch.tensor([1.0, 3.0, 1.0]), "sh0": torch.zeros(3, 1, 3), "sh1": torch.zeros(3, 3, 3)}
+        p["sh0"][1] = 1.0
+        v = self.fitmod.tv_penalty(p, pairs, {"density": 0.5, "color": 2.0})
+        # density: mean(4, 0) = 2, times 0.5; colour: sh0 squared-differences sum 3 and 0, mean 1.5, times 2.
+        self.assertAlmostEqual(float(v), 1.0 + 3.0)
+        pv = dict(p, sh0=torch.zeros(5, 1, 3), sh1=torch.zeros(5, 3, 3))  # vertex layout: no colour term
+        self.assertAlmostEqual(float(self.fitmod.tv_penalty(pv, pairs, {"density": 0.5, "color": 2.0})), 1.0)
+
     def test_recipe_refusals(self):
         m = self.fitmod.merged
+        for bad in ({"tv": {"density": 1.0}}, {"tv": {"density": -1.0, "color": 0.0}}, {"holdout": [1, 1]},
+                    {"color": "corner"}, {"color": "vertex", "corner_at": 50, "refine": {"until": 40, "every": 20}}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                m(bad)
         for bad in ({"renderer": "metal"}, {"crosscheck_every": 0}):
             with self.assertRaises(ValueError):
                 m(bad)
@@ -445,6 +485,20 @@ class StudyPlanTest(unittest.TestCase):
         self.assertEqual(self.study.arm_plan("fixed-400k")["merged"]["points"], 400_000)
         self.assertIsNone(self.study.arm_plan("fixed-200k")["merged"]["refine"])
         self.assertEqual(self.study.arm_plan("refine")["merged"]["refine"]["moments"], "zero")
+
+    def test_the_next_lego_arms(self):
+        import fit
+        self.assertEqual(self.study.HOLDOUT, fit.HOLDOUT)
+        base = self.study.arm_plan("refine-holdout")["merged"]
+        self.assertEqual(base["holdout"], fit.HOLDOUT)
+        for name, diff in (("refine-tv-hi", {"tv": {"density": 1e-2, "color": 1e-2}}),
+                           ("refine-tv-lo", {"tv": {"density": 2.5e-3, "color": 2.5e-3}}),
+                           ("refine-sh1lo", {"lr_sh1": 0.0005}), ("refine-vertex", {"color": "vertex"})):
+            m = self.study.arm_plan(name)["merged"]
+            self.assertEqual({k: m[k] for k in diff}, diff, name)
+            self.assertEqual({k: v for k, v in m.items() if k not in diff},
+                             {k: v for k, v in base.items() if k not in diff}, name)
+        self.assertAlmostEqual(base["lr_sh1"] * 0.1, 0.0005)
 
     def test_the_renderer_override(self):
         arm = self.study.arm_plan("refine", renderer="cuda")
@@ -638,14 +692,29 @@ class TrainerTest(unittest.TestCase):
         B.sum().backward()
         torch.testing.assert_close(self.trainer.linear_segment_dB(x.detach()), x.grad, rtol=1e-6, atol=1e-9)
 
+    def test_vertex_layout_matches_tetref(self):
+        """Shared vertex colour: gathered to the corners under autograd, then the corner path."""
+        torch = self.torch
+        rng = np.random.default_rng(4)
+        T, V = len(self.mesh.tets), len(self.mesh.vertices)
+        base = {"density": rng.normal(0, 1.5, T), "vertex_sh": rng.normal(0, 0.4, (V, 4, 3))}
+        w = torch.as_tensor(rng.normal(size=(22, 26, 3)))
+        out = []
+        for which in ("tetref", "trainer"):
+            p = {k: torch.tensor(v, requires_grad=True) for k, v in base.items()}
+            img = (self.tv.render(self.m64, p, self.cam) if which == "tetref"
+                   else self.trainer.render(self.m64, p, self.cam, backend="torch"))
+            (img * w).sum().backward()
+            out.append((img.detach(), {k: v.grad for k, v in p.items()}))
+        torch.testing.assert_close(out[1][0], out[0][0], rtol=0, atol=1e-11)
+        for k in base:
+            torch.testing.assert_close(out[1][1][k], out[0][1][k], rtol=0, atol=1e-10 * float(out[0][1][k].abs().max()))
+
     def test_refusals(self):
         torch = self.torch
         T = len(self.mesh.tets)
-        p = {"density": torch.zeros(T, dtype=torch.float64), "vertex_sh": torch.zeros(len(self.mesh.vertices), 4, 3)}
         with self.assertRaises(ValueError):
-            self.trainer.render(self.m64, p, self.cam, backend="torch")
-        with self.assertRaises(ValueError):
-            self.trainer.render(self.m64, {"density": p["density"], "sh": torch.zeros(T, 4, 3)}, self.cam, backend="x")
+            self.trainer.render(self.m64, {"density": torch.zeros(T), "sh": torch.zeros(T, 4, 3)}, self.cam, backend="x")
 
 
 @unittest.skipUnless(HAVE_TORCH and importlib.util.find_spec("torch") and __import__("torch").cuda.is_available(),

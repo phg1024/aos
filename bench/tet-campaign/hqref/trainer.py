@@ -4,7 +4,9 @@ the densities and the colours, in CUDA (cuda/tettrain.cu) or, the same algorithm
     mesh = prepare(vertices, tets, device=...)          # tetref.prepare's mesh
     image = render(mesh, params, camera, backend=...)   # [H, W, 3]: differentiable in params
 
-params as tetref's: {"density": [T], "sh": [T, 4, 3]} or {"density", "corner_sh": [T, 4, 4, 3]}. The rays, the
+params as tetref's: {"density": [T], "sh": [T, 4, 3]}, {"density", "corner_sh": [T, 4, 4, 3]} or {"density",
+"vertex_sh": [V, 4, 3]} (each corner's colour from its vertex's SH, gathered under autograd into the corner layout's
+[T, 4, 3], so the vertex layout is the corner path with shared colours). The rays, the
 screen boxes, softplus and the SH colours are tetref's own functions under autograd; only the compositing of the
 segments is this module's (Composite), band by band of BAND_ROWS pixel rows:
 1. hits: every (pixel, tet) pair of the band whose pixel centre is in the tet's screen box, kept where the ray meets
@@ -365,8 +367,6 @@ def _check(params: dict, backend: str):
     if backend == "cuda" and _ext is None:
         raise RuntimeError("build() and load_extension() first")
     kind = spec.color_kind(params)
-    if kind == "vertex":
-        raise ValueError("the trainer renders the tet and corner layouts")
     if backend == "cuda" and params["density"].dtype != torch.float32:
         raise ValueError("the CUDA path is float32")
     return kind
