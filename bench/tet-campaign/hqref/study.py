@@ -180,6 +180,18 @@ ARMS.update({
     "refine-jit-ship-b7200": {"recipe": dict(_JIT40, refine={"max_tets": 6_000_000, "budget_mib": 7200}),
                               "fit_seconds": 12000, "expect_tets": 6_000_000},
 })
+# SH1 at a tenth of its rate in the base too (Book, 2026-11-21): refine-jit-sh1lo-lego tested 29.72 (+0.37 over
+# refine-jit), held-out 29.85, gap 4.23, better on every metric. _JS is its recipe; refine-js-sh1x takes SH1 one step
+# further down; refine-js-vertex replaces refine-jit-vertex (not run); refine-js-move2 runs only once refine-jit-move2's
+# rerun on 42e5393 completes without a crash.
+_MOVE2 = {"revert": "local", "guard": "local", "budget": 0.5}
+_JS = dict(_JIT40, lr_sh1=0.0005)
+ARMS.update({
+    "refine-js": {"recipe": dict(_JS), "fit_seconds": 12000, "expect_tets": 6_000_000},
+    "refine-js-sh1x": {"recipe": dict(_JS, lr_sh1=0.00015), "fit_seconds": 12000, "expect_tets": 6_000_000},
+    "refine-js-vertex": {"recipe": dict(_JS, color="vertex"), "fit_seconds": 18000, "expect_tets": 6_000_000},
+    "refine-js-move2": {"recipe": dict(_JS, vertices=dict(_MOVE2)), "fit_seconds": 21000, "expect_tets": 6_000_000},
+})
 
 
 def arm_plan(name: str, iterations: int | None = None, snapshots: list | None = None,

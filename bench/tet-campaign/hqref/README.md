@@ -45,7 +45,9 @@ at 40k, snapshots at 10k, 20k and 30k: the standard length from here) plus each 
 are unscheduled. `refine-jit-move2` is refine-jit-move with the motion unthrottled (local revert and guard, budget
 0.5; MOVING.md "After refine-move"). `refine-jit-ship-b7200` is refine-jit with the refine budget at 7200 MiB
 (ship only, by convention: its cap). fit.json's stages log the trainer's hits a render (mean, max, the max's MiB).
-A longer run of refine-cuda-jitter:
+After refine-jit-sh1lo-lego, SH1 at a tenth is in the base too: `refine-js` (refine-jit-sh1lo's
+recipe), `refine-js-sh1x` (SH1 at 1.5e-4), `refine-js-vertex` (replaces refine-jit-vertex) and `refine-js-move2`
+(after refine-jit-move2's rerun completes). A longer run of refine-cuda-jitter:
 `--arm refine-cuda-jitter --iterations 40000 --snapshots 10000,20000,30000 --fit-seconds 12000` (the rate decays
 over the 40k, so its 20k snapshot is not refine-cuda-jitter's 20k end; the re-meshes stay at 1500 to 9000). The order Book set: smoke on
 lego and ship, then lego's four arms, an interim report, then ship's. A longer run of an arm:

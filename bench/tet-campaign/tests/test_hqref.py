@@ -602,6 +602,22 @@ class StudyPlanTest(unittest.TestCase):
             self.assertGreaterEqual(st.ARMS[name]["fit_seconds"], 1.5 * 2 * (6753 if name.endswith("move") else 3320))
             self.assertLess(st.planned_seconds(st.arm_plan(name)), 6.5 * 3600, name)
 
+    def test_the_js_arms_differ_from_refine_js_in_one_field(self):
+        """Book (2026-11-21): refine-js is refine-jit-sh1lo's recipe; each js arm adds one field to it."""
+        st = self.study
+        js = st.arm_plan("refine-js")["merged"]
+        self.assertEqual(js, st.arm_plan("refine-jit-sh1lo")["merged"])
+        self.assertEqual(js["lr_sh1"], 0.0005)
+        for name, field, value in (("refine-js-sh1x", "lr_sh1", 0.00015), ("refine-js-vertex", "color", "vertex")):
+            m = st.arm_plan(name)["merged"]
+            self.assertEqual({k for k in m if m[k] != js[k]}, {field}, name)
+            self.assertEqual(m[field], value, name)
+        m2 = st.arm_plan("refine-js-move2")["merged"]
+        self.assertEqual({k for k in m2 if m2[k] != js[k]}, {"vertices"})
+        self.assertEqual(m2["vertices"], st.arm_plan("refine-jit-move2")["merged"]["vertices"])
+        self.assertEqual((st.ARMS["refine-js-vertex"]["fit_seconds"], st.ARMS["refine-js-move2"]["fit_seconds"]),
+                         (18000, 21000))
+
     def test_the_ship_budget_arm_differs_from_refine_jit_in_its_budget(self):
         st = self.study
         a, b = st.arm_plan("refine-jit")["merged"], st.arm_plan("refine-jit-ship-b7200")["merged"]
