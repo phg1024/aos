@@ -574,10 +574,15 @@ class StudyPlanTest(unittest.TestCase):
             self.assertEqual(m[k], t[k], name)
             self.assertGreaterEqual(self.study.ARMS[name]["fit_seconds"], self.study.ARMS["refine-cuda"]["fit_seconds"])
 
-    def test_the_jitter_arms_differ_from_refine_cuda_jitter_in_one_field(self):
+    def test_the_jitter_arms_differ_from_refine_jit_in_one_field(self):
+        """Book (2026-11-21): the base is refine-cuda-jitter's recipe at 40k (refine-jit); each arm adds one field,
+        the one its non-jitter twin adds to refine-cuda, at the same value."""
         st = self.study
-        jit = st.arm_plan("refine-cuda-jitter")["merged"]
         self.assertEqual(st._JIT, st.ARMS["refine-cuda-jitter"]["recipe"])
+        jit = st.arm_plan("refine-jit")["merged"]
+        cj = st.arm_plan("refine-cuda-jitter")["merged"]
+        self.assertEqual({k for k in jit if jit[k] != cj[k]}, {"iterations", "snapshots"})
+        self.assertEqual((jit["iterations"], jit["snapshots"]), (40000, [10000, 20000, 30000]))
         for name, cuda_arm in (("refine-jit-tv-lo", "refine-cuda-tv-lo"), ("refine-jit-tv-hi", "refine-cuda-tv-hi"),
                                ("refine-jit-sh1lo", "refine-cuda-sh1lo"), ("refine-jit-vertex", "refine-cuda-vertex"),
                                ("refine-jit-move", "refine-move")):
@@ -585,10 +590,22 @@ class StudyPlanTest(unittest.TestCase):
             c = st.arm_plan(cuda_arm)["merged"]
             diff = {k for k in m if m[k] != jit[k]}
             self.assertEqual(len(diff), 1, (name, diff))
-            # its non-jitter twin changes the same one field, to the same value, against refine-cuda
-            self.assertEqual({k for k in c if c[k] != m[k]}, {"jitter"}, name)
+            self.assertEqual({k for k in c if c[k] != m[k]}, {"jitter", "iterations", "snapshots"}, name)
             self.assertTrue(m["jitter"], name)
-            self.assertEqual(st.ARMS[name]["fit_seconds"], st.ARMS[cuda_arm]["fit_seconds"], name)
+            # 40k at least 1.5 times the measured or scaled loop (refine-cuda-jitter-40k 6638 s, refine-move 6753 s
+            # for 20k)
+            self.assertGreaterEqual(st.ARMS[name]["fit_seconds"], 1.5 * 2 * (6753 if name.endswith("move") else 3320))
+            self.assertLess(st.planned_seconds(st.arm_plan(name)), 6.5 * 3600, name)
+
+    def test_refine_jit_move2_differs_from_refine_jit_move_in_its_motion(self):
+        st = self.study
+        a, b = st.arm_plan("refine-jit-move")["merged"], st.arm_plan("refine-jit-move2")["merged"]
+        self.assertEqual({k for k in b if b[k] != a[k]}, {"vertices"})
+        self.assertEqual({k for k in b["vertices"] if b["vertices"][k] != a["vertices"][k]}, {"revert", "guard", "budget"})
+        self.assertEqual((b["vertices"]["revert"], b["vertices"]["guard"], b["vertices"]["budget"]), ("local", "local", 0.5))
+        self.assertEqual((a["vertices"]["revert"], a["vertices"]["guard"], a["vertices"]["budget"]), ("all", "all", 0.3))
+        self.assertEqual(st.ARMS["refine-jit-move2"]["fit_seconds"], 21000)
+        self.assertEqual(st.ARMS["refine-jit-move"]["fit_seconds"], 21000)
 
     def test_a_longer_jitter_run_by_override(self):
         """Book (2026-11-21): refine-cuda-jitter at 40k by the overrides. The rate decays over the 40k (to lr_final at
@@ -1469,6 +1486,84 @@ class MovingTest(unittest.TestCase):
         np.testing.assert_array_equal(f.motion.positions(), snap)
         self.assertTrue((tetmesh.signed_volumes(f.mesh.vertices, f.mesh.tets) > 0).all())
 
+    def test_slivers_are_counted(self):
+        v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1e-9], [2, 0, 0], [0, 2, 0], [0, 0, 2]], float)
+        tets = np.array([[0, 1, 2, 3], [0, 1, 2, 4], [0, 5, 6, 7], [1, 5, 6, 7]])
+        self.assertEqual(self.moving.slivers(v, tets), 1)  # the flat one over the base triangle
+        self.assertEqual(self.moving.slivers(v, tets[:0]), 0)
+
+    def test_a_requests_positions_do_not_follow_the_vertices(self):
+        """On the CPU .numpy() shares the tensor's memory: the request's snapshot must be a copy."""
+        torch = self.torch
+        f, log = self.new_fit(lag_min=1000)
+        m = f.motion
+        m.request(1)
+        snap = m.pending[3].copy()
+        with torch.no_grad():
+            m.verts[8:] += 1e-3
+        np.testing.assert_array_equal(m.pending[3], snap)
+        self.assertFalse(torch.equal(m.pending_snap, m.verts.detach()))
+
+    def test_a_local_guard_undoes_only_the_inverting_vertices(self):
+        torch = self.torch
+        for guard in ("local", "all"):
+            f, log = self.new_fit(guard=guard)
+            m = f.motion
+            with torch.no_grad():
+                prev = m.verts.detach().clone()
+                m.verts[8:] += 1e-6  # a harmless shift of every inside vertex
+                m.verts[8] = -prev[8]  # and one far past its star
+                undone = m.guard(prev)
+            v = m.verts.detach()
+            self.assertTrue(bool((m.volumes(v) > 0).all()), guard)
+            self.assertTrue(torch.equal(v[8], prev[8]), guard)
+            star = set(m.tets[(m.tets == 8).any(1)].reshape(-1).tolist())
+            far = [i for i in range(9, len(v)) if i not in star]
+            if guard == "local":
+                self.assertFalse(undone)
+                self.assertEqual((log["vertices"]["guard_local"], log["vertices"]["guard_undos"]), (1, 0))
+                self.assertTrue(bool((v[far] != prev[far]).all()))  # the rest keep their step
+            else:
+                self.assertTrue(undone)
+                self.assertTrue(torch.equal(v, prev))
+
+    def test_a_local_revert_keeps_the_motion_away_from_the_inversion(self):
+        torch = self.torch
+        f, log = self.new_fit(revert="local")
+        m = f.motion
+        snap = m.positions().copy()
+        new = self.moving.triangulate(snap, tetmesh.EXTENT)
+        with torch.no_grad():
+            m.verts[8:] += 1e-6
+            m.verts[8] = -m.verts[8]
+        now = m.positions().copy()
+        m.swap(new, snap, 0, 1, 0.0)
+        r = log["vertices"]["rebuilds"][-1]
+        self.assertTrue(r["local"] and not r["reverted"])
+        self.assertGreater(r["inverted"], 0)
+        self.assertEqual(log["vertices"]["swap_reverts"], 0)
+        pos = m.positions()
+        np.testing.assert_array_equal(pos[8], snap[8])
+        kept = np.all(pos == now, axis=1)
+        self.assertGreater(kept.sum(), len(pos) // 2)  # most vertices keep the motion made while Qhull ran
+        self.assertEqual(r["vertices_back"], int((~kept).sum()))
+        self.assertLess(r["lost_sum"], r["moved_sum"])
+        self.assertTrue((tetmesh.signed_volumes(f.mesh.vertices, f.mesh.tets) > 0).all())
+
+    def test_a_pending_budget_holds_the_vertices_near_the_request(self):
+        torch = self.torch
+        f, log = self.new_fit(lr=5e-2, pending_budget=0.5, lag_min=1000, rebuild_min=1, rebuild_max=1)
+        m = f.motion
+        self.step(f, 0)  # asks for a rebuild, which lag_min holds back
+        self.assertIsNotNone(m.pending)
+        snap = m.pending_snap.clone()
+        for it in range(1, 4):
+            self.step(f, it)
+            d = (m.verts.detach() - snap).norm(dim=1)
+            self.assertTrue(bool((d <= 0.5 * m.budgets * (1 + 1e-5) + 1e-7).all()))
+        self.assertEqual(len(log["vertices"]["rebuilds"]), 0)
+        self.assertGreater(len(log["vertices"]["at_budget"]), 0)
+
     def test_a_fit_moves_rebuilds_freezes_and_ends_delaunay(self):
         import tetloop
         out = self.root / "fit"
@@ -1479,6 +1574,7 @@ class MovingTest(unittest.TestCase):
         self.assertGreater(len(v["rebuilds"]), 2)
         self.assertEqual(v["freeze"]["iteration"], 50)
         self.assertIn("revert_share", v)
+        self.assertTrue(all("slivers" in r for r in v["rebuilds"]))
         snap = log["snapshots"][-1]
         mesh = tetmesh.load(out / snap["mesh"])
         self.assertTrue((tetmesh.signed_volumes(mesh.vertices, mesh.tets) > 0).all())
@@ -1498,6 +1594,9 @@ class MovingTest(unittest.TestCase):
         m = self.fitmod.merged
         for bad in ({"vertices": {}, "renderer": "tetref"}, {"vertices": {"nope": 1}, "renderer": "torch"},
                     {"vertices": {"freeze_last": 20000}, "renderer": "torch"},
-                    {"vertices": {"budget": 0}, "renderer": "torch"}):
+                    {"vertices": {"budget": 0}, "renderer": "torch"},
+                    {"vertices": {"guard": "some"}, "renderer": "torch"}, {"vertices": {"revert": 1}, "renderer": "torch"},
+                    {"vertices": {"pending_budget": 0}, "renderer": "torch"},
+                    {"vertices": {"lag_min": -1}, "renderer": "torch"}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 m(bad)

@@ -40,8 +40,10 @@ refine-cuda with sub-pixel ray jitter (BAR.md lever 1), one field changed; lever
 after its ball check. `refine-cuda-tv-lo`, `refine-cuda-tv-hi`, `refine-cuda-sh1lo` and `refine-cuda-vertex` are the
 generalisation arms on the CUDA trainer (refine-cuda plus each one field), which replace the tetref ones in the
 queue (Book, after calib-2). After refine-cuda-jitter-lego, jitter is in the base recipe: `refine-jit-tv-lo`,
-`refine-jit-tv-hi`, `refine-jit-sh1lo`, `refine-jit-vertex` and `refine-jit-move` are refine-cuda-jitter plus each
-one field, and the refine-cuda-* arms are unscheduled. A longer run of refine-cuda-jitter:
+`refine-jit-tv-hi`, `refine-jit-sh1lo`, `refine-jit-vertex` and `refine-jit-move` are `refine-jit` (refine-cuda-jitter
+at 40k, snapshots at 10k, 20k and 30k: the standard length from here) plus each one field, and the refine-cuda-* arms
+are unscheduled. `refine-jit-move2` is refine-jit-move with the motion unthrottled (local revert and guard, budget
+0.5; MOVING.md "After refine-move"). A longer run of refine-cuda-jitter:
 `--arm refine-cuda-jitter --iterations 40000 --snapshots 10000,20000,30000 --fit-seconds 12000` (the rate decays
 over the 40k, so its 20k snapshot is not refine-cuda-jitter's 20k end; the re-meshes stay at 1500 to 9000). The order Book set: smoke on
 lego and ship, then lego's four arms, an interim report, then ship's. A longer run of an arm:

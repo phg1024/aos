@@ -48,8 +48,33 @@ VERTICES = {
     "rebuild_used": 0.1,
     "freeze_last": 2000,
     "async": True,
+    # After refine-move-lego (Book, 2026-11-21; MOVING.md "After refine-move"). As built, "all": an inverting step is
+    # undone for every vertex, and a swap whose new tets invert at the current positions reverts every vertex to
+    # the request's. "local": only the vertices of the inverted tets go back (to the step's start, or to the
+    # request's positions), then the check again, up to LOCAL_ROUNDS times before the whole undo or revert.
+    "guard": "all",
+    "revert": "all",
+    # While a rebuild is in flight, each vertex kept within this fraction of its budget of where the request took
+    # it (1: no limit, as built), so the positions at the swap stay near the triangulated ones.
+    "pending_budget": 1.0,
+    # A swap waits at least this many iterations after its request: 0 on the card; on the CPU ball, where Qhull
+    # returns in a step, it stands in for lego's lag (median 54 on refine-move-lego).
+    "lag_min": 0,
 }
 INSIDE = 1e-4  # how far inside the cube's faces a vertex is kept
+LOCAL_ROUNDS = 8
+SAMPLE_EVERY = 50  # steps between samples of the share of vertices at their budget
+TINY = 1e-3  # a budget under this times the median is a sliver's: the vertex is all but pinned
+SLIVER = 1e-6  # a tet whose volume is under this times the median is a sliver (logged after re-meshes and swaps)
+
+
+def slivers(vertices: np.ndarray, tets: np.ndarray) -> int:
+    """How many tets have a volume under SLIVER times the median (Book, 2026-11-21: what the budget cannot
+    protect, since all four of a sliver's vertices may move)."""
+    if len(tets) == 0:
+        return 0
+    vol = np.abs(tetmesh.signed_volumes(np.asarray(vertices, np.float64), tets))
+    return int((vol < SLIVER * np.median(vol)).sum())
 
 
 def merged(overrides: dict | None) -> dict | None:
@@ -60,9 +85,12 @@ def merged(overrides: dict | None) -> dict | None:
         raise ValueError(f"unknown vertices fields: {sorted(bad)}")
     v = dict(VERTICES, **overrides)
     if not (v["lr"] > 0 and 0 < v["lr_final"] <= 1 and v["budget"] > 0 and 1 <= v["rebuild_min"] <= v["rebuild_max"]
-            and v["rebuild_growth"] >= 1 and 0 < v["rebuild_used"] <= 1 and v["freeze_last"] >= 0):
+            and v["rebuild_growth"] >= 1 and 0 < v["rebuild_used"] <= 1 and v["freeze_last"] >= 0
+            and v["guard"] in ("all", "local") and v["revert"] in ("all", "local") and 0 < v["pending_budget"] <= 1
+            and v["lag_min"] >= 0):
         raise ValueError("vertices: positive lr and budget, lr_final in (0, 1], 1 <= rebuild_min <= rebuild_max, "
-                         "rebuild_growth >= 1, rebuild_used in (0, 1], freeze_last >= 0")
+                         "rebuild_growth >= 1, rebuild_used in (0, 1], freeze_last >= 0, guard and revert all or "
+                         "local, pending_budget in (0, 1], lag_min >= 0")
     return v
 
 
@@ -89,7 +117,8 @@ class Motion:
         self.lr0 = cfg["lr"] * EDGE
         self.log = log.setdefault("vertices", {})
         self.log.update(lr_scaled=self.lr0, edge=EDGE, rebuilds=[], guard_undos=0, swap_reverts=0, budget_forced=0,
-                        freeze=None)
+                        freeze=None, guard_local=0, guard_vertices=0, swap_local=0, at_budget=[], steps=0,
+                        remesh_slivers=[])
         self.active = True
         self.executor = ThreadPoolExecutor(max_workers=1) if cfg["async"] else None
         self.pending = None
@@ -126,9 +155,14 @@ class Motion:
         budgets[:refine.CORNERS] = 0.0
         self.anchor = self.verts.detach().clone()
         self.budgets = torch.as_tensor(budgets, dtype=self.verts.dtype, device=self.fit.device)
+        movable = budgets > 0
+        median = float(np.median(budgets[movable])) if movable.any() else 0.0
+        self.tiny_share = float((budgets[movable] < TINY * median).mean()) if movable.any() else 0.0
 
     def positions(self) -> np.ndarray:
-        return self.verts.detach().cpu().numpy()
+        """A copy: on the CPU .numpy() shares the live tensor's memory, so a request's positions would follow the
+        vertices (and Qhull's thread would read them as they move); on the card .cpu() copied already."""
+        return self.verts.detach().cpu().numpy().copy()
 
     def sync(self) -> None:
         """The fit's mesh (and prepared planes) at the current positions, for tetref, the probe and snapshots."""
@@ -161,19 +195,25 @@ class Motion:
             self.opt.step()
             force = False
             with torch.no_grad():
-                delta = self.verts - self.anchor
-                norm = delta.norm(dim=1)
-                factor = torch.where(norm > self.budgets, self.budgets / norm.clamp_min(1e-30), torch.ones_like(norm))
-                self.verts.copy_(self.anchor + delta * factor[:, None])
+                if (self.pending is not None and self.pending[1] == self.generation
+                        and self.cfg["pending_budget"] < 1):
+                    # A rebuild of this vertex set in flight: a ball about the request's positions, inside the
+                    # anchor's (its radius at most the budget left there), so one projection meets both.
+                    left = self.budgets - (self.pending_snap - self.anchor).norm(dim=1)
+                    self.project(self.pending_snap, self.torch.minimum(self.cfg["pending_budget"] * self.budgets,
+                                                                       left.clamp_min(0)))
+                else:
+                    self.project(self.anchor, self.budgets)
                 self.verts.clamp_(-self.extent + INSIDE, self.extent - INSIDE)
                 self.verts[:refine.CORNERS] = self.anchor[:refine.CORNERS]
-                if (self.volumes(self.verts) <= 0).any():
-                    self.verts.copy_(prev)
-                    self.log["guard_undos"] += 1
-                    force = True
+                force = self.guard(prev)
                 movable = self.budgets > 0
                 used = ((self.verts - self.anchor).norm(dim=1) >= 0.99 * self.budgets) & movable
-                if movable.any() and float(used.float().sum() / movable.float().sum()) >= self.cfg["rebuild_used"]:
+                share = float(used.float().sum() / movable.float().sum()) if movable.any() else 0.0
+                if self.log["steps"] % SAMPLE_EVERY == 0:
+                    self.log["at_budget"].append([it, share, self.tiny_share])
+                self.log["steps"] += 1
+                if movable.any() and share >= self.cfg["rebuild_used"]:
                     if not force:
                         self.log["budget_forced"] += 1
                     force = True
@@ -182,12 +222,43 @@ class Motion:
                 self.request(it + 1)
         self.poll(it + 1)
 
+    def project(self, centre, radius) -> None:
+        """The vertices into balls of radius [V] about centre [V, 3]."""
+        delta = self.verts - centre
+        norm = delta.norm(dim=1)
+        factor = self.torch.where(norm > radius, radius / norm.clamp_min(1e-30), self.torch.ones_like(norm))
+        self.verts.copy_(centre + delta * factor[:, None])
+
+    def guard(self, prev) -> bool:
+        """No tet may go non-positive: with guard "all" any inverted tet undoes the whole step; with "local" the
+        vertices of the inverted tets go back to prev, then again, up to LOCAL_ROUNDS times before the whole undo.
+        True when the whole step was undone (a rebuild is then asked for)."""
+        torch = self.torch
+        bad = self.volumes(self.verts) <= 0
+        if not bad.any():
+            return False
+        if self.cfg["guard"] == "local":
+            back = torch.zeros(len(self.verts), dtype=torch.bool, device=self.verts.device)
+            for _ in range(LOCAL_ROUNDS):
+                vs = self.tets[bad].reshape(-1)
+                back[vs] = True
+                self.verts[vs] = prev[vs]
+                bad = self.volumes(self.verts) <= 0
+                if not bad.any():
+                    self.log["guard_local"] += 1
+                    self.log["guard_vertices"] += int(back.sum())
+                    return False
+        self.verts.copy_(prev)
+        self.log["guard_undos"] += 1
+        return True
+
     # --- rebuilds ------------------------------------------------------------------------------------------------
 
     def request(self, it: int) -> None:
         if self.pending is not None:
             return
         pos = self.positions()
+        self.pending_snap = self.torch.tensor(pos, device=self.fit.device)
         t0 = time.perf_counter()
         if self.executor is None:
             result = triangulate(pos, self.extent)
@@ -199,7 +270,7 @@ class Motion:
         if self.pending is None:
             return
         future, generation, asked, pos, t0 = self.pending
-        if not (wait or future.done()):
+        if not (wait or (future.done() and it >= asked + self.cfg["lag_min"])):
             return
         new = future.result()
         self.pending = None
@@ -208,22 +279,46 @@ class Motion:
         self.swap(new, pos, asked, it, time.perf_counter() - t0)
 
     def swap(self, new: tetmesh.TetMesh, snap: np.ndarray, asked: int, it: int, seconds: float) -> None:
+        """The new tets (Delaunay at snap, the request's positions) at the positions now if all are positive there;
+        else, with revert "local", now with the vertices of the inverted tets back at snap, repeated up to
+        LOCAL_ROUNDS times; else (or if that does not clear them) every vertex at snap (a revert)."""
         now = self.positions()
-        reverted = not (tetmesh.signed_volumes(now, new.tets) > 0).all()
-        pos = snap if reverted else now
+        bad = tetmesh.signed_volumes(now, new.tets) <= 0
+        inverted = int(bad.sum())
+        pos, back, local = now, np.zeros(len(now), bool), False
+        if inverted and self.cfg["revert"] == "local":
+            pos = now.copy()
+            for _ in range(LOCAL_ROUNDS):
+                vs = np.unique(new.tets[bad])
+                back[vs] = True
+                pos[vs] = snap[vs]
+                bad = tetmesh.signed_volumes(pos, new.tets) <= 0
+                if not bad.any():
+                    break
+            local = not bad.any()
+        reverted = bool(inverted) and not local
         if reverted:
+            pos, back = snap, np.ones(len(now), bool)
             self.log["swap_reverts"] += 1
+        elif local:
+            self.log["swap_local"] += 1
         old = self.fit.mesh
         index = refine.match_tets(old.tets, new.tets)
         matched = index >= 0
         if not matched.all():
-            # The old tets are positive at pos too (at now by the guard; at snap, a revert's, as they were when it
-            # was taken), so both the new centroids and the old mesh are taken at pos.
-            cent = refine.centroids(pos, new.tets[~matched])
-            located, _ = refine.locate(pos, old.tets, old.neighbors, cent)
+            # The old tets are positive at now (the guard) and at snap (as they were when it was taken), so at pos
+            # when it is either; a local revert mixes the two, and where that leaves an old tet non-positive the
+            # transfer is taken at now instead.
+            geo = pos
+            if local and not (tetmesh.signed_volumes(pos, old.tets) > 0).all():
+                geo = now
+            cent = refine.centroids(geo, new.tets[~matched])
+            located, _ = refine.locate(geo, old.tets, old.neighbors, cent)
             index[~matched] = located
         used = float(np.max(np.linalg.norm(now - self.anchor.cpu().numpy(), axis=1)
                             / np.maximum(self.budgets.cpu().numpy(), 1e-30), initial=0.0, where=self.budgets.cpu().numpy() > 0))
+        moved = np.linalg.norm(now - snap, axis=1)  # the motion made while Qhull ran
+        lost = np.linalg.norm(now - pos, axis=1)  # the part of it the swap threw away
         self.fit.set_mesh(mesh_at(pos, new.tets, new.neighbors, self.extent))
         self.fit.remap(index, footprint=np.where(matched, 1.0, 0.5), moments="zero")
         self.set_vertices(pos, np.arange(len(pos)))
@@ -233,7 +328,11 @@ class Motion:
         self.log["rebuilds"].append({"asked": asked, "applied": it, "lag_iterations": it - asked, "seconds": seconds,
                                      "tets": int(len(new.tets)),
                                      "matched": float(matched.mean()) if len(matched) else 1.0,
-                                     "reverted": bool(reverted), "budget_used_max": used})
+                                     "reverted": bool(reverted), "budget_used_max": used, "inverted": inverted,
+                                     "local": bool(local), "vertices_back": int(back.sum()),
+                                     "moved_sum": float(moved.sum()), "lost_sum": float(lost.sum()),
+                                     "moved_max": float(moved.max(initial=0.0)), "lost_max": float(lost.max(initial=0.0)),
+                                     "slivers": slivers(pos, new.tets)})
 
     def rebuild_now(self, it: int) -> None:
         """Waits for any rebuild in flight (dropped: it is of older positions) and swaps in one of the positions
@@ -251,6 +350,8 @@ class Motion:
         self.generation += 1
         old_index = np.concatenate([np.arange(refine.CORNERS), kept_old, np.full(added, -1)]).astype(np.int64)
         self.set_vertices(self.fit.mesh.vertices, old_index)
+        self.log["remesh_slivers"].append([it, slivers(self.fit.mesh.vertices, self.fit.mesh.tets),
+                                           int(len(self.fit.mesh.tets))])
         self.interval = self.cfg["rebuild_min"]
         self.next_at = it + self.interval
 

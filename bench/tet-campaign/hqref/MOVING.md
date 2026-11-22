@@ -158,7 +158,9 @@ Refinement and motion together: a re-mesh syncs the mesh to the current position
 moments to the kept vertices (the added ones at zero), drops any rebuild in flight and starts the cadence again.
 The density demand refinement accumulates is carried through every rebuild with the tets (Fit.per_tet).
 On the CPU ball (40 px, refine, 480 iterations, freeze_last 60): test 28.94 dB fixed, 29.59 moving (sync rebuilds),
-29.42 (async); the train-test gap 1.86 then about 2.5 dB, to watch; 31 to 34 rebuilds, no guard undo, no revert;
+29.42 (async; **invalid**, see "After refine-move": on the CPU the request's positions were the live vertices, so
+Qhull's thread read them as they moved and a revert reverted nothing; the sync figure, asked and swapped in one step,
+is unaffected); the train-test gap 1.86 then about 2.5 dB, to watch; 31 to 34 rebuilds, no guard undo, no revert;
 the in-fit cross-check against tetref 132 to 158 dB. study.py's refine-move is refine-cuda (refine-holdout on the CUDA trainer,
 max_tets 6M, near refine-lego's 5.75M) with moving vertices, so the pair differs only in the motion; refine-cuda
 against refine-holdout shows the renderer and its growth. Both wait for Book's review of calib-2 and the holdout
@@ -208,3 +210,44 @@ hull-300k and fitted, with geomref32 as the vertices' control. The vertices pass
 at most VERTEX_MARGIN (1.5, Book's to set) times geomref32's, since the CUDA and PyTorch sums run in different
 orders and rel L2 is outlier-dominated. Per vertex, where_bad by visibility and by star edge length, and the ten
 worst vertices' share of the squared error.
+
+## After refine-move (2026-11-21)
+
+refine-move-lego (5f68038) tested 28.97 against refine-cuda's 27.91 on 4.72M tets, but its log shows the motion
+throttled (Book's review):
+- 223 rebuilds, 191 reverted. The 32 that were not: one at 188, 30 in a row from 3002 to 4444 and the freeze, and every
+  one of the 3002 to 4444 run has budget_used_max 0 (no vertex had moved). Every swap after real motion reverted.
+- The guard was all-or-nothing: one inverted tet undid every vertex's step. The 3002 to 4444 stretch (re-mesh 2 to 3,
+  about 1450 steps) is most of the 2165 undos.
+- budget_forced on 11,574 of about 18,000 moving steps, so a request went out right after each swap, and a revert
+  returned every vertex to the request's positions: about one step of each 54-iteration lag survived.
+
+**A CPU bug found on the way.** Motion.positions() returned .cpu().numpy(), which on the CPU shares the live tensor's
+memory: a request's positions followed the vertices, Qhull's thread read them while they moved, and a revert reverted
+nothing. On the card .cpu() copies, so the lego runs are unaffected; the async ball number above is invalid. Now a
+copy, tested.
+
+**The knobs** (VERTICES, as built by default): guard and revert "local" (only the vertices of the inverted tets go back,
+to the step's start or to the request's positions, up to LOCAL_ROUNDS rounds before the whole undo or revert);
+pending_budget (while a rebuild is in flight, a ball about the request's positions inside the anchor's); lag_min (the
+ball's stand-in for lego's Qhull lag). The log adds per rebuild the inverted count, whether it was local, the vertices
+sent back, the motion made while Qhull ran and the part lost, and the slivers (tets under SLIVER of the median volume);
+the at-budget share every SAMPLE_EVERY steps; the slivers after each re-mesh.
+
+**The CPU ball** (jitter, refine 150 points to 16k tets, 1440 iterations, lag_min 50, 2 seeds; test, held-out):
+
+| arm | train | held-out | test | revert_share | motion lost |
+|---|---|---|---|---|---|
+| jit, no motion | 33.44 | 27.98 | 31.04 | | |
+| as built | 33.76 | 28.25 | 31.36 | 0.41 | 51% |
+| local revert | 33.81 | 28.22 | 31.35 | 0 | 0.3% |
+| local revert and guard | 33.63 | 28.01 | 31.05 | 0 | 0.4% |
+| pending budget 0.5 | 33.84 | 28.44 | 31.44 | 0.19 | 30% |
+| budget 0.5 | 33.60 | 28.28 | 31.33 | 0.31 | 46% |
+| local revert and guard, budget 0.5 | 34.36 | 28.65 | 31.69 | 0 | 0.5% |
+
+Run to run the ball moves about 0.3 dB (the two "local" arms behave identically there, the guard never firing, and
+differ by that much: the async timing). The ball has no slivers and no guard undos without the 0.5 budget, so it does
+not show lego's failure; the last arm led in three paired runs (test +0.50, +0.16, +0.31). Book picked it:
+refine-jit-move2 is refine-jit-move with revert and guard "local" and budget 0.5, and lego decides. A sliver-aware
+budget waits for lego's sliver counts.

@@ -66,10 +66,11 @@ COLOR_FACTOR = {"tet": 1.0, "corner": 1.5, "vertex": 1.5}
 # LPIPS in the gsplat env, one step over the snapshots: measured 17 s for 2 snapshots (smoke2), 75 to 91 s for 5 or 6.
 LPIPS_BASE_SECONDS = 30
 LPIPS_SECONDS = 15
-# Beyond the fit's loop seconds: hull, re-meshes (scoring 100 views, Delaunay, transfer) and snapshots. Measured 400 s
-# on refine-holdout-lego (7790 s wall, 7390 s loop) with tetref's probe; three times that, since the CUDA arms' re-meshes
-# at 6M tets and refine-move's rebuilds are not measured yet.
-PAUSE_SECONDS = 1200
+# Beyond the fit's loop seconds: hull, re-meshes (scoring 100 views, Delaunay, transfer) and snapshots. Measured as fit
+# wall less loop: 400 s on refine-holdout-lego (tetref's probe); on the CUDA trainer 282 (refine-cuda), 293
+# (refine-cuda-jitter), 286 (its 40k) and 308 s (refine-move, its rebuilds inside the loop). 1.5 times the largest, as
+# the scoring limits: 600.
+PAUSE_SECONDS = 600
 FIGURE_VIEWS = ("r_0", "r_50", "r_150")
 # The added-point figures: r_0 looks down on ship's deck; r_50 and r_100 see its rigging against the sky.
 ADDED_VIEWS = ("r_0", "r_50", "r_100")
@@ -150,15 +151,27 @@ ARMS.update({
 # colour do to an overfit model is not what they do to a jittered one, so every later arm is _JIT plus its one field;
 # the refine-cuda-* arms above stay, unscheduled. refine-jit-move's cap is refine-move's. The run length is measured on
 # refine-cuda-jitter itself with the overrides (README).
+# 40k iterations from here (Book, 2026-11-21): refine-cuda-jitter at 40k (refine-cuda-jitter-40k-lego) tested 29.36,
+# +0.41 over its 20k, flattening. The refine-jit arms run 40k with snapshots at 10k, 20k and 30k; the re-meshes stay at
+# 1500 to 9000 and the rate decays over the 40k. Their caps from the measured loops: refine-cuda-jitter-40k 6638 s
+# (12000, 1.8x); refine-move 6753 s for 20k (21000 for 40k, 1.55x); the vertex layout is not timed on the card (18000).
+# _JIT stays refine-cuda-jitter's own recipe (20k), the 20k baseline; refine-jit is _JIT at 40k, the new baseline.
 _JIT = dict(_CUDA, jitter=True)
+_JIT40 = dict(_JIT, iterations=40000, snapshots=[10000, 20000, 30000])
 ARMS.update({
-    "refine-jit-tv-lo": {"recipe": dict(_JIT, tv={"density": 2.5e-3, "color": 2.5e-3}), "fit_seconds": 6000,
+    "refine-jit": {"recipe": dict(_JIT40), "fit_seconds": 12000, "expect_tets": 6_000_000},
+    "refine-jit-tv-lo": {"recipe": dict(_JIT40, tv={"density": 2.5e-3, "color": 2.5e-3}), "fit_seconds": 12000,
                          "expect_tets": 6_000_000},
-    "refine-jit-tv-hi": {"recipe": dict(_JIT, tv={"density": 1e-2, "color": 1e-2}), "fit_seconds": 6000,
+    "refine-jit-tv-hi": {"recipe": dict(_JIT40, tv={"density": 1e-2, "color": 1e-2}), "fit_seconds": 12000,
                          "expect_tets": 6_000_000},
-    "refine-jit-sh1lo": {"recipe": dict(_JIT, lr_sh1=0.0005), "fit_seconds": 6000, "expect_tets": 6_000_000},
-    "refine-jit-vertex": {"recipe": dict(_JIT, color="vertex"), "fit_seconds": 9000, "expect_tets": 6_000_000},
-    "refine-jit-move": {"recipe": dict(_JIT, vertices={}), "fit_seconds": 9000, "expect_tets": 6_000_000},
+    "refine-jit-sh1lo": {"recipe": dict(_JIT40, lr_sh1=0.0005), "fit_seconds": 12000, "expect_tets": 6_000_000},
+    "refine-jit-vertex": {"recipe": dict(_JIT40, color="vertex"), "fit_seconds": 18000, "expect_tets": 6_000_000},
+    "refine-jit-move": {"recipe": dict(_JIT40, vertices={}), "fit_seconds": 21000, "expect_tets": 6_000_000},
+    # The motion unthrottled (Book, 2026-11-21; MOVING.md "After refine-move"): on refine-move-lego every swap after
+    # real motion reverted and the all-or-nothing guard froze the vertices for about 1450 steps after a re-mesh. Local
+    # revert and guard (only the vertices of inverted tets go back) with the budget at 0.5: "agc" on the CPU ball.
+    "refine-jit-move2": {"recipe": dict(_JIT40, vertices={"revert": "local", "guard": "local", "budget": 0.5}),
+                         "fit_seconds": 21000, "expect_tets": 6_000_000},
 })
 
 
