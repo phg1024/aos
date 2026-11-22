@@ -263,3 +263,19 @@ were not saved, so this is unconfirmed; the counters below confirm or refute it 
 gradient is not finite takes none that step (nonfinite_grads counts them); a step that leaves any vertex non-finite
 is undone whole and those vertices' moments zeroed (nonfinite_steps); the guard treats a non-finite volume as
 inverted.
+
+**refine-jit-move2-r2-lego (42e5393) died at 4220 on a NaN loss**, nonfinite_grads and nonfinite_steps both 0: the
+vertices stayed finite, so the NaN came downstream of them (Book's hypothesis: a tet the local guard keeps positive
+but near-degenerate, whose float32 planes, heights or n . d then go 0/0 in the render). Two changes, both after Book's
+review:
+- fit.py stops at the first non-finite loss or param gradient, before Adam spreads it, and dumps the state
+  (OUT/nonfinite.npz: positions, tets, params, grads, the view, its jitter and background; nonfinite.json: which
+  tensors are non-finite, the planes recomputed in float32 and float64, the mesh's smallest volumes and heights).
+  nonfinite_repro.py traces a dump on the CPU. A rerun of refine-jit-move2 on this commit gives the dump.
+- moving.py "degenerate" (off by default): a tet that becomes degenerate (volume under SLIVER of the anchor's median,
+  or smallest height under HEIGHT_FLOOR of its median) counts as inverted in the step guard and the swap check; one
+  already degenerate where the step or the triangulation started does not. refine-jit-move3 is move2 with it. On the
+  CPU ball (move2 settings, 2 seeds): test 31.84 against 31.57, held-out 28.68 against 28.31, no non-finite value in
+  either; the guard sent back 446 vertex-steps against 28.
+The ball never produced a NaN, so it shows the guard is harmless and maybe helpful, not that it is the fix: the dump
+decides that.

@@ -513,6 +513,56 @@ def premultiplied(scene_dir: Path, split: str, size: int):
     return np.stack(colours), np.stack(alphas)
 
 
+def finite_report(t) -> dict:
+    """{"nonfinite": count, "size": n} of a tensor (or None)."""
+    import torch
+    if t is None:
+        return None
+    t = t.detach()
+    return {"nonfinite": int((~torch.isfinite(t)).sum()), "size": int(t.numel())}
+
+
+def dump_nonfinite(out: Path, fit: "Fit", it: int, view: int, cam: dict, background: float, img, loss,
+                   kind: str) -> dict:
+    """The state at the first non-finite loss or gradient (Book, 2026-11-21, after refine-jit-move2-r2-lego):
+    OUT/nonfinite.npz with the positions, tets, params, their grads, the view, its jitter and background, and a
+    report of which tensors are not finite, the planes (normals, offsets, heights) recomputed from the positions in
+    float32 and in float64, sigma, the image and the loss; the mesh's smallest volumes and heights. Returned for
+    fit.json; nonfinite_repro.py reproduces the render from the npz on the CPU in float64."""
+    import torch
+    import geomref
+    pos = fit.motion.positions() if fit.moving() else np.asarray(fit.mesh.vertices)
+    tets = np.asarray(fit.mesh.tets)
+    arrays = {"vertices": pos, "tets": tets, "iteration": np.int64(it), "view": np.int64(view),
+              "background": np.float64(background), "w2c": np.asarray(cam["w2c"]), "K": np.asarray(cam["K"]),
+              "width": np.int64(cam["width"]), "height": np.int64(cam["height"])}
+    if cam.get("jitter") is not None:
+        arrays["jitter"] = torch.as_tensor(cam["jitter"]).cpu().numpy()
+    report = {"kind": kind, "iteration": it, "view": view, "loss": finite_report(loss), "image": finite_report(img),
+              "params": {}, "grads": {}}
+    for k, v in fit.params.items():
+        arrays[f"param_{k}"] = v.detach().cpu().numpy()
+        report["params"][k] = finite_report(v)
+        if v.grad is not None:
+            arrays[f"grad_{k}"] = v.grad.detach().cpu().numpy()
+            report["grads"][k] = finite_report(v.grad)
+    if fit.moving() and fit.motion.verts.grad is not None:
+        report["grads"]["vertices"] = finite_report(fit.motion.verts.grad)
+    report["sigma"] = finite_report(torch.nn.functional.softplus(fit.params["density"]))
+    for dtype in (torch.float32, torch.float64):
+        planes = geomref.planes(torch.as_tensor(pos, dtype=dtype), tets)
+        report[f"planes_{str(dtype)[6:]}"] = {k: finite_report(planes[k]) for k in ("normals", "offsets", "heights")}
+    vol = np.abs(tetmesh.signed_volumes(np.asarray(pos, np.float64), tets))
+    hmin = refine.tet_heights(np.asarray(pos, np.float64), tets).min(axis=1)
+    report["mesh"] = {"tets": int(len(tets)), "volume_min": float(vol.min()), "volume_median": float(np.median(vol)),
+                      "height_min": float(hmin.min()), "height_median": float(np.median(hmin)),
+                      "volume_under_1e-6_median": int((vol < 1e-6 * np.median(vol)).sum()),
+                      "height_under_1e-3_median": int((hmin < 1e-3 * np.median(hmin)).sum())}
+    np.savez(out / "nonfinite.npz", **arrays)
+    (out / "nonfinite.json").write_text(json.dumps(report, indent=1))
+    return report
+
+
 def fit_out(log: dict) -> Path:
     return Path(log["out"])
 
@@ -539,7 +589,8 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         colour, alpha = torch.as_tensor(colour, device=device), torch.as_tensor(alpha, device=device)
     t0 = time.perf_counter()
     region = hull.scene_hull(scene_dir)  # the visual hull: the object is inside it
-    mesh = hull.build(scene_dir, scene_dir.name, recipe["points"], recipe["placement"], hull=region)
+    import placement as hqplacement  # hull.build, or its margin-weighted twin when placement has outer_voxels
+    mesh = hqplacement.build(scene_dir, scene_dir.name, recipe["points"], recipe["placement"], region=region)
     log["mesh_seconds"] = time.perf_counter() - t0
     fit = Fit(recipe, mesh, device)
     if recipe["vertices"] is not None:
@@ -651,6 +702,14 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             loss = loss + tv_penalty(fit.params, fit.pairs, recipe["tv"])
         fit.optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        # Stop at the first non-finite loss or param gradient, before Adam spreads it, with the state dumped.
+        bad = not math.isfinite(loss.item()) or any(
+            p.grad is not None and not bool(torch.isfinite(p.grad).all()) for p in fit.params.values())
+        if bad:
+            log["nonfinite"] = dump_nonfinite(out, fit, it, i, cam, b if recipe["background"] == "random" else
+                                              spec.BACKGROUND, img, loss, "loss or gradient")
+            write()
+            raise RuntimeError(f"a non-finite loss or gradient at iteration {it} (state in nonfinite.npz)")
         # Density is per tet in every layout, so the demand accumulates whenever refinement is on (refine-vertex
         # included; the corner layout comes after the last re-mesh).
         if fit.params["density"].grad is not None and recipe["refine"] is not None:

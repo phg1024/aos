@@ -460,6 +460,74 @@ class FitTest(unittest.TestCase):
             fit = self.fitmod.Fit(dict(self.recipe, renderer="tetref"), tetmesh.build(60, seed=1), "cpu")
             fit.render(dict(tetloop.camera(blender.load_split(self.scene, "train", SIZE), 0), jitter=None))
 
+    def test_a_nonfinite_loss_stops_the_fit_with_its_state_dumped(self):
+        import nonfinite_repro
+        import torch
+        out = self.root / "nan"
+        real = self.fitmod.Fit.render
+        calls = {"n": 0}
+
+        def render(fit, camera, params=None, fixed=False, background=1.0):
+            img = real(fit, camera, params, fixed, background)
+            if not fixed:
+                calls["n"] += 1
+                if calls["n"] == 5:
+                    img = img * float("nan")
+            return img
+        self.fitmod.Fit.render = render
+        try:
+            with self.assertRaisesRegex(RuntimeError, "non-finite"):
+                self.fitmod.run(self.scene, out, dict(self.recipe, renderer="torch", refine=None, corner_at=None,
+                                                      snapshots=[], jitter=True), "cpu")
+        finally:
+            self.fitmod.Fit.render = real
+        log = json.loads((out / "fit.json").read_text())
+        rep = log["nonfinite"]
+        self.assertEqual(rep["iteration"], 4)
+        self.assertGreater(rep["loss"]["nonfinite"], 0)
+        self.assertEqual(rep["params"]["density"]["nonfinite"], 0)  # caught before Adam spread it
+        self.assertEqual(rep["planes_float64"]["normals"]["nonfinite"], 0)
+        z = np.load(out / "nonfinite.npz")
+        self.assertIn("jitter", z.files)
+        self.assertEqual(int(z["iteration"]), 4)
+        r = nonfinite_repro.analyse(out / "nonfinite.npz", render=True)
+        self.assertEqual(r["planes_float32"]["tets"], 0)
+        self.assertEqual(r["render_trainer32"]["nonfinite_pixels"], 0)  # the dumped state itself renders finite
+        self.assertEqual(r["param_density"]["rows"], 0)
+
+    def test_the_ficus_checks_on_the_ball(self):
+        import ficus_checks
+        import hull
+        out = self.root / "checks"
+        r = ficus_checks.reproject(self.scene, out, views=3)
+        self.assertEqual(len(r["views"]), 3)
+        self.assertGreater(r["recall_min"], 0.95)  # a ball's hull covers its masks
+        self.assertGreaterEqual(r["recall_dilated_min"], r["recall_min"])
+        self.assertTrue((out / f"reproject-{r['views'][0]['view']}.png").exists())
+        snap = self.log["snapshots"][-1]
+        o = ficus_checks.opacity(self.scene, self.out / snap["mesh"], self.out / snap["model"], out, canopy_z=0.0)
+        self.assertGreater(o["region"]["tets"], o["canopy"]["tets"])
+        self.assertEqual(sum(map(sum, o["region"]["counts"])), o["region"]["tets"])
+        # placement.place at outer_voxels 1 is hull.place point for point; at 4 more of the points sit in the margin
+        import placement
+        n = 16
+        core = hull.scene_hull(self.scene, n)
+        region = hull.dilate(core, n, hull.MARGIN_VOXELS)
+        a = hull.place(region, n, 500, np.random.default_rng(3), hull=core)
+        b = placement.place(region, n, 500, np.random.default_rng(3), hull_mask=core, outer_voxels=1.0)
+        c = placement.place(region, n, 500, np.random.default_rng(3), hull_mask=core, outer_voxels=4.0)
+        np.testing.assert_array_equal(a, b)
+        self.assertGreater((~hull.lookup(core, n, c[:400])).sum(), (~hull.lookup(core, n, a[:400])).sum())
+        # build() without outer_voxels is hull.build itself; with it, the same meta and another mesh
+        m0 = placement.build(self.scene, "ball", 300, None, region=hull.scene_hull(self.scene))
+        h0 = hull.build(self.scene, "ball", 300, hull=hull.scene_hull(self.scene))
+        self.assertEqual(m0.meta["sha256"], h0.meta["sha256"])
+        m4 = placement.build(self.scene, "ball", 300, dict(hull.PLACEMENT, outer_voxels=4.0),
+                             region=hull.scene_hull(self.scene))
+        self.assertNotEqual(m4.meta["sha256"], h0.meta["sha256"])
+        self.assertEqual(m4.meta["placement"]["outer_voxels"], 4.0)
+        self.assertEqual(m4.meta["hull"]["sha256"], h0.meta["hull"]["sha256"])
+
     def test_the_tv_penalty(self):
         import torch
         pairs = torch.as_tensor(self.fitmod.face_pairs(np.array([[1, -1, 2, -1], [0, -1, -1, -1], [0, -1, -1, -1]])))
@@ -617,6 +685,23 @@ class StudyPlanTest(unittest.TestCase):
         self.assertEqual(m2["vertices"], st.arm_plan("refine-jit-move2")["merged"]["vertices"])
         self.assertEqual((st.ARMS["refine-js-vertex"]["fit_seconds"], st.ARMS["refine-js-move2"]["fit_seconds"]),
                          (18000, 21000))
+
+    def test_refine_jit_move3_adds_the_degenerate_guard_to_move2(self):
+        st = self.study
+        a, b = st.arm_plan("refine-jit-move2")["merged"], st.arm_plan("refine-jit-move3")["merged"]
+        self.assertEqual({k for k in b if b[k] != a[k]}, {"vertices"})
+        self.assertEqual({k for k in b["vertices"] if b["vertices"][k] != a["vertices"][k]}, {"degenerate"})
+        self.assertTrue(b["vertices"]["degenerate"])
+
+    def test_the_placement_arms_differ_from_refine_js_in_placement(self):
+        import hull
+        st = self.study
+        js = st.arm_plan("refine-js")["merged"]
+        for name, diff in (("refine-js-margin", {"outer_voxels": 4.0}), ("refine-js-fill", {"mode": "fill"})):
+            m = st.arm_plan(name)["merged"]
+            self.assertEqual({k for k in m if m[k] != js[k]}, {"placement"}, name)
+            self.assertEqual(m["placement"], dict(hull.PLACEMENT, **diff), name)
+        self.assertNotIn("outer_voxels", hull.PLACEMENT)  # the frozen placement is unchanged
 
     def test_the_ship_budget_arm_differs_from_refine_jit_in_its_budget(self):
         st = self.study
@@ -1548,6 +1633,39 @@ class MovingTest(unittest.TestCase):
         self.assertTrue(torch.equal(m.verts.detach()[13], prev[13]))
         self.assertTrue(bool(torch.isfinite(m.verts).all()))
 
+    def test_a_tet_made_degenerate_counts_as_inverted(self):
+        """"degenerate": a step that leaves a tet positive but under the height floor is sent back like an
+        inverting one; a tet already under the floor at the step's start is not."""
+        torch = self.torch
+        for degenerate in (True, False):
+            f, log = self.new_fit(guard="local", degenerate=degenerate)
+            m = f.motion
+            tets = np.asarray(f.mesh.tets)
+            pos = m.positions().astype(np.float64)
+            t = int(np.nonzero((tets == 8).any(1))[0][0])
+            j = int(np.nonzero(tets[t] == 8)[0][0])
+            face = [tets[t][k] for k in range(4) if k != j]
+            n = np.cross(pos[face[1]] - pos[face[0]], pos[face[2]] - pos[face[0]])
+            n /= np.linalg.norm(n)
+            toward = -np.sign(np.dot(pos[8] - pos[face[0]], n)) * n  # toward the opposite face
+            star = refine.vertex_budgets(pos, tets, 1.0)[8]
+            with torch.no_grad():
+                prev = m.verts.detach().clone()
+                m.verts[8] += torch.as_tensor(0.1 * star * toward, dtype=m.verts.dtype)
+            now = m.positions().astype(np.float64)
+            self.assertTrue((tetmesh.signed_volumes(now, tets) > 0).all())  # nothing inverted
+            h_prev = refine.tet_heights(prev.double().numpy(), tets).min(1)
+            h_now = refine.tet_heights(now, tets).min(1)
+            m.h_floor = float(h_now[t]) * 1.0001
+            self.assertGreater(h_prev[t], m.h_floor)  # tet t went under the floor in this step
+            self.assertTrue((h_prev < m.h_floor).any())  # and some tets were under it already: exempt
+            np.testing.assert_array_equal(m.degenerate_mask(m.verts.detach()).numpy(),
+                                          self.moving.degenerate_np(now, tets, m.vol_floor, m.h_floor))
+            with torch.no_grad():
+                self.assertFalse(m.guard(prev))
+            moved_back = torch.equal(m.verts.detach()[8], prev[8])
+            self.assertEqual(moved_back, degenerate, degenerate)
+
     def test_slivers_are_counted(self):
         v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1e-9], [2, 0, 0], [0, 2, 0], [0, 0, 2]], float)
         tets = np.array([[0, 1, 2, 3], [0, 1, 2, 4], [0, 5, 6, 7], [1, 5, 6, 7]])
@@ -1659,6 +1777,7 @@ class MovingTest(unittest.TestCase):
                     {"vertices": {"budget": 0}, "renderer": "torch"},
                     {"vertices": {"guard": "some"}, "renderer": "torch"}, {"vertices": {"revert": 1}, "renderer": "torch"},
                     {"vertices": {"pending_budget": 0}, "renderer": "torch"},
-                    {"vertices": {"lag_min": -1}, "renderer": "torch"}):
+                    {"vertices": {"lag_min": -1}, "renderer": "torch"},
+                    {"vertices": {"degenerate": 1}, "renderer": "torch"}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 m(bad)

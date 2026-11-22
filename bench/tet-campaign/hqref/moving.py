@@ -60,12 +60,26 @@ VERTICES = {
     # A swap waits at least this many iterations after its request: 0 on the card; on the CPU ball, where Qhull
     # returns in a step, it stands in for lego's lag (median 54 on refine-move-lego).
     "lag_min": 0,
+    # Degenerate tets count as inverted (Book, 2026-11-22, after refine-jit-move2-r2-lego's NaN): in the step guard
+    # and the swap check, a tet that becomes degenerate (volume under SLIVER times the anchor's median, or smallest
+    # height under HEIGHT_FLOOR times its median) is treated as an inverted one; a tet already degenerate where the
+    # step (or the triangulation) started is not.
+    "degenerate": False,
 }
 INSIDE = 1e-4  # how far inside the cube's faces a vertex is kept
 LOCAL_ROUNDS = 8
 SAMPLE_EVERY = 50  # steps between samples of the share of vertices at their budget
 TINY = 1e-3  # a budget under this times the median is a sliver's: the vertex is all but pinned
 SLIVER = 1e-6  # a tet whose volume is under this times the median is a sliver (logged after re-meshes and swaps)
+HEIGHT_FLOOR = 1e-3  # with "degenerate", a smallest height under this times the median is degenerate too
+
+
+def degenerate_np(vertices: np.ndarray, tets: np.ndarray, vol_floor: float, h_floor: float) -> np.ndarray:
+    """[T] bool, as Motion.degenerate_mask, in numpy float64."""
+    p64 = np.asarray(vertices, np.float64)
+    vol = np.abs(tetmesh.signed_volumes(p64, tets))
+    hmin = refine.tet_heights(p64, tets).min(axis=1)
+    return (vol < vol_floor) | (hmin < h_floor)
 
 
 def slivers(vertices: np.ndarray, tets: np.ndarray) -> int:
@@ -87,10 +101,10 @@ def merged(overrides: dict | None) -> dict | None:
     if not (v["lr"] > 0 and 0 < v["lr_final"] <= 1 and v["budget"] > 0 and 1 <= v["rebuild_min"] <= v["rebuild_max"]
             and v["rebuild_growth"] >= 1 and 0 < v["rebuild_used"] <= 1 and v["freeze_last"] >= 0
             and v["guard"] in ("all", "local") and v["revert"] in ("all", "local") and 0 < v["pending_budget"] <= 1
-            and v["lag_min"] >= 0):
+            and v["lag_min"] >= 0 and isinstance(v["degenerate"], bool)):
         raise ValueError("vertices: positive lr and budget, lr_final in (0, 1], 1 <= rebuild_min <= rebuild_max, "
                          "rebuild_growth >= 1, rebuild_used in (0, 1], freeze_last >= 0, guard and revert all or "
-                         "local, pending_budget in (0, 1], lag_min >= 0")
+                         "local, pending_budget in (0, 1], lag_min >= 0, degenerate true or false")
     return v
 
 
@@ -155,6 +169,12 @@ class Motion:
         budgets[:refine.CORNERS] = 0.0
         self.anchor = self.verts.detach().clone()
         self.budgets = torch.as_tensor(budgets, dtype=self.verts.dtype, device=self.fit.device)
+        p64 = np.asarray(pos, np.float64)
+        tets = np.asarray(self.fit.mesh.tets)
+        vol = np.abs(tetmesh.signed_volumes(p64, tets))
+        hmin = refine.tet_heights(p64, tets).min(axis=1)
+        self.vol_floor = SLIVER * float(np.median(vol)) if len(vol) else 0.0
+        self.h_floor = HEIGHT_FLOOR * float(np.median(hmin)) if len(hmin) else 0.0
         movable = budgets > 0
         median = float(np.median(budgets[movable])) if movable.any() else 0.0
         self.tiny_share = float((budgets[movable] < TINY * median).mean()) if movable.any() else 0.0
@@ -248,13 +268,32 @@ class Motion:
         factor = self.torch.where(norm > radius, radius / norm.clamp_min(1e-30), self.torch.ones_like(norm))
         self.verts.copy_(centre + delta * factor[:, None])
 
+    def degenerate_mask(self, verts):
+        """[T] bool: tets under the volume floor or with a smallest height under the height floor (float64)."""
+        torch = self.torch
+        p = verts.double()[self.tets]
+        vol = ((p[:, 1] - p[:, 0]) * torch.linalg.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 0])).sum(-1).abs() / 6.0
+        area = torch.zeros(len(p), dtype=torch.float64, device=p.device)
+        for i in range(4):
+            a, b, c = (p[:, j] for j in range(4) if j != i)
+            area = torch.maximum(area, 0.5 * torch.linalg.cross(b - a, c - a).norm(dim=-1))
+        hmin = 3.0 * vol / area.clamp_min(1e-300)
+        return (vol < self.vol_floor) | (hmin < self.h_floor)
+
     def guard(self, prev) -> bool:
         """No tet may go non-positive: with guard "all" any inverted tet undoes the whole step; with "local" the
         vertices of the inverted tets go back to prev, then again, up to LOCAL_ROUNDS times before the whole undo.
         True when the whole step was undone (a rebuild is then asked for)."""
         torch = self.torch
-        vol = self.volumes(self.verts)
-        bad = ~(vol > 0)  # NaN fails too
+        degenerate = self.cfg["degenerate"]
+        was = self.degenerate_mask(prev) if degenerate else None
+
+        def failing():
+            out = ~(self.volumes(self.verts) > 0)  # NaN fails too
+            if degenerate:
+                out |= self.degenerate_mask(self.verts) & ~was
+            return out
+        bad = failing()
         if not bad.any():
             return False
         if self.cfg["guard"] == "local":
@@ -263,7 +302,7 @@ class Motion:
                 vs = self.tets[bad].reshape(-1)
                 back[vs] = True
                 self.verts[vs] = prev[vs]
-                bad = ~(self.volumes(self.verts) > 0)
+                bad = failing()
                 if not bad.any():
                     self.log["guard_local"] += 1
                     self.log["guard_vertices"] += int(back.sum())
@@ -303,7 +342,16 @@ class Motion:
         else, with revert "local", now with the vertices of the inverted tets back at snap, repeated up to
         LOCAL_ROUNDS times; else (or if that does not clear them) every vertex at snap (a revert)."""
         now = self.positions()
-        bad = tetmesh.signed_volumes(now, new.tets) <= 0
+        if self.cfg["degenerate"]:
+            floors = (self.vol_floor, self.h_floor)
+            was = degenerate_np(snap, new.tets, *floors)
+
+            def failing(at):
+                return ~(tetmesh.signed_volumes(at, new.tets) > 0) | (degenerate_np(at, new.tets, *floors) & ~was)
+        else:
+            def failing(at):
+                return ~(tetmesh.signed_volumes(at, new.tets) > 0)
+        bad = failing(now)
         inverted = int(bad.sum())
         pos, back, local = now, np.zeros(len(now), bool), False
         if inverted and self.cfg["revert"] == "local":
@@ -312,7 +360,7 @@ class Motion:
                 vs = np.unique(new.tets[bad])
                 back[vs] = True
                 pos[vs] = snap[vs]
-                bad = tetmesh.signed_volumes(pos, new.tets) <= 0
+                bad = failing(pos)
                 if not bad.any():
                     break
             local = not bad.any()

@@ -47,7 +47,12 @@ are unscheduled. `refine-jit-move2` is refine-jit-move with the motion unthrottl
 (ship only, by convention: its cap). fit.json's stages log the trainer's hits a render (mean, max, the max's MiB).
 After refine-jit-sh1lo-lego, SH1 at a tenth is in the base too: `refine-js` (refine-jit-sh1lo's
 recipe), `refine-js-sh1x` (SH1 at 1.5e-4), `refine-js-vertex` (replaces refine-jit-vertex) and `refine-js-move2`
-(after refine-jit-move2's rerun completes). A longer run of refine-cuda-jitter:
+(after refine-jit-move2's rerun completes). `refine-jit-move3` is move2 with degenerate tets counted as inverted.
+For ficus, `refine-js-margin` (the margin seeded like the inside, placement.py) and `refine-js-fill` (uniform in
+the region). A fit that meets a non-finite loss or gradient stops with its state in OUT/nonfinite.npz and
+nonfinite.json; `nonfinite_repro.py --dump OUT/nonfinite.npz [--render]` traces it on the CPU. `ficus_checks.py
+reproject` and `ficus_checks.py opacity` are the CPU checks behind the ficus arms (outputs under reports/).
+A longer run of refine-cuda-jitter:
 `--arm refine-cuda-jitter --iterations 40000 --snapshots 10000,20000,30000 --fit-seconds 12000` (the rate decays
 over the 40k, so its 20k snapshot is not refine-cuda-jitter's 20k end; the re-meshes stay at 1500 to 9000). The order Book set: smoke on
 lego and ship, then lego's four arms, an interim report, then ship's. A longer run of an arm:

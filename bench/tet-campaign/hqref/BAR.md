@@ -141,3 +141,15 @@ The ball reaches lego's regime here: a 14 dB train-test gap (40.96 / 26.68). Jit
 (480 iterations, 6k tets, 2 seeds, a 2.4 dB gap) showed nothing either way (refine's seeds 0.85 dB apart). The
 random background lost on the ball. The ball has no fog to remove, so this does not rule it out on lego, where
 errsplit's outside-mask share would argue for it; it has no arm until then. refine-cuda-jitter is the arm.
+
+## Ship's memory (2026-11-21)
+
+refine-cuda-jitter-40k-ship was budget-held from its second re-mesh at 3.50M tets (27.70 test), lego's at 6.0M. Its
+allocated memory grew about 970 bytes a tet against lego's 610, about the per-tet floor of params, Adam and the
+prepared mesh. The trainer keeps every band's hits (12 bytes each) until the backward, so the image's hits are held
+at once, and rays cross every tet inside the hull whatever its opacity. fit.json's per-stage hits (187621f) confirm
+it: about 33M hits a render on ship at 3.8M tets, against lego's 25M at 6M tets, and reserved memory growing about
+900 MiB per million tets on ship. A backward that recomputes each band's hits would cut the peak to one band's.
+
+It was not worth building: refine-jit-ship-b7200 (the refine budget at 7200 MiB) bought 9% more tets and +0.03 dB.
+Ship is not tet-limited at this scale, so the recompute is parked (Book, 2026-11-21).

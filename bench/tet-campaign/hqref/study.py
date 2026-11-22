@@ -46,6 +46,7 @@ sys.path.insert(0, str(CODE / "reference"))
 sys.path.insert(0, str(CODE / "node"))
 
 import blender  # noqa: E402
+import hull  # noqa: E402
 import memcap  # noqa: E402
 import tetloop  # noqa: E402
 import windows  # noqa: E402
@@ -191,6 +192,22 @@ ARMS.update({
     "refine-js-sh1x": {"recipe": dict(_JS, lr_sh1=0.00015), "fit_seconds": 12000, "expect_tets": 6_000_000},
     "refine-js-vertex": {"recipe": dict(_JS, color="vertex"), "fit_seconds": 18000, "expect_tets": 6_000_000},
     "refine-js-move2": {"recipe": dict(_JS, vertices=dict(_MOVE2)), "fit_seconds": 21000, "expect_tets": 6_000_000},
+    # refine-jit-move2's reruns died on a NaN (8543, then 4220 with the vertices finite). refine-jit-move3 is move2
+    # with degenerate tets counted as inverted (moving.py "degenerate"; the CPU ball: test +0.28, held-out +0.36 over
+    # move2, 2 seeds); a move2 rerun on this commit dumps the state at the first non-finite value (fit.py).
+    "refine-jit-move3": {"recipe": dict(_JIT40, vertices=dict(_MOVE2, degenerate=True)), "fit_seconds": 21000,
+                         "expect_tets": 6_000_000},
+})
+# Ficus (Book, 2026-11-22): refine-jit-sh1lo-ficus-r2 tested 25.85, its foliage semi-transparent; its re-meshes put
+# 80 to 92% of the points they added outside the hull into opaque tets a median 0.5 to 0.9 voxel past it. Shell
+# placement seeds a canopy's envelope, not the leaves inside it, and its margin at exp(-d). refine-js-margin weights
+# the margin like the inside (placement.py's outer_voxels = shell_voxels; reference/hull.py is unchanged);
+# refine-js-fill seeds the region uniformly.
+ARMS.update({
+    "refine-js-margin": {"recipe": dict(_JS, placement=dict(hull.PLACEMENT, outer_voxels=4.0)),
+                         "fit_seconds": 12000, "expect_tets": 6_000_000},
+    "refine-js-fill": {"recipe": dict(_JS, placement=dict(hull.PLACEMENT, mode="fill")),
+                       "fit_seconds": 12000, "expect_tets": 6_000_000},
 })
 
 
