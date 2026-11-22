@@ -1499,6 +1499,39 @@ class MovingTest(unittest.TestCase):
         np.testing.assert_array_equal(f.motion.positions(), snap)
         self.assertTrue((tetmesh.signed_volumes(f.mesh.vertices, f.mesh.tets) > 0).all())
 
+    def test_a_nonfinite_gradient_or_step_never_reaches_the_vertices(self):
+        """refine-jit-move2-lego (a33f559) died on a vertex the depth test refused, inside the cube: a NaN."""
+        torch = self.torch
+        f, log = self.new_fit(revert="local", guard="local", budget=0.5)
+        m = f.motion
+        self.step(f, 0)  # Adam has moments now
+        m.verts.grad = torch.zeros_like(m.verts)
+        m.verts.grad[9:] = 1e-3
+        m.verts.grad[8] = float("nan")
+        m.verts.grad[10, 1] = float("inf")
+        m.step(1)
+        self.assertTrue(bool(torch.isfinite(m.verts).all()))
+        self.assertEqual(log["vertices"]["nonfinite_grads"], 2)
+        # A step Adam itself makes non-finite: undone whole, counted, the moments of those vertices zeroed.
+        prev = m.verts.detach().clone()
+        m.verts.grad = torch.full_like(m.verts, 1e-3)
+        real = m.opt.step
+
+        def poisoned():
+            real()
+            with torch.no_grad():
+                m.verts[12] = float("nan")
+        m.opt.step = poisoned
+        m.step(2)
+        self.assertTrue(torch.equal(m.verts.detach(), prev))
+        self.assertEqual(log["vertices"]["nonfinite_steps"], 1)
+        self.assertEqual(float(m.opt.state[m.verts]["exp_avg_sq"][12].abs().sum()), 0.0)
+        with torch.no_grad():  # and the guard's volume test refuses NaN: the local guard sends it back
+            m.verts[13] = float("nan")
+            self.assertFalse(m.guard(prev))
+        self.assertTrue(torch.equal(m.verts.detach()[13], prev[13]))
+        self.assertTrue(bool(torch.isfinite(m.verts).all()))
+
     def test_slivers_are_counted(self):
         v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1e-9], [2, 0, 0], [0, 2, 0], [0, 0, 2]], float)
         tets = np.array([[0, 1, 2, 3], [0, 1, 2, 4], [0, 5, 6, 7], [1, 5, 6, 7]])

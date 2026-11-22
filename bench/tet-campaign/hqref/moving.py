@@ -118,7 +118,7 @@ class Motion:
         self.log = log.setdefault("vertices", {})
         self.log.update(lr_scaled=self.lr0, edge=EDGE, rebuilds=[], guard_undos=0, swap_reverts=0, budget_forced=0,
                         freeze=None, guard_local=0, guard_vertices=0, swap_local=0, at_budget=[], steps=0,
-                        remesh_slivers=[])
+                        remesh_slivers=[], nonfinite_grads=0, nonfinite_steps=0)
         self.active = True
         self.executor = ThreadPoolExecutor(max_workers=1) if cfg["async"] else None
         self.pending = None
@@ -189,12 +189,31 @@ class Motion:
         torch = self.torch
         if self.verts.grad is not None:
             self.verts.grad[:refine.CORNERS] = 0
+            # A vertex whose gradient is not finite takes no gradient this step (refine-jit-move2-lego, a33f559:
+            # the depth test, which no NaN passes, failed at 8543 with every vertex inside the cube; an infinite
+            # gradient makes Adam's step NaN, and the inversion guard's volume test passes NaN).
+            bad = ~torch.isfinite(self.verts.grad).all(dim=1)
+            if bad.any():
+                self.verts.grad[bad] = 0
+                self.log["nonfinite_grads"] += int(bad.sum())
             for g in self.opt.param_groups:
                 g["lr"] = self.lr0 * self.cfg["lr_final"] ** (it / self.iterations)
             prev = self.verts.detach().clone()
             self.opt.step()
             force = False
             with torch.no_grad():
+                lost = ~torch.isfinite(self.verts).all(dim=1)
+                if lost.any():  # still not finite (Adam's moments): the whole step undone, those moments zeroed
+                    self.verts.copy_(prev)
+                    state = self.opt.state.get(self.verts, {})
+                    for k in ("exp_avg", "exp_avg_sq"):
+                        if k in state:
+                            state[k][lost] = 0
+                    self.log["nonfinite_steps"] += 1
+                    self.opt.zero_grad(set_to_none=True)
+                    self.request(it + 1)
+                    self.poll(it + 1)
+                    return
                 if (self.pending is not None and self.pending[1] == self.generation
                         and self.cfg["pending_budget"] < 1):
                     # A rebuild of this vertex set in flight: a ball about the request's positions, inside the
@@ -234,7 +253,8 @@ class Motion:
         vertices of the inverted tets go back to prev, then again, up to LOCAL_ROUNDS times before the whole undo.
         True when the whole step was undone (a rebuild is then asked for)."""
         torch = self.torch
-        bad = self.volumes(self.verts) <= 0
+        vol = self.volumes(self.verts)
+        bad = ~(vol > 0)  # NaN fails too
         if not bad.any():
             return False
         if self.cfg["guard"] == "local":
@@ -243,7 +263,7 @@ class Motion:
                 vs = self.tets[bad].reshape(-1)
                 back[vs] = True
                 self.verts[vs] = prev[vs]
-                bad = self.volumes(self.verts) <= 0
+                bad = ~(self.volumes(self.verts) > 0)
                 if not bad.any():
                     self.log["guard_local"] += 1
                     self.log["guard_vertices"] += int(back.sum())

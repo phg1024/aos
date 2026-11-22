@@ -251,3 +251,15 @@ differ by that much: the async timing). The ball has no slivers and no guard und
 not show lego's failure; the last arm led in three paired runs (test +0.50, +0.16, +0.31). Book picked it:
 refine-jit-move2 is refine-jit-move with revert and guard "local" and budget 0.5, and lego decides. A sliver-aware
 budget waits for lego's sliver counts.
+
+**refine-jit-move2-lego (a33f559) crashed at 8543.** The mechanism worked (186 swaps, all local, none reverted; 3.8%
+of the motion lost; no guard undo), but the local guard fired on every step (about 620 vertices sent back a step)
+and the at-budget share held near 0.68. The fit died in tetref.screen_boxes' depth test ("a mesh vertex is not in
+front of the camera"). That cannot be a position: every vertex is clamped inside the cube (corners at 2.6 from the
+centre, lego's cameras at about 4), and a NaN fails `cam_z > 1e-6`. The likely path: an infinite vertex gradient
+(1/(n . d) on a grazing face, or a face normal's 1/|cross| on a near-degenerate face, which the local guard lets
+form), Adam's step NaN from it, and the guard passing it, since `volume <= 0` is false for NaN. The last positions
+were not saved, so this is unconfirmed; the counters below confirm or refute it on the rerun. Now: a vertex whose
+gradient is not finite takes none that step (nonfinite_grads counts them); a step that leaves any vertex non-finite
+is undone whole and those vertices' moments zeroed (nonfinite_steps); the guard treats a non-finite volume as
+inverted.
