@@ -172,6 +172,13 @@ ARMS.update({
     # revert and guard (only the vertices of inverted tets go back) with the budget at 0.5: "agc" on the CPU ball.
     "refine-jit-move2": {"recipe": dict(_JIT40, vertices={"revert": "local", "guard": "local", "budget": 0.5}),
                          "fit_seconds": 21000, "expect_tets": 6_000_000},
+    # Ship's cap (Book, 2026-11-21): refine-cuda-jitter-40k-ship was budget-held from its second re-mesh at 3.50M tets
+    # (27.70 test), its torch reserved 1.4 GB above allocated and NVML at 7204 MiB against memcap's 8000. The refine
+    # budget at 7200 reserved (not 7400: a growth step predicts from the last stage's peak, and an overshoot past 8000
+    # kills the run). Ship by convention; if the extra tets buy about 0.3 dB, a backward that recomputes each band's
+    # hits instead of keeping them becomes worth its half day.
+    "refine-jit-ship-b7200": {"recipe": dict(_JIT40, refine={"max_tets": 6_000_000, "budget_mib": 7200}),
+                              "fit_seconds": 12000, "expect_tets": 6_000_000},
 })
 
 

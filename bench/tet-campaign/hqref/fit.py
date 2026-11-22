@@ -562,6 +562,9 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     lam = recipe["ssim_lambda"]
     fit.per_tet["grad_acc"] = torch.zeros(len(mesh.tets), device=device)
     stage, stage_start, stage_t = 0, 0, time.perf_counter()
+    hits = {"n": 0, "sum": 0, "max": 0}
+    if recipe["renderer"] != "tetref":
+        import trainer
     loop_seconds, loss_value, order, truncated = 0.0, math.nan, None, False
     if cuda:
         torch.cuda.reset_peak_memory_stats()
@@ -578,6 +581,10 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
                  "seconds_per_iteration": (now - stage_t) / max(1, it - stage_start),
                  "torch_peak_allocated_mib": torch.cuda.max_memory_allocated() / 2 ** 20 if cuda else None,
                  "torch_peak_reserved_mib": torch.cuda.max_memory_reserved() / 2 ** 20 if cuda else None}
+        if hits["n"]:  # the trainer's hits a training render (trainer.STATS): mean, max, and the max's MiB kept
+            entry.update(hits_mean=hits["sum"] / hits["n"], hits_max=hits["max"],
+                         hits_max_mib=hits["max"] * trainer.HIT_BYTES / 2 ** 20)
+        hits.update(n=0, sum=0, max=0)
         log["stages"].append(entry)
         return entry["torch_peak_reserved_mib"] or 0.0
 
@@ -636,6 +643,9 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         else:
             img = fit.render(cam)
             gt = images[i]
+        if recipe["renderer"] != "tetref":
+            h = trainer.STATS["hits"]
+            hits.update(n=hits["n"] + 1, sum=hits["sum"] + h, max=max(hits["max"], h))
         loss = (1.0 - lam) * (img - gt).abs().mean() + lam * (1.0 - tetloop.ssim_torch(img, gt))
         if recipe["tv"] is not None and fit.color == "tet":
             loss = loss + tv_penalty(fit.params, fit.pairs, recipe["tv"])

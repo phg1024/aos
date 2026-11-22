@@ -300,6 +300,12 @@ def torch_backward(mesh, origin, dirs, row0, W, starts, tet, t_in, length, sigma
 
 # --- the compositing Function -------------------------------------------------------------------------------
 
+# The last render's hits (pixel-tet segments, summed over the bands): every band's are kept until the backward, 12
+# bytes each (tet, entry, length), so this is the image's hit memory (fit.py logs it per stage; Book, 2026-11-21).
+STATS = {"hits": 0}
+HIT_BYTES = 12
+
+
 class Composite(torch.autograd.Function):
     """The image from sigma [T], the colours ([T, 3] or [T, 4, 3]) and the planes (normals [T, 4, 3], offsets
     [T, 4], heights [T, 4]); differentiable in all five (the planes' gradients only when one of them needs one)."""
@@ -331,6 +337,7 @@ class Composite(torch.autograd.Function):
             out.append(img)
         ctx.save_for_backward(sigma, rgb, normals, offsets, heights)
         ctx.extra = (origin, dirs, W, bands, backend, background)
+        STATS["hits"] = int(sum(len(b[2]) for b in bands))
         return torch.cat(out).reshape(H, W, 3)
 
     @staticmethod

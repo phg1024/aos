@@ -444,6 +444,11 @@ class FitTest(unittest.TestCase):
             self.fitmod.run(self.scene, out, self.fitmod.merged(dict(recipe, **over)), "cpu")
             logs[name] = json.loads((out / "fit.json").read_text())
             self.assertTrue(logs[name]["complete"], name)
+            # the trainer's hits a render, per stage (Book, 2026-11-21: where ship's memory goes)
+            for st in logs[name]["stages"]:
+                self.assertGreater(st["hits_mean"], 0, name)
+                self.assertGreaterEqual(st["hits_max"], st["hits_mean"], name)
+                self.assertAlmostEqual(st["hits_max_mib"], st["hits_max"] * 12 / 2 ** 20)
             for c in logs[name]["crosscheck"]:
                 self.assertGreater(c["psnr"], self.fitmod.CROSSCHECK_DB, name)
         import tetloop
@@ -596,6 +601,14 @@ class StudyPlanTest(unittest.TestCase):
             # for 20k)
             self.assertGreaterEqual(st.ARMS[name]["fit_seconds"], 1.5 * 2 * (6753 if name.endswith("move") else 3320))
             self.assertLess(st.planned_seconds(st.arm_plan(name)), 6.5 * 3600, name)
+
+    def test_the_ship_budget_arm_differs_from_refine_jit_in_its_budget(self):
+        st = self.study
+        a, b = st.arm_plan("refine-jit")["merged"], st.arm_plan("refine-jit-ship-b7200")["merged"]
+        self.assertEqual({k for k in b if b[k] != a[k]}, {"refine"})
+        self.assertEqual({k for k in b["refine"] if b["refine"][k] != a["refine"][k]}, {"budget_mib"})
+        self.assertEqual((a["refine"]["budget_mib"], b["refine"]["budget_mib"]), (6800, 7200))
+        self.assertLess(b["refine"]["budget_mib"], st.LIMIT_MIB - 600)
 
     def test_refine_jit_move2_differs_from_refine_jit_move_in_its_motion(self):
         st = self.study
