@@ -187,6 +187,7 @@ ARMS.update({
 # rerun on 42e5393 completes without a crash.
 _MOVE2 = {"revert": "local", "guard": "local", "budget": 0.5}
 _JS = dict(_JIT40, lr_sh1=0.0005)
+_MOVE5 = dict(_MOVE2, degenerate=True, degenerate_rule="anchor", orient="index")
 ARMS.update({
     "refine-js": {"recipe": dict(_JS), "fit_seconds": 12000, "expect_tets": 6_000_000},
     "refine-js-sh1x": {"recipe": dict(_JS, lr_sh1=0.00015), "fit_seconds": 12000, "expect_tets": 6_000_000},
@@ -205,14 +206,18 @@ ARMS.update({
     # the anchor, not the step, with an absolute height floor (moving.py degenerate_rule "anchor"), and face
     # orientation by index in render_geom (orient "index"). move3 ran 0.50 to 0.97 s a step, so 40k is about 10 h:
     # fit_seconds 36000; the stage profiles (fit.py PROFILE_EVERY, moving.py seconds) say where the time goes.
-    "refine-jit-move5": {"recipe": dict(_JIT40, vertices=dict(_MOVE2, degenerate=True, degenerate_rule="anchor",
-                                                              orient="index"), nonfinite="mask"),
+    "refine-jit-move5": {"recipe": dict(_JIT40, vertices=dict(_MOVE5), nonfinite="mask"),
                          "fit_seconds": 36000, "expect_tets": 6_000_000},
     # The density ceiling (Book, 2026-11-22): under 1% of any scene's region tets reach opacity 0.7, raw densities top
     # out at 210 to 280. On the CPU ball with a hard opaque surface (2 seeds), log density tested +0.67 dB and
     # optical thickness +0.71 over softplus, with 1.6% and 0.9% of tets at opacity 0.9 or more against none.
     "refine-js-logd": {"recipe": dict(_JS, density_param="log"), "fit_seconds": 12000, "expect_tets": 6_000_000},
     "refine-js-tau": {"recipe": dict(_JS, density_param="tau"), "fit_seconds": 12000, "expect_tets": 6_000_000},
+    # refine-js-logd-lego tested 31.64 at 40k, +1.92 dB over refine-jit-sh1lo (29.72) at the same s/it: log density
+    # is the new base (Book, 2026-11-22). Its motion arm is move5's vertices on it: log needs no size rescale through
+    # a swap (sigma = exp(param) moves with its tet), unlike tau, which still refuses moving vertices.
+    "refine-js-logd-move5": {"recipe": dict(_JS, density_param="log", vertices=dict(_MOVE5), nonfinite="mask"),
+                             "fit_seconds": 36000, "expect_tets": 6_000_000},
 })
 # Ficus (Book, 2026-11-22): refine-jit-sh1lo-ficus-r2 tested 25.85, its foliage semi-transparent; its re-meshes put
 # 80 to 92% of the points they added outside the hull into opaque tets a median 0.5 to 0.9 voxel past it. Shell

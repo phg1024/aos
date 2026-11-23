@@ -787,6 +787,18 @@ class StudyPlanTest(unittest.TestCase):
         self.assertEqual((m5["vertices"]["degenerate_rule"], m5["vertices"]["orient"]), ("anchor", "index"))
         self.assertLess(st.planned_seconds(st.arm_plan("refine-jit-move5")), 20.8 * 3600)  # inside 09:10 to 06:00
 
+    def test_logd_move5_is_logd_with_move5s_motion(self):
+        st = self.study
+        lm = st.arm_plan("refine-js-logd-move5")["merged"]
+        logd, m5 = st.arm_plan("refine-js-logd")["merged"], st.arm_plan("refine-jit-move5")["merged"]
+        self.assertEqual({k for k in lm if lm[k] != logd[k]}, {"vertices", "nonfinite"})
+        self.assertEqual({k for k in lm if lm[k] != m5[k]}, {"lr_sh1", "density_param"})
+        self.assertEqual(lm["vertices"], m5["vertices"])
+        self.assertEqual((lm["density_param"], lm["nonfinite"], lm["lr_sh1"]), ("log", "mask", 0.0005))
+        self.assertEqual((st.ARMS["refine-js-logd-move5"]["fit_seconds"],
+                          st.ARMS["refine-js-logd-move5"]["expect_tets"]), (36000, 6_000_000))
+        self.assertLess(st.planned_seconds(st.arm_plan("refine-js-logd-move5")), 20.8 * 3600)  # inside 09:10 to 06:00
+
     def test_refine_jit_move3_adds_the_degenerate_guard_to_move2(self):
         st = self.study
         a, b = st.arm_plan("refine-jit-move2")["merged"], st.arm_plan("refine-jit-move3")["merged"]
@@ -1713,6 +1725,49 @@ class MovingTest(unittest.TestCase):
             self.step(f, it)
             self.assertTrue(bool((f.motion.volumes(f.motion.verts.detach()) > 0).all()))
         self.assertGreater(log["vertices"]["guard_undos"], 0)
+
+    def test_log_density_keeps_sigma_through_a_sync_and_a_swap(self):
+        """refine-js-logd-move5: sigma = exp(param) moves with its tet; no size rescale, unlike tau. A sync keeps every
+        sigma; a swap gives each matched tet its own and each new tet its source's; tetref still renders the saved
+        softplus raw density as the trainer renders sigma after motion."""
+        torch = self.torch
+        vertices = self.moving.merged(dict(self.recipe["vertices"], revert="local", guard="local", budget=0.5,
+                                           degenerate=True, degenerate_rule="anchor", orient="index"))
+        recipe = self.fitmod.merged(dict(self.recipe, density_param="log", nonfinite="mask", vertices=vertices))
+        f = self.fitmod.Fit(recipe, self.mesh, "cpu")
+        log = {}
+        f.motion = self.moving.Motion(f, recipe["vertices"], recipe["iterations"], log)
+        with torch.no_grad():
+            f.params["density"].add_(torch.linspace(-2, 3, len(self.mesh.tets)))
+        sig = f.sigma().detach().clone()
+        f.motion.sync()
+        self.assertTrue(torch.equal(f.sigma().detach(), sig))
+        rng = np.random.default_rng(5)
+        with torch.no_grad():  # inside vertices off their Delaunay positions, so some tets change
+            f.motion.verts[8:] += torch.as_tensor(rng.normal(0, 0.03, (len(self.mesh.vertices) - 8, 3)),
+                                                  dtype=f.motion.verts.dtype)
+        snap = f.motion.positions()
+        new = self.moving.triangulate(snap, tetmesh.EXTENT)
+        old_tets = f.mesh.tets.copy()
+        index = refine.match_tets(old_tets, new.tets)
+        matched = index >= 0
+        self.assertTrue(matched.any() and not matched.all())
+        f.motion.swap(new, snap, 0, 1, 0.0)
+        r = log["vertices"]["rebuilds"][-1]
+        self.assertFalse(r["reverted"] or r["local"])
+        np.testing.assert_array_equal(f.mesh.tets, new.tets)
+        after = f.sigma().detach()
+        self.assertTrue(torch.equal(after[torch.as_tensor(matched)], sig[torch.as_tensor(index[matched])]))
+        old_sig = set(sig.tolist())  # a new tet takes some old tet's sigma, bit for bit
+        self.assertTrue(all(x in old_sig for x in after[torch.as_tensor(~matched)].tolist()))
+        torch.testing.assert_close(torch.nn.functional.softplus(f.raw_density()), after, rtol=1e-5, atol=1e-6)
+        out = self.root / "logd-move5"
+        self.fitmod.run(self.scene, out, recipe, "cpu")
+        flog = json.loads((out / "fit.json").read_text())
+        self.assertTrue(flog["complete"])
+        self.assertGreater(len(flog["vertices"]["rebuilds"]), 0)
+        for c in flog["crosscheck"]:
+            self.assertGreater(c["psnr"], self.fitmod.CROSSCHECK_DB)
 
     def test_a_swap_inverted_at_the_current_positions_reverts(self):
         torch = self.torch
