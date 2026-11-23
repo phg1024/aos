@@ -496,6 +496,51 @@ class FitTest(unittest.TestCase):
         self.assertEqual(r["render_trainer32"]["nonfinite_pixels"], 0)  # the dumped state itself renders finite
         self.assertEqual(r["param_density"]["rows"], 0)
 
+    def test_the_saturation_count_on_the_ball(self):
+        """Each tet's weight is what it adds to the image at colour 1: the weights sum to the views' opacity, and one
+        tet's colour set to 0 takes its weight off the image; saturated and clamped tets are counted by place."""
+        import torch
+        import saturation
+        import tetloop
+        import trainer
+        from tetref import vectorized as tv
+        snap = self.log["snapshots"][-1]
+        arrays, meta = tetloop.load_model(self.out / snap["model"])
+        mesh = tetmesh.load(self.out / snap["mesh"])
+        where = saturation.classes(self.scene, refine.centroids(mesh.vertices, mesh.tets))
+        s = refine.tet_scale(mesh.vertices, mesh.tets)
+        raw = np.asarray(arrays["density"], np.float32).copy()
+        outside, inside = np.nonzero(where == 2)[0][:3], np.nonzero(where == 0)[0][:5]
+        self.assertEqual((len(outside), len(inside)), (3, 5))
+        raw[outside] = np.float32(saturation.CLAMP_SIGMA)  # floaters at the clamp
+        raw[inside] = (60.0 / s[inside]).astype(np.float32)  # tau 60 in the hull
+        model = self.root / "saturated.npz"
+        tetloop.save_model(model, dict(arrays, density=raw), meta)
+        r = saturation.analyse(self.scene, self.out / snap["mesh"], model, "test", views=2, size=SIZE)
+        self.assertEqual(r["views"], 2)
+        self.assertEqual(r["clamped"]["outside"]["tets"], 3)
+        self.assertEqual(r["clamped"]["any"]["tets"], 3)
+        self.assertGreaterEqual(r["tau_over_50"]["hull"]["tets"], 5)
+        self.assertEqual(r["tau_over_50"]["any"]["tets"], sum(r["tau_over_50"][c]["tets"] for c in r["classes"]))
+        self.assertAlmostEqual(r["all"]["any"]["weight_share"], 1.0, places=6)
+        split = blender.load_split(self.scene, "test", SIZE, with_images=False)
+        pixels = split.width * split.height * 2
+        self.assertAlmostEqual(r["total_weight_px"], r["mean_opacity"] * pixels, delta=1e-3 * r["total_weight_px"])
+        # one view, one tet: its weight is the image it takes away at colour 0
+        tm = trainer.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+        sigma = torch.nn.functional.softplus(torch.as_tensor(raw))
+        cam = tetloop.camera(split, 0)
+        w, alpha = saturation.view_weights(tm, sigma, cam, "torch")
+        self.assertTrue(bool((w >= 0).all()))
+        k = int(torch.argmax(w))
+        origin, dirs, w2c, K = tv.camera_rays(cam, sigma.dtype, sigma.device)
+        boxes = tv.screen_boxes(tm, w2c, K, SIZE, SIZE)
+        rgb = torch.ones(len(sigma), 3)
+        rgb[k] = 0
+        img = trainer.Composite.apply(sigma, rgb, tm["normals"], tm["offsets"], tm["heights"], origin, dirs, boxes,
+                                      SIZE, SIZE, 0.0, "torch")
+        self.assertAlmostEqual(float(alpha.sum() - img[..., 0].sum()), float(w[k]), delta=1e-3 * float(w[k]))
+
     def test_the_ficus_checks_on_the_ball(self):
         import ficus_checks
         import hull
