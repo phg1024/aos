@@ -110,6 +110,7 @@ RECIPE = {
     "nonfinite": "stop",
 }
 MASK_STOP = 50
+PROFILE_EVERY = 50  # every this many steps, one synchronized: its render, backward, Adam and vertex step timed
 # Every tenth train view, from the sixth: r_5, r_15, ..., r_95 of NeRF synthetic's 100.
 HOLDOUT = list(range(5, 100, 10))
 RENDERERS = ("tetref", "cuda", "torch")
@@ -184,6 +185,12 @@ def check(recipe: dict) -> None:
         raise ValueError("nonfinite is stop or mask")
     if recipe["density_param"] not in ("softplus", "log", "tau"):
         raise ValueError("density_param is softplus, log or tau")
+    # Book's review of 3be806b: Motion.sync re-measures the tets' sizes without rescaling tau, so sigma would jump at
+    # every sync; and tv_penalty acts on the density parameter, which is log sigma or tau under the others.
+    if recipe["density_param"] == "tau" and recipe["vertices"] is not None:
+        raise ValueError("density_param tau does not take moving vertices (sync would rescale sigma)")
+    if recipe["density_param"] != "softplus" and recipe["tv"] is not None:
+        raise ValueError("tv acts on the softplus density parameter only")
     if not isinstance(recipe["jitter"], bool) or recipe["background"] not in ("white", "random"):
         raise ValueError("jitter is true or false; background is white or random")
     if (recipe["jitter"] or recipe["background"] != "white") and recipe["renderer"] == "tetref":
@@ -691,6 +698,12 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     stage, stage_start, stage_t = 0, 0, time.perf_counter()
     hits = {"n": 0, "sum": 0, "max": 0}
     masked = {"steps": 0, "run": 0, "longest": 0, "loss": 0, "rows": {}, "first": None}
+    profile = {"render": 0.0, "backward": 0.0, "adam": 0.0, "vertices": 0.0, "n": 0}
+
+    def mark(on: bool) -> float:
+        if on and cuda:
+            torch.cuda.synchronize()
+        return time.perf_counter() if on else 0.0
     if recipe["renderer"] != "tetref":
         import trainer
     loop_seconds, loss_value, order, truncated = 0.0, math.nan, None, False
@@ -713,6 +726,10 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             entry.update(hits_mean=hits["sum"] / hits["n"], hits_max=hits["max"],
                          hits_max_mib=hits["max"] * trainer.HIT_BYTES / 2 ** 20)
         hits.update(n=0, sum=0, max=0)
+        if profile["n"]:  # the synchronized steps' mean seconds a phase (PROFILE_EVERY)
+            entry["profile"] = {k: profile[k] / profile["n"] for k in ("render", "backward", "adam", "vertices")}
+            entry["profile"]["steps"] = profile["n"]
+        profile.update(render=0.0, backward=0.0, adam=0.0, vertices=0.0, n=0)
         log["stages"].append(entry)
         return entry["torch_peak_reserved_mib"] or 0.0
 
@@ -761,6 +778,8 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             order = torch.randperm(views, generator=gen).tolist()
         i = fitted[order[it % views]]
         fit.set_lr(lr_scale(recipe, it))
+        prof = it % PROFILE_EVERY == 0
+        marks = [mark(prof)]
         cam = tetloop.camera(train, i)
         if recipe["jitter"]:
             cam["jitter"] = torch.rand((train.height, train.width, 2), generator=jitter_gen, dtype=torch.float64) - 0.5
@@ -777,8 +796,10 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         loss = (1.0 - lam) * (img - gt).abs().mean() + lam * (1.0 - tetloop.ssim_torch(img, gt))
         if recipe["tv"] is not None and fit.color == "tet":
             loss = loss + tv_penalty(fit.params, fit.pairs, recipe["tv"])
+        marks.append(mark(prof))
         fit.optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        marks.append(mark(prof))
         # A non-finite loss or param gradient: stop with the state dumped, or mask it (recipe "nonfinite").
         bad = not math.isfinite(loss.item()) or any(
             p.grad is not None and not bool(torch.isfinite(p.grad).all()) for p in fit.params.values())
@@ -812,6 +833,7 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         if fit.params["density"].grad is not None and recipe["refine"] is not None:
             fit.per_tet["grad_acc"] += density_demand(fit.params["density"].grad, recipe["refine"]["grad_sign"])
         fit.optimizer.step()
+        marks.append(mark(prof))
         if fit.moving():  # the vertices' step (and any rebuild): training time, inside the loop's seconds
             rebuilds = len(log["vertices"]["rebuilds"])
             fit.motion.step(it)
@@ -819,6 +841,11 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
                 fit.motion.freeze(it + 1)
             if len(log["vertices"]["rebuilds"]) != rebuilds:
                 write()
+        marks.append(mark(prof))
+        if prof:
+            for k, (a, z) in zip(("render", "backward", "adam", "vertices"), zip(marks, marks[1:])):
+                profile[k] += z - a
+            profile["n"] += 1
         loss_value = loss.item()
         if not math.isfinite(loss_value) and recipe["nonfinite"] == "stop":
             raise RuntimeError(f"loss is {loss_value} at iteration {it}")

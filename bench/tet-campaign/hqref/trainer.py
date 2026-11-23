@@ -430,13 +430,50 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
     return _composite(mesh, mesh, params, kind, camera, background, backend)
 
 
+def _face_signs() -> list:
+    """For a positively oriented tet (tetmesh.signed_volumes > 0), the sign that turns geomref.planes' raw face
+    normal cross(b - a, c - a) (face i opposite vertex i, a, b, c the others in index order) outward: fixed per i."""
+    p = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float64)
+    signs = []
+    for i in range(4):
+        a, b, c = (p[j] for j in range(4) if j != i)
+        n = torch.linalg.cross(b - a, c - a)
+        signs.append(-1.0 if float(((p[i] - a) * n).sum()) > 0 else 1.0)
+    return signs
+
+
+FACE_SIGNS = _face_signs()
+
+
+def oriented_planes(vertices, tets) -> dict:
+    """geomref.planes with each face's orientation from its index (the tets positively oriented, as every mesh here
+    stores them), not from the sign of the opposite vertex's offset: identical for any tet float32 resolves, and
+    right for a flat one (moving.py "orient": "index"; MOVING.md)."""
+    t = torch.as_tensor(tets, dtype=torch.long, device=vertices.device)
+    p = vertices[t]
+    normals, offsets = [], []
+    for i in range(4):
+        a, b, c = (p[:, j] for j in range(4) if j != i)
+        n = torch.linalg.cross(b - a, c - a) * FACE_SIGNS[i]
+        n = n / n.norm(dim=-1, keepdim=True)
+        normals.append(n)
+        offsets.append((n * a).sum(-1))
+    normals, offsets = torch.stack(normals, 1), torch.stack(offsets, 1)
+    heights = offsets - (normals * p).sum(-1)
+    return {"vertices": vertices, "tets": t, "normals": normals, "offsets": offsets, "centroids": p.mean(1),
+            "heights": heights}
+
+
 def render_geom(vertices, tets, params: dict, camera: dict, background: float = spec.BACKGROUND,
-                backend: str = "cuda"):
+                backend: str = "cuda", orient: str = "sign"):
     """[H, W, 3] as geomref.render: differentiable in params and in vertices [V, 3] (the planes, heights and
     centroids are computed from them under autograd; the hits, entries and exits are chosen without gradient)."""
     import geomref
     kind = _check(params, backend)
-    mesh = geomref.planes(vertices.to(params["density"].dtype), tets)
+    if orient not in ("sign", "index"):
+        raise ValueError("orient is sign or index")
+    planes = geomref.planes if orient == "sign" else oriented_planes
+    mesh = planes(vertices.to(params["density"].dtype), tets)
     fixed = {k: (v.detach() if torch.is_tensor(v) else v) for k, v in mesh.items()}
     return _composite(mesh, fixed, params, kind, camera, background, backend)
 

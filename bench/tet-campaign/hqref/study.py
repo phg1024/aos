@@ -201,6 +201,13 @@ ARMS.update({
     # tet, an infinite segment, 0 x inf in the backward; MOVING.md).
     "refine-jit-move4": {"recipe": dict(_JIT40, vertices=dict(_MOVE2, degenerate=True), nonfinite="mask"),
                          "fit_seconds": 21000, "expect_tets": 6_000_000},
+    # move4 with the leak closed and the root fixed (Book, 2026-11-22, after move3 stopped at 23346): exemptions from
+    # the anchor, not the step, with an absolute height floor (moving.py degenerate_rule "anchor"), and face
+    # orientation by index in render_geom (orient "index"). move3 ran 0.50 to 0.97 s a step, so 40k is about 10 h:
+    # fit_seconds 36000; the stage profiles (fit.py PROFILE_EVERY, moving.py seconds) say where the time goes.
+    "refine-jit-move5": {"recipe": dict(_JIT40, vertices=dict(_MOVE2, degenerate=True, degenerate_rule="anchor",
+                                                              orient="index"), nonfinite="mask"),
+                         "fit_seconds": 36000, "expect_tets": 6_000_000},
     # The density ceiling (Book, 2026-11-22): under 1% of any scene's region tets reach opacity 0.7, raw densities top
     # out at 210 to 280. On the CPU ball with a hard opaque surface (2 seeds), log density tested +0.67 dB and
     # optical thickness +0.71 over softplus, with 1.6% and 0.9% of tets at opacity 0.9 or more against none.

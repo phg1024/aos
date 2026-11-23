@@ -444,7 +444,8 @@ class FitTest(unittest.TestCase):
             self.fitmod.run(self.scene, out, self.fitmod.merged(dict(recipe, **over)), "cpu")
             logs[name] = json.loads((out / "fit.json").read_text())
             self.assertTrue(logs[name]["complete"], name)
-            # the trainer's hits a render, per stage (Book, 2026-11-21: where ship's memory goes)
+            # the trainer's hits a render, per stage (Book, 2026-11-21: where ship's memory goes), and the profile
+            self.assertIn("profile", logs[name]["stages"][0])
             for st in logs[name]["stages"]:
                 self.assertGreater(st["hits_mean"], 0, name)
                 self.assertGreaterEqual(st["hits_max"], st["hits_mean"], name)
@@ -601,8 +602,11 @@ class FitTest(unittest.TestCase):
         self.assertTrue(log["complete"])
         for c in log["crosscheck"]:  # tetref renders the saved raw density as the trainer rendered sigma
             self.assertGreater(c["psnr"], self.fitmod.CROSSCHECK_DB)
-        with self.assertRaises(ValueError):
-            self.fitmod.merged(dict(base, density_param="linear"))
+        for bad in ({"density_param": "linear"}, {"density_param": "tau", "vertices": {}},
+                    {"density_param": "log", "tv": {"density": 1e-3, "color": 1e-3}}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self.fitmod.merged(dict(base, **bad))
+        self.fitmod.merged(dict(base, density_param="log", vertices={"freeze_last": 10}))  # log with motion is fine
 
     def test_the_tv_penalty(self):
         import torch
@@ -773,6 +777,15 @@ class StudyPlanTest(unittest.TestCase):
             self.assertEqual({k for k in m if m[k] != js[k]}, {"density_param"}, name)
             self.assertEqual(m["density_param"], value)
         self.assertEqual(js["density_param"], "softplus")
+
+    def test_move5_is_move4_with_the_anchor_rule_and_index_orientation(self):
+        st = self.study
+        m4, m5 = st.arm_plan("refine-jit-move4")["merged"], st.arm_plan("refine-jit-move5")["merged"]
+        self.assertEqual({k for k in m5 if m5[k] != m4[k]}, {"vertices"})
+        self.assertEqual({k for k in m5["vertices"] if m5["vertices"][k] != m4["vertices"][k]},
+                         {"degenerate_rule", "orient"})
+        self.assertEqual((m5["vertices"]["degenerate_rule"], m5["vertices"]["orient"]), ("anchor", "index"))
+        self.assertLess(st.planned_seconds(st.arm_plan("refine-jit-move5")), 20.8 * 3600)  # inside 09:10 to 06:00
 
     def test_refine_jit_move3_adds_the_degenerate_guard_to_move2(self):
         st = self.study
@@ -1496,6 +1509,32 @@ class GeometryTest(unittest.TestCase):
             torch.testing.assert_close(out[1][0], out[0][0], rtol=0, atol=1e-11)
             torch.testing.assert_close(out[1][1], out[0][1], rtol=0, atol=1e-10 * float(out[0][1].abs().max()))
 
+    def test_index_orientation_matches_the_sign_test_and_survives_a_flat_tet(self):
+        torch = self.torch
+        v = torch.tensor(self.mesh.vertices, dtype=torch.float64)
+        a, b = self.geomref.planes(v, self.mesh.tets), self.trainer.oriented_planes(v, self.mesh.tets)
+        for k in ("normals", "offsets", "heights", "centroids"):
+            torch.testing.assert_close(b[k], a[k], rtol=0, atol=1e-12)
+        flat = np.array([[0.30, 0.20, 0.50], [0.31, 0.20, 0.50], [0.30, 0.21, 0.50], [0.303, 0.203, 0.50 + 1e-9]])
+        t = np.array([[0, 1, 2, 3]])
+        if tetmesh.signed_volumes(flat, t)[0] < 0:
+            t = np.array([[1, 0, 2, 3]])
+        n64 = self.geomref.planes(torch.tensor(flat), t)["normals"]
+        n32 = self.geomref.planes(torch.tensor(flat, dtype=torch.float32), t)["normals"].double()
+        i32 = self.trainer.oriented_planes(torch.tensor(flat, dtype=torch.float32), t)["normals"].double()
+        self.assertTrue(bool(((n32 * n64).sum(-1) < 0).any()))  # the sign test flips a face in float32
+        self.assertTrue(bool(((i32 * n64).sum(-1) > 0).all()))  # orientation by index does not
+        p = self.params("sh", 0.0, 3)
+        w = torch.as_tensor(np.random.default_rng(4).normal(size=(22, 24, 3)))
+        out = []
+        for orient in ("sign", "index"):
+            vv = v.clone().requires_grad_(True)
+            img = self.trainer.render_geom(vv, self.mesh.tets, p, self.cam, backend="torch", orient=orient)
+            (img * w).sum().backward()
+            out.append((img.detach(), vv.grad))
+        torch.testing.assert_close(out[1][0], out[0][0], rtol=0, atol=1e-12)
+        torch.testing.assert_close(out[1][1], out[0][1], rtol=0, atol=1e-10 * float(out[0][1].abs().max()))
+
     def test_fixed_planes_ask_for_no_plane_gradient(self):
         """render() on a prepared mesh: the planes need no gradient, so the backward skips them (the fast path)."""
         torch = self.torch
@@ -1754,6 +1793,56 @@ class MovingTest(unittest.TestCase):
             moved_back = torch.equal(m.verts.detach()[8], prev[8])
             self.assertEqual(moved_back, degenerate, degenerate)
 
+    def test_the_anchor_rule_holds_a_hard_floor_and_does_not_compound(self):
+        """degenerate_rule "anchor": no tet may be moved under H_HARD unless it was already under it at the anchor,
+        and then not lower; floors and exemptions are the anchor's, computed once per swap."""
+        torch = self.torch
+        f, log = self.new_fit(guard="local", degenerate=True, degenerate_rule="anchor")
+        m = f.motion
+        tets = np.asarray(f.mesh.tets)
+        self.assertEqual((len(m.anchor_degenerate), len(m.anchor_h)), (len(tets), len(tets)))
+        pos = m.positions().astype(np.float64)
+        t = int(np.nonzero((tets == 8).any(1))[0][0])
+        j = int(np.nonzero(tets[t] == 8)[0][0])
+        face = [tets[t][k] for k in range(4) if k != j]
+        n = np.cross(pos[face[1]] - pos[face[0]], pos[face[2]] - pos[face[0]])
+        n /= np.linalg.norm(n)
+        toward = -np.sign(np.dot(pos[8] - pos[face[0]], n)) * n
+        star = refine.vertex_budgets(pos, tets, 1.0)[8]
+        with torch.no_grad():
+            prev = m.verts.detach().clone()
+            m.verts[8] += torch.as_tensor(0.1 * star * toward, dtype=m.verts.dtype)
+        now = m.positions().astype(np.float64)
+        self.assertTrue((tetmesh.signed_volumes(now, tets) > 0).all())
+        h_now = refine.tet_heights(now, tets).min(1)
+        h_anchor = m.anchor_h.numpy()
+        old = self.moving.H_HARD
+        try:
+            self.moving.H_HARD = float(h_now[t]) * 1.0001  # tet t went under the hard floor in this step
+            self.assertGreater(h_anchor[t], self.moving.H_HARD)
+            with torch.no_grad():
+                self.assertFalse(m.guard(prev))
+            self.assertTrue(torch.equal(m.verts.detach()[8], prev[8]))
+            # already under the floor at the anchor, and not shrunk below it: exempt
+            with torch.no_grad():
+                m.verts[8] += torch.as_tensor(0.1 * star * toward, dtype=m.verts.dtype)
+                star_t = torch.as_tensor(np.nonzero((tets == 8).any(1))[0])
+                m.anchor_h[star_t] = torch.as_tensor(h_now[star_t.numpy()] * 0.5, dtype=m.anchor_h.dtype)
+                m.anchor_degenerate[star_t] = True
+                self.assertFalse(m.guard(prev))
+            self.assertFalse(torch.equal(m.verts.detach()[8], prev[8]))  # kept its step
+        finally:
+            self.moving.H_HARD = old
+
+    def test_motion_times_its_phases(self):
+        f, log = self.new_fit(rebuild_min=1, rebuild_max=1)
+        for it in range(3):
+            self.step(f, it)
+        sec = log["vertices"]["seconds"]
+        self.assertGreater(sec["step"], 0.0)
+        self.assertGreaterEqual(sec["step"], sec["guard"])
+        self.assertGreater(sec["swap"], 0.0)
+
     def test_slivers_are_counted(self):
         v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1e-9], [2, 0, 0], [0, 2, 0], [0, 0, 2]], float)
         tets = np.array([[0, 1, 2, 3], [0, 1, 2, 4], [0, 5, 6, 7], [1, 5, 6, 7]])
@@ -1866,6 +1955,8 @@ class MovingTest(unittest.TestCase):
                     {"vertices": {"guard": "some"}, "renderer": "torch"}, {"vertices": {"revert": 1}, "renderer": "torch"},
                     {"vertices": {"pending_budget": 0}, "renderer": "torch"},
                     {"vertices": {"lag_min": -1}, "renderer": "torch"},
-                    {"vertices": {"degenerate": 1}, "renderer": "torch"}):
+                    {"vertices": {"degenerate": 1}, "renderer": "torch"},
+                    {"vertices": {"degenerate_rule": "start"}, "renderer": "torch"},
+                    {"vertices": {"orient": "auto"}, "renderer": "torch"}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 m(bad)

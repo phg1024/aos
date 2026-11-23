@@ -295,3 +295,21 @@ The root fix, later and only if flat tets keep appearing in move3's or move4's l
 render_geom from the tet's stored positive orientation (a fixed sign per face index), not by the float32 sign test.
 tetref, which scores, keeps the sign test, so a flat tet left in a snapshot could score differently from how it
 trained.
+
+**refine-jit-move3-lego stopped at 23346 with move2-r3's signature** (best lego before it: 30.33 test at 20k). The
+guard's leak: degenerate_rule "prev" exempts a tet degenerate where the step starts, and the floors are recomputed
+from the medians at every swap, so a tet that once fell under a floor (a Qhull sliver, born exempt at its swap, or a
+tet the moved floors left under) stays exempt and is free to be squeezed further, step after step; per-swap slivers
+grew 1, 3, 17, 28 by quarter. degenerate_rule "anchor" exempts only what the last swap left degenerate, computed
+once there, and adds H_HARD (1e-6, a hundred times float32's orientation limit): no tet may be moved under it, and
+one already under it may not go lower. The root fix is in too: render_geom's orient "index" takes each face's
+orientation from the tet's stored positive orientation (trainer.oriented_planes, identical to geomref.planes for any
+tet float32 resolves). refine-jit-move5 is move4 with both. nonfinite_repro.py --mesh counts what tetref, which keeps
+the sign test, would orient wrongly in a saved snapshot.
+Speed: move3 ran 0.50 to 0.97 s a step (move2 0.32 to 0.53, refine-cuda-jitter 0.09 to 0.18), so the degenerate
+checks cost about as much as the rest of the motion: shapes() over every tet in float64 (Turing runs float64 at a
+32nd of float32) on every local round. fit.py now times render, backward, Adam and the vertex step on every
+PROFILE_EVERY-th step (synchronized), per stage, and moving.py the guard, the swaps, the requests and the waits.
+Memory: at 4.2M tets move3 allocated about 1 GB more than refine-cuda-jitter at that size (5340 against about 4400
+MiB), mostly the float64 temporaries of the full-mesh checks and the planes' autograd; shapes() now runs in chunks of
+SHAPE_CHUNK tets.

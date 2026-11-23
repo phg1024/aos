@@ -65,12 +65,24 @@ VERTICES = {
     # height under HEIGHT_FLOOR times its median) is treated as an inverted one; a tet already degenerate where the
     # step (or the triangulation) started is not.
     "degenerate": False,
+    # Which tets "degenerate" exempts (Book, 2026-11-22, after refine-jit-move3-lego stopped at 23346 on a tet of
+    # height 1.26e-10): "prev", as built, exempts a tet degenerate where the step started, so a tet that once fell
+    # under a floor (a Qhull sliver, or the floors moving at a swap) could be squeezed on without limit; "anchor"
+    # exempts only the tets degenerate where the last swap left them, and no tet may go under H_HARD (an absolute
+    # height, a hundred times float32's face-orientation limit) unless it was already there, and then not lower.
+    "degenerate_rule": "prev",
+    # How render_geom orients the face normals: "sign", as tetref (by the sign of the opposite vertex's offset, which
+    # float32 cannot resolve under a height of about 1e-8: a flipped face, an infinite segment, 0 x inf in the
+    # backward), or "index", from the tet's stored positive orientation (exact for any non-inverted tet).
+    "orient": "sign",
 }
 INSIDE = 1e-4  # how far inside the cube's faces a vertex is kept
 LOCAL_ROUNDS = 8
 SAMPLE_EVERY = 50  # steps between samples of the share of vertices at their budget
 TINY = 1e-3  # a budget under this times the median is a sliver's: the vertex is all but pinned
 SLIVER = 1e-6  # a tet whose volume is under this times the median is a sliver (logged after re-meshes and swaps)
+H_HARD = 1e-6  # with degenerate_rule "anchor": no tet may be moved under this height (cube units)
+SHAPE_CHUNK = 1 << 20  # tets a pass of shapes(), to bound its float64 temporaries
 HEIGHT_FLOOR = 1e-3  # with "degenerate", a smallest height under this times the median is degenerate too
 
 
@@ -101,10 +113,12 @@ def merged(overrides: dict | None) -> dict | None:
     if not (v["lr"] > 0 and 0 < v["lr_final"] <= 1 and v["budget"] > 0 and 1 <= v["rebuild_min"] <= v["rebuild_max"]
             and v["rebuild_growth"] >= 1 and 0 < v["rebuild_used"] <= 1 and v["freeze_last"] >= 0
             and v["guard"] in ("all", "local") and v["revert"] in ("all", "local") and 0 < v["pending_budget"] <= 1
-            and v["lag_min"] >= 0 and isinstance(v["degenerate"], bool)):
+            and v["lag_min"] >= 0 and isinstance(v["degenerate"], bool)
+            and v["degenerate_rule"] in ("prev", "anchor") and v["orient"] in ("sign", "index")):
         raise ValueError("vertices: positive lr and budget, lr_final in (0, 1], 1 <= rebuild_min <= rebuild_max, "
                          "rebuild_growth >= 1, rebuild_used in (0, 1], freeze_last >= 0, guard and revert all or "
-                         "local, pending_budget in (0, 1], lag_min >= 0, degenerate true or false")
+                         "local, pending_budget in (0, 1], lag_min >= 0, degenerate true or false, degenerate_rule "
+                         "prev or anchor, orient sign or index")
     return v
 
 
@@ -132,7 +146,8 @@ class Motion:
         self.log = log.setdefault("vertices", {})
         self.log.update(lr_scaled=self.lr0, edge=EDGE, rebuilds=[], guard_undos=0, swap_reverts=0, budget_forced=0,
                         freeze=None, guard_local=0, guard_vertices=0, swap_local=0, at_budget=[], steps=0,
-                        remesh_slivers=[], nonfinite_grads=0, nonfinite_steps=0)
+                        remesh_slivers=[], nonfinite_grads=0, nonfinite_steps=0,
+                        seconds={"step": 0.0, "guard": 0.0, "swap": 0.0, "request": 0.0, "wait": 0.0})
         self.active = True
         self.executor = ThreadPoolExecutor(max_workers=1) if cfg["async"] else None
         self.pending = None
@@ -175,6 +190,10 @@ class Motion:
         hmin = refine.tet_heights(p64, tets).min(axis=1)
         self.vol_floor = SLIVER * float(np.median(vol)) if len(vol) else 0.0
         self.h_floor = HEIGHT_FLOOR * float(np.median(hmin)) if len(hmin) else 0.0
+        if self.cfg["degenerate"] and self.cfg["degenerate_rule"] == "anchor":
+            vol_a, h_a = self.shapes(self.anchor)
+            self.anchor_h = h_a
+            self.anchor_degenerate = (vol_a < self.vol_floor) | (h_a < self.h_floor)
         movable = budgets > 0
         median = float(np.median(budgets[movable])) if movable.any() else 0.0
         self.tiny_share = float((budgets[movable] < TINY * median).mean()) if movable.any() else 0.0
@@ -194,7 +213,7 @@ class Motion:
     def render(self, camera: dict, params: dict, background: float = spec.BACKGROUND):
         import trainer
         return trainer.render_geom(self.verts, self.tets, params, camera, background,
-                                   backend=self.fit.recipe["renderer"])
+                                   backend=self.fit.recipe["renderer"], orient=self.cfg["orient"])
 
     def volumes(self, verts):
         p = verts.double()[self.tets]
@@ -204,6 +223,13 @@ class Motion:
         return (a * self.torch.linalg.cross(b, c)).sum(-1) / 6.0
 
     def step(self, it: int) -> None:
+        t_step = time.perf_counter()
+        try:
+            self._step(it)
+        finally:
+            self.log["seconds"]["step"] += time.perf_counter() - t_step
+
+    def _step(self, it: int) -> None:
         """Adam on the vertices, projected into the budgets and the cube, undone if a tet would not stay positive;
         then any rebuild that is due is asked for, and one that is done is swapped in."""
         torch = self.torch
@@ -245,7 +271,9 @@ class Motion:
                     self.project(self.anchor, self.budgets)
                 self.verts.clamp_(-self.extent + INSIDE, self.extent - INSIDE)
                 self.verts[:refine.CORNERS] = self.anchor[:refine.CORNERS]
+                t_guard = time.perf_counter()
                 force = self.guard(prev)
+                self.log["seconds"]["guard"] += time.perf_counter() - t_guard
                 movable = self.budgets > 0
                 used = ((self.verts - self.anchor).norm(dim=1) >= 0.99 * self.budgets) & movable
                 share = float(used.float().sum() / movable.float().sum()) if movable.any() else 0.0
@@ -268,16 +296,27 @@ class Motion:
         factor = self.torch.where(norm > radius, radius / norm.clamp_min(1e-30), self.torch.ones_like(norm))
         self.verts.copy_(centre + delta * factor[:, None])
 
+    def shapes(self, verts):
+        """(|volume| [T], smallest height [T]) in float64, SHAPE_CHUNK tets a pass."""
+        torch = self.torch
+        vols, hs = [], []
+        for lo in range(0, len(self.tets), SHAPE_CHUNK):
+            p = verts.double()[self.tets[lo:lo + SHAPE_CHUNK]]
+            vol = ((p[:, 1] - p[:, 0]) * torch.linalg.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 0])).sum(-1).abs() / 6.0
+            area = torch.zeros(len(p), dtype=torch.float64, device=p.device)
+            for i in range(4):
+                a, b, c = (p[:, j] for j in range(4) if j != i)
+                area = torch.maximum(area, 0.5 * torch.linalg.cross(b - a, c - a).norm(dim=-1))
+            vols.append(vol)
+            hs.append(3.0 * vol / area.clamp_min(1e-300))
+        if not vols:
+            empty = torch.zeros(0, dtype=torch.float64, device=verts.device)
+            return empty, empty
+        return torch.cat(vols), torch.cat(hs)
+
     def degenerate_mask(self, verts):
         """[T] bool: tets under the volume floor or with a smallest height under the height floor (float64)."""
-        torch = self.torch
-        p = verts.double()[self.tets]
-        vol = ((p[:, 1] - p[:, 0]) * torch.linalg.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 0])).sum(-1).abs() / 6.0
-        area = torch.zeros(len(p), dtype=torch.float64, device=p.device)
-        for i in range(4):
-            a, b, c = (p[:, j] for j in range(4) if j != i)
-            area = torch.maximum(area, 0.5 * torch.linalg.cross(b - a, c - a).norm(dim=-1))
-        hmin = 3.0 * vol / area.clamp_min(1e-300)
+        vol, hmin = self.shapes(verts)
         return (vol < self.vol_floor) | (hmin < self.h_floor)
 
     def guard(self, prev) -> bool:
@@ -286,11 +325,16 @@ class Motion:
         True when the whole step was undone (a rebuild is then asked for)."""
         torch = self.torch
         degenerate = self.cfg["degenerate"]
-        was = self.degenerate_mask(prev) if degenerate else None
+        anchored = degenerate and self.cfg["degenerate_rule"] == "anchor"
+        was = self.degenerate_mask(prev) if degenerate and not anchored else None
 
         def failing():
             out = ~(self.volumes(self.verts) > 0)  # NaN fails too
-            if degenerate:
+            if anchored:
+                vol, h = self.shapes(self.verts)
+                now = (vol < self.vol_floor) | (h < self.h_floor)
+                out |= (now & ~self.anchor_degenerate) | ((h < H_HARD) & (h < self.anchor_h))
+            elif degenerate:
                 out |= self.degenerate_mask(self.verts) & ~was
             return out
         bad = failing()
@@ -316,6 +360,7 @@ class Motion:
     def request(self, it: int) -> None:
         if self.pending is not None:
             return
+        t_req = time.perf_counter()
         pos = self.positions()
         self.pending_snap = self.torch.tensor(pos, device=self.fit.device)
         t0 = time.perf_counter()
@@ -324,6 +369,7 @@ class Motion:
             self.pending = (_Done(result), self.generation, it, pos, t0)
         else:
             self.pending = (self.executor.submit(triangulate, pos, self.extent), self.generation, it, pos, t0)
+        self.log["seconds"]["request"] += time.perf_counter() - t_req
 
     def poll(self, it: int, wait: bool = False) -> None:
         if self.pending is None:
@@ -331,11 +377,15 @@ class Motion:
         future, generation, asked, pos, t0 = self.pending
         if not (wait or (future.done() and it >= asked + self.cfg["lag_min"])):
             return
+        t_wait = time.perf_counter()
         new = future.result()
+        self.log["seconds"]["wait"] += time.perf_counter() - t_wait
         self.pending = None
         if generation != self.generation:  # asked before a re-mesh: stale
             return
+        t_swap = time.perf_counter()
         self.swap(new, pos, asked, it, time.perf_counter() - t0)
+        self.log["seconds"]["swap"] += time.perf_counter() - t_swap
 
     def swap(self, new: tetmesh.TetMesh, snap: np.ndarray, asked: int, it: int, seconds: float) -> None:
         """The new tets (Delaunay at snap, the request's positions) at the positions now if all are positive there;
@@ -345,9 +395,15 @@ class Motion:
         if self.cfg["degenerate"]:
             floors = (self.vol_floor, self.h_floor)
             was = degenerate_np(snap, new.tets, *floors)
+            hard = self.cfg["degenerate_rule"] == "anchor"
+            h_snap = refine.tet_heights(np.asarray(snap, np.float64), new.tets).min(axis=1) if hard else None
 
             def failing(at):
-                return ~(tetmesh.signed_volumes(at, new.tets) > 0) | (degenerate_np(at, new.tets, *floors) & ~was)
+                out = ~(tetmesh.signed_volumes(at, new.tets) > 0) | (degenerate_np(at, new.tets, *floors) & ~was)
+                if hard:
+                    h = refine.tet_heights(np.asarray(at, np.float64), new.tets).min(axis=1)
+                    out |= (h < H_HARD) & (h < h_snap)
+                return out
         else:
             def failing(at):
                 return ~(tetmesh.signed_volumes(at, new.tets) > 0)

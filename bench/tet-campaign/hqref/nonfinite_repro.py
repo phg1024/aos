@@ -1,6 +1,11 @@
 """Where a fit's first non-finite value came from, from fit.py's OUT/nonfinite.npz (Book, 2026-11-21). CPU only.
 
     <tet env>/bin/python -I nonfinite_repro.py --dump OUT/nonfinite.npz [--render] [--out REPORT.json]
+    <tet env>/bin/python -I nonfinite_repro.py --mesh MESH.npz [--out REPORT.json]
+
+With --mesh (a saved snapshot's mesh): how many of its tets tetref's float32 face orientation gets wrong (flipped
+against float64), and how many have a smallest height under 1e-6 and 1e-7 (moving.H_HARD, and about float32's
+limit): what a snapshot of a moving fit leaves tetref to score.
 
 - the planes (geomref.planes: unit normals, offsets, heights) recomputed from the dumped positions in float32, as
   the trainer computes them, and in float64: which tets have a non-finite value in either, and their geometry
@@ -119,14 +124,32 @@ def analyse(dump: Path, render: bool = False) -> dict:
     return out
 
 
+def mesh_flips(mesh_path: Path) -> dict:
+    import torch
+    import geomref
+    m = tetmesh.load(mesh_path)
+    v, tets = m.vertices, m.tets
+    p32 = geomref.planes(torch.as_tensor(v, dtype=torch.float32), tets)["normals"].double().numpy()
+    p64 = geomref.planes(torch.as_tensor(v, dtype=torch.float64), tets)["normals"].numpy()
+    flipped = ((p32 * p64).sum(-1) < 0).any(1)
+    hmin = refine.tet_heights(np.asarray(v, np.float64), tets).min(axis=1)
+    return {"mesh": mesh_path.name, "tets": int(len(tets)), "flipped_tets": int(flipped.sum()),
+            "height_under_1e-6": int((hmin < 1e-6).sum()), "height_under_1e-7": int((hmin < 1e-7).sum()),
+            "height_min": float(hmin.min()), "height_median": float(np.median(hmin))}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--dump", required=True)
+    ap.add_argument("--dump")
+    ap.add_argument("--mesh")
     ap.add_argument("--render", action="store_true")
     ap.add_argument("--out")
     args = ap.parse_args(argv)
+    if (args.dump is None) == (args.mesh is None):
+        print("nonfinite_repro: give --dump or --mesh", file=sys.stderr)
+        return 2
     try:
-        report = analyse(Path(args.dump), args.render)
+        report = mesh_flips(Path(args.mesh)) if args.mesh else analyse(Path(args.dump), args.render)
     except Exception as e:  # noqa: BLE001 - reported, then the run fails
         print(f"nonfinite_repro: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
