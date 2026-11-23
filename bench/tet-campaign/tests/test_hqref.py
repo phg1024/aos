@@ -528,6 +528,82 @@ class FitTest(unittest.TestCase):
         self.assertEqual(m4.meta["placement"]["outer_voxels"], 4.0)
         self.assertEqual(m4.meta["hull"]["sha256"], h0.meta["hull"]["sha256"])
 
+    def test_a_masked_fit_goes_on_past_a_nonfinite_step(self):
+        real = self.fitmod.Fit.render
+        calls = {"n": 0, "always": False}
+
+        def render(fit, camera, params=None, fixed=False, background=1.0):
+            img = real(fit, camera, params, fixed, background)
+            if not fixed:
+                calls["n"] += 1
+                if calls["n"] == 5 or calls["always"]:
+                    img = img * float("nan")
+            return img
+        base = dict(self.recipe, renderer="torch", refine=None, corner_at=None, snapshots=[], nonfinite="mask")
+        self.fitmod.Fit.render = render
+        try:
+            out = self.root / "masked"
+            self.fitmod.run(self.scene, out, self.fitmod.merged(base), "cpu")
+            log = json.loads((out / "fit.json").read_text())
+            self.assertTrue(log["complete"])
+            m = log["nonfinite_masked"]
+            self.assertEqual((m["steps"], m["loss"], m["first"], m["longest"]), (1, 1, 4, 1))
+            self.assertGreater(m["rows"]["density"], 0)
+            self.assertTrue((out / "nonfinite.npz").exists())
+            self.assertIn("masked", log["nonfinite"]["kind"])
+            import tetloop  # the model stays finite
+            params, _ = tetloop.load_model(out / log["snapshots"][-1]["model"])
+            self.assertTrue(all(np.isfinite(v).all() for v in params.values()))
+            calls.update(n=0, always=True)
+            old = self.fitmod.MASK_STOP
+            self.fitmod.MASK_STOP = 3
+            try:
+                with self.assertRaisesRegex(RuntimeError, "3 steps in a row"):
+                    self.fitmod.run(self.scene, self.root / "masked-run", self.fitmod.merged(base), "cpu")
+            finally:
+                self.fitmod.MASK_STOP = old
+        finally:
+            self.fitmod.Fit.render = real
+        with self.assertRaises(ValueError):
+            self.fitmod.merged(dict(base, nonfinite="ignore"))
+
+    def test_the_density_parameterisations(self):
+        """"log" and "tau" train another parameter for the same sigma: init_density at the start, tetref's softplus
+        raw density in the saved model, sigma kept through a re-mesh; "softplus" is the parameter itself."""
+        import torch
+        from tetref import spec
+        mesh = tetmesh.build(200, seed=3)
+        base = dict(self.recipe, renderer="torch", refine=None, corner_at=None, snapshots=[])
+        plain = self.fitmod.Fit(self.fitmod.merged(base), mesh, "cpu")
+        self.assertIs(plain.raw_density(), plain.params["density"])
+        np.testing.assert_array_equal(plain.params["density"].detach().numpy(),
+                                      np.full(len(mesh.tets), spec.softplus_inverse(base["init_density"]), np.float32))
+        for kind in ("log", "tau"):
+            f = self.fitmod.Fit(self.fitmod.merged(dict(base, density_param=kind)), mesh, "cpu")
+            torch.testing.assert_close(f.sigma(), torch.full((len(mesh.tets),), base["init_density"]), rtol=1e-5,
+                                       atol=0)
+            with torch.no_grad():
+                f.params["density"].add_(torch.linspace(-1, 3, len(mesh.tets)))
+            sig = f.sigma().detach().clone()
+            torch.testing.assert_close(torch.nn.functional.softplus(f.raw_density()), sig, rtol=1e-5, atol=1e-6)
+            saved = f.to_numpy()["density"]
+            np.testing.assert_allclose(spec.softplus(saved), sig.numpy(), rtol=1e-5, atol=1e-6)
+            # a re-mesh to a finer mesh: each new tet takes its source's sigma
+            fine = tetmesh.build(600, seed=4)
+            idx = refine.locate(mesh.vertices, mesh.tets, mesh.neighbors, refine.centroids(fine.vertices, fine.tets))[0]
+            f.set_mesh(fine)
+            f.remap(idx, footprint=np.zeros(len(fine.tets)))
+            torch.testing.assert_close(f.sigma().detach(), sig[torch.as_tensor(idx)], rtol=1e-4, atol=1e-6)
+        out = self.root / "logd"
+        self.fitmod.run(self.scene, out, self.fitmod.merged(dict(base, density_param="log", crosscheck_every=20)),
+                        "cpu")
+        log = json.loads((out / "fit.json").read_text())
+        self.assertTrue(log["complete"])
+        for c in log["crosscheck"]:  # tetref renders the saved raw density as the trainer rendered sigma
+            self.assertGreater(c["psnr"], self.fitmod.CROSSCHECK_DB)
+        with self.assertRaises(ValueError):
+            self.fitmod.merged(dict(base, density_param="linear"))
+
     def test_the_tv_penalty(self):
         import torch
         pairs = torch.as_tensor(self.fitmod.face_pairs(np.array([[1, -1, 2, -1], [0, -1, -1, -1], [0, -1, -1, -1]])))
@@ -685,6 +761,18 @@ class StudyPlanTest(unittest.TestCase):
         self.assertEqual(m2["vertices"], st.arm_plan("refine-jit-move2")["merged"]["vertices"])
         self.assertEqual((st.ARMS["refine-js-vertex"]["fit_seconds"], st.ARMS["refine-js-move2"]["fit_seconds"]),
                          (18000, 21000))
+
+    def test_move4_and_the_density_arms(self):
+        st = self.study
+        m3, m4 = st.arm_plan("refine-jit-move3")["merged"], st.arm_plan("refine-jit-move4")["merged"]
+        self.assertEqual({k for k in m4 if m4[k] != m3[k]}, {"nonfinite"})
+        self.assertEqual((m3["nonfinite"], m4["nonfinite"]), ("stop", "mask"))
+        js = st.arm_plan("refine-js")["merged"]
+        for name, value in (("refine-js-logd", "log"), ("refine-js-tau", "tau")):
+            m = st.arm_plan(name)["merged"]
+            self.assertEqual({k for k in m if m[k] != js[k]}, {"density_param"}, name)
+            self.assertEqual(m["density_param"], value)
+        self.assertEqual(js["density_param"], "softplus")
 
     def test_refine_jit_move3_adds_the_degenerate_guard_to_move2(self):
         st = self.study

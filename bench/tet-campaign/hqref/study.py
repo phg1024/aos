@@ -197,6 +197,15 @@ ARMS.update({
     # move2, 2 seeds); a move2 rerun on this commit dumps the state at the first non-finite value (fit.py).
     "refine-jit-move3": {"recipe": dict(_JIT40, vertices=dict(_MOVE2, degenerate=True)), "fit_seconds": 21000,
                          "expect_tets": 6_000_000},
+    # move3 with non-finite gradient rows masked instead of stopping (move2-r3's NaN: a float32 face flip on a flat
+    # tet, an infinite segment, 0 x inf in the backward; MOVING.md).
+    "refine-jit-move4": {"recipe": dict(_JIT40, vertices=dict(_MOVE2, degenerate=True), nonfinite="mask"),
+                         "fit_seconds": 21000, "expect_tets": 6_000_000},
+    # The density ceiling (Book, 2026-11-22): under 1% of any scene's region tets reach opacity 0.7, raw densities top
+    # out at 210 to 280. On the CPU ball with a hard opaque surface (2 seeds), log density tested +0.67 dB and
+    # optical thickness +0.71 over softplus, with 1.6% and 0.9% of tets at opacity 0.9 or more against none.
+    "refine-js-logd": {"recipe": dict(_JS, density_param="log"), "fit_seconds": 12000, "expect_tets": 6_000_000},
+    "refine-js-tau": {"recipe": dict(_JS, density_param="tau"), "fit_seconds": 12000, "expect_tets": 6_000_000},
 })
 # Ficus (Book, 2026-11-22): refine-jit-sh1lo-ficus-r2 tested 25.85, its foliage semi-transparent; its re-meshes put
 # 80 to 92% of the points they added outside the hull into opaque tets a median 0.5 to 0.9 voxel past it. Shell

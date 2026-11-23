@@ -279,3 +279,19 @@ review:
   either; the guard sent back 446 vertex-steps against 28.
 The ball never produced a NaN, so it shows the guard is harmless and maybe helpful, not that it is the fix: the dump
 decides that.
+
+**The NaN's mechanism (move2-r3, 831ab0b's dump at 550).** One density gradient and 9 vertex gradients were non-finite;
+everything forward, the planes included, was finite. The culprit tet's height was 2.6e-10 (median 9.5e-3), its volume
+7.76e-14. geomref.planes (and tetref.prepare) orient each face normal by the sign of the opposite vertex's offset; at
+coordinates of about 0.5, float32 cannot resolve that sign under a height of about 1e-8 (a hand-made tet: no flip at
+1e-7, two of four normals flipped at 1e-8 and at 2.6e-10). A flipped face can leave a ray no exit face, t_out = inf
+and an infinite segment: the forward stays finite (alpha 1, nothing behind), and the backward's d_tau x length is
+0 x inf. The tet's volume is under tetmesh.triangulate's flat threshold (1e-12 of the largest), so Qhull did not leave
+it: the motion flattened it, which move3's degenerate guard refuses. Belt and braces: fit.py's "nonfinite": "mask"
+zeroes non-finite gradient rows before Adam, counts them, dumps the first occurrence and stops only after MASK_STOP
+(50) masked steps in a row; refine-jit-move4 is move3 with it. nonfinite_repro.py now reports each culprit's flipped
+float32 faces, whether Qhull could have left it, and, with a dump's anchor, its shape at the last swap.
+The root fix, later and only if flat tets keep appearing in move3's or move4's logs: orient each face in the trainer's
+render_geom from the tet's stored positive orientation (a fixed sign per face index), not by the float32 sign test.
+tetref, which scores, keeps the sign test, so a flat tet left in a snapshot could score differently from how it
+trained.

@@ -52,6 +52,8 @@ For ficus, `refine-js-margin` (the margin seeded like the inside, placement.py) 
 the region). A fit that meets a non-finite loss or gradient stops with its state in OUT/nonfinite.npz and
 nonfinite.json; `nonfinite_repro.py --dump OUT/nonfinite.npz [--render]` traces it on the CPU. `ficus_checks.py
 reproject` and `ficus_checks.py opacity` are the CPU checks behind the ficus arms (outputs under reports/).
+`refine-jit-move4` is move3 with non-finite gradient rows masked (fit.py "nonfinite": "mask"). `refine-js-logd`
+and `refine-js-tau` train the density as log sigma and as optical thickness (fit.py "density_param").
 A longer run of refine-cuda-jitter:
 `--arm refine-cuda-jitter --iterations 40000 --snapshots 10000,20000,30000 --fit-seconds 12000` (the rate decays
 over the 40k, so its 20k snapshot is not refine-cuda-jitter's 20k end; the re-meshes stay at 1500 to 9000). The order Book set: smoke on

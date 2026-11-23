@@ -97,7 +97,19 @@ RECIPE = {
     # [0, 1], the photo composited over it from its alpha (premultiplied()) and the model rendered over it.
     # Scores, the probe and the cross-check stay on white. Both need the trainer (renderer cuda or torch).
     "background": "white",
+    # What the density parameter is (Book, 2026-11-22: no tet reached opacity 0.9 on ficus; a softplus raw density
+    # moved by Adam at lr_density can barely reach the hundreds a fine opaque tet needs). "softplus": sigma =
+    # softplus(param), as tetref stores it; "log": sigma = exp(param); "tau": sigma = softplus(param) / h, h the tet's
+    # size (refine.tet_scale), so param is an optical thickness. Training only: the model is saved, scored and
+    # rendered as tetref's softplus raw density of that sigma (Fit.raw_density).
+    "density_param": "softplus",
+    # At a non-finite loss or param gradient: "stop" dumps the state (dump_nonfinite) and stops; "mask" zeroes the
+    # non-finite gradient rows of every param before Adam (the vertices' own are moving.py's), counts them, dumps the
+    # first occurrence without stopping, and stops after MASK_STOP masked steps in a row (Book, 2026-11-22: a flat
+    # tet's float32 face flip gives an infinite segment and 0 x inf in the backward; MOVING.md).
+    "nonfinite": "stop",
 }
+MASK_STOP = 50
 # Every tenth train view, from the sixth: r_5, r_15, ..., r_95 of NeRF synthetic's 100.
 HOLDOUT = list(range(5, 100, 10))
 RENDERERS = ("tetref", "cuda", "torch")
@@ -168,6 +180,10 @@ def check(recipe: dict) -> None:
         raise ValueError("moving vertices need the trainer's vertex gradients: renderer cuda (or torch)")
     if recipe["vertices"] is not None and recipe["vertices"]["freeze_last"] >= its:
         raise ValueError("vertices: freeze_last must leave some iterations to move in")
+    if recipe["nonfinite"] not in ("stop", "mask"):
+        raise ValueError("nonfinite is stop or mask")
+    if recipe["density_param"] not in ("softplus", "log", "tau"):
+        raise ValueError("density_param is softplus, log or tau")
     if not isinstance(recipe["jitter"], bool) or recipe["background"] not in ("white", "random"):
         raise ValueError("jitter is true or false; background is white or random")
     if (recipe["jitter"] or recipe["background"] != "white") and recipe["renderer"] == "tetref":
@@ -247,19 +263,63 @@ class Fit:
         self.color = recipe.get("color", "tet")
         self.motion = None  # moving.Motion, when the vertices move
         self.per_tet = {}  # other per-tet tensors remap() carries (the refinement's density demand)
+        self.density_param = recipe.get("density_param", "softplus")
+        self.h = self.h_prev = None
         self.set_mesh(mesh)
         init = tetloop.initial_params(len(mesh.tets), dict(recipe, color=self.color), len(mesh.vertices))
         self.params = {k: torch.tensor(v, device=device, requires_grad=True) for k, v in init.items()}
+        if self.density_param != "softplus":  # sigma init_density in the other parameterisations too
+            with torch.no_grad():
+                sigma0 = torch.full((len(mesh.tets),), float(recipe["init_density"]), device=device)
+                self.params["density"].copy_(self.param_of_sigma(sigma0))
         self.optimizer = self.new_optimizer()
 
     def set_mesh(self, mesh: tetmesh.TetMesh) -> None:
         import tetref
         torch = self.torch
         self.mesh = mesh
+        if self.density_param == "tau":  # each tet's size, for sigma = softplus(param) / h
+            self.h_prev = self.h
+            self.h = torch.as_tensor(refine.tet_scale(mesh.vertices, mesh.tets), dtype=torch.float32,
+                                     device=self.device).clamp_min(1e-12)
         self.pairs = torch.as_tensor(face_pairs(mesh.neighbors), device=self.device)
         self.prepared = tetref.prepare(torch.as_tensor(mesh.vertices, device=self.device),
                                        torch.as_tensor(mesh.tets, dtype=torch.long, device=self.device),
                                        device=self.device)
+
+    @staticmethod
+    def softplus_inverse(y):
+        import torch
+        y = y.clamp_min(1e-30)
+        return y + torch.log(-torch.expm1(-y))
+
+    def sigma(self, param=None):
+        """sigma [T] of the density parameter (self.params' by default), under autograd."""
+        import torch
+        d = self.params["density"] if param is None else param
+        if self.density_param == "log":
+            return torch.exp(d.clamp(max=30.0))
+        s = torch.nn.functional.softplus(d)
+        return s / self.h if self.density_param == "tau" else s
+
+    def param_of_sigma(self, sigma, h=None):
+        if self.density_param == "log":
+            return torch_log(sigma)
+        if self.density_param == "tau":
+            return self.softplus_inverse(sigma * (self.h if h is None else h))
+        return self.softplus_inverse(sigma)
+
+    def raw_density(self):
+        """tetref's softplus raw density of sigma, what every renderer and the saved model take: the parameter itself
+        when it is that ("softplus"), else softplus_inverse(sigma), under autograd."""
+        if self.density_param == "softplus":
+            return self.params["density"]
+        return self.softplus_inverse(self.sigma())
+
+    def render_params(self) -> dict:
+        p = tetloop.render_params(self.params, self.color)
+        p["density"] = self.raw_density()
+        return p
 
     def new_optimizer(self):
         r = self.recipe
@@ -284,7 +344,7 @@ class Fit:
         """The training renderer's image; with the vertices moving, through their gradients unless fixed (the
         planes as last synced: the probe, the transfer check and the cross-check, which must not touch them).
         camera["jitter"] and another background reach the trainer only (check() refuses them with tetref)."""
-        params = params or tetloop.render_params(self.params, self.color)
+        params = params or self.render_params()
         if self.moving() and not fixed:
             return self.motion.render(camera, params, background)
         if self.recipe["renderer"] == "tetref":
@@ -300,7 +360,7 @@ class Fit:
         import tetref
         self.sync()
         with self.torch.no_grad():
-            params = tetloop.render_params(self.params, self.color)
+            params = self.render_params()
             a = self.render(camera, params).clamp(0, 1).double().cpu().numpy()
             b = tetref.render(self.prepared, params, camera).clamp(0, 1).double().cpu().numpy()
         return quality.psnr(a, b)
@@ -337,6 +397,12 @@ class Fit:
 
         old_state = {k: self.optimizer.state.get(p, {}) for k, p in self.params.items()}
         new = {k: move(p, k != "density").clone().requires_grad_(True) for k, p in self.params.items()}
+        if self.density_param == "tau" and self.h_prev is not None and idx is not None:
+            # the same sigma in the new tets: tau scales with each one's size against its source's
+            with torch.no_grad():
+                h_src = self.h_prev[idx]
+                sig = torch.nn.functional.softplus(new["density"]) / h_src
+                new["density"] = self.param_of_sigma(sig).detach().clone().requires_grad_(True)
         self.params = new
         if idx is not None:
             self.per_tet = {k: v[idx] for k, v in self.per_tet.items()}
@@ -377,7 +443,7 @@ class Fit:
                                        "exp_avg_sq": st["exp_avg_sq"][vm.clamp(min=0)] * keep}
 
     def to_numpy(self) -> dict:
-        return {k: v.detach().cpu().numpy() for k, v in tetloop.render_params(self.params, self.color).items()}
+        return {k: v.detach().cpu().numpy() for k, v in self.render_params().items()}
 
 
 def score(fit: Fit, train, images, views: list, gen_grad: np.ndarray, grad_weight: float) -> tuple:
@@ -387,7 +453,7 @@ def score(fit: Fit, train, images, views: list, gen_grad: np.ndarray, grad_weigh
     probe's DC terms is C0 sum_p e_p w_tp per channel, non-negative. Combined with gen_grad (combine_scores)."""
     torch = fit.torch
     T = len(fit.mesh.tets)
-    density = fit.params["density"].detach()
+    density = fit.raw_density().detach()
     probe_total = torch.zeros(T, dtype=torch.float64, device=fit.device)
     for i in views:
         cam = tetloop.camera(train, i)
@@ -412,7 +478,7 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
     s, probe = score(fit, train, images, views, grad_acc.cpu().numpy(), r["grad_weight"])
     t_score = time.perf_counter() - t0
     mesh = fit.mesh
-    sigma = spec.softplus(fit.params["density"].detach().cpu().numpy())
+    sigma = fit.sigma().detach().double().cpu().numpy()
     tet_op = refine.opacity(sigma, refine.tet_scale(mesh.vertices, mesh.tets))
     inside = len(mesh.vertices) - refine.CORNERS
     plan = refine.growth_plan(inside, len(mesh.tets), peak_mib, r["growth"], r["budget_mib"], r["max_tets"])
@@ -513,6 +579,11 @@ def premultiplied(scene_dir: Path, split: str, size: int):
     return np.stack(colours), np.stack(alphas)
 
 
+def torch_log(x):
+    import torch
+    return torch.log(x.clamp_min(1e-30))
+
+
 def finite_report(t) -> dict:
     """{"nonfinite": count, "size": n} of a tensor (or None)."""
     import torch
@@ -538,6 +609,11 @@ def dump_nonfinite(out: Path, fit: "Fit", it: int, view: int, cam: dict, backgro
               "width": np.int64(cam["width"]), "height": np.int64(cam["height"])}
     if cam.get("jitter") is not None:
         arrays["jitter"] = torch.as_tensor(cam["jitter"]).cpu().numpy()
+    if fit.moving():  # where the last swap (or re-mesh) left the vertices, and which vertex gradients are not finite
+        arrays["anchor"] = fit.motion.anchor.detach().cpu().numpy()
+        if fit.motion.verts.grad is not None:
+            g = fit.motion.verts.grad.detach()
+            arrays["vertex_grad_rows"] = torch.nonzero(~torch.isfinite(g).all(dim=1))[:, 0].cpu().numpy()
     report = {"kind": kind, "iteration": it, "view": view, "loss": finite_report(loss), "image": finite_report(img),
               "params": {}, "grads": {}}
     for k, v in fit.params.items():
@@ -548,7 +624,7 @@ def dump_nonfinite(out: Path, fit: "Fit", it: int, view: int, cam: dict, backgro
             report["grads"][k] = finite_report(v.grad)
     if fit.moving() and fit.motion.verts.grad is not None:
         report["grads"]["vertices"] = finite_report(fit.motion.verts.grad)
-    report["sigma"] = finite_report(torch.nn.functional.softplus(fit.params["density"]))
+    report["sigma"] = finite_report(fit.sigma())
     for dtype in (torch.float32, torch.float64):
         planes = geomref.planes(torch.as_tensor(pos, dtype=dtype), tets)
         report[f"planes_{str(dtype)[6:]}"] = {k: finite_report(planes[k]) for k in ("normals", "offsets", "heights")}
@@ -614,6 +690,7 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     fit.per_tet["grad_acc"] = torch.zeros(len(mesh.tets), device=device)
     stage, stage_start, stage_t = 0, 0, time.perf_counter()
     hits = {"n": 0, "sum": 0, "max": 0}
+    masked = {"steps": 0, "run": 0, "longest": 0, "loss": 0, "rows": {}, "first": None}
     if recipe["renderer"] != "tetref":
         import trainer
     loop_seconds, loss_value, order, truncated = 0.0, math.nan, None, False
@@ -702,14 +779,34 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             loss = loss + tv_penalty(fit.params, fit.pairs, recipe["tv"])
         fit.optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        # Stop at the first non-finite loss or param gradient, before Adam spreads it, with the state dumped.
+        # A non-finite loss or param gradient: stop with the state dumped, or mask it (recipe "nonfinite").
         bad = not math.isfinite(loss.item()) or any(
             p.grad is not None and not bool(torch.isfinite(p.grad).all()) for p in fit.params.values())
-        if bad:
-            log["nonfinite"] = dump_nonfinite(out, fit, it, i, cam, b if recipe["background"] == "random" else
-                                              spec.BACKGROUND, img, loss, "loss or gradient")
+        if bad and (recipe["nonfinite"] == "stop" or masked["run"] + 1 >= MASK_STOP):
+            if "nonfinite" not in log:
+                log["nonfinite"] = dump_nonfinite(out, fit, it, i, cam, b if recipe["background"] == "random" else
+                                                  spec.BACKGROUND, img, loss, "loss or gradient")
             write()
-            raise RuntimeError(f"a non-finite loss or gradient at iteration {it} (state in nonfinite.npz)")
+            raise RuntimeError(f"a non-finite loss or gradient at iteration {it}"
+                               + (f", {MASK_STOP} steps in a row" if recipe["nonfinite"] == "mask" else "")
+                               + " (state in nonfinite.npz)")
+        if bad:
+            if "nonfinite" not in log:  # the first occurrence, dumped, and the fit goes on
+                log["nonfinite"] = dump_nonfinite(out, fit, it, i, cam, b if recipe["background"] == "random" else
+                                                  spec.BACKGROUND, img, loss, "loss or gradient (masked)")
+            for k, p in fit.params.items():
+                if p.grad is not None:
+                    rows = ~torch.isfinite(p.grad.reshape(len(p.grad), -1)).all(dim=1)
+                    if rows.any():
+                        p.grad[rows] = 0
+                        masked["rows"][k] = masked["rows"].get(k, 0) + int(rows.sum())
+            masked.update(steps=masked["steps"] + 1, run=masked["run"] + 1,
+                          longest=max(masked["longest"], masked["run"] + 1))
+            masked["loss"] += 0 if math.isfinite(loss.item()) else 1
+            log["nonfinite_masked"] = dict(masked, first=masked["first"] if masked["first"] is not None else it)
+            masked["first"] = log["nonfinite_masked"]["first"]
+        else:
+            masked["run"] = 0
         # Density is per tet in every layout, so the demand accumulates whenever refinement is on (refine-vertex
         # included; the corner layout comes after the last re-mesh).
         if fit.params["density"].grad is not None and recipe["refine"] is not None:
@@ -723,7 +820,7 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             if len(log["vertices"]["rebuilds"]) != rebuilds:
                 write()
         loss_value = loss.item()
-        if not math.isfinite(loss_value):
+        if not math.isfinite(loss_value) and recipe["nonfinite"] == "stop":
             raise RuntimeError(f"loss is {loss_value} at iteration {it}")
         if recipe["renderer"] != "tetref" and (it + 1) % recipe["crosscheck_every"] == 0:
             t_pause = time.perf_counter()

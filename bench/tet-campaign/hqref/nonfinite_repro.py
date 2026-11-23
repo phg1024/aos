@@ -5,7 +5,12 @@
 - the planes (geomref.planes: unit normals, offsets, heights) recomputed from the dumped positions in float32, as
   the trainer computes them, and in float64: which tets have a non-finite value in either, and their geometry
   (volume, smallest height and face area against the mesh's medians);
-- the params and their gradients: which tets hold a non-finite value;
+- the params and their gradients: which tets hold a non-finite value; for the tets of non-finite density gradients
+  and every tet around a vertex of a non-finite vertex gradient ("culprits"): their geometry, and which of their
+  float32 face normals point the other way from float64's (geomref.planes orients each normal by the sign of the
+  opposite vertex's offset, which float32 cannot resolve under a height of about 1e-7 of the coordinates: a
+  flipped face can leave a ray no exit face, an infinite length, and 0 x inf in the backward); the same over the
+  whole mesh; with the dump's anchor positions (the last swap's), whether each culprit was already degenerate there;
 - with --render: the dumped view rendered by the trainer's torch backend in float32 (the CUDA kernels' arithmetic,
   with the dumped jitter and background) and by geomref in float64 (pixel centres: it takes no jitter): the
   non-finite pixels in each (memory-hungry on a full lego mesh: tens of GB).
@@ -70,6 +75,30 @@ def analyse(dump: Path, render: bool = False) -> dict:
         if key.startswith(("param_", "grad_")):
             rows = nonfinite_rows(z[key])
             out[key] = {"rows": int(len(rows)), "first": rows[:LIST].tolist()}
+    p32 = geomref.planes(torch.as_tensor(v, dtype=torch.float32), tets)["normals"].double().numpy()
+    p64 = geomref.planes(torch.as_tensor(v, dtype=torch.float64), tets)["normals"].numpy()
+    flipped = (p32 * p64).sum(-1) < 0  # [T, 4]
+    out["flipped_faces"] = {"tets": int(flipped.any(1).sum()), "faces": int(flipped.sum())}
+    culprits = set(nonfinite_rows(z["grad_density"]).tolist()) if "grad_density" in z.files else set()
+    if "vertex_grad_rows" in z.files:
+        bad_v = z["vertex_grad_rows"]
+        culprits |= set(np.nonzero(np.isin(tets, bad_v).any(1))[0].tolist())
+    culprits = np.array(sorted(culprits), np.int64)
+    rows = geometry(v, tets, culprits)
+    for r in rows:
+        r["flipped_faces"] = int(flipped[r["tet"]].sum())
+    if "anchor" in z.files and len(culprits):
+        a = z["anchor"]
+        va = np.abs(tetmesh.signed_volumes(np.asarray(a, np.float64), tets))
+        ha = refine.tet_heights(np.asarray(a, np.float64), tets).min(axis=1)
+        mv, mh = np.median(va), np.median(ha)
+        for r in rows:
+            r["at_anchor_volume_rel"] = float(va[r["tet"]] / mv)
+            r["at_anchor_height_rel"] = float(ha[r["tet"]] / mh)
+    vol_all = np.abs(tetmesh.signed_volumes(np.asarray(v, np.float64), tets))
+    for r in rows:  # tetmesh.triangulate drops tets under 1e-12 of the largest volume: under it, motion made it
+        r["under_triangulate_flat"] = bool(vol_all[r["tet"]] <= 1e-12 * vol_all.max())
+    out["culprits"] = {"tets": int(len(culprits)), "examples": rows, "volume_max": float(vol_all.max())}
     if render:
         import trainer
         cam = {"w2c": z["w2c"], "K": z["K"], "width": int(z["width"]), "height": int(z["height"])}
