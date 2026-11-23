@@ -541,6 +541,57 @@ class FitTest(unittest.TestCase):
                                       SIZE, SIZE, 0.0, "torch")
         self.assertAlmostEqual(float(alpha.sum() - img[..., 0].sum()), float(w[k]), delta=1e-3 * float(w[k]))
 
+    def test_the_haze_check_on_the_ball(self):
+        """Planted haze outside the hull: white haze is near-white, darkens nothing and its "white" ablation changes
+        nothing; dark haze is dark, darkens the background and removing it gains. The class weights and the
+        transmittance add up to 1 at every pixel."""
+        import torch
+        import haze
+        import tetloop
+        import trainer
+        from tetref import spec
+        snap = [s for s in self.log["snapshots"] if s["color"] == "tet"][-1]  # haze takes the tet layout
+        arrays, meta = tetloop.load_model(self.out / snap["model"])
+        mesh = tetmesh.load(self.out / snap["mesh"])
+        where = haze.saturation.classes(self.scene, refine.centroids(mesh.vertices, mesh.tets))
+        out_t = where == 2
+        self.assertGreater(out_t.sum(), 10)
+        s = refine.tet_scale(mesh.vertices, mesh.tets)
+        reports = {}
+        for name, colour in (("white", 1.0), ("dark", 0.0)):
+            raw = np.asarray(arrays["density"], np.float32).copy()
+            y = 0.5 / s[out_t]  # tau 0.5 each
+            raw[out_t] = (y + np.log(-np.expm1(-y))).astype(np.float32)
+            sh = np.asarray(arrays["sh"], np.float32).copy()
+            sh[out_t] = 0
+            sh[out_t, 0, :] = (colour - 0.5) / spec.SH_C0
+            model = self.root / f"haze-{name}.npz"
+            tetloop.save_model(model, dict(arrays, density=raw, sh=sh), meta)
+            reports[name] = haze.analyse(self.scene, self.out / snap["mesh"], model, train_views=2,
+                                         holdout=[1, 3])
+        w, d = reports["white"]["heldout"], reports["dark"]["heldout"]
+        self.assertEqual((w["views"], reports["white"]["train"]["views"]), (2, 2))
+        self.assertGreater(w["weight_share"]["outside"], 0.01)
+        self.assertAlmostEqual(w["outside_by_white_distance"]["near_white"], 1.0, places=6)
+        self.assertAlmostEqual(d["outside_by_white_distance"]["dark"], 1.0, places=6)
+        self.assertLess(w["outside_darkening_px"], 1e-3)
+        self.assertGreater(d["outside_darkening_px"], 1.0)
+        self.assertAlmostEqual(w["outside_darkening_px"] + d["weight_px"]["outside"], d["outside_darkening_px"],
+                               delta=1e-3 * d["outside_darkening_px"])  # dark haze: D = H
+        self.assertAlmostEqual(w["white_change"]["psnr"], 0.0, places=9)  # white haze made white: the same image
+        self.assertGreater(d["zero_change"]["psnr"], 0.0)  # dark haze over a white background: removing it gains
+        self.assertGreater(d["white_change"]["classes"]["outside"]["psnr"], 0.0)
+        self.assertGreater(d["haze_by_pixel_class"]["outside"]["mean_D"],
+                           w["haze_by_pixel_class"]["outside"]["mean_D"])
+        # per pixel: outside + hull + margin weight + transmittance = 1
+        split = blender.load_split(self.scene, "train", SIZE, with_images=False)
+        tm = trainer.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+        raw_t, sh_t = torch.as_tensor(raw), torch.as_tensor(sh)
+        im = haze.view_images(tm, raw_t, sh_t, torch.as_tensor(where), tetloop.camera(split, 1), "torch")
+        T = haze.composite(tm, torch.nn.functional.softplus(raw_t), torch.zeros(len(raw), 3), tetloop.camera(split, 1),
+                           1.0, "torch")[..., 0].double().numpy()
+        np.testing.assert_allclose(im["H"] + im["hull"] + im["margin"] + T, 1.0, atol=1e-4)
+
     def test_the_ficus_checks_on_the_ball(self):
         import ficus_checks
         import hull
