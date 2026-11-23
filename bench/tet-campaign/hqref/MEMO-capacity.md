@@ -1,0 +1,181 @@
+# What closes lego's remaining gap after logd + move5: memo (no code)
+
+Book's ask (2026-11-23), desk work, no card. Lego's bar is 34.70. For each lever: bytes per tet, the tets that
+fit the budget, s/it, code size, and the evidence we have. A ranked list of at most three arms ends it, each one
+change on the logd base (`refine-js-logd`, 40k).
+
+## Where the gap is
+
+| run (40k, 6M tets) | test | held-out | train | train - test |
+|---|---|---|---|---|
+| refine-js-logd-lego | 31.64 | 31.85 | 36.18 | 4.54 |
+| refine-js-tau-lego | 31.76 | 31.95 | 36.35 | 4.59 |
+| gsplat p1 (bar + 1 dB) | 35.70 | | 39.5 | 3.8 |
+
+- Train is 3.3 dB short of gsplat's. The train-test gap is 0.7 dB wider than gsplat's. So about 3.3 of the 4.1 dB
+  test shortfall is fitting capacity, and 0.7 is generalisation. Held-out tracks test within 0.2.
+- The curve flattens: from 30k to 40k test gained +0.06 and train +0.23. More iterations alone won't close it.
+- **Lego's 6M is the `max_tets` cap, not memory.** Growth stopped with reason "max_tets" at stages 5 and 6.
+  Peak reserved was 6122 and 6582 MiB, against a 6800 budget. Ship, with more hits a tet, is the scene the
+  budget binds (b7200: reason "budget" from stage 3, 3.83M tets, 7472 MiB reserved).
+
+## Where the memory goes
+
+A least-squares fit over 30 stage records (lego and ship, the CUDA trainer, tet colour; residual at most
+245 MiB allocated, 517 reserved):
+
+- allocated MiB = 476 + 414 per M tets + 104 per M hits (in the render with the most hits);
+- reserved MiB = 789 + 422 per M tets + 130 per M hits.
+- That is about **440 B per tet and 110 to 140 B per hit**.
+- On lego the hits grow slowly with the tets: 17.5M at 3.2M tets, 22.3M at 6M, about 11.4M + 1.8 per tet.
+  So reserved is about 2270 + 656 MiB per M tets.
+
+The per-tet part, item by item (tet colour, log density):
+
+| item | B/tet |
+|---|---|
+| params: density 4, sh0 12, sh1 36 | 52 |
+| their gradients | 52 |
+| Adam m and v (float32) | 104 |
+| prepared mesh: normals 48, offsets 16, heights 16, centroids 12, tets int64 32 | 124 |
+| face pairs (int64 [~2T, 2]; built in set_mesh even with tv off) | 32 |
+| per render: screen boxes (4 x int64), SH colours and their autograd temporaries | about 80 |
+| **sum** | **about 440** |
+
+The per-hit part is about 110 B against the 12 B the trainer keeps a hit for the backward (hits_max_mib is
+265 at 6M). The rest is band-local: int64 pixel and tet copies, the sort key, the argsort and the gathered
+copies. These are sized by the band (100 rows), not the image. At 22M hits it is about 2.3 GB. This split is
+inferred from the fit, not measured. A one-view memory probe at BAND_ROWS 100 and 25 would settle it in
+minutes.
+
+## 1. Corner (linear) colour
+
+- **Bytes.** corner_sh is [T, 4, 4, 3], 48 floats (192 B) against tet colour's 12 floats (48 B).
+  - Times four (value, gradient, two moments): +576 B a tet.
+  - The corner render's [T, 4, 3] colours and their temporaries: about +250 B.
+  - About **1260 B a tet**, nearly three times tet colour.
+  - The CUDA trainer still keeps 12 B a hit; it recomputes the barycentrics.
+- **Max tets.** Under 6800 MiB reserved, about **3.1M**; under 7200, about 3.4M.
+  - Corner at 6M would need about 9 GB. So `corner_at` on today's logd run would not fit after the switch.
+  - A fair arm is corner at about 3M against tet colour at 6M, at equal memory. That is the real question:
+    is linear colour worth half the tets?
+- **s/it.** Corner costs about 1.5x a hit: refine-corner-lego went from 0.241 to 0.366 s/it at the switch on
+  tetref, and COLOR_FACTOR is 1.5. At 3M tets (about 17M hits) that is about 0.18 s/it, today's logd rate.
+- **Evidence.** refine-corner-lego (tetref, 1.22M tets, lr_sh1 5e-3):
+  - Test went from 27.02 at the switch (9000) to 27.38 at 16000, +0.36. Train went +1.03.
+  - The tet phase before it gained +0.16 over 3000 iterations (6000 to 9000), so a tet-colour continuation
+    would have gained perhaps +0.15 to +0.25 of those 7000. Corner's own share is likely **+0.1 to +0.2 at
+    1.2M**, and mostly train.
+  - Nothing at 3M or 6M.
+- **When.** `corner_at` must come after the last re-mesh. fit.check refuses earlier, because refine.remesh
+  doesn't carry the corner layout.
+  - Corner from the start would need a corner-layout transfer in remap: a day with tests.
+  - With moving vertices, the swap transfer too.
+  - So the config-only arm is corner_at 9000 (right after refine.until) with max_tets 3M.
+- **Code.** None for that arm. A day for corner from the start.
+- **Verdict.** A real trade at equal memory, sign unknown. Worth it after the memory cuts in lever 3, which
+  would put corner near 4M.
+
+## 2. SH degree 2 or 3
+
+- **Bytes.** Degree 2 adds 15 floats, about +240 B a tet with gradients and moments, plus temporaries: about
+  730 B a tet. Degree 3 adds 36: about 1070 B.
+- **Max tets.** About 4.8M (degree 2) and 3.6M (degree 3) under 6800.
+- **s/it.** Nearly unchanged. The CUDA kernel takes per-tet RGB; the SH is evaluated in PyTorch (tv.colors).
+- **Code.** Trusted. tv.sh_rgb, spec.py, the model format and start2 all assume degree 1. That is a reference/
+  change (freezepkg CODE_DIRS), so it needs Book's and the user's go, and calib again. 2 to 3 days.
+- **Evidence for a view-dependent error.** r_0's left band of brown bricks.
+  - The render is darker than the photo by 0.03 to 0.05 on average over the band's object pixels: R -0.031,
+    G -0.043, B -0.050 in logd. On the hottest pixels it is 0.055 to 0.086.
+  - Blue is the largest and the shift is smooth, so a missing whitish sheen fits. The band's error heat is
+    about twice the rest of the object's.
+  - The same bias is in all six lego runs with an r_0 figure: refine-lego, refine-cuda, cuda-jitter-40k,
+    sh1lo, logd and tau. That covers −0.028 to −0.031 in red at lr_sh1 5e-3 and 5e-4 alike.
+  - Ten times SH1's rate leaves it unchanged, so degree-1 freedom doesn't fit it. A lobe too sharp for degree 1
+    would do that. So would faces too few train views see well.
+  - It is about 2% of r_0's pixels at about 0.05: about 7% of r_0's squared error. Fixing it fully would give
+    r_0 about +0.3 dB, less on average.
+- **The check before any SH work** (card, minutes, no test photos). Render the band region on the train views
+  around r_0's direction and on the nearest held-out view.
+  - Fitted on train and missed on held-out means interpolating a specular lobe: SH degree.
+  - Missed on train too means coverage or geometry.
+  - errsplit on logd's test renders (CPU, minutes) says whether colour error ("inside") has grown since
+    refine-lego. Edges carried 85.9% of the error at 28.44 and inside 13.4%.
+- **Verdict.** Not now. At most a few tenths on lego (BAR.md's 0.2 to 0.5, more on ship), trusted code, and
+  the one candidate error doesn't respond to SH1's freedom.
+
+## 3. Memory headroom for more tets
+
+- **Headroom today, no code.** max_tets is the binding limit on lego.
+  - With the fit above, about **6.9M** fit under 6800 MiB reserved, and about **7.5M** under 7200.
+  - b7200 ran clean on ship at 7472 MiB reserved on the same card, so 7200 is proven.
+  - s/it grows about 0.02 per M tets (0.147 at 4.5M, 0.178 at 6M): about 0.21 at 7.5M, 40k in about 2.4 h.
+- **Cuts, by size and risk:**
+
+| cut | saves | code | risk |
+|---|---|---|---|
+| face pairs only when tv is on (logd refuses tv) | 32 B/tet | a few lines in set_mesh | none |
+| tets int32 in the prepared mesh | 16 B/tet | small, but tetref.prepare is reference/ | trusted code |
+| Adam first moment in bfloat16 (second stays float32) | 26 B/tet | a custom Adam, about 60 lines and tests | small |
+| both moments 16-bit | 52 B/tet | same | v underflows for small gradients: no |
+| BAND_ROWS 100 to 50 or 25 | up to about half the per-hit transient, about 1 GB at 22M hits if the fit's split holds | one constant, plus the memory probe | about 5% more s/it from smaller kernels (to measure) |
+
+- With pairs, bf16 m and BAND_ROWS 50: about 380 B a tet and about 70 B a hit. That is about **9M tets**
+  under 7200, and corner colour near 4M.
+- **Is "more tets" worth anything now?** The old verdict ("about 0 now", BAR.md lever 8) was taken in the
+  memorising regime: refine-lego, train 39.9 and test 28.4.
+  - Today train is short, and logd made the surfaces sharp: 10.3% of the region's tets are at opacity ≥ 0.9,
+    against almost none under softplus.
+  - So the error should sit at edges, where resolution is what's missing.
+  - b7200 (ship, +11% tets, softplus) gave +0.03 test against the same recipe at budget 6800 (BAR.md).
+  - That was ship, budget-bound and soft. There is no lego evidence at sharp densities. One config-only arm
+    answers it.
+
+## 4. From Radiant Foam and Radiance Meshes, not yet tried
+
+- **Placement on the error (Radiance Meshes).**
+  - Per-tet SSIM and variance error scores, and the new vertex where the two worst rays through a tet pass
+    closest, instead of Dirichlet(2) at random in the tet.
+  - Our score already ranks by the probe's error mass; the placement is what differs.
+  - At a binding tet cap, putting points on edges is the cheap way to buy edge resolution.
+  - About a day: rays per tet from the probe pass, a closest-point solve, tests. No trusted code.
+  - BAR.md guessed 0.3 to 1 dB. No measurement.
+- **Redistribution at the cap.**
+  - Refinement stops at 9000 (22% of the run); Radiant Foam densifies to half.
+  - At the cap, a later stage can only re-place what pruning frees: stage 6 added 1475 and pruned 823.
+  - Pruning by render weight (saturation.py's per-tet weights, 0.01 px) instead of opacity would free real
+    room. 5.12M of 5.99M tets reach 0.01 px, so about 0.87M carry less than 0.01 px each over 200 test views:
+    together under 0.1% of the 1.02e7 px total. (An arm would take the weights over train views, never test.)
+  - Re-placing those 0.87M (15%) on the error is free capacity. Hours of code plus refine.until 20000.
+  - It pairs with the placement change.
+- **Learning-rate schedule.** Ours decays exponentially to lr_final 0.1. Radiant Foam's is cosine, density 0.1
+  to 0.01 and SH 5e-3 to 5e-4, over 20k. Ours keeps lr_density at 0.05 times 0.1 to the end.
+  - With logd the density parameter is a log, so one step of 0.005 late in the run is a 0.5% change in
+    sigma. That is fine.
+  - No evidence the schedule binds. Not worth an arm on its own.
+- **SSIM-weighted score.** Our loss already has SSIM at 0.2. Scoring tets by per-tet SSIM is part of Radiance
+  Meshes' placement above, not a separate lever.
+
+## Ranked: at most three arms, each one change on the logd base
+
+First, free: errsplit on logd's 40k test renders (CPU, minutes). If edges still carry most of the error, the
+order below holds. If "inside" has grown past about 30%, arm 3 moves up.
+
+1. **refine-js-logd-t75: max_tets 7.5M with budget_mib 7200.** Config only.
+   - About 2.4 h loop, 0.21 s/it.
+   - It answers whether tets still buy test PSNR at sharp densities.
+   - A guess of +0.1 to +0.3.
+   - If it gains, the memory cuts (pairs, bf16 m, smaller bands: about 9M) and arm 2 become the next steps.
+     If not, edge resolution isn't the limit, and colour (arm 3) is.
+2. **refine-js-logd-place: error-placed points plus weight-based redistribution to refine.until 20000.** About
+   a day of code, no trusted code, one arm at today's 6M.
+   - It buys edge resolution at a fixed cap, the cheapest form of "more tets".
+   - BAR.md's 0.3 to 1 dB is a guess; I'd say 0.2 to 0.5.
+   - If it is to stay one change, placement first and redistribution as its follow-up.
+3. **refine-js-logd-corner3m: corner_at 9000 with max_tets 3M.** Config only, about 2.5 h.
+   - Linear colour at equal memory: Radiance Meshes' colour model against half the tets.
+   - −0.3 to +0.3, sign unknown.
+   - Its answer decides whether corner is worth the memory cuts and a day's corner-layout re-mesh code.
+
+Not now: SH degree 2 or 3 (trusted code, a few tenths at most, the one candidate error is unmoved by SH1's
+rate; its train-versus-held-out band check first). Longer fits (+0.06 in the last 10k).

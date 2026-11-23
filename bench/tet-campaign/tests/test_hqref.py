@@ -592,6 +592,44 @@ class FitTest(unittest.TestCase):
                            1.0, "torch")[..., 0].double().numpy()
         np.testing.assert_allclose(im["H"] + im["hull"] + im["margin"] + T, 1.0, atol=1e-4)
 
+    def test_the_band_check_on_the_ball(self):
+        """The band's tets darkened by 0.1 move the band's bias by 0.02 to 0.1 in every view that sees it (band pixels
+        at weight 0.2 or more: the short ball fit is soft), and leave the rest of the object as it was; the fitted
+        views are the nearest by angle."""
+        import torch
+        import band_check
+        import tetloop
+        import trainer
+        from tetref import spec
+        snap = [s for s in self.log["snapshots"] if s["color"] == "tet"][-1]
+        arrays, meta = tetloop.load_model(self.out / snap["model"])
+        mesh = tetmesh.load(self.out / snap["mesh"])
+        box = (4, 4, 12, 12)
+        poses = blender.load_split(self.scene, "test", SIZE, with_images=False)
+        tm = trainer.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+        sigma = torch.nn.functional.softplus(torch.as_tensor(arrays["density"]))
+        band = band_check.band_tets(band_check.box_weights(tm, sigma, tetloop.camera(poses, 0), box, "torch"))
+        self.assertGreater(band.sum(), 0)
+        sh = np.asarray(arrays["sh"], np.float32).copy()
+        sh[band, 0, :] -= 0.1 / spec.SH_C0
+        dark = self.root / "band-dark.npz"
+        tetloop.save_model(dark, dict(arrays, sh=sh), meta)
+        anchor = "test/" + Path(poses.names[0]).stem
+        kw = dict(anchor=anchor, box=box, near=3, max_angle=180.0, holdout=[1, 3], band_pixel=0.2)
+        a = band_check.analyse(self.scene, self.out / snap["mesh"], self.out / snap["model"], **kw)
+        b = band_check.analyse(self.scene, self.out / snap["mesh"], dark, **kw)
+        self.assertEqual(a["band_tets"], int(band.sum()))
+        self.assertEqual((a["heldout"]["all"]["views"], a["fitted"]["all"]["views"]), (2, 3))
+        fitted = [v for v in a["views"].values() if v["group"] == "fitted"]
+        self.assertEqual([v["angle"] for v in fitted], sorted(v["angle"] for v in fitted))
+        seen = [k for k, v in a["views"].items() if v["band_pixels"]]
+        self.assertTrue(seen)
+        for k in seen:
+            shift = np.subtract(b["views"][k]["band_bias"], a["views"][k]["band_bias"])
+            self.assertTrue(np.all(shift <= -0.02 + 1e-6) and np.all(shift >= -0.1 - 1e-6), (k, shift))
+            rest = np.subtract(b["views"][k]["rest_bias"], a["views"][k]["rest_bias"])
+            self.assertTrue(np.all(np.abs(rest) <= 0.1 * 0.05 + 1e-6), (k, rest))  # rest: band weight under 0.05
+
     def test_the_ficus_checks_on_the_ball(self):
         import ficus_checks
         import hull
@@ -894,6 +932,15 @@ class StudyPlanTest(unittest.TestCase):
         self.assertEqual((st.ARMS["refine-js-logd-move5"]["fit_seconds"],
                           st.ARMS["refine-js-logd-move5"]["expect_tets"]), (36000, 6_000_000))
         self.assertLess(st.planned_seconds(st.arm_plan("refine-js-logd-move5")), 20.8 * 3600)  # inside 09:10 to 06:00
+
+    def test_logd_t75_raises_only_the_tet_cap_and_the_budget(self):
+        st = self.study
+        a, b = st.arm_plan("refine-js-logd")["merged"], st.arm_plan("refine-js-logd-t75")["merged"]
+        self.assertEqual({k for k in b if b[k] != a[k]}, {"refine"})
+        self.assertEqual({k for k in b["refine"] if b["refine"][k] != a["refine"][k]}, {"max_tets", "budget_mib"})
+        self.assertEqual((b["refine"]["max_tets"], b["refine"]["budget_mib"]), (7_500_000, 7200))
+        self.assertLess(b["refine"]["budget_mib"], st.LIMIT_MIB)
+        self.assertLess(st.planned_seconds(st.arm_plan("refine-js-logd-t75")), 20.8 * 3600)
 
     def test_refine_jit_move3_adds_the_degenerate_guard_to_move2(self):
         st = self.study

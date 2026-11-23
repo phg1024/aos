@@ -218,6 +218,12 @@ ARMS.update({
     # a swap (sigma = exp(param) moves with its tet), unlike tau, which still refuses moving vertices.
     "refine-js-logd-move5": {"recipe": dict(_JS, density_param="log", vertices=dict(_MOVE5), nonfinite="mask"),
                              "fit_seconds": 36000, "expect_tets": 6_000_000},
+    # More tets at sharp densities (Book, 2026-11-23; MEMO-capacity.md arm 1): lego's 6M was max_tets, not memory
+    # (stages 5 and 6 at 6122 and 6582 MiB reserved). The stage fit puts about 7.5M under 7200 reserved, the budget
+    # b7200 ran clean at; s/it about 0.21 against 0.178, so fit_seconds 14000 against logd's 12000.
+    "refine-js-logd-t75": {"recipe": dict(_JS, density_param="log",
+                                          refine={"max_tets": 7_500_000, "budget_mib": 7200}),
+                           "fit_seconds": 14000, "expect_tets": 7_500_000},
 })
 # Ficus (Book, 2026-11-22): refine-jit-sh1lo-ficus-r2 tested 25.85, its foliage semi-transparent; its re-meshes put
 # 80 to 92% of the points they added outside the hull into opaque tets a median 0.5 to 0.9 voxel past it. Shell
