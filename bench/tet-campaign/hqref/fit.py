@@ -136,6 +136,13 @@ REFINE = {
     # On the CPU ball (test_hqref, 40 px, 150 points refined to about 6k tets, 480 iterations) copied moments
     # trailed a fixed 600-point mesh by 1.5 dB test, scaled ones tied it, zeroed ones led it by 1.2 dB.
     "moments": "zero",
+    # Arm 2 (Book, 2026-11-24; place.py): "score" "sum" is the probe as above; "consistent" takes, per tet, the
+    # score_quantile of its per-view mean error over the views that see it (at least place.MIN_VIEWS), times its
+    # total weight, so error in a few views no longer outweighs error in all. "place" "dirichlet" draws each new
+    # point at random in its tet (dirichlet above); "error" puts it where the score views' error rays end in it.
+    "score": "sum",
+    "score_quantile": 0.5,
+    "place": "dirichlet",
 }
 CHECK_VIEW = 0  # a fitted view whatever the holdout: HOLDOUT starts at 5
 GROWTH_BLOCKED = 1.05
@@ -170,6 +177,9 @@ def check(recipe: dict) -> None:
         raise ValueError("refine: 0 < every <= until < iterations, growth >= 1, budget positive")
     if r is not None and r["grad_sign"] not in ("more", "abs"):
         raise ValueError("refine: grad_sign is more or abs")
+    if r is not None and (r["score"] not in ("sum", "consistent") or r["place"] not in ("dirichlet", "error")
+                          or not 0.0 <= r["score_quantile"] <= 1.0):
+        raise ValueError("refine: score is sum or consistent, place dirichlet or error, score_quantile in [0, 1]")
     tv = recipe["tv"]
     if tv is not None and (set(tv) != {"density", "color"} or min(tv.values()) < 0):
         raise ValueError("tv: {\"density\": weight, \"color\": weight}, both at least 0")
@@ -482,7 +492,13 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
     gen = np.random.default_rng([recipe["seed"], stage])
     fitted = [v for v in range(len(train.names)) if v not in set(recipe["holdout"])]
     views = sorted(np.asarray(fitted)[gen.permutation(len(fitted))[:min(r["score_views"], len(fitted))]].tolist())
-    s, probe = score(fit, train, images, views, grad_acc.cpu().numpy(), r["grad_weight"])
+    seen = None
+    if r["score"] == "consistent":
+        import place
+        probe, seen = place.consistent_score(fit, train, images, views, r["score_quantile"])
+        s = combine_scores(probe, grad_acc.cpu().numpy(), r["grad_weight"])
+    else:
+        s, probe = score(fit, train, images, views, grad_acc.cpu().numpy(), r["grad_weight"])
     t_score = time.perf_counter() - t0
     mesh = fit.mesh
     sigma = fit.sigma().detach().double().cpu().numpy()
@@ -490,7 +506,13 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
     inside = len(mesh.vertices) - refine.CORNERS
     plan = refine.growth_plan(inside, len(mesh.tets), peak_mib, r["growth"], r["budget_mib"], r["max_tets"])
     picked = refine.select(s, plan["add"], gen)
-    added, lam = refine.sample_in_tets(mesh.vertices, mesh.tets, picked, gen, r["dirichlet"], with_barycentrics=True)
+    on_error = None
+    if r["place"] == "error":
+        import place
+        added, lam, on_error = place.error_points(fit, train, images, views, picked, gen, r["dirichlet"])
+    else:
+        added, lam = refine.sample_in_tets(mesh.vertices, mesh.tets, picked, gen, r["dirichlet"],
+                                           with_barycentrics=True)
     drop = refine.prunable(mesh.vertices, mesh.tets, tet_op, r["prune_opacity"])
     with torch.no_grad():
         before = fit.render(check_cam, fixed=True).clamp(0, 1).double().cpu().numpy()
@@ -530,7 +552,10 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
         # combine_scores gives the probe's part a sum of T (its mean is one), so this is the probe's share.
         "probe_share_of_score": float(len(s) / s.sum()) if probe.mean() > 0 and s.sum() > 0 else 0.0,
         "check_view": train.names[CHECK_VIEW], "check_psnr": quality.psnr(after, before),
-        "mesh_sha256": new.meta["sha256"]})
+        "mesh_sha256": new.meta["sha256"],
+        **({} if seen is None else {"seen_views_median": float(np.median(seen)) if len(seen) else 0.0,
+                                    "scored_tets_share": float((probe > 0).mean()) if len(probe) else 0.0}),
+        **({} if on_error is None else {"placed_on_error": float(on_error.mean()) if len(on_error) else 0.0})})
     if plan["g"] < GROWTH_BLOCKED:
         log.setdefault("warnings", []).append(
             f"re-mesh {stage}: growth {plan['g']:.3f} ({plan['reason']}): peak {peak_mib:.0f} MiB against a budget of "

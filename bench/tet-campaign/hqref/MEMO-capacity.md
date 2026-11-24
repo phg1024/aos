@@ -211,3 +211,65 @@ rate; its train-versus-held-out band check first). Longer fits (+0.06 in the las
     or parts the hull carves away.
   - No lever here. Placement or pruning by the hull alone would hurt.
   - The base held-out PSNR (31.85) matches score.py's, a cross-check of haze.py's renders.
+
+## Arm 1's result: more tets is not the lever (2026-11-24)
+
+refine-js-logd-t75-lego reached 6.96M tets (+16%), budget-held at stage 6 (7180 MiB reserved). The stage fit
+had put about 7.5M under 7200; it under-predicted reserved memory by about 340 MiB, inside its residual.
+
+| at 40k | test | held-out | train |
+|---|---|---|---|
+| refine-js-logd (6.00M) | 31.638 | 31.85 | 36.18 |
+| refine-js-logd-t75 (6.96M) | 31.614 | 31.82 | 36.28 |
+
+- A million more tets moved even train by only +0.10.
+- So the 3.3 dB fitting shortfall is not tet count. It is where the tets are and what each one can represent.
+- Drums and ficus (logd, 40k; eval) were also capped by max_tets, not memory, and their test PSNR flattens
+  after 10k while train rises: +0.14 and +0.07 test from 10k to 40k, train-test gaps of 3.5 and 5.7 dB.
+- **No more capacity-only arms** (Book). The memory cuts in lever 3 are shelved.
+- Arm 2 stays at 6M, as redistribution: placement on the error, not more points.
+- Its score must not just feed the train views' memorisation (below).
+
+## The aliasing check (2026-11-24, eval, on 55c2911)
+
+logd-lego 40k, 50 test views, k x k stratified supersampling box-averaged (aliasing.py):
+
+| k | PSNR | outside | edges | inside | edges' error share |
+|---|---|---|---|---|---|
+| 1 | 31.648 | 53.42 | 24.63 | 31.02 | 0.889 |
+| 2 | 32.258 | 54.15 | 25.11 | 31.65 | 0.892 |
+| 4 | 32.279 | 54.30 | 25.13 | 31.72 | 0.894 |
+
+- Centre sampling costs about 0.6 dB in all, nearly all of it recovered at 2x2. It is not mainly an edge effect:
+  from 1 to 4, edges gain +0.49, inside +0.70, outside +0.87.
+- The edges' roughly 10 dB deficit against the rest is geometry: where the boundaries are and how finely they
+  are cut. More edge resolution and edge position are what can reach it. That means arm 2's placement, and
+  moving vertices (move5).
+- The scoring protocol stays at pixel centres (Book, 2026-11-24; gsplat is scored the same way), so these 0.6 dB
+  are not available.
+
+## Arm 2 on the CPU ball (2026-11-24)
+
+place.py adds two refinement options to fit.py: "place" "error" puts each new point where the score views'
+error rays end inside its tet, and "score" "consistent" scores a tet by the median of its per-view error over the
+views that see it. Both default off.
+
+The ball: angular stripes, photos at 4x box-averaged, 40 px, 24 train views with 4 held out, 8 test views, log
+density, jitter, 150 points refined to about 7k tets, 1440 iterations. 12 seeds, change against sum + Dirichlet on
+the same seed, mean +- s.e.:
+
+| variant | train | held-out | test |
+|---|---|---|---|
+| place error, score sum | -0.28 +- 0.22 | -0.12 +- 0.25 | -0.20 +- 0.24 |
+| score consistent alone | -0.45 +- 0.21 | -0.24 +- 0.18 | -0.35 +- 0.21 |
+| place error, score consistent | -0.75 +- 0.20 | -0.41 +- 0.15 | -0.67 +- 0.19 |
+
+- **Book's rule:** a variant is clearly worse when its mean change in test is at or under −2 s.e.
+  - error placement under the sum score is not clearly worse, so refine-js-logd-place-sum runs on the card
+    after move5;
+  - with the consistent score it is −3.5 s.e., clearly worse, so no arm runs it.
+- **Why the consistent score loses here.** It loses train too, so dropping error that only some views see costs
+  fitting. On this ball that error is real structure seen from a few directions, not memorisation.
+- **How much weight the ball deserves.** It is fitting-limited (train 29.0, held-out 27.0): a weak gate for lego
+  at 6M, which is why place-sum still goes to the card.
+- **Edge position.** move5's moving vertices speak first on it, and its result arrives before the arm runs.

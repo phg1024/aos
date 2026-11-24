@@ -667,6 +667,97 @@ class FitTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             aliasing.analyse(self.scene, self.out / snap["mesh"], self.out / snap["model"], factors=(2,), views=1)
 
+    def arm2_fit(self):
+        """A Fit on the last tet-colour snapshot (torch renderer), the train split, and its own renders as photos."""
+        import torch
+        import tetloop
+        snap = [s for s in self.log["snapshots"] if s["color"] == "tet"][-1]
+        arrays, _ = tetloop.load_model(self.out / snap["model"])
+        mesh = tetmesh.load(self.out / snap["mesh"])
+        recipe = dict(self.recipe, renderer="torch", corner_at=None)
+        f = self.fitmod.Fit(recipe, mesh, "cpu")
+        with torch.no_grad():
+            f.params["density"].copy_(torch.as_tensor(arrays["density"]))
+            f.params["sh0"].copy_(torch.as_tensor(arrays["sh"][:, :1]))
+            f.params["sh1"].copy_(torch.as_tensor(arrays["sh"][:, 1:]))
+        train = blender.load_split(self.scene, "train", SIZE)
+        with torch.no_grad():
+            own = torch.stack([f.render(tetloop.camera(train, i)).detach() for i in range(len(train.names))])
+        return f, train, own
+
+    def test_the_consistent_score_counts_error_in_many_views_not_one(self):
+        """No error, no score; one wrong view moves the sum but not the median; the same error in every view makes
+        the consistent probe the sum's over C0 (the quantile of equal per-view errors is that error)."""
+        import place
+        from tetref import spec
+        f, train, own = self.arm2_fit()
+        views = list(range(len(train.names)))
+        zero, seen = place.consistent_score(f, train, own, views)
+        self.assertEqual(float(np.abs(zero).max()), 0.0)
+        self.assertGreater(int((seen >= place.MIN_VIEWS).sum()), 0)
+        one = own.clone()
+        one[0] += 0.3
+        _, s_probe = self.fitmod.score(f, train, one, views, np.zeros(len(f.mesh.tets)), 0.0)
+        c_one, _ = place.consistent_score(f, train, one, views)
+        self.assertGreater(s_probe.max(), 0.0)
+        self.assertLessEqual(float(np.abs(c_one).max()), 1e-9 * s_probe.max())
+        every = own + 0.3
+        _, s_every = self.fitmod.score(f, train, every, views, np.zeros(len(f.mesh.tets)), 0.0)
+        c_every, seen = place.consistent_score(f, train, every, views)
+        ok = seen >= place.MIN_VIEWS
+        np.testing.assert_allclose(c_every[ok], s_every[ok] / spec.SH_C0, rtol=2e-3, atol=1e-9)
+        self.assertTrue(np.all(c_every[~ok] == 0.0))
+
+    def test_error_points_land_where_the_error_rays_end(self):
+        import torch
+        import place
+        import tetloop
+        # termination: the middle of a clear segment, the entry of an opaque one, the closed form between
+        l = torch.tensor([2.0, 2.0, 2.0], dtype=torch.float64)
+        sig = torch.tensor([1e-6, 1e6, 0.7], dtype=torch.float64)
+        m = place.termination(sig, l, sig * l)
+        self.assertAlmostEqual(float(m[0]), 1.0, places=5)
+        self.assertLess(float(m[1]), 1e-5)
+        t = torch.linspace(0, 2, 200001, dtype=torch.float64)
+        dens = 0.7 * torch.exp(-0.7 * t)
+        self.assertAlmostEqual(float(m[2]), float(torch.trapezoid(t * dens, t) / torch.trapezoid(dens, t)), places=5)
+        f, train, own = self.arm2_fit()
+        W = SIZE
+        bad = own.clone()
+        bad[0, :, : W // 2] += 0.4  # error on the left half of view 0 only
+        picked = np.arange(0, len(f.mesh.tets), 7)
+        old = place.SHRINK
+        place.SHRINK = 0.0
+        try:
+            pts, lam, on = place.error_points(f, train, bad, [0], picked, np.random.default_rng(0))
+        finally:
+            place.SHRINK = old
+        self.assertTrue(on.any() and not on.all())
+        self.assertTrue(np.all(lam >= -1e-6), lam.min())  # inside its tet
+        cam = tetloop.camera(train, 0)
+        p = pts[on] @ cam["w2c"][:3, :3].T + cam["w2c"][:3, 3]
+        x = p[:, 0] / p[:, 2] * cam["K"][0, 0] + cam["K"][0, 2]
+        self.assertTrue(np.all(x <= W / 2 + 1e-6), x.max())  # where the error rays are
+        pts2, lam2, on2 = place.error_points(f, train, bad, [0], picked, np.random.default_rng(0))
+        np.testing.assert_array_equal(on2, on)
+        self.assertGreater(float(lam2[on2].min()), place.SHRINK / 4 - 1e-6)  # pulled off the faces
+
+    def test_the_arm2_refinement_runs_and_logs(self):
+        out = self.root / "arm2"
+        recipe = self.fitmod.merged(dict(self.recipe, renderer="torch", corner_at=None, snapshots=[],
+                                         refine=dict(self.recipe["refine"], score="consistent", place="error")))
+        self.fitmod.run(self.scene, out, recipe, "cpu")
+        log = json.loads((out / "fit.json").read_text())
+        self.assertTrue(log["complete"])
+        for r in log["remesh"]:
+            self.assertGreater(r["added"], 0)
+            self.assertGreater(r["placed_on_error"], 0.0)
+            self.assertGreater(r["scored_tets_share"], 0.0)
+            self.assertGreater(r["check_psnr"], 30.0)
+        for bad in ({"score": "median"}, {"place": "worst"}, {"score_quantile": 1.5}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self.fitmod.merged(dict(self.recipe, refine=dict(self.recipe["refine"], **bad)))
+
     def test_the_ficus_checks_on_the_ball(self):
         import ficus_checks
         import hull
@@ -978,6 +1069,18 @@ class StudyPlanTest(unittest.TestCase):
         self.assertEqual((b["refine"]["max_tets"], b["refine"]["budget_mib"]), (7_500_000, 7200))
         self.assertLess(b["refine"]["budget_mib"], st.LIMIT_MIB)
         self.assertLess(st.planned_seconds(st.arm_plan("refine-js-logd-t75")), 20.8 * 3600)
+
+    def test_the_place_arms_change_only_placement_and_scoring(self):
+        st = self.study
+        logd = st.arm_plan("refine-js-logd")["merged"]
+        self.assertNotIn("refine-js-logd-place", st.ARMS)  # the consistent score tested clearly worse on the ball
+        for name, want in (("refine-js-logd-place-sum", {"place": "error"}),):
+            m = st.arm_plan(name)["merged"]
+            self.assertEqual({k for k in m if m[k] != logd[k]}, {"refine"}, name)
+            self.assertEqual({k: m["refine"][k] for k in m["refine"] if m["refine"][k] != logd["refine"][k]}, want, name)
+            self.assertEqual(m["refine"]["max_tets"], 6_000_000)
+            self.assertLess(st.planned_seconds(st.arm_plan(name)), 20.8 * 3600)
+        self.assertEqual((logd["refine"]["place"], logd["refine"]["score"]), ("dirichlet", "sum"))
 
     def test_refine_jit_move3_adds_the_degenerate_guard_to_move2(self):
         st = self.study

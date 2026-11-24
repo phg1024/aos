@@ -224,6 +224,17 @@ ARMS.update({
     "refine-js-logd-t75": {"recipe": dict(_JS, density_param="log",
                                           refine={"max_tets": 7_500_000, "budget_mib": 7200}),
                            "fit_seconds": 14000, "expect_tets": 7_500_000},
+    # Arm 2 (Book, 2026-11-24; MEMO-capacity.md, place.py): t75 was null (6.96M tets, test -0.02), so tets are placed,
+    # not added: at logd's 6M, each new point where the score views' error rays end in its tet (refine "place"
+    # "error"), under today's summed score. Expectation: edges hold 89% of logd's test error at 24.6 dB, and 4x4
+    # supersampled scoring gains them only +0.49 (aliasing.py), so their error is geometry; a guess of 0 to +0.3 dB.
+    # The CPU ball (40 px, about 7k tets, 12 seeds; fitting-limited, a weak gate for lego at 6M) against sum +
+    # Dirichlet: test -0.20 +- 0.24, held-out -0.12 +- 0.25, not clearly worse. Its pair with the "consistent" score
+    # tested -0.67 +- 0.19 (held-out -0.41 +- 0.15; the score alone -0.35 +- 0.21), clearly worse, so no arm runs it
+    # (Book's rule: worse is a mean at or under -2 s.e.). Each re-mesh walks the hits of 100 views (about a minute
+    # more a stage): fit_seconds 13000 against logd's 12000.
+    "refine-js-logd-place-sum": {"recipe": dict(_JS, density_param="log", refine=dict(_JS["refine"], place="error")),
+                                 "fit_seconds": 13000, "expect_tets": 6_000_000},
 })
 # Ficus (Book, 2026-11-22): refine-jit-sh1lo-ficus-r2 tested 25.85, its foliage semi-transparent; its re-meshes put
 # 80 to 92% of the points they added outside the hull into opaque tets a median 0.5 to 0.9 voxel past it. Shell
