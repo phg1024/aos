@@ -179,3 +179,35 @@ order below holds. If "inside" has grown past about 30%, arm 3 moves up.
 
 Not now: SH degree 2 or 3 (trusted code, a few tenths at most, the one candidate error is unmoved by SH1's
 rate; its train-versus-held-out band check first). Longer fits (+0.06 in the last 10k).
+
+## The free checks' results (2026-11-23, eval, on a75a0e4)
+
+- **errsplit, logd 40k test**: edges 88.9% of the error (24.62 dB), inside 10.7% (31.03), outside 0.4% (52.64).
+  - refine-lego's edges share was 85.9% at 28.44.
+  - Inside is far under 30%, so corner3m stays held.
+  - Edges are the error, even more than before: arms 1 and 2, and move5, aim there.
+- **band_check, r_0's brick band**: 54,894 band tets.
+  - Held-out views near it (38–43°: r_75, r_45, r_15) are clean: bias within ±0.007, band MSE 0.88 of the
+    rest's.
+  - The fitted views nearest r_0 are not. Pooled, band MSE is 9.4 times the rest's and the bias is −0.023,
+    −0.029, −0.034.
+  - It is concentrated in four of the eight:
+    - r_27 (8°): −0.15, −0.19, −0.21;
+    - r_61 (0.4°, r_0's own direction): −0.025, −0.034, −0.041, the same as r_0's test bias;
+    - r_67: −0.03, −0.04;
+    - r_12: −0.02.
+  - r_11, r_79, r_57 and r_50 (10–18°) fit to within 0.003.
+  - So the band is **not fitted on the train views themselves**, in a tight cluster of directions, while
+    neighbours 10° away fit. That is view-dependent appearance sharper than degree-1 SH, a highlight, not
+    coverage and not a generalisation failure.
+  - The test views in that cluster inherit the training misfit.
+  - It is confined to the cluster, so SH degree 2 or 3 would buy train PSNR there and a little test PSNR on
+    r_0-like views. It stays "not now". If it comes back, the evidence is this table.
+- **haze**: the haze is not an error source, it is object content the hull misses.
+  - Outside-hull weight (held-out) is 79.5% near-white, and its darkening D is 0.0004 to 0.003 a pixel.
+  - "white" changes held-out by −0.013.
+  - "zero" loses 0.54 held-out and 2.0 train, mostly in the inside class (−1.01 held-out).
+  - Tets whose centroids sit outside the 128³ carved hull carry real object pixels: boundary-straddling tets,
+    or parts the hull carves away.
+  - No lever here. Placement or pruning by the hull alone would hurt.
+  - The base held-out PSNR (31.85) matches score.py's, a cross-check of haze.py's renders.

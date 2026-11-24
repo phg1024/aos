@@ -630,6 +630,43 @@ class FitTest(unittest.TestCase):
             rest = np.subtract(b["views"][k]["rest_bias"], a["views"][k]["rest_bias"])
             self.assertTrue(np.all(np.abs(rest) <= 0.1 * 0.05 + 1e-6), (k, rest))  # rest: band weight under 0.05
 
+    def test_the_aliasing_check_on_the_ball(self):
+        """k = 1 is tetref's centre render (the score's sampling); k = 2 is the mean of its four stratified offset
+        renders; the report scores each factor in errsplit's classes against k = 1."""
+        import torch
+        import aliasing
+        import tetloop
+        import tetref
+        import trainer
+        self.assertEqual(aliasing.offsets(1), [(0.0, 0.0)])
+        self.assertEqual(sorted(aliasing.offsets(2)), [(-0.25, -0.25), (-0.25, 0.25), (0.25, -0.25), (0.25, 0.25)])
+        self.assertTrue(all(abs(c) < 0.5 for o in aliasing.offsets(4) for c in o))
+        snap = [s for s in self.log["snapshots"] if s["color"] == "tet"][-1]
+        arrays, meta = tetloop.load_model(self.out / snap["model"])
+        mesh = tetmesh.load(self.out / snap["mesh"])
+        tm = trainer.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+        sigma = torch.nn.functional.softplus(torch.as_tensor(arrays["density"]))
+        sh = torch.as_tensor(arrays["sh"])
+        split = blender.load_split(self.scene, "test", SIZE, with_images=False)
+        cam = tetloop.camera(split, 0)
+        centre = aliasing.render_at(tm, sigma, sh, cam, (0.0, 0.0), "torch")
+        prepared = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+        with torch.no_grad():
+            ref = tetref.render(prepared, {k: torch.as_tensor(v) for k, v in arrays.items()}, cam).clamp(0, 1)
+        torch.testing.assert_close(centre, ref, atol=2e-3, rtol=0)
+        four = torch.stack([aliasing.render_at(tm, sigma, sh, cam, o, "torch").double()
+                            for o in aliasing.offsets(2)]).mean(0).numpy()
+        np.testing.assert_allclose(aliasing.supersampled(tm, sigma, sh, cam, 2, "torch"), four, atol=1e-12)
+        self.assertGreater(np.abs(four - centre.double().numpy()).max(), 1e-4)  # the offsets do move the rays
+        r = aliasing.analyse(self.scene, self.out / snap["mesh"], self.out / snap["model"], factors=(1, 2), views=3)
+        self.assertEqual(len(r["views"]), 3)
+        self.assertEqual(set(r["factors"]), {"1", "2"})
+        self.assertEqual(r["factors"]["1"]["change"]["psnr"], 0.0)
+        import errsplit
+        self.assertEqual(set(r["factors"]["2"]["change"]["classes"]), set(errsplit.CLASSES))
+        with self.assertRaises(ValueError):
+            aliasing.analyse(self.scene, self.out / snap["mesh"], self.out / snap["model"], factors=(2,), views=1)
+
     def test_the_ficus_checks_on_the_ball(self):
         import ficus_checks
         import hull
