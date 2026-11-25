@@ -2099,6 +2099,85 @@ class VDensityTest(unittest.TestCase):
             self.assertTrue(math.isfinite(r["test"]["psnr"]))
 
 
+class VertexTrainerTest(unittest.TestCase):
+    """trainer.render_vertex (step 2): the kernels fed per-hit tau. Torch backend here; the CUDA one is the same
+    kernels' existing entry points (no source changed), checked in calib on the card."""
+
+    def setUp(self):
+        import torch
+        import tetref
+        mesh, vlog, sh, cam = VDensityTest.case(11, points=14, size=9)
+        self.mesh, self.cam = mesh, cam
+        self.vlog, self.sh = vlog, sh
+        self.prep64 = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                                     dtype=torch.float64)
+
+    def test_the_image_is_vdensitys(self):
+        import torch
+        import trainer
+        import vdensity
+        p = {vdensity.KEY: torch.as_tensor(self.vlog), "sh": torch.as_tensor(self.sh)}
+        with torch.no_grad():
+            got = trainer.render_vertex(self.prep64, p, self.cam, backend="torch")
+            want = vdensity.render(self.prep64, p, self.cam)
+        torch.testing.assert_close(got, want, atol=1e-12, rtol=0)
+        steep = {vdensity.KEY: torch.as_tensor(self.vlog * 40.0), "sh": p["sh"]}
+        with torch.no_grad():
+            torch.testing.assert_close(trainer.render_vertex(self.prep64, steep, self.cam, backend="torch"),
+                                       vdensity.render(self.prep64, steep, self.cam), atol=1e-9, rtol=0)
+        with self.assertRaises(ValueError):
+            trainer.render_vertex(self.prep64, {"density": p[vdensity.KEY], "sh": p["sh"]}, self.cam, backend="torch")
+
+    def test_the_gradients_are_autograds(self):
+        """dL/d(vertex logs) and dL/d(SH) against float64 autograd through vdensity.render, for a random linear loss.
+        With a vertex past the clamp (sigma e^30 around it) the clamped vertex gets none, and the rest agree to 1e-6:
+        the kernels' dL/dtau of an opaque segment is C - prefix, rounding about 1e-16 in float64, and dtau/dl there is
+        tau itself (about 1e10), the same amplification a per-tet log density has through dsigma/dparam = sigma."""
+        import torch
+        import trainer
+        import vdensity
+        G = torch.as_tensor(np.random.default_rng(12).normal(0, 1, (9, 9, 3)))
+
+        def both(vlog):
+            grads = []
+            for f in (lambda q: trainer.render_vertex(self.prep64, q, self.cam, backend="torch"),
+                      lambda q: vdensity.render(self.prep64, q, self.cam)):
+                v = torch.tensor(vlog, requires_grad=True)
+                s = torch.tensor(self.sh, requires_grad=True)
+                (f({vdensity.KEY: v, "sh": s}) * G).sum().backward()
+                grads.append((v.grad.clone(), s.grad.clone()))
+            return grads
+        (gv, gs), (wv, ws) = both(self.vlog)
+        self.assertGreater(float(wv.abs().max()), 1e-3)
+        torch.testing.assert_close(gv, wv, atol=1e-12, rtol=1e-9)
+        torch.testing.assert_close(gs, ws, atol=1e-12, rtol=1e-9)
+        steep = self.vlog.copy()
+        steep[0] = 35.0
+        (gv, gs), (wv, ws) = both(steep)
+        torch.testing.assert_close(gv, wv, atol=1e-6, rtol=0)
+        torch.testing.assert_close(gs, ws, atol=1e-12, rtol=1e-9)
+        self.assertEqual((float(gv[0]), float(wv[0])), (0.0, 0.0))
+
+    def test_jitter_moves_the_rays_and_float32_runs(self):
+        import torch
+        import tetref
+        import trainer
+        import vdensity
+        prep = tetref.prepare(torch.as_tensor(self.mesh.vertices), torch.as_tensor(self.mesh.tets, dtype=torch.long))
+        v = torch.tensor(self.vlog, dtype=torch.float32, requires_grad=True)
+        p = {vdensity.KEY: v, "sh": torch.as_tensor(self.sh, dtype=torch.float32)}
+        cam = dict(self.cam, jitter=torch.zeros(9, 9, 2, dtype=torch.float64))
+        torch.testing.assert_close(trainer.render_vertex(prep, p, cam, backend="torch"),
+                                   trainer.render_vertex(prep, p, self.cam, backend="torch"), atol=1e-6, rtol=0)
+        off = dict(self.cam, jitter=torch.full((9, 9, 2), 0.3, dtype=torch.float64))
+        img = trainer.render_vertex(prep, p, off, backend="torch")
+        with torch.no_grad():
+            moved = float((img - trainer.render_vertex(prep, p, self.cam, backend="torch")).abs().max())
+        self.assertGreater(moved, 1e-4)
+        img.sum().backward()
+        self.assertTrue(bool(torch.isfinite(v.grad).all()))
+
+
 def spec_softplus_inverse(y: float) -> float:
     return float(y + math.log(-math.expm1(-y)))
 
