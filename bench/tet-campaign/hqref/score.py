@@ -29,6 +29,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "reference"))
+sys.path.append(str(HERE))  # vdensity (python -I leaves the script's directory off sys.path)
 
 import blender  # noqa: E402
 import quality  # noqa: E402
@@ -44,6 +45,7 @@ def score(scene_dir: Path, mesh_path: Path, model_path: Path, renders: Path, tes
           device: str = "cuda", holdout=(), split_renders: Path | None = None) -> dict:
     import torch
     import tetref
+    import vdensity  # a per-tet model renders through tetref.render itself; a per-vertex one through vdensity
 
     arrays, meta = tetloop.load_model(model_path)
     mesh = tetmesh.load(mesh_path)
@@ -65,7 +67,7 @@ def score(scene_dir: Path, mesh_path: Path, model_path: Path, renders: Path, tes
         psnrs, ssims, imgs = [], [], []
         with torch.no_grad():
             for i in index[:count]:
-                img = tetref.render(prepared, params, tetloop.camera(data, i)).clamp(0.0, 1.0).double().cpu().numpy()
+                img = vdensity.render(prepared, params, tetloop.camera(data, i)).clamp(0.0, 1.0).double().cpu().numpy()
                 gt = data.images[i].astype(np.float64) / 255.0
                 psnrs.append(quality.psnr(img, gt))
                 ssims.append(quality.ssim(img, gt))
@@ -99,14 +101,14 @@ def score(scene_dir: Path, mesh_path: Path, model_path: Path, renders: Path, tes
         n = min(timing_views, len(data.names))
         with torch.no_grad():
             for i in range(TIMING_WARMUP):
-                tetref.render(prepared, params, tetloop.camera(data, i % n))
+                vdensity.render(prepared, params, tetloop.camera(data, i % n))
             if cuda:
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
             times = []
             for i in range(n):
                 t = time.perf_counter()
-                tetref.render(prepared, params, tetloop.camera(data, i))
+                vdensity.render(prepared, params, tetloop.camera(data, i))
                 if cuda:
                     torch.cuda.synchronize()
                 times.append(time.perf_counter() - t)

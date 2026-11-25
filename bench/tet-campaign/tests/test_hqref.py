@@ -1980,6 +1980,129 @@ class GeometryTest(unittest.TestCase):
         self.assertIsNotNone(p["density"].grad)
 
 
+class VDensityTest(unittest.TestCase):
+    """vdensity: the per-vertex density model (decision 21), staged in hqref."""
+
+    @staticmethod
+    def case(seed: int, points: int = 10, size: int = 7):
+        rng = np.random.default_rng(seed)
+        mesh = tetmesh.build(points, seed=seed, extent=1.0)
+        V, T = len(mesh.vertices), len(mesh.tets)
+        vlog = rng.normal(0.0, 1.2, size=V)
+        sh = rng.normal(0.0, 0.3, size=(T, 4, 3))
+        sh[:, 0] += 0.2
+        c2w = ring_camera_gl(rng.uniform(0, 2 * math.pi), elevation=rng.uniform(0.2, 1.0))
+        cam = {"w2c": np.linalg.inv(blender.opengl_to_opencv(c2w)), "K": blender.intrinsics(ANGLE, size, size),
+               "width": size, "height": size}
+        return mesh, vlog, sh, cam
+
+    def prepared(self, mesh, dtype):
+        import torch
+        import tetref
+        return tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                              dtype=dtype)
+
+    def test_the_render_is_the_oracle(self):
+        """Face planes and the float64 scan against the per-ray oracle (barycentric segments), at three seeds (the
+        third steeper); a vertex past LOG_MAX renders as one at LOG_MAX (clamped per vertex, then interpolated)."""
+        import torch
+        import vdensity
+        for seed in (0, 1, 2):
+            mesh, vlog, sh, cam = self.case(seed)
+            if seed == 2:
+                vlog = vlog * 3.0
+            want = vdensity.oracle_render(mesh.vertices, mesh.tets, vlog, sh, cam)
+            got = vdensity.render(self.prepared(mesh, torch.float64),
+                                  {vdensity.KEY: torch.as_tensor(vlog), "sh": torch.as_tensor(sh)}, cam)
+            np.testing.assert_allclose(got.numpy(), want, atol=1e-9, err_msg=f"seed {seed}")
+            self.assertLess(np.abs(want - 1.0).max(axis=-1).min(), 1e-12)  # a ray misses: background
+            self.assertGreater(np.abs(want - 1.0).max(), 0.05)  # and some see the mesh
+        mesh, vlog, sh, cam = self.case(2)
+        prepared = self.prepared(mesh, torch.float64)
+        steep = vlog * 40.0
+        self.assertGreater(np.abs(steep).max(), vdensity.LOG_MAX)
+        a = vdensity.render(prepared, {vdensity.KEY: torch.as_tensor(steep), "sh": torch.as_tensor(sh)}, cam)
+        b = vdensity.render(prepared, {vdensity.KEY: torch.as_tensor(np.clip(steep, -30, 30)),
+                                       "sh": torch.as_tensor(sh)}, cam)
+        self.assertTrue(torch.equal(a, b))
+
+    def test_a_tet_model_is_tetrefs_render_and_a_constant_field_is_a_tet_model(self):
+        import torch
+        import tetref
+        import vdensity
+        mesh, vlog, sh, cam = self.case(3)
+        prepared = self.prepared(mesh, torch.float32)
+        raw = torch.as_tensor(np.random.default_rng(4).normal(0, 1, len(mesh.tets)), dtype=torch.float32)
+        tet = {"density": raw, "sh": torch.as_tensor(sh, dtype=torch.float32)}
+        self.assertTrue(torch.equal(vdensity.render(prepared, tet, cam), tetref.render(prepared, tet, cam)))
+        level = 0.7
+        field = {vdensity.KEY: torch.full((len(mesh.vertices),), level), "sh": tet["sh"]}
+        flat = {"density": torch.full((len(mesh.tets),), spec_softplus_inverse(math.exp(level))), "sh": tet["sh"]}
+        torch.testing.assert_close(vdensity.render(prepared, field, cam), tetref.render(prepared, flat, cam),
+                                   atol=2e-6, rtol=0)
+
+    def test_the_segment_and_the_layouts(self):
+        import torch
+        import vdensity
+        xs = np.linspace(0.0, 1.0, 200001)
+        exact = 0.3 * np.trapezoid(np.exp(-2.0 + 5.0 * xs), xs)
+        tau = vdensity.segment_tau(torch.tensor([0.3]), torch.tensor([-2.0]), torch.tensor([3.0]))
+        self.assertAlmostEqual(float(tau), exact, places=6)
+        same = vdensity.segment_tau(torch.tensor([0.3], dtype=torch.float64), torch.tensor([1.0], dtype=torch.float64),
+                                    torch.tensor([1.0], dtype=torch.float64))
+        self.assertAlmostEqual(float(same), 0.3 * math.e, places=12)
+        clamped = vdensity.segment_tau(torch.tensor([1.0]), torch.tensor([40.0]), torch.tensor([40.0]))
+        self.assertAlmostEqual(float(clamped), math.exp(vdensity.LOG_MAX), delta=1e-3 * math.exp(30))
+        x = torch.tensor([-2e-4, -5e-5, 0.0, 5e-5, 2e-4], dtype=torch.float64)
+        np.testing.assert_allclose(vdensity.phi(x).numpy(), [np.expm1(v) / v if v else 1.0 for v in x.tolist()],
+                                   rtol=1e-9)
+        self.assertEqual(vdensity.layout({"density": 0, "sh": 0}), "tet")
+        self.assertEqual(vdensity.layout({vdensity.KEY: 0, "sh": 0}), "vertex")
+        for bad in ({"sh": 0}, {"density": 0, vdensity.KEY: 0, "sh": 0}):
+            with self.assertRaises(ValueError):
+                vdensity.layout(bad)
+        mesh, vlog, sh, cam = self.case(5)
+        corners = np.repeat(sh[:, None], 4, axis=1)
+        with self.assertRaises(ValueError):
+            vdensity.render(self.prepared(mesh, torch.float64),
+                            {vdensity.KEY: torch.as_tensor(vlog), "corner_sh": torch.as_tensor(corners)}, cam)
+
+    def test_the_prototype_and_the_score_read_the_same_field(self):
+        """lindens' "vertex" layout is this render; score.py scores a saved per-vertex model through it."""
+        import torch
+        import lindens
+        import score
+        import tetloop
+        import vdensity
+        mesh, vlog, sh, cam = self.case(6)
+        prepared = self.prepared(mesh, torch.float32)
+        v = torch.as_tensor(vlog, dtype=torch.float32)
+        s = torch.as_tensor(sh, dtype=torch.float32)
+        with torch.no_grad():
+            torch.testing.assert_close(lindens.render(prepared, "vertex", v, s, cam),
+                                       vdensity.render(prepared, {vdensity.KEY: v, "sh": s}, cam), atol=1e-5, rtol=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scene = write_ball_scene(root)
+            ball = tetmesh.build(60, seed=1)
+            mesh_path = root / "mesh.npz"
+            tetmesh.save(ball, mesh_path)
+            rng = np.random.default_rng(7)
+            arrays = {vdensity.KEY: rng.normal(0, 1, len(ball.vertices)).astype(np.float32),
+                      "sh": rng.normal(0, 0.3, (len(ball.tets), 4, 3)).astype(np.float32)}
+            model = root / "model.npz"
+            vdensity.save_model(model, arrays, {"recipe": {"size": SIZE}, "mesh_sha256": ball.meta["sha256"]})
+            loaded, meta = tetloop.load_model(model)
+            self.assertEqual((sorted(loaded), meta["density"]), (sorted([vdensity.KEY, "sh"]), "vertex"))
+            r = score.score(scene, mesh_path, model, root / "r.npz", train_views=2, device="cpu")
+            self.assertEqual(r["test"]["views"], 4)
+            self.assertTrue(math.isfinite(r["test"]["psnr"]))
+
+
+def spec_softplus_inverse(y: float) -> float:
+    return float(y + math.log(-math.expm1(-y)))
+
+
 class EdgeBallTest(unittest.TestCase):
     def test_rays_hit_the_solids_and_the_scene_loads(self):
         """A ray straight down onto a stud's centre ends on its cap; one down the slab's corner misses the studs and
