@@ -247,3 +247,49 @@ density layouts) and edgegate.py (the runs).
   - The crosscheck minimum and the warning under 75 dB (fit.py, in this commit) watch the new arithmetic against
     tetref's.
   - The free checks (b997c04) still run tonight. They are now context for lever 1, not a gate.
+
+## Results: the free checks on lego (2026-11-25)
+
+The free checks ran on logd-place-sum's lego model at 40k (mesh-05b0f3a4ac59, 6.0M tets, code b997c04). Results are
+in reports/tet-campaign/hqref/refine-js-logd-place-sum-lego/edges/. They are context for lever 1; neither is a gate.
+
+- **1. errsplit on train and held-out.** Pixel share / error share / PSNR per class:
+
+| split | overall | edges | inside | outside |
+|---|---|---|---|---|
+| test (200) | 31.70 | .216 / .887 / 24.68 | .114 / .108 / 31.06 | .671 / .005 / 52.08 |
+| train, fitted (25) | 36.26 | .221 / .935 / 28.26 | .114 / .065 / 36.97 | .665 / .000 / 78.46 |
+| held-out (10) | 31.91 | .203 / .799 / 24.55 | .111 / .091 / 31.37 | .686 / .110 / 38.44 |
+
+  - The edges are both. On the views it fits, train edges are 8.7 dB below train's own inside class, so they are
+    not within 2 dB: the edges are partly representation. Held-out edges (24.55) sit at test's (24.68), 3.7 dB
+    below fitted train: they are partly generalisation.
+  - This is the edge ball's signature: train 27.0, held-out 23.7, a 3.3 dB gap. On the ball, per-vertex density
+    lifted train edges by +1.44 and held-out edges by +1.41. Lever 1 acts on both halves, so the plan stands.
+  - On held-out views, the outside class carries 11% of the error (38.4 dB), against 0.5% on test. A few floaters
+    show only from the held-out cameras, whose views are not fitted. Removing them all would add +0.16 dB
+    held-out. On the ball, per-vertex density removed most test-only floaters.
+- **2a. Sampling on train views** (aliasing.py, k×k supersampled, box-averaged). Overall PSNR, then edges /
+  inside / outside:
+
+| subset | 1× | 2× | 4× |
+|---|---|---|---|
+| fitted (25) | 36.41; 29.04 / 37.18 / 75.85 | 36.91 (+0.50); 29.35 / 37.80 / 76.37 | 36.71 (+0.30); 29.22 / 37.66 / 76.40 |
+| held-out (10) | 31.91; 24.55 / 31.38 / 38.44 | 32.50 (+0.58); 25.05 / 31.97 / 38.98 | 32.51 (+0.60); 25.08 / 32.03 / 39.06 |
+
+  - About 0.5 dB of train's 36.3, against gsplat's 39.5, is pixel-centre scoring of a model fitted to pixel areas.
+    It is not a short schedule. The other 2.7 dB is not explained by sampling.
+  - On fitted views 2× beats 4×. One guess, not tested: the 400 px photos are 2×2 averages of the 800 px
+    originals, so 2× matches their formation more closely. Held-out views don't show it.
+  - Scoring stays at pixel centres. Whether a reference may be scored supersampled is a protocol question, not a
+    lever. It would cost the render-speed task k² rays a pixel.
+- **2b. The schedule probe.** 5k more iterations from model-040000 with a fresh Adam and constant rates
+  (lr_final 1.0), at 5× and at 1× the final rates. Start: test 31.701, held-out 31.914, train 36.265.
+  - x5: about −0.25 dB on test and held-out, and −0.6 on train, at 1k. It has not recovered by 5k (test 31.474,
+    held-out 31.646, train 35.671).
+  - x1: flat (5k: test +0.004, held-out +0.017, train +0.030).
+  - Train does not climb at either rate, so the schedule does not bind, and lever 4 stays not an arm.
+  - Each probe took 0.176 s/it. The fresh-Adam init (fit.py "init") works on the card. Crosscheck minimum: 93.9
+    for x5, 99.5 for x1.
+- **So.** Lego's edges are representation and generalisation in about the ball's proportions. The schedule is
+  converged. Sampling explains a fixed 0.5 dB on any view. Lever 1's lego arm is still the next measurement.
