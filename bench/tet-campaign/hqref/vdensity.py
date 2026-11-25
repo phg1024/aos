@@ -70,6 +70,19 @@ def save_model(path: Path, params: dict, meta: dict) -> None:
                                           sort_keys=True)))
 
 
+def field_from_tets(tets: np.ndarray, n_vertices: int, raw_density: np.ndarray) -> np.ndarray:
+    """[V] float32: a per-vertex field from a per-tet model, each vertex's mean of log sigma over the tets around it
+    (sigma = softplus(raw), each log clamped to the range; a vertex in no tet gets -LOG_MAX)."""
+    raw = np.asarray(raw_density, np.float64)
+    sigma = spec.softplus(raw)
+    logs = np.clip(np.log(np.maximum(sigma, 1e-300)), -LOG_MAX, LOG_MAX)
+    acc, cnt = np.zeros(n_vertices), np.zeros(n_vertices)
+    for j in range(4):
+        np.add.at(acc, np.asarray(tets)[:, j], logs)
+        np.add.at(cnt, np.asarray(tets)[:, j], 1.0)
+    return np.where(cnt > 0, acc / np.maximum(cnt, 1.0), -LOG_MAX).astype(np.float32)
+
+
 def phi(x):
     """expm1(x) / x for a tensor x, 1 at 0, with its series under PHI_SERIES (defined gradient at 0)."""
     import torch

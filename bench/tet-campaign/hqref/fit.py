@@ -6,7 +6,9 @@ colour. Study code (DESIGN.md), not a gate check: no candidate runs here, only t
 
 RECIPE.json holds the fields of RECIPE that differ (study.py writes it). The fit:
 - builds the scene's hull mesh (hull.build, the scene's own seed) at recipe "points" with "placement", or with
-  "init" starts from a saved snapshot and its mesh (Fit.load: fresh Adam);
+  "init" starts on a given mesh, from scratch or from a saved snapshot on it (Fit.load: fresh Adam);
+- with density_layout "vertex", keeps a log density per vertex (vdensity.py) and renders through
+  trainer.render_vertex; the cross-check and the snapshots read it through vdensity;
 - trains on the train views, one a step, in tetloop's order (a permutation per pass, seeded), with tetloop's loss
   ((1 - ssim_lambda) L1 + ssim_lambda (1 - SSIM)) and Adam on the raw densities, the SH DC terms and the
   linear terms, each rate times lr_final ** (iteration / iterations): an exponential decay to lr_final of it;
@@ -54,6 +56,7 @@ import quality  # noqa: E402
 import refine  # noqa: E402
 import tetloop  # noqa: E402
 import tetmesh  # noqa: E402
+import vdensity  # noqa: E402
 from tetref import spec  # noqa: E402
 
 RECIPE = {
@@ -113,6 +116,12 @@ RECIPE = {
     # {"mesh": MESH.npz, "model": MODEL.npz} (a snapshot and its mesh, tet colour); the densities and colours are
     # loaded through this recipe's density_param, Adam starts fresh. No refinement, vertices or corner switch.
     "init": None,
+    # Where the density lives (decision 21; vdensity.py, MEMO-edges.md lever 1): "tet", one per tet as tetref's; or
+    # "vertex", a log density per mesh vertex, interpolated inside each tet (sigma log-linear along a ray), saved as
+    # vdensity's model and rendered by trainer.render_vertex. "vertex" takes density_param "log" (the parameter is
+    # the log density itself), the tet colour layout, the trainer, and no refinement, moving vertices, tv or corner
+    # switch (yet).
+    "density_layout": "tet",
 }
 MASK_STOP = 50
 PROFILE_EVERY = 50  # every this many steps, one synchronized: its render, backward, Adam and vertex step timed
@@ -221,9 +230,18 @@ def check(recipe: dict) -> None:
     if c is not None and not (0 < c < its and (r is None or c >= r["until"])):
         raise ValueError("corner_at must lie inside the run, after the last re-mesh")
     init = recipe["init"]
-    if init is not None and (not isinstance(init, dict) or set(init) != {"mesh", "model"} or r is not None
-                             or recipe["vertices"] is not None or c is not None or recipe["color"] != "tet"):
-        raise ValueError("init: {\"mesh\": path, \"model\": path}, without refine, vertices or corner_at, tet colour")
+    if init is not None and (not isinstance(init, dict) or "mesh" not in init or not set(init) <= {"mesh", "model"}
+                             or r is not None or recipe["vertices"] is not None or c is not None
+                             or recipe["color"] != "tet"):
+        raise ValueError("init: {\"mesh\": path[, \"model\": path]}, without refine, vertices or corner_at, tet "
+                         "colour")
+    if recipe["density_layout"] not in ("tet", "vertex"):
+        raise ValueError("density_layout is tet or vertex")
+    if recipe["density_layout"] == "vertex" and (
+            recipe["density_param"] != "log" or recipe["color"] != "tet" or recipe["renderer"] == "tetref"
+            or r is not None or recipe["vertices"] is not None or recipe["tv"] is not None or c is not None):
+        raise ValueError("density_layout vertex: density_param log, tet colour, the trainer (cuda or torch), and no "
+                         "refine, vertices, tv or corner_at")
 
 
 def refine_at(recipe: dict) -> list:
@@ -293,11 +311,14 @@ class Fit:
         self.motion = None  # moving.Motion, when the vertices move
         self.per_tet = {}  # other per-tet tensors remap() carries (the refinement's density demand)
         self.density_param = recipe.get("density_param", "softplus")
+        self.density_layout = recipe.get("density_layout", "tet")
         self.h = self.h_prev = None
         self.set_mesh(mesh)
         init = tetloop.initial_params(len(mesh.tets), dict(recipe, color=self.color), len(mesh.vertices))
+        if self.density_layout == "vertex":  # log sigma per vertex, at init_density
+            init["density"] = np.full(len(mesh.vertices), np.log(float(recipe["init_density"])), np.float32)
         self.params = {k: torch.tensor(v, device=device, requires_grad=True) for k, v in init.items()}
-        if self.density_param != "softplus":  # sigma init_density in the other parameterisations too
+        if self.density_param != "softplus" and self.density_layout == "tet":  # sigma init_density in the others too
             with torch.no_grad():
                 sigma0 = torch.full((len(mesh.tets),), float(recipe["init_density"]), device=device)
                 self.params["density"].copy_(self.param_of_sigma(sigma0))
@@ -319,12 +340,23 @@ class Fit:
     def load(self, arrays: dict) -> None:
         """The densities and colours of a saved model (tetloop's format, tet colour) on this mesh: sigma through this
         fit's density parameter, the SH split into its DC and linear terms; a fresh optimizer."""
+        import vdensity
         torch = self.torch
-        if "sh" not in arrays or len(arrays["density"]) != len(self.mesh.tets):
+        kind = vdensity.layout(arrays)
+        if "sh" not in arrays or len(arrays["sh"]) != len(self.mesh.tets) or (
+                kind == "tet" and len(arrays["density"]) != len(self.mesh.tets)) or (
+                kind == "vertex" and len(arrays[vdensity.KEY]) != len(self.mesh.vertices)):
             raise ValueError("load takes a tet-colour model of this mesh")
+        if kind == "vertex" and self.density_layout != "vertex":
+            raise ValueError("a per-vertex model loads into density_layout vertex only")
         with torch.no_grad():
-            raw = torch.as_tensor(np.asarray(arrays["density"], np.float32), device=self.device)
-            self.params["density"].copy_(self.param_of_sigma(torch.nn.functional.softplus(raw)))
+            if self.density_layout == "vertex":  # a per-tet model becomes each vertex's mean log sigma
+                field = (np.asarray(arrays[vdensity.KEY], np.float32) if kind == "vertex" else
+                         vdensity.field_from_tets(self.mesh.tets, len(self.mesh.vertices), arrays["density"]))
+                self.params["density"].copy_(torch.as_tensor(field, device=self.device))
+            else:
+                raw = torch.as_tensor(np.asarray(arrays["density"], np.float32), device=self.device)
+                self.params["density"].copy_(self.param_of_sigma(torch.nn.functional.softplus(raw)))
             sh = torch.as_tensor(np.asarray(arrays["sh"], np.float32), device=self.device)
             self.params["sh0"].copy_(sh[:, :1])
             self.params["sh1"].copy_(sh[:, 1:])
@@ -340,6 +372,10 @@ class Fit:
         """sigma [T] of the density parameter (self.params' by default), under autograd."""
         import torch
         d = self.params["density"] if param is None else param
+        if self.density_layout == "vertex" and param is None:  # each tet's sigma at its centroid (the corner mean)
+            import vdensity
+            corners = d.clamp(-vdensity.LOG_MAX, vdensity.LOG_MAX)[self.prepared["tets"]]
+            return torch.exp(corners.mean(1))
         if self.density_param == "log":
             return torch.exp(d.clamp(max=30.0))
         s = torch.nn.functional.softplus(d)
@@ -361,6 +397,11 @@ class Fit:
 
     def render_params(self) -> dict:
         p = tetloop.render_params(self.params, self.color)
+        if self.density_layout == "vertex":
+            import vdensity
+            del p["density"]
+            p[vdensity.KEY] = self.params["density"]
+            return p
         p["density"] = self.raw_density()
         return p
 
@@ -388,6 +429,10 @@ class Fit:
         planes as last synced: the probe, the transfer check and the cross-check, which must not touch them).
         camera["jitter"] and another background reach the trainer only (check() refuses them with tetref)."""
         params = params or self.render_params()
+        import vdensity
+        if vdensity.layout(params) == "vertex":
+            import trainer
+            return trainer.render_vertex(self.prepared, params, camera, background, backend=self.recipe["renderer"])
         if self.moving() and not fixed:
             return self.motion.render(camera, params, background)
         if self.recipe["renderer"] == "tetref":
@@ -399,13 +444,14 @@ class Fit:
         return trainer.render(self.prepared, params, camera, background, backend=self.recipe["renderer"])
 
     def crosscheck(self, camera: dict) -> float:
-        """PSNR between the training renderer's image and tetref's, of the current model at camera."""
-        import tetref
+        """PSNR between the training renderer's image and tetref's (vdensity.render: tetref.render itself for a per-tet
+        model), of the current model at camera."""
+        import vdensity
         self.sync()
         with self.torch.no_grad():
             params = self.render_params()
             a = self.render(camera, params).clamp(0, 1).double().cpu().numpy()
-            b = tetref.render(self.prepared, params, camera).clamp(0, 1).double().cpu().numpy()
+            b = vdensity.render(self.prepared, params, camera).clamp(0, 1).double().cpu().numpy()
         return quality.psnr(a, b)
 
     def remap(self, index: np.ndarray, expand_corners: bool = False, footprint: np.ndarray | None = None,
@@ -731,13 +777,15 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         mesh = tetmesh.load(Path(init["mesh"]))
     log["mesh_seconds"] = time.perf_counter() - t0
     fit = Fit(recipe, mesh, device)
-    if init is not None:
+    if init is not None and "model" in init:
         arrays, meta = tetloop.load_model(Path(init["model"]))
         if meta["mesh_sha256"] != mesh.meta["sha256"]:
             raise ValueError(f"{init['model']} was fitted on another mesh")
         fit.load(arrays)
         log["init"] = {"model": Path(init["model"]).name, "iterations": meta.get("iterations"),
                        "tets": int(len(mesh.tets))}
+    elif init is not None:  # the mesh alone: the fit starts from init_density and grey on it
+        log["init"] = {"mesh": Path(init["mesh"]).name, "model": None, "tets": int(len(mesh.tets))}
     if recipe["vertices"] is not None:
         import moving
         fit.motion = moving.Motion(fit, recipe["vertices"], recipe["iterations"], log)
@@ -801,7 +849,7 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             write()
             return
         path = out / f"model-{it:06d}.npz"
-        tetloop.save_model(path, fit.to_numpy(), {"recipe": recipe, "iterations": it, "mesh_sha256": fit.mesh.meta["sha256"],
+        vdensity.save_model(path, fit.to_numpy(), {"recipe": recipe, "iterations": it, "mesh_sha256": fit.mesh.meta["sha256"],
                                                   "scene": scene_dir.name, "renderer": "tetref", "study": FORMAT})
         log["snapshots"].append({"iteration": it, "model": path.name, "mesh": mesh_file(out, fit.mesh).name,
                                  "tets": int(len(fit.mesh.tets)), "vertices": int(len(fit.mesh.vertices)),

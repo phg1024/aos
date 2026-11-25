@@ -786,6 +786,51 @@ class FitTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             lindens.fit_frozen(self.scene, mesh, "face", SIZE, 1)
 
+    def test_a_vertex_density_fit_on_a_given_mesh(self):
+        """density_layout vertex, from scratch on a snapshot's mesh (init mesh only): the fit learns, its cross-checks
+        agree with vdensity, its snapshot is a per-vertex model score.py scores; from a per-tet snapshot it starts on
+        each vertex's mean log sigma; check() refuses what the layout does not take yet."""
+        import torch
+        import score
+        import tetloop
+        import vdensity
+        snap = [s for s in self.log["snapshots"] if s["color"] == "tet"][-1]
+        mesh = tetmesh.load(self.out / snap["mesh"])
+        base = {"size": SIZE, "iterations": 40, "snapshots": [20], "renderer": "torch", "jitter": True,
+                "density_param": "log", "density_layout": "vertex", "holdout": [1, 5], "crosscheck_every": 10,
+                "init": {"mesh": str(self.out / snap["mesh"])}}
+        out = self.root / "vertex-fit"
+        self.fitmod.run(self.scene, out, self.fitmod.merged(base), "cpu")
+        log = json.loads((out / "fit.json").read_text())
+        self.assertTrue(log["complete"])
+        self.assertEqual(log["init"]["model"], None)
+        self.assertGreater(log["crosscheck_min"]["psnr"], 100.0)
+        last = log["snapshots"][-1]
+        arrays, meta = tetloop.load_model(out / last["model"])
+        self.assertEqual((arrays[vdensity.KEY].shape, meta["density"]), ((len(mesh.vertices),), "vertex"))
+        sc = score.score(self.scene, out / last["mesh"], out / last["model"], self.root / "vf.npz", train_views=None,
+                         device="cpu", holdout=[1, 5])
+        first = tetloop.load_model(out / log["snapshots"][0]["model"])[0]
+        self.assertNotEqual(float(np.abs(arrays[vdensity.KEY] - first[vdensity.KEY]).max()), 0.0)
+        self.assertTrue(math.isfinite(sc["test"]["psnr"]))
+        # From the per-tet snapshot, at a vanishing rate: the image of each vertex's mean log sigma.
+        warm = dict(base, init={"mesh": str(self.out / snap["mesh"]), "model": str(self.out / snap["model"])},
+                    lr_density=1e-12, lr_sh0=1e-12, lr_sh1=1e-12, lr_final=1.0, iterations=2, snapshots=[])
+        out2 = self.root / "vertex-warm"
+        self.fitmod.run(self.scene, out2, self.fitmod.merged(warm), "cpu")
+        got = tetloop.load_model(out2 / json.loads((out2 / "fit.json").read_text())["snapshots"][-1]["model"])[0]
+        tet_arrays = tetloop.load_model(self.out / snap["model"])[0]
+        want = vdensity.field_from_tets(mesh.tets, len(mesh.vertices), tet_arrays["density"])
+        np.testing.assert_allclose(got[vdensity.KEY], want, atol=1e-5)
+        for bad in ({"density_param": "softplus"}, {"renderer": "tetref", "jitter": False},
+                    {"refine": {"every": 10, "until": 20}, "init": None}, {"density_layout": "face"}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self.fitmod.merged(dict(base, **bad))
+        f = self.fitmod.Fit(self.fitmod.merged(base), mesh, "cpu")
+        self.assertEqual(tuple(f.params["density"].shape), (len(mesh.vertices),))
+        self.assertEqual(tuple(f.sigma().shape), (len(mesh.tets),))
+        torch.testing.assert_close(f.sigma(), torch.full((len(mesh.tets),), 0.05), atol=1e-7, rtol=0)
+
     def test_calib_vertex_runs_on_the_ball(self):
         """calib_vertex on the CPU (torch backend): the forward agrees, every prefix mode's gradients pass, both steps
         time, and the vertex field is each vertex's mean log sigma."""
