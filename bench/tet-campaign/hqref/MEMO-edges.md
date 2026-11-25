@@ -309,8 +309,8 @@ log sigma. Results are in reports/tet-campaign/hqref/calib-vertex/.
     values, phi, and their autograd.
 - **Bigger.** The peak rises +1376 MiB allocated and +1762 MiB reserved at 6.0M (259 B a band hit, against an
   estimated 140). Under the 6800 MiB budget, refinement caps lego at about 4.7M and ship at about 3M.
-  - The arm refine-js-logd-vden takes those caps (study.py). So its result is per-vertex density at fewer tets.
-    t75 says lego's test barely moves between 6.0M and 7.0M. Whether it holds as far down as 4.7M is not measured.
+  - The arm refine-js-logd-vden was first sized at those caps. After the sanity pair (below) it runs at
+    budget_mib 8200, which lets lego reach about 6M.
 - **Render cost, for adoption.** Part 2's task is render speed, so the reference's per-hit cost is what the task
   starts from.
   - Per hit, a per-tet model loads one density. A per-vertex model loads four values (or one row per tet), needs
@@ -319,3 +319,39 @@ log sigma. Results are in reports/tet-campaign/hqref/calib-vertex/.
     is likely well under 2.53× but above 1×.
   - A fast renderer may also bake the field to per-tet density, within Part 2's 5% margin. How much of the gain a
     bake keeps is an open question for Part 2.
+
+## The sanity pair on lego (2026-11-25)
+
+The sanity pair ran on 2404d29. Both layouts trained from scratch for 40k on logd-lego's final 6.0M mesh
+(mesh-42f95dbb006a), with no refinement and fit.py's lego recipe otherwise. Results are in
+reports/tet-campaign/hqref/sanity-{tet,vertex}-lego/.
+
+| layout | test 10k / 20k / 30k / 40k | held-out | train | test edges | test inside | test outside | s/it |
+|---|---|---|---|---|---|---|---|
+| tet | 31.173 / 31.591 / 31.751 / 31.825 | 31.896 | 36.340 | 24.73 | 31.43 | 46.28 | 0.178 |
+| vertex | 32.534 / 32.794 / 32.891 / 32.930 | 33.189 | 37.304 | 25.62 | 32.18 | 55.10 | 0.444 |
+
+- **The lever passes on lego: +1.105 test at 40k.** That is inside the memo's guess of +0.4 to +1.7.
+  - Held-out gains +1.29 on all 10 views, and test improves on 96.5% of its 200 views (median +1.22, p10 +0.21).
+  - Train gains +0.96, so the field fits lego better as well as generalising better. On the ball, train edges rose
+    +1.44.
+- **The gain is broad, not only on edges.**
+  - Edges gain +0.89 dB and inside gains +0.75.
+  - Outside gets much cleaner: 46.3 to 55.1 dB, and its error share falls from 1.9% to 0.3%. That matches the
+    floaters the ball's per-vertex runs removed.
+  - Edges still carry 89% of the error, at 25.6 dB, so they remain the target.
+- **Vertex at 10k (32.53) beats tet at 40k (31.83).** That matters for fit-time budgeting at the freeze.
+  - Vertex is 2.49× tet's s/it, so 10k vertex iterations cost about 4.4k s against tet's 7.1k for 40k.
+  - A shorter vertex schedule may give up little. The 30k to 40k step adds only +0.04.
+- **Memory.** Allocated peaks at 6686 MiB, at or under calib's 6749. Reserved is 7730 MiB with expandable segments.
+  - The tet run's reserved 8424 MiB was without expandable segments: fit.py doesn't set it, and the sanity jobs
+    didn't carry it. Its allocated peak is 5373.
+  - The arm's budget_mib is 8200 (Book): about 6362 MiB for logd's refinement stage at 6.0M, plus calib's vertex
+    excess of 1762.
+- **Refit on the final mesh: a candidate for the freeze, not an arm.** sanity-tet's 31.825 is +0.19 over
+  logd-lego's refined fit (31.638), trained on the same mesh. Held-out gains only +0.05 (31.896 against 31.847), so
+  part of the +0.19 may be run-to-run noise. Before the recipe takes a refit pass, the gain needs a second scene or
+  a second seed on lego.
+- **Against the bar.** Lego's bar is 34.70, so the sanity vertex fit is 1.77 short. The lego arm (refine-js-logd-vden)
+  refines with the vertex field on place-sum's recipe, so its mesh grows under per-vertex density rather than
+  being inherited from per-tet.
