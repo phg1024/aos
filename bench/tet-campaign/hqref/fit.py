@@ -120,6 +120,9 @@ PROFILE_EVERY = 50  # every this many steps, one synchronized: its render, backw
 HOLDOUT = list(range(5, 100, 10))
 RENDERERS = ("tetref", "cuda", "torch")
 CROSSCHECK_DB = 60.0
+# A warning, not a stop (Book, 2026-11-24, after move5's drift): fixed-vertex logd runs dipped to 77 at their lowest.
+# fit.json and the run's summary carry the lowest cross-check, and the first one under this is a warning.
+CROSSCHECK_WARN_DB = 75.0
 REFINE = {
     "every": 1500,
     "until": 9000,
@@ -913,6 +916,13 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             db = fit.crosscheck(check_cam)
             log["crosscheck"].append({"iteration": it + 1, "psnr": db, "tets": int(len(fit.mesh.tets)),
                                       "color": fit.color})
+            if log.get("crosscheck_min") is None or db < log["crosscheck_min"]["psnr"]:
+                log["crosscheck_min"] = {"iteration": it + 1, "psnr": db}
+            if db < CROSSCHECK_WARN_DB and not log.get("crosscheck_warned"):
+                log["crosscheck_warned"] = True
+                log.setdefault("warnings", []).append(
+                    f"cross-check {db:.1f} dB at iteration {it + 1}, under {CROSSCHECK_WARN_DB:.0f} (stops under "
+                    f"{CROSSCHECK_DB:.0f})")
             write()
             paused += time.perf_counter() - t_pause
             if db < CROSSCHECK_DB:
@@ -937,7 +947,8 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
                paused_seconds=paused, wall_seconds=time.perf_counter() - t_start)
     write()
     return {k: log[k] for k in ("iterations_run", "truncated", "loop_seconds", "paused_seconds", "wall_seconds")} | {
-        "snapshots": [s["model"] for s in log["snapshots"]], "tets": int(len(fit.mesh.tets))}
+        "snapshots": [s["model"] for s in log["snapshots"]], "tets": int(len(fit.mesh.tets)),
+        "crosscheck_min": log.get("crosscheck_min"), "warnings": log.get("warnings", [])}
 
 
 def main(argv=None) -> int:

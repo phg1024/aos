@@ -193,3 +193,57 @@ The edge ball should have lego's regime.
    generalisation.** It needs its own ruling on training through a field.
 
 Lever 3 stays a config-only arm to run only after 1 and 2 have spoken. Lever 4 is not an arm.
+
+## Results: the edge ball and lever 1's gate (2026-11-24)
+
+Book approved the edge ball and lever 1's prototype. The user ruled on decision 21 (2026-11-24): the reference may
+store density per vertex. All of this is CPU only. The code is in edgeball.py (the scene), lindens.py (the three
+density layouts) and edgegate.py (the runs).
+
+- **The scene.**
+  - Analytic and ray-cast: a slab, a box turned 30°, six studs. Every face is striped, with Lambert shading.
+  - Rendered at 8× and box-averaged to 48 px.
+  - 36 train views on three rings (6 held out, edgeball.HOLD) and 16 test views on the same rings at other azimuths.
+  - Two first tries did not fit, so I changed the scene before any lever ran:
+    - With test views off the rings, the test views saw floaters no train view could.
+    - With finer stripes, 38% of the pixels were edges and train was underfit (train ≈ test).
+- **Calibration.** The base is fit.py's lego recipe: log density, jitter, error placement, refinement to 60k tets,
+  6000 iterations. 3 seeds:
+  - Edges are 88% of test error (81 to 95% by seed) and 98% of held-out error.
+  - Edge PSNR: train 27.0, held-out 23.7, test 24.3. The train to held-out gap is 3.3 dB; train to test is 2.7.
+  - 75k tets against 60k (1.25×) changes edges by +0.04 on test, +0.11 on held-out and +0.16 on train. That is
+    t75's null.
+  - So the scene shows lego's signature. The one criterion it misses is the edge gap on test, 2.7 against 3. It
+    meets that criterion on held-out.
+- **Lever 1.** Each layout is trained from scratch with lindens.fit_frozen on each base seed's final mesh (60k
+  tets), with fit.py's loss, jitter, schedule and held-out views. "tet" is today's layout through the same
+  renderer, so the comparison is between layouts, not renderers. Change against "tet" on the same mesh, mean ±
+  s.e. over 3 seeds:
+
+| layout | test edges | held-out edges | train edges | test | held-out |
+|---|---|---|---|---|---|
+| vertex | **+2.18 ± 0.13** | **+1.41 ± 0.26** | +1.44 ± 0.03 | +2.34 ± 0.09 | +1.41 ± 0.25 |
+| corner | −0.74 ± 0.13 | +0.42 ± 0.30 | +1.25 ± 0.06 | −0.35 ± 0.09 | +0.42 ± 0.28 |
+
+- **Per-vertex passes the gate** (+1 dB on test edges over 3 seeds, held-out agreeing). Every seed clears +1 on
+  both test (+1.94 to +2.38) and held-out (+1.04 to +1.91).
+  - Its test gain is larger than its held-out gain partly because it removes the test-only floaters. The outside
+    class falls from 7–14% of test error to 1%.
+  - It also lifts the inside class: test inside goes from about 33.5 to 34.9 dB.
+- **Per-corner does not.** It fits train nearly as well (+1.25), gains little on held-out and loses on test. Its
+  test inside class collapses (24–30 dB against 33–34), and its floaters grow (outside 14–16% of test error).
+- **So the gain is the coupling, not the sub-tet boundary.** The boundary alone, per corner, buys train and
+  overfits. The continuous field generalises. GENERALISE.md's diagnosis, that each tet is free and nothing ties
+  it to its neighbours, holds for geometry.
+- **What the ball does not answer.**
+  - The meshes were refined under per-tet density. A lego arm needs refinement with vertex density: a new vertex
+    takes the interpolated log density at its position, and the probe and the score read the vertex field. That
+    is hqref work.
+  - Lego's size of the gain: the ball's 60k tets over 30 views at 48 px is a smaller memorising regime.
+  - The trainer's speed with per-hit barycentrics.
+- **Next, after Book reads this.** The trusted port: tetref and spec (the per-vertex density layout, decision 21),
+  the CUDA Composite's forward and backward, the model format and Part 2's format check, calib again. Then one
+  lego arm on the place-sum base.
+  - The crosscheck minimum and the warning under 75 dB (fit.py, in this commit) watch the new arithmetic against
+    tetref's.
+  - The free checks (b997c04) still run tonight. They are now context for lever 1, not a gate.

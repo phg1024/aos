@@ -383,8 +383,33 @@ class FitTest(unittest.TestCase):
         self.assertEqual([c["color"] for c in log["crosscheck"]], ["tet", "tet", "corner"])
         for c in log["crosscheck"]:
             self.assertGreater(c["psnr"], self.fitmod.CROSSCHECK_DB)
+        lowest = min(log["crosscheck"], key=lambda c: c["psnr"])
+        self.assertEqual(log["crosscheck_min"], {"iteration": lowest["iteration"], "psnr": lowest["psnr"]})
+        self.assertFalse(any("cross-check" in w for w in log.get("warnings", [])))
         # The same seed, views and loss as the tetref fit, so the same remeshes to rounding.
         self.assertEqual([x["added"] for x in log["remesh"]], [x["added"] for x in self.log["remesh"]])
+
+    def test_a_crosscheck_under_the_warning_level_warns_once(self):
+        """A trainer 0.05% off tetref (about 68 dB): above CROSSCHECK_DB, under CROSSCHECK_WARN_DB; one warning, and
+        the lowest cross-check in fit.json and the summary."""
+        import trainer
+        real = trainer.render
+
+        def off(mesh, params, camera, background=1.0, backend="cuda"):
+            return real(mesh, params, camera, background, backend) * 0.9995
+        trainer.render = off
+        try:
+            summary = self.fitmod.run(self.scene, self.root / "warn", dict(self.recipe, renderer="torch",
+                                                                           crosscheck_every=10, refine=None,
+                                                                           corner_at=None), "cpu")
+        finally:
+            trainer.render = real
+        log = json.loads((self.root / "warn" / "fit.json").read_text())
+        dbs = [c["psnr"] for c in log["crosscheck"]]
+        self.assertTrue(all(self.fitmod.CROSSCHECK_DB < d < self.fitmod.CROSSCHECK_WARN_DB for d in dbs), dbs)
+        self.assertEqual(sum("cross-check" in w for w in log["warnings"]), 1)
+        self.assertEqual(summary["crosscheck_min"]["psnr"], min(dbs))
+        self.assertEqual(summary["warnings"], log["warnings"])
 
     def test_a_crosscheck_below_its_floor_stops_the_fit(self):
         import trainer
@@ -722,6 +747,44 @@ class FitTest(unittest.TestCase):
                                   views=3, split_name="train", holdout=[1, 5], subset="fitted")
         self.assertEqual(len(fitted["views"]), 3)
         self.assertFalse({"r_1", "r_5"} & set(fitted["views"]))
+
+    def test_the_density_layouts_render_and_fit(self):
+        """lindens: the "tet" layout is tetref's image; constant fields give one image in every layout; a segment's
+        tau is the integral of exp of the linear log density; phi is continuous at 0; a short fit of each layout lowers
+        its loss and scores every part."""
+        import torch
+        import lindens
+        import tetloop
+        import tetref
+        snap = [s for s in self.log["snapshots"] if s["color"] == "tet"][-1]
+        arrays, _ = tetloop.load_model(self.out / snap["model"])
+        mesh = tetmesh.load(self.out / snap["mesh"])
+        prepared = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+        cam = tetloop.camera(blender.load_split(self.scene, "test", SIZE, with_images=False), 0)
+        p = {k: torch.as_tensor(v) for k, v in arrays.items()}
+        with torch.no_grad():
+            ref = tetref.render(prepared, p, cam)
+            logd = torch.log(torch.nn.functional.softplus(p["density"].double())).float()
+            torch.testing.assert_close(lindens.render(prepared, "tet", logd, p["sh"], cam), ref, atol=1e-5, rtol=0)
+            T, V = len(mesh.tets), len(mesh.vertices)
+            images = [lindens.render(prepared, layout, torch.full(shape, 1.3), p["sh"], cam)
+                      for layout, shape in (("tet", (T,)), ("vertex", (V,)), ("corner", (T, 4)))]
+        for img in images[1:]:
+            torch.testing.assert_close(img, images[0], atol=1e-5, rtol=0)
+        xs = np.linspace(0.0, 1.0, 200001)
+        exact = 0.3 * np.trapezoid(np.exp(-2.0 + 5.0 * xs), xs)
+        tau = lindens.segment_tau(torch.tensor([0.3]), torch.tensor([-2.0]), torch.tensor([3.0]))
+        self.assertAlmostEqual(float(tau), exact, places=6)
+        x = torch.tensor([-2e-4, -5e-5, 0.0, 5e-5, 2e-4], dtype=torch.float64)
+        np.testing.assert_allclose(lindens.phi(x).numpy(), [np.expm1(v) / v if v else 1.0 for v in x.tolist()],
+                                   rtol=1e-9)
+        for layout in lindens.LAYOUTS:
+            r = lindens.fit_frozen(self.scene, mesh, layout, SIZE, 30, holdout=[1, 5], jitter=True)
+            self.assertLess(np.mean(r["losses"][-5:]), np.mean(r["losses"][:5]), layout)
+            s = lindens.score(self.scene, r["prepared"], layout, r["logd"], r["sh"], SIZE, holdout=[1, 5])
+            self.assertEqual(set(s), {"test", "train", "heldout"})
+        with self.assertRaises(ValueError):
+            lindens.fit_frozen(self.scene, mesh, "face", SIZE, 1)
 
     def test_the_drift_check_on_the_ball(self):
         """The trainer on float64 planes is the fixed path, tetref on render_geom's float32 planes is render_geom: the
@@ -1915,6 +1978,58 @@ class GeometryTest(unittest.TestCase):
         img.sum().backward()
         self.assertFalse(m["normals"].requires_grad)
         self.assertIsNotNone(p["density"].grad)
+
+
+class EdgeBallTest(unittest.TestCase):
+    def test_rays_hit_the_solids_and_the_scene_loads(self):
+        """A ray straight down onto a stud's centre ends on its cap; one down the slab's corner misses the studs and
+        hits the slab's top; the camera's centre pixel sees a solid and its corner the background; the written scene
+        loads, with fractional alpha where the box average straddles a silhouette."""
+        import edgeball
+        xy = edgeball.STUDS[0]
+        o = np.array([[xy[0], xy[1], 1.0]])
+        d = np.array([[0.0, 0.0, -1.0]])
+        t, n, ring = edgeball.hit_stud(o, d, xy)
+        self.assertAlmostEqual(float(t[0]), 1.0 - edgeball.STUD_TOP, places=12)
+        np.testing.assert_allclose(n[0], [0, 0, 1])
+        self.assertFalse(bool(ring[0]))
+        centre, half, rot = edgeball.BOXES[0][:3]
+        corner = np.array([[centre[0] - 0.95 * half[0], centre[1] + 0.95 * half[1], 1.0]])
+        t_box, n_box, _, _ = edgeball.hit_box(corner, d, centre, half, rot)
+        self.assertAlmostEqual(float(t_box[0]), 1.0 - (centre[2] + half[2]), places=12)
+        np.testing.assert_allclose(n_box[0], [0, 0, 1], atol=1e-12)
+        img = edgeball.render(edgeball.camera_gl(0.3, 0.45), 8, 2)
+        self.assertEqual(img.shape, (16, 16, 4))
+        self.assertEqual(img[8, 8, 3], 1.0)
+        self.assertEqual(img[0, 0, 3], 0.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            sc = edgeball.write_scene(Path(tmp), size=12, train=6, test=3, sub=4)
+            tr = blender.load_split(sc, "train", 12)
+            te = blender.load_split(sc, "test", 12)
+            self.assertEqual((tr.images.shape, te.images.shape), ((6, 12, 12, 3), (3, 12, 12, 3)))
+            import errsplit
+            a = errsplit.alphas(sc, "train", 12, tr.names)[tr.names[0]]
+            self.assertTrue(((a > 0) & (a < 1)).any())
+            self.assertEqual(edgeball.write_scene(Path(tmp), size=12, train=6, test=3, sub=4), sc)
+
+    def test_the_gate_runs_a_base_and_a_layout(self):
+        """edgegate's two runs on a tiny edge ball: each row has the three parts and errsplit's three classes."""
+        import edgeball
+        import edgegate
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = edgeball.write_scene
+            edgeball.write_scene = lambda r, size=12, **kw: real(r, size=size, train=36, test=3, sub=2)
+            try:
+                b = edgegate.base(root, "b", 0, size=12, iterations=40, max_tets=2000, points=150, until=20, every=20)
+                lay = edgegate.layout(root, root / "b-0", "vertex", 0, iterations=10, size=12)
+            finally:
+                edgeball.write_scene = real
+        for row in (b, lay):
+            self.assertEqual({"test", "train", "heldout"} <= set(row), True)
+            for part in ("test", "train", "heldout"):
+                self.assertEqual(len(row[part]["edges"]), 3)
+        self.assertEqual(lay["tets"], b["tets"])
 
 
 class ErrSplitTest(unittest.TestCase):
