@@ -667,6 +667,26 @@ class FitTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             aliasing.analyse(self.scene, self.out / snap["mesh"], self.out / snap["model"], factors=(2,), views=1)
 
+    def test_the_drift_check_on_the_ball(self):
+        """The trainer on float64 planes is the fixed path, tetref on render_geom's float32 planes is render_geom: the
+        planes' rounding is all that separates them; repairing every tet's planes gives the fixed path back."""
+        import drift_check
+        snap = [s for s in self.log["snapshots"] if s["color"] == "tet"][-1]
+        self.assertEqual(drift_check.CHECK_VIEW, self.fitmod.CHECK_VIEW)
+        for orient in ("index", "sign"):
+            r = drift_check.analyse(self.scene, self.out / snap["mesh"], self.out / snap["model"], orient=orient,
+                                    shares=(1e-3, 1.0))
+            rd = r["renders"]
+            self.assertAlmostEqual(rd["geom64"]["psnr"], rd["fixed"]["psnr"], delta=1.0)
+            self.assertAlmostEqual(rd["tetref32"]["psnr"], rd["geom"]["psnr"], delta=1.0)
+            self.assertGreater(rd["fixed"]["psnr"], 120.0)
+            for by in ("rel", "tau"):
+                full = r["repaired"][by]["1.0"]
+                self.assertEqual(full["tets"], r["tets"])
+                self.assertAlmostEqual(full["psnr"], rd["fixed"]["psnr"], delta=1.0)
+            self.assertEqual(r["shape"]["hmin"]["n"], r["tets"])
+            self.assertEqual(r["shape"]["under_hard"], 0)
+
     def arm2_fit(self):
         """A Fit on the last tet-colour snapshot (torch renderer), the train split, and its own renders as photos."""
         import torch
