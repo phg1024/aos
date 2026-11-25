@@ -667,6 +667,62 @@ class FitTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             aliasing.analyse(self.scene, self.out / snap["mesh"], self.out / snap["model"], factors=(2,), views=1)
 
+    def test_init_starts_from_a_snapshot_with_a_fresh_adam(self):
+        """A fit with "init" starts on the snapshot's mesh, and at a vanishing rate ends on its image (log density
+        loaded through sigma); init refuses refinement and the corner switch."""
+        import tetloop
+        import tetref
+        import torch
+        snap = [s for s in self.log["snapshots"] if s["color"] == "tet"][-1]
+        init = {"mesh": str(self.out / snap["mesh"]), "model": str(self.out / snap["model"])}
+        with self.assertRaises(ValueError):
+            self.fitmod.merged(dict(self.recipe, init=init))  # the fixture's refine and corner_at
+        recipe = self.fitmod.merged({"size": SIZE, "iterations": 4, "snapshots": [], "renderer": "torch",
+                                     "jitter": True, "density_param": "log", "lr_density": 1e-12, "lr_sh0": 1e-12,
+                                     "lr_sh1": 1e-12, "lr_final": 1.0, "holdout": [1, 5], "init": init})
+        out = self.root / "init"
+        self.fitmod.run(self.scene, out, recipe, "cpu")
+        log = json.loads((out / "fit.json").read_text())
+        self.assertTrue(log["complete"])
+        self.assertEqual(log["init"], {"model": snap["model"], "iterations": 40, "tets": snap["tets"]})
+        end = log["snapshots"][-1]
+        self.assertEqual(end["mesh"], snap["mesh"])
+        cam = tetloop.camera(blender.load_split(self.scene, "test", SIZE, with_images=False), 0)
+        mesh = tetmesh.load(self.out / snap["mesh"])
+        prepared = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+        images = []
+        for path in (self.out / snap["model"], out / end["model"]):
+            arrays, _ = tetloop.load_model(path)
+            with torch.no_grad():
+                images.append(tetref.render(prepared, {k: torch.as_tensor(v) for k, v in arrays.items()}, cam))
+        torch.testing.assert_close(images[1], images[0], atol=1e-4, rtol=0)
+
+    def test_split_renders_feed_errsplit_and_aliasing_on_train(self):
+        """score --split-renders keeps the fitted and held-out renders; errsplit --split train reads them back to the
+        score's PSNR (uint8 copies: within 0.1 dB); aliasing's train subsets are the fitted and held-out views."""
+        import aliasing
+        import errsplit
+        import score
+        snap = [s for s in self.log["snapshots"] if s["color"] == "tet"][-1]
+        kept = self.root / "split-renders"
+        sc = score.score(self.scene, self.out / snap["mesh"], self.out / snap["model"], self.root / "s.npz",
+                         train_views=None, device="cpu", holdout=[1, 5], split_renders=kept)
+        for name, part in (("train", "train"), ("heldout", "heldout")):
+            with np.load(kept / f"{name}.npz") as z:
+                self.assertEqual([Path(str(n)).stem for n in z["names"]], sc[part]["names"])
+            rep = errsplit.run(self.scene, [kept / f"{name}.npz"], self.root / f"es-{name}", split_name="train")
+            self.assertEqual(rep["split"], "train")
+            self.assertAlmostEqual(rep["renders"][f"{name}.npz"]["psnr"], sc[part]["psnr"], delta=0.1)
+        with self.assertRaises(ValueError):
+            errsplit.run(self.scene, [kept / "train.npz"], self.root / "es-wrong")  # train views, test split
+        held = aliasing.analyse(self.scene, self.out / snap["mesh"], self.out / snap["model"], factors=(1,), views=5,
+                                split_name="train", holdout=[1, 5], subset="heldout")
+        self.assertEqual(held["views"], ["r_1", "r_5"])
+        fitted = aliasing.analyse(self.scene, self.out / snap["mesh"], self.out / snap["model"], factors=(1,),
+                                  views=3, split_name="train", holdout=[1, 5], subset="fitted")
+        self.assertEqual(len(fitted["views"]), 3)
+        self.assertFalse({"r_1", "r_5"} & set(fitted["views"]))
+
     def test_the_drift_check_on_the_ball(self):
         """The trainer on float64 planes is the fixed path, tetref on render_geom's float32 planes is render_geom: the
         planes' rounding is all that separates them; repairing every tet's planes gives the fixed path back."""

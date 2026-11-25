@@ -2,13 +2,15 @@
 
     python3 -I score.py --scene-dir DIR --mesh MESH.npz --model MODEL.npz --renders OUT.npz
         [--test-views N] [--train-views N] [--timing-views N] [--figures DIR --figure-views r_0,r_50]
-        [--device cuda]
+        [--device cuda] [--split-renders DIR]
 
 - test: PSNR and SSIM per view (quality.py, float64, the render clamped to [0, 1]: tetloop.evaluate's way)
   over the first N test views (all 200 by default); the renders go to OUT.npz as uint8 with their view names,
   for lpips_score.py;
 - train: the same over the first N train views (default 25) that the fit trained on, for the train-test gap;
 - with --holdout (train view indices the fit held out): the same over those views, "heldout";
+- with --split-renders DIR: the train and held-out renders kept too, as DIR/train.npz and DIR/heldout.npz in the
+  test renders' format (errsplit.py --split train reads them; MEMO-edges.md's free check);
 - with --timing-views N: tetref's time per frame at the data's size over the first N test poses, under
   no_grad, each synchronized, after TIMING_WARMUP frames; PyTorch's peaks over those frames alone;
 - with --figures: visuals.comparison (truth | render | error) of each named test view, as <view>.png.
@@ -39,7 +41,7 @@ TIMING_WARMUP = 3
 
 def score(scene_dir: Path, mesh_path: Path, model_path: Path, renders: Path, test_views: int | None = None,
           train_views: int = 25, timing_views: int = 0, figures: Path | None = None, figure_views=(),
-          device: str = "cuda", holdout=()) -> dict:
+          device: str = "cuda", holdout=(), split_renders: Path | None = None) -> dict:
     import torch
     import tetref
 
@@ -55,7 +57,8 @@ def score(scene_dir: Path, mesh_path: Path, model_path: Path, renders: Path, tes
     out = {"model": model_path.name, "tets": int(len(mesh.tets)), "vertices": int(len(mesh.vertices)),
            "color": meta.get("color"), "iteration": meta.get("iterations")}
 
-    def run(split: str, n: int | None, keep: bool, only=None) -> dict:
+    def run(split: str, n: int | None, keep, only=None) -> dict:
+        """keep: None, or the path the renders go to."""
         data = blender.load_split(scene_dir, split, size)
         index = list(range(len(data.names))) if only is None else [i for i in only if i < len(data.names)]
         count = len(index) if n is None else min(n, len(index))
@@ -69,24 +72,27 @@ def score(scene_dir: Path, mesh_path: Path, model_path: Path, renders: Path, tes
                 if keep:
                     imgs.append(visuals.to_uint8(img))
                     view = Path(data.names[i]).stem
-                    if view in figure_views and figures is not None:
+                    if split == "test" and view in figure_views and figures is not None:
                         figures.mkdir(parents=True, exist_ok=True)
                         visuals.write_png(figures / f"{view}.png", visuals.comparison(data.images[i], img))
         if keep:
-            with open(renders, "wb") as f:
+            with open(keep, "wb") as f:
                 np.savez(f, names=np.array([data.names[i] for i in index[:count]]), images=np.stack(imgs))
         return {"views": count, "names": [Path(data.names[i]).stem for i in index[:count]], "psnr": float(np.mean(psnrs)), "ssim": float(np.mean(ssims)), "psnr_per_view": psnrs,
                 "ssim_per_view": ssims}
 
     t0 = time.perf_counter()
-    out["test"] = run("test", test_views, True)
+    out["test"] = run("test", test_views, renders)
     held = sorted(set(holdout))
+    if split_renders is not None:
+        Path(split_renders).mkdir(parents=True, exist_ok=True)
+    kept = (lambda name: None) if split_renders is None else (lambda name: Path(split_renders) / f"{name}.npz")
     if held:
         n_train = len(blender.load_split(scene_dir, "train", size, with_images=False).names)
-        out["train"] = run("train", train_views, False, [i for i in range(n_train) if i not in set(held)])
-        out["heldout"] = run("train", None, False, held)
+        out["train"] = run("train", train_views, kept("train"), [i for i in range(n_train) if i not in set(held)])
+        out["heldout"] = run("train", None, kept("heldout"), held)
     else:
-        out["train"] = run("train", train_views, False)
+        out["train"] = run("train", train_views, kept("train"))
     out["score_seconds"] = time.perf_counter() - t0
     if timing_views:
         data = blender.load_split(scene_dir, "test", size, with_images=False)
@@ -124,12 +130,14 @@ def main(argv=None) -> int:
     ap.add_argument("--figure-views", default="")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--holdout", default="", help="comma list of train view indices the fit held out")
+    ap.add_argument("--split-renders", help="a directory: keep the train and held-out renders there too")
     args = ap.parse_args(argv)
     try:
         result = score(Path(args.scene_dir), Path(args.mesh), Path(args.model), Path(args.renders), args.test_views,
                        args.train_views, args.timing_views, Path(args.figures) if args.figures else None,
                        tuple(v for v in args.figure_views.split(",") if v), args.device,
-                       [int(v) for v in args.holdout.split(",") if v])
+                       [int(v) for v in args.holdout.split(",") if v],
+                       Path(args.split_renders) if args.split_renders else None)
     except Exception as e:  # noqa: BLE001 - reported, then the run fails
         print(f"score: {type(e).__name__}: {e}", file=sys.stderr)
         return 1

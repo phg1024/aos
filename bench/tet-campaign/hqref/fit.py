@@ -5,7 +5,8 @@ colour. Study code (DESIGN.md), not a gate check: no candidate runs here, only t
     python3 -I fit.py --scene-dir DIR --out DIR --recipe RECIPE.json [--seconds N] [--device cuda]
 
 RECIPE.json holds the fields of RECIPE that differ (study.py writes it). The fit:
-- builds the scene's hull mesh (hull.build, the scene's own seed) at recipe "points" with "placement";
+- builds the scene's hull mesh (hull.build, the scene's own seed) at recipe "points" with "placement", or with
+  "init" starts from a saved snapshot and its mesh (Fit.load: fresh Adam);
 - trains on the train views, one a step, in tetloop's order (a permutation per pass, seeded), with tetloop's loss
   ((1 - ssim_lambda) L1 + ssim_lambda (1 - SSIM)) and Adam on the raw densities, the SH DC terms and the
   linear terms, each rate times lr_final ** (iteration / iterations): an exponential decay to lr_final of it;
@@ -108,6 +109,10 @@ RECIPE = {
     # first occurrence without stopping, and stops after MASK_STOP masked steps in a row (Book, 2026-11-22: a flat
     # tet's float32 face flip gives an infinite segment and 0 x inf in the backward; MOVING.md).
     "nonfinite": "stop",
+    # Start from a fitted model instead of the hull mesh (Book, 2026-11-24, MEMO-edges.md's schedule probe): None, or
+    # {"mesh": MESH.npz, "model": MODEL.npz} (a snapshot and its mesh, tet colour); the densities and colours are
+    # loaded through this recipe's density_param, Adam starts fresh. No refinement, vertices or corner switch.
+    "init": None,
 }
 MASK_STOP = 50
 PROFILE_EVERY = 50  # every this many steps, one synchronized: its render, backward, Adam and vertex step timed
@@ -212,6 +217,10 @@ def check(recipe: dict) -> None:
         raise ValueError("corner_at switches the tet layout only")
     if c is not None and not (0 < c < its and (r is None or c >= r["until"])):
         raise ValueError("corner_at must lie inside the run, after the last re-mesh")
+    init = recipe["init"]
+    if init is not None and (not isinstance(init, dict) or set(init) != {"mesh", "model"} or r is not None
+                             or recipe["vertices"] is not None or c is not None or recipe["color"] != "tet"):
+        raise ValueError("init: {\"mesh\": path, \"model\": path}, without refine, vertices or corner_at, tet colour")
 
 
 def refine_at(recipe: dict) -> list:
@@ -303,6 +312,20 @@ class Fit:
         self.prepared = tetref.prepare(torch.as_tensor(mesh.vertices, device=self.device),
                                        torch.as_tensor(mesh.tets, dtype=torch.long, device=self.device),
                                        device=self.device)
+
+    def load(self, arrays: dict) -> None:
+        """The densities and colours of a saved model (tetloop's format, tet colour) on this mesh: sigma through this
+        fit's density parameter, the SH split into its DC and linear terms; a fresh optimizer."""
+        torch = self.torch
+        if "sh" not in arrays or len(arrays["density"]) != len(self.mesh.tets):
+            raise ValueError("load takes a tet-colour model of this mesh")
+        with torch.no_grad():
+            raw = torch.as_tensor(np.asarray(arrays["density"], np.float32), device=self.device)
+            self.params["density"].copy_(self.param_of_sigma(torch.nn.functional.softplus(raw)))
+            sh = torch.as_tensor(np.asarray(arrays["sh"], np.float32), device=self.device)
+            self.params["sh0"].copy_(sh[:, :1])
+            self.params["sh1"].copy_(sh[:, 1:])
+        self.optimizer = self.new_optimizer()
 
     @staticmethod
     def softplus_inverse(y):
@@ -698,9 +721,20 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     t0 = time.perf_counter()
     region = hull.scene_hull(scene_dir)  # the visual hull: the object is inside it
     import placement as hqplacement  # hull.build, or its margin-weighted twin when placement has outer_voxels
-    mesh = hqplacement.build(scene_dir, scene_dir.name, recipe["points"], recipe["placement"], region=region)
+    init = recipe["init"]
+    if init is None:
+        mesh = hqplacement.build(scene_dir, scene_dir.name, recipe["points"], recipe["placement"], region=region)
+    else:
+        mesh = tetmesh.load(Path(init["mesh"]))
     log["mesh_seconds"] = time.perf_counter() - t0
     fit = Fit(recipe, mesh, device)
+    if init is not None:
+        arrays, meta = tetloop.load_model(Path(init["model"]))
+        if meta["mesh_sha256"] != mesh.meta["sha256"]:
+            raise ValueError(f"{init['model']} was fitted on another mesh")
+        fit.load(arrays)
+        log["init"] = {"model": Path(init["model"]).name, "iterations": meta.get("iterations"),
+                       "tets": int(len(mesh.tets))}
     if recipe["vertices"] is not None:
         import moving
         fit.motion = moving.Motion(fit, recipe["vertices"], recipe["iterations"], log)

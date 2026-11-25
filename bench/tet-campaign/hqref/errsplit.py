@@ -3,9 +3,10 @@ of the squared error. numpy and Pillow only, no card. Study code: it reads the t
 renders, and writes under reports/, never into reference/ or a round.
 
     python3 -I errsplit.py --scene-dir DIR --renders test-012000.npz [--renders ...] --out DIR
-        [--figure-views r_0,r_50]
+        [--figure-views r_0,r_50] [--split test|train]
 
-At the renders' size, from each test photo:
+At the renders' size, from each photo of --split (test by default; train for score.py --split-renders' train and
+held-out renders, MEMO-edges.md's free check):
 - alpha: the RGBA file's alpha, box-averaged as blender.load_split averages colour;
 - edges: pixels within EDGE_RADIUS (a square) of an image edge, where the Sobel gradient of the photo's grey level
   (as blender loads it, on white) is at least EDGE_GRADIENT, or of the mask's border (alpha strictly between
@@ -141,10 +142,12 @@ def figure(photo, render, cls) -> np.ndarray:
     return np.clip(np.rint(row * 255), 0, 255).astype(np.uint8)
 
 
-def run(scene_dir: Path, renders_files, out: Path, figure_views=()) -> dict:
+def run(scene_dir: Path, renders_files, out: Path, figure_views=(), split_name: str = "test") -> dict:
     from PIL import Image
     out.mkdir(parents=True, exist_ok=True)
-    report = {"format": FORMAT, "scene": Path(scene_dir).name,
+    if split_name not in ("test", "train"):
+        raise ValueError("split is test or train")
+    report = {"format": FORMAT, "scene": Path(scene_dir).name, "split": split_name,
               "thresholds": {"alpha_empty": ALPHA_EMPTY, "alpha_full": ALPHA_FULL, "edge_gradient": EDGE_GRADIENT,
                              "edge_radius": EDGE_RADIUS},
               "renders": {}}
@@ -152,14 +155,14 @@ def run(scene_dir: Path, renders_files, out: Path, figure_views=()) -> dict:
         with np.load(path) as z:
             names, imgs = [str(x) for x in z["names"]], z["images"]
         size = imgs.shape[1]
-        data = blender.load_split(scene_dir, "test", size)
+        data = blender.load_split(scene_dir, split_name, size)
         index = {name: i for i, name in enumerate(data.names)}
         missing = [n for n in names if n not in index]
         if missing:
-            raise ValueError(f"{path}: views not in the test split: {missing[:3]}")
+            raise ValueError(f"{path}: views not in the {split_name} split: {missing[:3]}")
         photos = np.stack([data.images[index[n]] for n in names]).astype(np.float64) / 255.0
         renders = imgs.astype(np.float64) / 255.0
-        amap = alphas(scene_dir, "test", size, names)
+        amap = alphas(scene_dir, split_name, size, names)
         a = np.stack([amap[n] for n in names])
         res = split(photos, renders, a)
         res["names"] = [Path(n).stem for n in names]
@@ -179,10 +182,11 @@ def main(argv=None) -> int:
     ap.add_argument("--renders", action="append", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--figure-views", default="")
+    ap.add_argument("--split", choices=("test", "train"), default="test")
     args = ap.parse_args(argv)
     try:
         report = run(Path(args.scene_dir), [Path(r) for r in args.renders], Path(args.out),
-                     tuple(v for v in args.figure_views.split(",") if v))
+                     tuple(v for v in args.figure_views.split(",") if v), args.split)
     except Exception as e:  # noqa: BLE001 - reported, then the run fails
         print(f"errsplit: {type(e).__name__}: {e}", file=sys.stderr)
         return 1

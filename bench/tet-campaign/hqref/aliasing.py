@@ -6,6 +6,7 @@ the centre sample, not the geometry. A scoring-only study: its numbers go under 
 
     <tet env>/bin/python -I aliasing.py --scene-dir DIR --mesh MESH.npz --model MODEL.npz --out DIR
         [--factors 1,2,4] [--views 50] [--backend cuda --build-dir DIR | --backend torch]
+        [--split test | --split train --holdout 5,15,... --subset fitted|heldout]
 
 Each factor k renders every view k^2 times with the trainer's Composite (forward only), every pixel's ray through
 the same stratified sub-pixel point ((i + 0.5) / k - 0.5, (j + 0.5) / k - 0.5) of its pixel (trainer.jittered_rays,
@@ -13,7 +14,9 @@ the training jitter's rays, with the screen boxes widened as in training); each 
 the k^2 are box-averaged, as the photos were. k = 1 is the pixel centres, score.py's sampling (its PSNR is the
 score's on the same views, to the trainer's agreement with tetref). --views test views evenly spread over the
 split. Per factor: errsplit.split's mean per-view PSNR and per class the error share and PSNR, and each one's
-change from k = 1. OUT/aliasing.json; prints a summary line. Exit status: 0 written, 1 failed, 2 usage.
+change from k = 1. With --split train (MEMO-edges.md's free check: is train's PSNR at the pixel centres held down by
+the jittered training?), the views are the fitted ones or the held-out ones (--holdout, the fit's), evenly spread
+as on test. OUT/aliasing.json; prints a summary line. Exit status: 0 written, 1 failed, 2 usage.
 """
 
 from __future__ import annotations
@@ -71,7 +74,8 @@ def supersampled(mesh: dict, sigma, sh, camera: dict, k: int, backend: str) -> n
 
 
 def analyse(scene_dir: Path, mesh_path: Path, model_path: Path, factors=(1, 2, 4), views: int = 50,
-            backend: str = "torch", device: str = "cpu") -> dict:
+            backend: str = "torch", device: str = "cpu", split_name: str = "test", holdout=(),
+            subset: str = "fitted") -> dict:
     import torch
     import trainer
     arrays, meta = tetloop.load_model(model_path)
@@ -87,14 +91,23 @@ def analyse(scene_dir: Path, mesh_path: Path, model_path: Path, factors=(1, 2, 4
     sigma = torch.nn.functional.softplus(torch.as_tensor(np.asarray(arrays["density"], np.float32),
                                                          device=device)).contiguous()
     sh = torch.as_tensor(np.asarray(arrays["sh"], np.float32), device=device)
-    split = blender.load_split(scene_dir, "test", size)
-    n = len(split.names)
-    idx = sorted(set(np.linspace(0, n - 1, min(views, n)).round().astype(int).tolist()))
+    if split_name not in ("test", "train") or subset not in ("fitted", "heldout"):
+        raise ValueError("split is test or train; subset fitted or heldout")
+    split = blender.load_split(scene_dir, split_name, size)
+    pool = list(range(len(split.names)))
+    if split_name == "train":
+        held = set(holdout)
+        pool = [i for i in pool if (i in held) == (subset == "heldout")]
+        if not pool:
+            raise ValueError(f"no {subset} train views")
+    n = len(pool)
+    idx = [pool[j] for j in sorted(set(np.linspace(0, n - 1, min(views, n)).round().astype(int).tolist()))]
     names = [split.names[i] for i in idx]
     photos = np.stack([split.images[i] for i in idx]).astype(np.float64) / 255.0
-    amap = errsplit.alphas(scene_dir, "test", size, names)
+    amap = errsplit.alphas(scene_dir, split_name, size, names)
     alphas = np.stack([amap[nm] for nm in names])
     report = {"format": FORMAT, "scene": Path(scene_dir).name, "model": model_path.name, "size": size,
+              "split": split_name, "subset": subset if split_name == "train" else None,
               "views": [Path(nm).stem for nm in names], "backend": backend, "factors": {}}
     for k in factors:
         renders = np.stack([supersampled(tm, sigma, sh, tetloop.camera(split, i), k, backend) for i in idx])
@@ -122,6 +135,9 @@ def main(argv=None) -> int:
     ap.add_argument("--views", type=int, default=50)
     ap.add_argument("--backend", choices=("cuda", "torch"), default="cuda")
     ap.add_argument("--build-dir")
+    ap.add_argument("--split", choices=("test", "train"), default="test")
+    ap.add_argument("--holdout", default="", help="the fit's held-out train view indices (with --split train)")
+    ap.add_argument("--subset", choices=("fitted", "heldout"), default="fitted")
     args = ap.parse_args(argv)
     if args.backend == "cuda" and not args.build_dir:
         print("aliasing: --backend cuda takes --build-dir", file=sys.stderr)
@@ -138,7 +154,7 @@ def main(argv=None) -> int:
             trainer.load_extension(args.build_dir)
             device = "cuda"
         rep = analyse(Path(args.scene_dir), Path(args.mesh), Path(args.model), factors, args.views, args.backend,
-                      device)
+                      device, args.split, [int(v) for v in args.holdout.split(",") if v], args.subset)
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
         (out / "aliasing.json").write_text(json.dumps(rep, indent=1))
