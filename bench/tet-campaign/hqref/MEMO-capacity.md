@@ -273,3 +273,69 @@ the same seed, mean +- s.e.:
 - **How much weight the ball deserves.** It is fitting-limited (train 29.0, held-out 27.0): a weak gate for lego
   at 6M, which is why place-sum still goes to the card.
 - **Edge position.** move5's moving vertices speak first on it, and its result arrives before the arm runs.
+
+## move5's cross-check drift (2026-11-24)
+
+refine-js-logd-move5-lego stopped at 19k: the training renderer was 58.1 dB from tetref at the check view, under
+CROSSCHECK_DB 60. It fell steadily (108.2 at 1k, 75.3 at 6k, 68.6 at 10k, 61.0 at 15k), with no non-finite
+value, sliver, guard undo or swap revert. Moving vertices are shelved for the reference fit (behind logd at 10k,
+3 to 6 times slower, capped near 4.4M tets by memory), so this is a note for the chapter, not a fix.
+
+- **Not stale geometry, not accumulation.** fit.crosscheck syncs first, so tetref and the trainer see the same
+  vertices and tets. trainer.render_geom recomputes the planes from the vertex leaf at every render and keeps no
+  geometry between steps, so the rebuilds' lag (about 50 iterations) cannot make them stale, and nothing is
+  updated incrementally.
+- **Not the planes' rounding either.** With moving vertices render_geom computes the planes in float32; the fixed
+  path and tetref use tetref.prepare's, computed in float64 and cast. On the CPU ball (7k tets) that rounding is
+  the whole of a small gap (fixed 157.5 dB against tetref, render_geom 130.9, the trainer on float64 planes
+  157.5, tetref on float32 planes 130.9). On lego it is not: drift_check.py on move5's 10k snapshot (CUDA, view
+  r_0, 4.40M tets) gives the trainer 67.90 dB on tetref's own planes, 67.93 on render_geom's, 67.90 on float64
+  planes, and repairing the planes of the worst 1e-5 to 1e-2 of tets (by rounding over height, or by sigma times
+  rounding) moves none of them by more than 0.03. About 3600 pixels differ by over 1e-3, by 0.033 at most.
+- **So it is the CUDA trainer's arithmetic against tetref's on this model**, the same family as fixed-vertex
+  logd's dip (lego 77.1 at 8k). Both renderers are float32 on the same planes; they differ in how they find hits
+  and compute each segment's entry, exit and length. A likely mechanism (not measured): log density lets sigma
+  reach the exp(30) clamp (1.07e13; the
+  10k model's sigma q99 is 1.3e7 and tau reaches 4e11), so a grazing segment whose length is a few ulps of float32
+  can have any tau from 0 to far past 1 depending on the last bits: a partial-opacity pixel set by rounding.
+  The arithmetic itself was not pinned down further (bounded diagnosis).
+- **Why move5 falls further than fixed logd.** Moving vertices squeeze tets against the height floors (the guard
+  acted on all 19,000 steps, 106M vertex undos): at 10k, 3998 tets are under twice HEIGHT_FLOOR's height
+  (4.2e-6) and 47 under H_HARD (1e-6), down to 1.1e-7. Thin tets at the clamp are the grazing segments above,
+  and their number grows as the fit goes on; on fixed vertices the mesh's tets keep the shapes refinement gave
+  them.
+- **Fixed-vertex runs are not near the threshold.** Lowest cross-check per run (CROSSCHECK_DB is 60): logd-lego
+  77.1 (8k, during refinement, back to 98 by 40k), logd-ficus 81.8 (25k), logd-drums 91.7, logd-ship 97.8,
+  t75 95.8, place-sum 94.4, tau 103.3; every softplus run 109 or more. On fixed vertices the gap falls while
+  refinement adds tets (to 9000) and then holds or recovers; it does not drift with training time. None came
+  within 10 dB of 60.
+- **Size.** 58 dB is an MSE of 1.6e-6, about a quarter of one wholly wrong pixel at 400 px; move5's test MSE at
+  10k (29.79 dB) is 1.05e-3. The drift is not why move5 trails logd.
+
+## Arm 2 on lego: error placement (2026-11-24, eval, on 3b3b196)
+
+refine-js-logd-place-sum-lego is logd with "place" "error" (the score stays "sum"). Each new point goes where its
+tet's error rays end: every picked tet in stages 1 to 5, and 99.93% in stage 6.
+
+| snapshot | test | held-out | train | logd test |
+|---|---|---|---|---|
+| 10k | 31.148 | 31.301 | 34.610 | 31.101 |
+| 20k | 31.500 | 31.658 | 35.633 | 31.447 |
+| 30k | 31.636 | 31.830 | 36.036 | 31.576 |
+| 40k | 31.701 | 31.914 | 36.265 | 31.638 |
+
+- **A small, steady gain.** At 40k: test +0.063 (paired over the 200 views, s.e. 0.005, better in 162 of 200),
+  held-out +0.067 (s.e. 0.032, 8 of 10), train +0.089. The gain is the same +0.05 to +0.06 at every snapshot.
+  This is one seed: the per-view s.e. measures how consistent it is across views, not run-to-run noise. On the
+  same views, tau against logd is +0.127 and t75 is −0.024.
+- **Where it lands (errsplit at 40k).**
+  - Edges: error share 0.887 against 0.889, PSNR 24.68 against 24.62 (+0.06).
+  - Inside: 31.06 against 31.03.
+  - Outside: 52.08 against 52.64, at 0.5% of the error.
+  - Placing points on the error rays moves the edges no more than the whole image: the edges' error is not for
+    want of points in the right place inside their tets.
+- **Cost.** Re-meshing is 25 to 50% slower (37 against 25 s at stage 1, 76 against 60 at stage 6), about 100 s on
+  a 6900 s fit. Size and memory are the same: 6.00M tets, 6562 MiB reserved.
+- **Reading.** It is a real but small gain: 0.06 of the 3.0 dB lego still needs to reach 34.70. Where the points go
+  inside a tet is not the lever, so the redistribution follow-up planned "if place-sum gains" is not worth an arm.
+  Error placement can stay as a free extra on whatever base comes next.

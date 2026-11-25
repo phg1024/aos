@@ -6,7 +6,9 @@ computed in float64 and cast to float32. With moving vertices the training rende
 which computes the planes in float32 from the float32 vertices at every render (geomref.planes, or
 trainer.oriented_planes with "orient": "index"), while fit.crosscheck syncs the mesh and renders tetref on
 tetref.prepare's planes of the same vertices and tets. Nothing is stale between them (the sync is at the
-cross-check, and render_geom keeps no geometry from step to step), so what differs is the planes' rounding.
+cross-check, and render_geom keeps no geometry from step to step), so what can differ is the planes' rounding or
+the two renderers' arithmetic. (On move5's 10k model it was the arithmetic: 67.9 dB on either set of planes,
+repairs moving nothing; MEMO-capacity.md, "move5's cross-check drift".)
 
 This renders a synced snapshot (its mesh is the vertices where the snapshot was taken) at the fit's check view
 (fit.CHECK_VIEW of train) in each of these, and scores each against tetref:
