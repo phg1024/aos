@@ -786,6 +786,31 @@ class FitTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             lindens.fit_frozen(self.scene, mesh, "face", SIZE, 1)
 
+    def test_calib_vertex_runs_on_the_ball(self):
+        """calib_vertex on the CPU (torch backend): the forward agrees, every prefix mode's gradients pass, both steps
+        time, and the vertex field is each vertex's mean log sigma."""
+        import calib_vertex
+        import tetloop
+        snap = [s for s in self.log["snapshots"] if s["color"] == "tet"][-1]
+        out = self.root / "calib-vertex.json"
+        code = calib_vertex.main(["--scene-dir", str(self.scene), "--mesh", str(self.out / snap["mesh"]), "--model",
+                                  str(self.out / snap["model"]), "--out", str(out), "--views", "2", "--grad-size", "12",
+                                  "--grad-views", "1", "--iterations", "3", "--device", "cpu", "--backend", "torch"])
+        rep = json.loads(out.read_text())
+        self.assertEqual(code, 0, rep.get("error"))
+        self.assertGreater(rep["forward"]["vertex"]["psnr_min"], 100.0)
+        self.assertTrue(all(rep["gradients"]["passed"].values()))
+        for k in ("tet_log", "vertex"):
+            self.assertGreater(rep["speed"][k]["seconds_per_iteration"], 0.0)
+            self.assertGreater(rep["speed"][k]["hits_mean"], 0.0)
+        arrays, _ = tetloop.load_model(self.out / snap["model"])
+        mesh = tetmesh.load(self.out / snap["mesh"])
+        field = calib_vertex.vertex_field(mesh, arrays["density"])
+        v = int(mesh.tets[0, 0])
+        around = np.nonzero((mesh.tets == v).any(1))[0]
+        raw = np.asarray(arrays["density"], np.float64)[around]
+        self.assertAlmostEqual(float(field[v]), float(np.mean(np.log(np.log1p(np.exp(raw))))), places=4)
+
     def test_the_drift_check_on_the_ball(self):
         """The trainer on float64 planes is the fixed path, tetref on render_geom's float32 planes is render_geom: the
         planes' rounding is all that separates them; repairing every tet's planes gives the fixed path back."""
