@@ -1,0 +1,195 @@
+# What can move lego's edges by more than 1 dB: memo (no code)
+
+Book's ask (2026-11-24), desk work, no card arm until Book has read it. The question: at about 6M tets, with fixed
+vertices, what can move lego's edge-class PSNR by more than 1 dB?
+
+## Where we are
+
+- **The numbers.**
+  - logd + error placement at 40k scores test 31.70 against the bar's 34.70.
+  - The edges class (errsplit: within 2 px of a photo gradient of at least 0.1, or of the mask's border) is 21.6%
+    of the pixels and 88.7% of the squared error, at 24.68 dB.
+  - In lego the edges are most of the object's detail: stud rims, gaps between bricks, the tracks. They are not
+    only the silhouette (the r_0 figure in reports/.../refine-js-logd-lego/errsplit/).
+- **Edge gain and overall test gain.** At an 88.7% error share, the edge gain carries over to the overall test
+  PSNR like this:
+
+| edge gain (dB) | 0.5 | 1 | 2 | 3 | 3.6 |
+|---|---|---|---|---|---|
+| test gain (dB) | 0.44 | 0.88 | 1.72 | 2.54 | 3.0 |
+
+  So the bar needs about +3.6 dB on the edges. A lever worth an arm should promise more than +1.
+- **What is ruled out at 6M, fixed vertices.**
+  - Tet count: t75, +25% tets, gave −0.02 test and +0.10 train.
+  - Point placement inside tets: place-sum gave +0.06, and the edges did not gain more than the whole image.
+  - Sampling: aliasing.py, 4×4 supersampled renders, gave +0.49 on edges, but scoring stays at pixel centres.
+  - Vertex motion (move5): −1.3 at 10k, 3–6× slower, shelved.
+  - Colour degree (SH2/3): no evidence the edges are view-dependent.
+- **What that pattern says.**
+  - The ruled-out levers all add or move tets of constant value, and none moved test while train kept rising.
+  - Train is not the limit: refine-cuda-lego (no jitter, softplus, 6M) reached train 40.6. Its test was 27.9.
+  - Every gain since then has come from regularising: jitter, a lower SH1 rate, log density.
+  - So the edges are mostly a generalisation problem: each tet is free, an edge needs many small tets, and each
+    small tet is seen by few views at few pixels (GENERALISE.md).
+  - The levers that can still move edges by more than 1 dB change what one tet can represent at a boundary, or
+    tie neighbouring tets together. They don't change how many tets there are or where.
+
+## First, two free checks (scoring only, card minutes, no arm)
+
+Both run on logd-place-sum's 40k model, which is now the base. Neither uses test photos to drive anything.
+
+1. **errsplit on the train and held-out views.**
+   - errsplit reads the test split only, and score.py keeps test renders only.
+   - Code: a `--split` option on both, about an hour with tests.
+   - If train edges are within about 2 dB of train's own inside class while held-out edges sit near test's 24.7,
+     the edges are generalisation. Coupling levers lead (1 and 2 below).
+   - If train edges are also near 25 dB, the edges are representation, and lever 1's sub-tet boundaries lead.
+2. **Is train's flattening at 36.3 an optimisation limit?** (Book's question.)
+   - aliasing.py on train views (the same `--split`) scores the train renders 4×4 supersampled. The fit is trained
+     on jittered rays against box-averaged photos, and score.py samples pixel centres.
+   - If train gains about as much as test's edges did (+0.49 on edges), part of the 36.3 against gsplat's 39.5 is
+     that centre-versus-area mismatch, not a schedule that stops early.
+   - The direct probe, if Book wants one: 5k more iterations from the 40k model with a fresh Adam at 5× the final
+     rates (about 15 minutes). If train climbs more than 0.5 dB, the schedule binds; if test does not follow, it
+     doesn't matter.
+   - refine-cuda's 40.6 says capacity for train is there. I expect the schedule is not the lever (lever 3 below).
+
+## The candidates, ranked
+
+### 1. Per-vertex log-linear density
+
+Each vertex carries a log density. Inside a tet, the log density is the barycentric interpolation of its four
+vertices. Along a ray segment from entry to exit, sigma is then exp of a linear function, and its integral is
+exact: tau = l (sigma_out − sigma_in) / ln(sigma_out / sigma_in), the logarithmic mean times the length (l sigma
+when the two are equal). The colour stays per tet, so each segment still adds c (1 − exp(−tau)) and the
+compositing is unchanged.
+
+- **Why it targets edges.**
+  - A boundary can sit anywhere inside a tet: where tau along the ray reaches about 1, which the two end
+    densities set continuously. With constant density, a boundary sits on faces, and only more or moved
+    vertices can shift it.
+  - The density is continuous across faces and has about 6.6× fewer parameters than tets. That is the coupling
+    GENERALISE.md found missing, applied to geometry, where the edge error is. Tetra-NeRF interpolates vertex
+    features the same way (with an MLP).
+- **Variant: per-corner.** Four log densities per tet, discontinuous across faces. This gives the sub-tet
+  boundary without the coupling. It keeps one-tet-thick parts that a continuous field would blur, but it does
+  not regularise.
+- **Expected.** +0.5 to +2 dB on edges (about +0.4 to +1.7 test). This is a guess from the mechanism; nothing in
+  our runs has measured it. If free check 1 says the edges are mostly generalisation, the coupling half carries
+  it, and per-vertex beats per-corner.
+- **Memory.**
+  - Per-vertex: V log densities with gradients and Adam (16 B a vertex), about 2.4 B a tet, against the 16 B a
+    tet of per-tet density. Net about −14 B a tet.
+  - Per-corner: +48 B a tet, about +275 MiB at 6M. It fits at 6M under budget_mib 7200, or at about 5.6M under
+    6800.
+  - Per hit: the kernel needs the entry and exit barycentrics, which the corner-colour path already computes. I
+    estimate 1.2 to 1.5× s/it (corner colour is 1.5×), so about 0.21–0.26 s/it: 40k in 2.4–2.9 h.
+- **Code. 3–5 days, trusted code.**
+  - The trainer's Composite, CUDA and torch, forward and backward. The logarithmic mean needs a series near
+    sigma_out = sigma_in.
+  - tetref and spec.py (reference/, frozen) to score it, plus the model format and calib again.
+  - **A decision before any code.** Decision 14's artifact is a tet mesh with per-tet values. The "vertex" colour
+    layout already exists in spec, so per-vertex values are not new to the format. Whether per-vertex density is
+    allowed is Book's and the user's call.
+  - A pure-PyTorch prototype in hqref/ (not tetref) is a day. It is enough for the ball gate, and nothing on the
+    card needs it before the gate passes.
+- **Ball gate.** The edge ball below, at equal tets: per-vertex and per-corner against per-tet constant density.
+  It passes at +1 dB on test edges over 3 seeds, with held-out within 0.3 of test's gain.
+
+### 2. A training-time field, baked to per-tet values (Radiance Meshes' route; GENERALISE.md lever 6)
+
+During training, each tet's density and colour come from a multi-resolution grid queried at its centroid. At the
+end the values are baked to per-tet, so the artifact is today's.
+
+- **Why it targets edges.** Radiance Meshes is the published tet method within 0.3–0.5 dB of 3DGS. Its coupling
+  comes from this field, not from per-tet freedom. Neighbouring small tets near an edge share grid cells, so a
+  tet seen by few views is filled in by its neighbours. It does not move boundaries off faces.
+- **Expected.** Unknown, possibly large. The paper's own numbers are with moving vertices. Our only measured
+  coupling, the face-smoothness penalty (refine-jit-tv-lo: 28.25 against 29.36), cost 1.1 dB. That penalty
+  penalised every face's density and colour differences uniformly, though, and a grid at several scales does
+  not.
+- **Memory.** The grid replaces the per-tet parameters and their Adam (about 208 B a tet) with the grid's: about
+  16M entries × 2 features in float32 with Adam, about 0.5 GB. The per-step centroid queries over 6M tets are
+  about 0.5 GB of activations more. Roughly a wash with today at 6M.
+- **s/it.** 6M grid queries a step, forward and backward, in PyTorch without tiny-cuda-nn (no download): about
+  +0.1 s/it, so about 0.28 s/it, 3.1 h for 40k. That is an estimate and needs measuring.
+- **Code.** 2–4 days, hqref only (the bake writes today's model format). A day for the grid and its tests,
+  the rest for refinement: new tets query the grid, so the transfer at re-mesh disappears, which simplifies it.
+- **A decision before any code.** Whether the reference fit may train through a field (GENERALISE.md: Book's
+  and the user's call).
+- **Ball gate.** The edge ball: it passes at +1 dB on test edges over 3 seeds with held-out agreeing. On the
+  ball the grid is small, so the gate shows the coupling's sign, not its lego size.
+
+### 3. Corner (linear) colour, judged on edges
+
+- **Why it might target edges.** A linear colour inside a tet can match a shading ramp, which the lego edge class
+  partly is (stud rims, soft occlusion), with fewer tets. That would free tets for real boundaries. It cannot
+  move a silhouette: density stays constant per tet.
+- **Expected on edges.** −0.3 to +0.3 at equal memory (3M tets of corner against 6M of tet colour). The one
+  measurement, refine-corner-lego at 1.2M on tetref, gained +0.1 to +0.2 over a tet-colour continuation, mostly
+  on train. Free check 1 would say how much of the edge error is shading at all.
+- **Memory.** About 1260 B a tet: 3.1M under 6800 (MEMO-capacity.md lever 1).
+- **Code.** None for corner_at 9000 with max_tets 3M. About a day for corner colour from the start.
+- **Ball gate.** The edge ball's shaded faces at equal memory (half the tets). It passes at +0.5 on edges, the
+  bar for a config-only arm.
+- **Verdict.** Not expected to reach +1 on edges. Worth its arm only as the cheap closing of the colour question,
+  after levers 1 and 2's gates.
+
+### 4. Learning rate and schedule
+
+- **Expected.** 0 to +0.3 test. Train is not capacity-bound (refine-cuda: 40.6). Train at pixel centres is held
+  down partly by the jitter objective (free check 2). And each earlier gain in train without regularisation
+  (refine-cuda, refine-move: train 40.6 and 42.2) made test worse, not better.
+- **Cost.** Config only: a cosine schedule to the same final rate is a few lines in fit.py.
+- **Verdict.** Not an arm unless free check 2's probe shows train climbing more than 0.5 dB and test following.
+
+### From the two papers, what else targets boundaries
+
+- **Radiant Foam.** Moving sites (shelved for us after move5) and densification by positional gradient (needs
+  moving vertices). Constant density and degree-3 SH. Nothing for fixed vertices.
+- **Radiance Meshes.**
+  - Moving vertices and error placement: both run, move5 and place-sum.
+  - Linear colour: lever 3.
+  - The training-time field: lever 2.
+  - Its sub-tet geometry, like Radiant Foam's, comes from moving vertices, which is exactly what fixed vertices
+    rule out. That is why lever 1 is the fixed-vertex substitute.
+
+## A better gate: the edge ball
+
+Today's ball is not a gate for edges:
+- its photos are rendered from a 20k-tet mesh, so the truth's boundaries lie on tet faces;
+- it is short (1440 iterations), so it is fitting-limited (train 29.0, held-out 27.0);
+- it never memorises.
+
+The edge ball should have lego's regime.
+
+- **Scene.**
+  - Analytic and ray-cast in numpy, no tet mesh: an opaque box, a second box rotated 30°, and a row of small
+    cylinders ("studs") on the top face.
+  - Each face is a flat colour with a sharp two-colour stripe, so there are colour edges as well as silhouettes.
+  - Rendered at 8× and box-averaged, as Blender's photos are.
+- **Views.** 64 px. 36 train views with 6 held out, and 16 test, on a sphere.
+- **Fits.** Fixed vertices, log density, jitter, error placement, about 20k tets. Run long enough that train is
+  flat, about 6000 iterations; that is about 10 minutes a fit on the CPU, to be measured.
+- **Calibration before any lever is gated.** The base must show lego's signature:
+  - edges at least 80% of test error;
+  - a train–test gap on the edges of at least 3 dB;
+  - 1.25× tets within ±0.2 on test edges (t75's null).
+  If it doesn't show that signature, the scene is not a gate. I'd change the views (fewer of them, to bring the
+  memorising regime on) before trusting it.
+- **Cost.** Half a day for the ray caster, the harness (from scratchpad arm2ball.py) and errsplit on the ball's
+  splits. Then minutes per lever per seed.
+
+## Recommendation
+
+1. **The two free checks.** About an hour of code, then card minutes. They decide whether lever 1's coupling half
+   or its sub-tet half is the point, and they answer the schedule question.
+2. **The edge ball.** Half a day, calibrated against t75 and place-sum before it gates anything.
+3. **Lever 1 as a PyTorch prototype in hqref/ on the edge ball.** About a day.
+   - If it passes, the trusted-code port (tetref, spec, the CUDA trainer) with Book's and the user's go, then
+     one lego arm on the place-sum base.
+   - Decision 14 needs a ruling before the port.
+4. **Lever 2 on the edge ball, if lever 1 fails its gate or the checks say the edges are mostly
+   generalisation.** It needs its own ruling on training through a field.
+
+Lever 3 stays a config-only arm to run only after 1 and 2 have spoken. Lever 4 is not an arm.
