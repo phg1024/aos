@@ -293,3 +293,29 @@ in reports/tet-campaign/hqref/refine-js-logd-place-sum-lego/edges/. They are con
     for x5, 99.5 for x1.
 - **So.** Lego's edges are representation and generalisation in about the ball's proportions. The schedule is
   converged. Sampling explains a fixed 0.5 dB on any view. Lever 1's lego arm is still the next measurement.
+
+## calib_vertex on the card (2026-11-25)
+
+calib_vertex (c4f493e) ran on logd-lego's 40k model and 6.0M-tet mesh, with the vertex field as each vertex's mean
+log sigma. Results are in reports/tet-campaign/hqref/calib-vertex/.
+
+- **Correct.**
+  - Forward: render_vertex against vdensity.render, psnr_min 106.6 (the per-tet control: 83.2).
+  - Gradients: the fit's prefix mode, float, is at or under the float32 control on both views (vertex rel_l2
+    1.99e-4 and 2.08e-4, against 2.11e-4 and 2.30e-4). So is double.
+  - Kahan fails control, as it did in the per-tet calibrate (calib-2). Fits never use it.
+- **Slower.** A training step costs 0.439 s against logd's 0.174 (2.53×). The estimate was 1.2 to 1.5×.
+  - The kernel is unchanged; the cost is the torch work around it, per hit: the corner gather, the float64 end
+    values, phi, and their autograd.
+- **Bigger.** The peak rises +1376 MiB allocated and +1762 MiB reserved at 6.0M (259 B a band hit, against an
+  estimated 140). Under the 6800 MiB budget, refinement caps lego at about 4.7M and ship at about 3M.
+  - The arm refine-js-logd-vden takes those caps (study.py). So its result is per-vertex density at fewer tets.
+    t75 says lego's test barely moves between 6.0M and 7.0M. Whether it holds as far down as 4.7M is not measured.
+- **Render cost, for adoption.** Part 2's task is render speed, so the reference's per-hit cost is what the task
+  starts from.
+  - Per hit, a per-tet model loads one density. A per-vertex model loads four values (or one row per tet), needs
+    the entry and exit barycentrics, and takes one exp and one expm1.
+  - The 2.53× is a training step through unfused torch, not a render. A fused forward's cost is not measured. It
+    is likely well under 2.53× but above 1×.
+  - A fast renderer may also bake the field to per-tet density, within Part 2's 5% margin. How much of the gain a
+    bake keeps is an open question for Part 2.

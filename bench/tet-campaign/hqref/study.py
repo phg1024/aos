@@ -235,6 +235,17 @@ ARMS.update({
     # more a stage): fit_seconds 13000 against logd's 12000.
     "refine-js-logd-place-sum": {"recipe": dict(_JS, density_param="log", refine=dict(_JS["refine"], place="error")),
                                  "fit_seconds": 13000, "expect_tets": 6_000_000},
+    # Lever 1 (MEMO-edges.md; decision 21, 2026-11-24): place-sum with density per vertex, log-linear in each tet,
+    # colour per tet (vdensity.py, trainer.render_vertex), refined with the vertex field. The edge ball: +2.18 dB on
+    # test edges, +1.41 held-out, over 3 seeds. calib_vertex on logd-lego's 6M mesh: 0.439 s/it against 0.174
+    # (2.53x), peak reserved +1762 MiB (259 B a band hit). So the 6800 MiB budget, not max_tets, caps it: lego at
+    # about 4.7M (logd's fit peaks at 6362 MiB at 6.0M, about 908 MiB a million tets; the vertex excess taken as
+    # hits ~ tets^(1/3)); ship, already budget-capped at 4.2M under logd, at about 3M (a guess: its hits per tet
+    # are not measured). fit_seconds: logd's loop (first 10k at 0.72 of the steady rate) at 0.41 s/it near 4.7M is
+    # about 15.5k s, with logd's re-mesh and snapshot overhead about 16k; 24000 is 1.5x that.
+    "refine-js-logd-vden": {"recipe": dict(_JS, density_param="log", density_layout="vertex",
+                                           refine=dict(_JS["refine"], place="error")),
+                            "fit_seconds": 24000, "expect_tets": 4_700_000},
 })
 # Ficus (Book, 2026-11-22): refine-jit-sh1lo-ficus-r2 tested 25.85, its foliage semi-transparent; its re-meshes put
 # 80 to 92% of the points they added outside the hull into opaque tets a median 0.5 to 0.9 voxel past it. Shell
