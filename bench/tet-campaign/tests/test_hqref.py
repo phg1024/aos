@@ -789,7 +789,8 @@ class FitTest(unittest.TestCase):
     def test_a_vertex_density_fit_on_a_given_mesh(self):
         """density_layout vertex, from scratch on a snapshot's mesh (init mesh only): the fit learns, its cross-checks
         agree with vdensity, its snapshot is a per-vertex model score.py scores; from a per-tet snapshot it starts on
-        each vertex's mean log sigma; check() refuses what the layout does not take yet."""
+        each vertex's mean log sigma; check() refuses what the layout does not take (moving vertices, the corner
+        switch, another density parameter, tetref as the training renderer)."""
         import torch
         import score
         import tetloop
@@ -823,13 +824,59 @@ class FitTest(unittest.TestCase):
         want = vdensity.field_from_tets(mesh.tets, len(mesh.vertices), tet_arrays["density"])
         np.testing.assert_allclose(got[vdensity.KEY], want, atol=1e-5)
         for bad in ({"density_param": "softplus"}, {"renderer": "tetref", "jitter": False},
-                    {"refine": {"every": 10, "until": 20}, "init": None}, {"density_layout": "face"}):
+                    {"vertices": {}, "init": None}, {"corner_at": 30, "init": None}, {"density_layout": "face"}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 self.fitmod.merged(dict(base, **bad))
         f = self.fitmod.Fit(self.fitmod.merged(base), mesh, "cpu")
         self.assertEqual(tuple(f.params["density"].shape), (len(mesh.vertices),))
         self.assertEqual(tuple(f.sigma().shape), (len(mesh.tets),))
         torch.testing.assert_close(f.sigma(), torch.full((len(mesh.tets),), 0.05), atol=1e-7, rtol=0)
+
+    def test_a_vertex_density_fit_refines(self):
+        """density_layout vertex with refinement, both placements: each re-mesh keeps the image (the field carried to
+        the kept vertices and interpolated at the added ones), the demand accumulates per tet, and the params stay
+        one log per vertex; an added vertex's log is the old field at its point."""
+        import torch
+        import vdensity
+        for place in ("dirichlet", "error"):
+            recipe = self.fitmod.merged({
+                "size": SIZE, "iterations": 60, "points": 400, "snapshots": [], "renderer": "torch", "jitter": True,
+                "density_param": "log", "density_layout": "vertex", "holdout": [1, 5], "crosscheck_every": 20,
+                "refine": {"every": 20, "until": 40, "growth": 1.5, "score_views": 6, "place": place}})
+            out = self.root / f"vertex-refine-{place}"
+            self.fitmod.run(self.scene, out, recipe, "cpu")
+            log = json.loads((out / "fit.json").read_text())
+            self.assertTrue(log["complete"])
+            self.assertEqual([x["stage"] for x in log["remesh"]], [1, 2])
+            for x in log["remesh"]:
+                self.assertGreater(x["added"], 0)
+                self.assertGreater(x["density_demand_sum"], 0.0)
+                self.assertGreater(x["check_psnr"], 25.0, place)
+            self.assertGreater(log["crosscheck_min"]["psnr"], 100.0)
+            last = log["snapshots"][-1]
+            self.assertEqual(last["tets"], log["remesh"][-1]["tets_after"])
+        # The transfer itself, on a Fit: refine.remesh with one added point, through fit.remap and remap_vertices.
+        mesh = tetmesh.load(self.out / self.log["snapshots"][0]["mesh"])
+        f = self.fitmod.Fit(recipe, mesh, "cpu")
+        with torch.no_grad():
+            f.params["density"].copy_(torch.as_tensor(np.random.default_rng(3).normal(0, 2, len(mesh.vertices))))
+        old = f.params["density"].detach().numpy().copy()
+        picked = np.array([5])
+        pts, lam = refine.sample_in_tets(mesh.vertices, mesh.tets, picked, np.random.default_rng(4), 2.0,
+                                         with_barycentrics=True)
+        drop = np.zeros(len(mesh.vertices), bool)
+        new, index, _ = refine.remesh(mesh, pts, drop)
+        f.set_mesh(new)
+        f.remap(index, footprint=np.ones(len(new.tets)), moments="zero")
+        kept = np.arange(refine.CORNERS, len(mesh.vertices))
+        vmap = np.concatenate([np.arange(refine.CORNERS), kept, [-1]])
+        fill = {"density": lam @ np.clip(old, -vdensity.LOG_MAX, vdensity.LOG_MAX)[mesh.tets[picked]].T}
+        f.remap_vertices(vmap, {"density": np.einsum("kj,kj->k", lam, old[mesh.tets[picked]])})
+        got = f.params["density"].detach().numpy()
+        self.assertEqual(len(got), len(new.vertices))
+        np.testing.assert_allclose(got[:len(mesh.vertices)], old, atol=0)
+        self.assertAlmostEqual(float(got[-1]), float(np.diag(fill["density"])[0]), places=5)
+        self.assertEqual(tuple(f.params["sh0"].shape[:1]), (len(new.tets),))
 
     def test_calib_vertex_runs_on_the_ball(self):
         """calib_vertex on the CPU (torch backend): the forward agrees, every prefix mode's gradients pass, both steps

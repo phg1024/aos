@@ -119,8 +119,9 @@ RECIPE = {
     # Where the density lives (decision 21; vdensity.py, MEMO-edges.md lever 1): "tet", one per tet as tetref's; or
     # "vertex", a log density per mesh vertex, interpolated inside each tet (sigma log-linear along a ray), saved as
     # vdensity's model and rendered by trainer.render_vertex. "vertex" takes density_param "log" (the parameter is
-    # the log density itself), the tet colour layout, the trainer, and no refinement, moving vertices, tv or corner
-    # switch (yet).
+    # the log density itself), the tet colour layout, the trainer, and no moving vertices, tv or corner switch. With
+    # refinement, an added vertex takes the field's log density at its point, the density demand is each tet's mean
+    # over its corners, and the probe, the opacity and the placement read the field (Fit.density_params, Fit.sigma).
     "density_layout": "tet",
 }
 MASK_STOP = 50
@@ -239,9 +240,9 @@ def check(recipe: dict) -> None:
         raise ValueError("density_layout is tet or vertex")
     if recipe["density_layout"] == "vertex" and (
             recipe["density_param"] != "log" or recipe["color"] != "tet" or recipe["renderer"] == "tetref"
-            or r is not None or recipe["vertices"] is not None or recipe["tv"] is not None or c is not None):
+            or recipe["vertices"] is not None or recipe["tv"] is not None or c is not None):
         raise ValueError("density_layout vertex: density_param log, tet colour, the trainer (cuda or torch), and no "
-                         "refine, vertices, tv or corner_at")
+                         "vertices, tv or corner_at")
 
 
 def refine_at(recipe: dict) -> list:
@@ -405,6 +406,16 @@ class Fit:
         p["density"] = self.raw_density()
         return p
 
+    def density_params(self) -> dict:
+        """The model's density, detached, as a renderer takes it: {"density": raw [T]} or {vdensity.KEY: [V]}."""
+        if self.density_layout == "vertex":
+            return {vdensity.KEY: self.params["density"].detach()}
+        return {"density": self.raw_density().detach()}
+
+    def per_vertex(self, key: str) -> bool:
+        """Whether params[key] is per mesh vertex (the vertex colour layout's SH, the vertex density layout's logs)."""
+        return (key == "density" and self.density_layout == "vertex") or (key != "density" and self.color == "vertex")
+
     def new_optimizer(self):
         r = self.recipe
         return self.torch.optim.Adam([{"params": [self.params["density"]], "lr": r["lr_density"]},
@@ -470,22 +481,22 @@ class Fit:
             raise ValueError(f"moments is scaled, zero or copy, not {moments!r}")
         f = None if footprint is None else torch.as_tensor(footprint, dtype=torch.float32, device=self.device)
 
-        def scale(t, power: int, colour: bool = False):
-            if f is None or moments == "copy" or (colour and self.color == "vertex"):
+        def scale(t, power: int, key: str):
+            if f is None or moments == "copy" or self.per_vertex(key):
                 return t
             w = (f ** power) if moments == "scaled" else (f == 1.0).float()
             return t * w.reshape(-1, *([1] * (t.dim() - 1)))
 
-        def move(t, colour: bool):
-            if colour and self.color == "vertex":  # per vertex: remap_vertices moves them
+        def move(t, key: str):
+            if self.per_vertex(key):  # per vertex: remap_vertices moves them
                 return t.detach()
             t = t.detach()[idx] if idx is not None else t.detach()
-            if expand_corners and colour:
+            if expand_corners and key != "density":
                 t = t[:, None].expand(-1, 4, *t.shape[1:]).contiguous()
             return t
 
         old_state = {k: self.optimizer.state.get(p, {}) for k, p in self.params.items()}
-        new = {k: move(p, k != "density").clone().requires_grad_(True) for k, p in self.params.items()}
+        new = {k: move(p, k).clone().requires_grad_(True) for k, p in self.params.items()}
         if self.density_param == "tau" and self.h_prev is not None and idx is not None:
             # the same sigma in the new tets: tau scales with each one's size against its source's
             with torch.no_grad():
@@ -500,30 +511,29 @@ class Fit:
             st = old_state[k]
             if st:
                 self.optimizer.state[p] = {"step": st["step"].clone(),
-                                           "exp_avg": scale(move(st["exp_avg"], k != "density"), 2, k != "density"),
-                                           "exp_avg_sq": scale(move(st["exp_avg_sq"], k != "density"), 4,
-                                                               k != "density")}
+                                           "exp_avg": scale(move(st["exp_avg"], k), 2, k),
+                                           "exp_avg_sq": scale(move(st["exp_avg_sq"], k), 4, k)}
 
     def remap_vertices(self, vmap: np.ndarray, fill: dict) -> None:
-        """The vertex layout's colours after a re-mesh: new vertex i keeps old vertex vmap[i]'s SH and moments, or,
-        where vmap is -1, takes fill[key] (in order) with its moments zeroed."""
+        """The per-vertex params after a re-mesh (the keys of fill: the vertex colour layout's SH, the vertex density
+        layout's logs): new vertex i keeps old vertex vmap[i]'s values and moments, or, where vmap is -1, takes
+        fill[key] (in order) with its moments zeroed."""
         torch = self.torch
         vm = torch.as_tensor(np.asarray(vmap), dtype=torch.long, device=self.device)
         new_rows = vm < 0
         old_state = {k: self.optimizer.state.get(p, {}) for k, p in self.params.items()}
         params = dict(self.params)
-        for k in ("sh0", "sh1"):
+        for k in fill:
             t = self.params[k].detach()[vm.clamp(min=0)].clone()
             t[new_rows] = torch.as_tensor(np.asarray(fill[k]), dtype=t.dtype, device=self.device)
             params[k] = t.requires_grad_(True)
-        params["density"] = self.params["density"]
         self.params = params
         self.optimizer = self.new_optimizer()
         for k, p in self.params.items():
             st = old_state[k]
             if not st:
                 continue
-            if k == "density":
+            if k not in fill:
                 self.optimizer.state[p] = st
                 continue
             keep = (~new_rows).to(p.dtype).reshape(-1, *([1] * (p.dim() - 1)))
@@ -542,14 +552,14 @@ def score(fit: Fit, train, images, views: list, gen_grad: np.ndarray, grad_weigh
     probe's DC terms is C0 sum_p e_p w_tp per channel, non-negative. Combined with gen_grad (combine_scores)."""
     torch = fit.torch
     T = len(fit.mesh.tets)
-    density = fit.raw_density().detach()
+    density = fit.density_params()
     probe_total = torch.zeros(T, dtype=torch.float64, device=fit.device)
     for i in views:
         cam = tetloop.camera(train, i)
         with torch.no_grad():
             err = (fit.render(cam, fixed=True) - images[i]).abs().mean(-1, keepdim=True)
         probe = torch.zeros((T, 4, 3), device=fit.device, requires_grad=True)
-        img = fit.render(cam, {"density": density, "sh": probe}, fixed=True)
+        img = fit.render(cam, dict(density, sh=probe), fixed=True)
         (err * img).mean(-1).sum().backward()
         probe_total += probe.grad[:, 0, :].sum(-1).double().clamp_min(0.0)
     probe_np = probe_total.cpu().numpy()
@@ -596,13 +606,19 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
     footprint[np.isclose(footprint, 1.0, rtol=1e-6)] = 1.0
     fit.set_mesh(new)
     fit.remap(index, footprint=footprint, moments=r["moments"])
-    if fit.color == "vertex":
-        # refine.remesh's vertices: the corners, the kept old ones in order, then the added ones, whose colour is
-        # the old vertices' interpolated at the barycentric coordinates each was drawn at.
+    per_vertex = [k for k in fit.params if fit.per_vertex(k)]
+    if per_vertex:
+        # refine.remesh's vertices: the corners, the kept old ones in order, then the added ones, whose colour (and,
+        # in the vertex density layout, log density, from the clamped values as the field interpolates them) is the
+        # old vertices' interpolated at the barycentric coordinates each was placed at.
         kept = np.arange(refine.CORNERS, len(mesh.vertices))[~drop[refine.CORNERS:]]
         vmap = np.concatenate([np.arange(refine.CORNERS), kept, np.full(len(picked), -1)])
         corners = mesh.tets[picked]  # [k, 4] old vertex indices
-        fill = {k: np.einsum("kj,kj...->k...", lam, fit_params_np(fit, k)[corners]) for k in ("sh0", "sh1")}
+
+        def values(k):
+            v = fit_params_np(fit, k)
+            return np.clip(v, -vdensity.LOG_MAX, vdensity.LOG_MAX) if k == "density" else v
+        fill = {k: np.einsum("kj,kj...->k...", lam, values(k)[corners]) for k in per_vertex}
         fit.remap_vertices(vmap, fill)
     with torch.no_grad():
         after = fit.render(check_cam, fixed=True).clamp(0, 1).double().cpu().numpy()
@@ -941,7 +957,10 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         # Density is per tet in every layout, so the demand accumulates whenever refinement is on (refine-vertex
         # included; the corner layout comes after the last re-mesh).
         if fit.params["density"].grad is not None and recipe["refine"] is not None:
-            fit.per_tet["grad_acc"] += density_demand(fit.params["density"].grad, recipe["refine"]["grad_sign"])
+            demand = density_demand(fit.params["density"].grad, recipe["refine"]["grad_sign"])
+            if fit.density_layout == "vertex":  # each tet's demand: the mean of its corners'
+                demand = demand[fit.prepared["tets"]].mean(1)
+            fit.per_tet["grad_acc"] += demand
         fit.optimizer.step()
         marks.append(mark(prof))
         if fit.moving():  # the vertices' step (and any rebuild): training time, inside the loop's seconds

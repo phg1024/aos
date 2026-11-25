@@ -50,7 +50,7 @@ def consistent_score(fit, train, images, views: list, quantile: float = QUANTILE
     torch = fit.torch
     from tetref import spec
     T = len(fit.mesh.tets)
-    density = fit.raw_density().detach()
+    density = fit.density_params()
     per_view = np.empty((len(views), T), np.float16)
     total = torch.zeros(T, dtype=torch.float64, device=fit.device)
     floor = SEEN_PX * spec.SH_C0
@@ -59,7 +59,7 @@ def consistent_score(fit, train, images, views: list, quantile: float = QUANTILE
         with torch.no_grad():
             err = (fit.render(cam, fixed=True) - images[i]).abs().mean(-1)
         probe = torch.zeros((T, 4, 3), device=fit.device, requires_grad=True)
-        img = fit.render(cam, {"density": density, "sh": probe}, fixed=True)
+        img = fit.render(cam, dict(density, sh=probe), fixed=True)
         ((err * img[..., 0]).sum() + img[..., 1].sum()).backward()
         g = probe.grad[:, 0, :].double().clamp_min(0.0)
         ew, w = g[:, 0], g[:, 1]
@@ -118,7 +118,7 @@ def error_points(fit, train, images, views: list, picked: np.ndarray, rng, alpha
     slot[torch.as_tensor(picked, dtype=torch.long, device=fit.device)] = torch.arange(k, device=fit.device)
     acc = torch.zeros(k, 3, dtype=torch.float64, device=fit.device)
     wsum = torch.zeros(k, dtype=torch.float64, device=fit.device)
-    sigma = fit.sigma().detach().float()
+    sigma = fit.sigma().detach().float()  # with a per-vertex density, each tet's sigma at its centroid
     for i in views:
         cam = tetloop.camera(train, i)
         W, H = int(cam["width"]), int(cam["height"])
