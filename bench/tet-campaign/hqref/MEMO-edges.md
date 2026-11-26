@@ -944,3 +944,21 @@ Change against vden on test (held-out), and the share of vden's gain over place-
   (Book takes it).
 - **D2 (start2 native).** Already ruled native. The numbers support it: a baked start would hand Part 2 a model up
   to 1.5 dB under the reference on lego.
+
+### The distortion bracket: parked (2026-11-26)
+
+Weights 0.03 and 0.3 on the same meshes and seeds, eval on the node CPU. Change against the control, mean over 3
+seeds, overall / rim / interior:
+
+| weight | test | held-out |
+|---|---|---|
+| 0.03 | +0.20 / +0.15 / +0.22 | +0.06 / +0.08 / −0.04 |
+| 0.1 | +0.23 / +0.20 / +0.26 | +0.14 / +0.19 / −0.08 |
+| 0.3 | +0.17 / +0.18 / +0.12 | +0.18 / +0.24 / −0.20 |
+| 1.0 | −1.14 / −0.81 / −2.81 | −0.70 / −0.45 / −2.70 |
+
+- Every seed is positive from 0.03 to 0.3. Test peaks at 0.1. On held-out the rim keeps rising to 0.3 (+0.24) while
+  the interior falls with the weight.
+- The best rim gain is +0.20 on test and +0.24 on held-out, under the +0.5 bar. **The distortion loss is parked.**
+  It can come back as a small add-on to whatever rim lever wins, at about 0.1. It costs a day of trainer support.
+- The rim goes to P2 (screen running).
