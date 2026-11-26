@@ -905,3 +905,42 @@ seeds, dB:
   0.03 and 0.3 is another six CPU fits on the node, about an hour. If no weight reaches about +0.5 on the rim, the
   distortion loss is parked, and the rim goes to candidate 1 (the per-vertex signed field, which needs a ruling) or
   candidate 3 (silhouette-consistent placement).
+
+## The bake: what a candidate that bakes keeps (2026-11-26; D2 and D5)
+
+bake.py (cafd352) baked each vden 40k model to per-tet density, by the volume mean of exp(l) or by sigma at the
+centroid. Then a 5k per-tet refit ran from the volume bake: the vden recipe's final rates held constant, no
+refinement, on the same mesh. Results are in reports/.../bake-<scene>/. Test PSNR / SSIM / held-out / LPIPS (vgg):
+
+| scene | vden 40k | volume bake | centroid bake | refit 1k | refit 2.5k | refit 5k |
+|---|---|---|---|---|---|---|
+| lego | 32.878 / .9767 / 33.226 / .0263 | 31.397 / .9704 / 31.429 / .0383 | 31.881 / .9716 / 32.158 / .0380 | 32.095 | 32.320 | 32.421 / .9752 / 32.632 / .0306 |
+| ficus | 29.821 / .9761 / 30.130 / .0286 | 29.639 / .9750 / 29.869 / .0315 | 29.772 / .9762 / 29.669 / .0307 | 29.716 | 29.650 | 29.563 / .9750 / 29.941 / .0310 |
+| drums | 25.450 / .9436 / 26.087 / .0569 | 25.113 / .9396 / 25.622 / .0656 | 25.271 / .9403 / 25.903 / .0654 | 25.276 | 25.341 | 25.361 / .9424 / 25.961 / .0608 |
+
+Change against vden on test (held-out), and the share of vden's gain over place-sum that remains:
+
+| scene | volume bake | centroid bake | refit 5k |
+|---|---|---|---|
+| lego | −1.48 (−1.80), −26% | −1.00 (−1.07), 15% | −0.46 (−0.59), 61% |
+| ficus | −0.18 (−0.26), 79% | −0.05 (−0.46), 94% | −0.26 (−0.19), 70% |
+| drums | −0.34 (−0.46), 31% | −0.18 (−0.18), 63% | −0.09 (−0.13), 82% |
+
+- **Lego loses the most, because its vden gain is sub-tet geometry.** Its volume bake lands under place-sum
+  (31.40 against 31.70). The bake fills each boundary tet with its mean density and fattens the edges (24.42 dB
+  against vden's 25.62). A 5k refit takes back about two thirds of the loss, and it is still rising at 5k.
+- **Ficus and drums lose little.** Their gain over place-sum was spread over many tets rather than sub-tet. The
+  ficus refit drifts down on test (29.72 to 29.56 from 1k to 5k) while held-out holds, ficus's camera-coverage
+  pattern again.
+- **The centroid bake beats the volume bake on test in every scene** (+0.48, +0.13, +0.16). It doesn't on ficus's
+  held-out views (−0.20). In a tet that straddles a boundary, the volume mean counts the dense corner fully, so the
+  tet goes opaque. The centroid's sigma is the geometric-mean side of it.
+- **Cost.** A 5k per-tet refit is 0.14 to 0.16 s/it, 725 to 819 s of wall, and 4.2 to 4.8 GiB allocated. That is
+  well inside the prepare check's budget for a scene.
+- **Against the 5% margin.** Every bake and every refit passes on every scene. The worst is lego's volume bake,
+  31.40 against a margin of 31.23 (0.95 × 32.878), and SSIM is far inside. So within the margin, a Part 2
+  candidate may bake to per-tet density and keep anywhere from none to nearly all of vden's gain, depending on the
+  scene and the bake. This is the evidence D5 asked for. Whether the margin stays as it is, is the user's call
+  (Book takes it).
+- **D2 (start2 native).** Already ruled native. The numbers support it: a baked start would hand Part 2 a model up
+  to 1.5 dB under the reference on lego.
