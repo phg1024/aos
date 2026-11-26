@@ -2,11 +2,12 @@
 on test, the fitted train views and the held-out ones. CPU only. Two kinds of run, each printing one JSON row:
 
     python3 -I edgegate.py base ROOT NAME SEED [--max-tets N] [--iterations N] [--size N] [--points N] [--until N]
-    python3 -I edgegate.py layout ROOT BASE_RUN LAYOUT SEED [--iterations N] [--size N]
+    python3 -I edgegate.py layout ROOT BASE_RUN LAYOUT SEED [--iterations N] [--size N] [--color tet|vertex]
 
 - base: fit.py's recipe as on lego (log density, jitter, error placement, held-out views edgeball.HOLD, refinement
   to max_tets, the torch trainer), the snapshot scored with score.py (split renders kept) and errsplit;
-- layout: lindens.fit_frozen of one density layout from scratch on a base run's final mesh, scored by lindens.
+- layout: lindens.fit_frozen of one density layout (and colour layout, --color) from scratch on a base run's final
+  mesh, scored by lindens; the row adds each part's edges split into rim and interior (lindens.edge_parts).
 
 Calibration (before any lever is gated; Book's criteria): base at the chosen size shows lego's signature: edges
 at least 80% of test error, an edge train-to-held-out gap of at least 3 dB, and 1.25 times the tets within 0.2 dB on
@@ -66,17 +67,23 @@ def base(root: Path, name: str, seed: int, size: int = 48, iterations: int = 600
             **row_of(parts)}
 
 
-def layout(root: Path, base_run: Path, layout_name: str, seed: int, iterations: int = 6000, size: int = 48) -> dict:
+def layout(root: Path, base_run: Path, layout_name: str, seed: int, iterations: int = 6000, size: int = 48,
+           color: str = "tet") -> dict:
     import lindens
     import tetmesh
     sc = edgeball.write_scene(root, size)
     log = json.loads((base_run / "fit.json").read_text())
     mesh = tetmesh.load(base_run / log["snapshots"][-1]["mesh"])
     t0 = time.time()
-    r = lindens.fit_frozen(sc, mesh, layout_name, size, iterations, holdout=edgeball.HOLD, seed=seed)
-    s = lindens.score(sc, r["prepared"], layout_name, r["logd"], r["sh"], size, holdout=edgeball.HOLD)
-    return {"kind": "layout", "layout": layout_name, "mesh": base_run.name, "seed": seed, "tets": len(mesh.tets),
-            "seconds": round(time.time() - t0), **row_of(s)}
+    r = lindens.fit_frozen(sc, mesh, layout_name, size, iterations, holdout=edgeball.HOLD, seed=seed, color=color)
+    s = lindens.score(sc, r["prepared"], layout_name, r["logd"], r["sh"], size, holdout=edgeball.HOLD, color=color)
+    row = row_of(s)
+    for part, res in s.items():
+        row[part]["edge_parts"] = {k: [round(v["pixel_share"], 3), round(v["error_share"], 3),
+                                       None if v["psnr"] is None else round(v["psnr"], 2)]
+                                   for k, v in res["edge_parts"].items()}
+    return {"kind": "layout", "layout": layout_name, "color": color, "mesh": base_run.name, "seed": seed,
+            "tets": len(mesh.tets), "seconds": round(time.time() - t0), **row}
 
 
 def main(argv=None) -> int:
@@ -98,13 +105,15 @@ def main(argv=None) -> int:
     lay.add_argument("seed", type=int)
     lay.add_argument("--iterations", type=int, default=6000)
     lay.add_argument("--size", type=int, default=48)
+    lay.add_argument("--color", choices=("tet", "vertex"), default="tet")
     args = ap.parse_args(argv)
     try:
         if args.kind == "base":
             row = base(Path(args.root), args.name, args.seed, args.size, args.iterations, args.max_tets, args.points,
                        args.until)
         else:
-            row = layout(Path(args.root), Path(args.base_run), args.layout, args.seed, args.iterations, args.size)
+            row = layout(Path(args.root), Path(args.base_run), args.layout, args.seed, args.iterations, args.size,
+                         args.color)
     except Exception as e:  # noqa: BLE001 - reported, then the run fails
         print(f"edgegate: {type(e).__name__}: {e}", file=sys.stderr)
         return 1

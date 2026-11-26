@@ -2342,13 +2342,16 @@ class EdgeBallTest(unittest.TestCase):
             try:
                 b = edgegate.base(root, "b", 0, size=12, iterations=40, max_tets=2000, points=150, until=20, every=20)
                 lay = edgegate.layout(root, root / "b-0", "vertex", 0, iterations=10, size=12)
+                col = edgegate.layout(root, root / "b-0", "vertex", 0, iterations=10, size=12, color="vertex")
             finally:
                 edgeball.write_scene = real
-        for row in (b, lay):
+        for row in (b, lay, col):
             self.assertEqual({"test", "train", "heldout"} <= set(row), True)
             for part in ("test", "train", "heldout"):
                 self.assertEqual(len(row[part]["edges"]), 3)
         self.assertEqual(lay["tets"], b["tets"])
+        self.assertEqual((lay["color"], col["color"]), ("tet", "vertex"))
+        self.assertEqual(set(col["test"]["edge_parts"]), {"rim", "interior"})
 
 
 class ErrSplitTest(unittest.TestCase):
@@ -2988,3 +2991,104 @@ class BakeTest(unittest.TestCase):
             self.assertEqual(self.bk.main(["--mesh", str(d / "mesh.npz"), "--model", str(d / "flat.npz"),
                                            "--out", str(d / "c.npz"), "--mode", "centroid"]), 0)
         self.assertEqual(json.loads(printed.getvalue())["mode"], "centroid")
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch; CPU only")
+class VertexColourTest(unittest.TestCase):
+    """lindens' per-vertex colour (MEMO-edges.md's next lever 1): segment_b exact against quadrature, the render
+    against the per-ray oracle and, under per-tet density, against tetref's own vertex-colour layout."""
+
+    @staticmethod
+    def case(seed: int, size: int = 7):
+        rng = np.random.default_rng(seed)
+        mesh = tetmesh.build(10, seed=seed, extent=1.0)
+        V = len(mesh.vertices)
+        vlog = rng.normal(0.0, 1.2, size=V) * (3.0 if seed == 2 else 1.0)
+        vsh = rng.normal(0.0, 0.3, size=(V, 4, 3))
+        vsh[:, 0] += 0.2
+        c2w = ring_camera_gl(rng.uniform(0, 2 * math.pi), elevation=rng.uniform(0.2, 1.0))
+        cam = {"w2c": np.linalg.inv(blender.opengl_to_opencv(c2w)), "K": blender.intrinsics(ANGLE, size, size),
+               "width": size, "height": size}
+        return mesh, vlog, vsh, cam, rng
+
+    def test_segment_b_is_exact(self):
+        """Against quadrature in tau (scipy), over entry log densities, slopes of both signs either side of Q_SMALL,
+        and lengths; within 1e-7 relative or 1e-11 absolute (B tiny where tau is: M and exp(-X) cancel)."""
+        import torch
+        import lindens
+        from scipy import integrate
+        for L in (1e-3, 0.05, 1.0):
+            for a in (-30.0, -8.0, -1.0, 0.5, 3.0, 8.0, 20.0):
+                for q in (-40.0, -8.0, -1.0, -0.04, -1e-6, 0.0, 1e-6, 0.03, 0.06, 1.0, 8.0, 40.0):
+                    if not -30 <= a + q <= 30:
+                        continue
+                    t = [torch.tensor([v], dtype=torch.float64) for v in (L, a, a + q)]
+                    X, B = (x.item() for x in lindens.segment_b(*t))
+                    p = L * math.exp(a)
+                    top = min(X, 750.0)
+                    M = integrate.quad(lambda s: math.exp(-s) / (p + q * s), 0, top, epsabs=1e-15, epsrel=1e-12,
+                                       limit=1000, points=[min(top, x) for x in (1e-6, 1e-3, 1.0, 10.0)])[0]
+                    want = M - math.exp(-X)
+                    self.assertTrue(abs(B - want) <= max(1e-7 * abs(want), 1e-11), (L, a, q, B, want))
+        # constant density: spec's linear_segment
+        from tetref import spec
+        X, B = lindens.segment_b(torch.tensor([0.4, 2.0], dtype=torch.float64),
+                                 torch.tensor([0.3, -1.0], dtype=torch.float64),
+                                 torch.tensor([0.3, -1.0], dtype=torch.float64))
+        np.testing.assert_allclose(B.numpy(), spec.linear_segment(X.numpy())[1], rtol=1e-12)
+
+    def test_gradients(self):
+        import torch
+        import lindens
+        L = torch.tensor([0.05, 0.3, 1.0, 0.2, 0.1], dtype=torch.float64, requires_grad=True)
+        a = torch.tensor([0.5, -2.0, 1.0, 3.0, -1.0], dtype=torch.float64, requires_grad=True)
+        b = torch.tensor([3.0, -6.0, 1.02, 2.99, -1.0], dtype=torch.float64, requires_grad=True)
+        self.assertTrue(torch.autograd.gradcheck(lambda *x: lindens.segment_b(*x)[1], (L, a, b), eps=1e-6, atol=1e-7))
+        z = torch.tensor([0.3, 5.0, 49.0, 51.0, 200.0, -0.3, -5.0, -49.0, -51.0, -300.0], dtype=torch.float64,
+                         requires_grad=True)
+        self.assertTrue(torch.autograd.gradcheck(lindens.e1s, (z,), eps=1e-6, atol=1e-7))
+        np.testing.assert_allclose(lindens.e1s_numpy(np.array([49.999999, -49.999999])),
+                                   lindens.e1s_numpy(np.array([50.0, -50.0])), rtol=1e-6)  # the switch
+
+    def test_the_render_is_the_oracle(self):
+        import torch
+        import tetref
+        import lindens
+        from tetref import spec
+        for seed in (0, 1, 2):
+            mesh, vlog, vsh, cam, rng = self.case(seed)
+            prepared = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                                      dtype=torch.float64)
+            img = lindens.render(prepared, "vertex", torch.as_tensor(vlog), torch.as_tensor(vsh), cam, color="vertex")
+            ora = lindens.oracle_render(mesh.vertices, mesh.tets, vlog, vsh, cam)
+            self.assertGreater(np.abs(ora - 1.0).max(), 0.3)  # the mesh is in the picture
+            np.testing.assert_allclose(img.numpy(), ora, atol=1e-10)
+            # per-tet density with vertex colour is tetref's own vertex layout
+            ltet = rng.normal(0.0, 1.2, size=len(mesh.tets))
+            a = lindens.render(prepared, "tet", torch.as_tensor(ltet), torch.as_tensor(vsh), cam, color="vertex")
+            raw = torch.as_tensor([spec.softplus_inverse(math.exp(x)) for x in ltet], dtype=torch.float64)
+            b = tetref.render(prepared, {"density": raw, "vertex_sh": torch.as_tensor(vsh)}, cam)
+            np.testing.assert_allclose(a.numpy(), b.numpy(), atol=1e-10)
+        # differentiable in the field and the colours, through the render
+        mesh, vlog, vsh, cam, _ = self.case(0, size=4)
+        prepared = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                                  dtype=torch.float64)
+        l = torch.tensor(vlog, requires_grad=True)
+        s = torch.tensor(vsh, requires_grad=True)
+        self.assertTrue(torch.autograd.gradcheck(
+            lambda l, s: lindens.render(prepared, "vertex", l, s, cam, color="vertex"), (l, s), eps=1e-6, atol=1e-6))
+
+    def test_edge_parts(self):
+        import lindens
+        photo = np.ones((1, 12, 12, 3))
+        alpha = np.zeros((1, 12, 12))
+        alpha[0, 2:10, 2:10] = 1.0
+        photo[0, 2:10, 2:10] = 0.5
+        photo[0, 2:10, 6:10] = 0.1  # a colour edge at column 6, inside the object
+        render = photo.copy()
+        render[0, 5, 6] += 0.2  # on the stripe, 4 px from the rim
+        render[0, 2, 3] += 0.2  # on the rim
+        parts = lindens.edge_parts(photo, render, alpha)
+        self.assertAlmostEqual(parts["rim"]["error_share"] + parts["interior"]["error_share"], 1.0)
+        self.assertAlmostEqual(parts["interior"]["error_share"], 0.5)
+        self.assertAlmostEqual(parts["rim"]["pixel_share"] + parts["interior"]["pixel_share"], 1.0)
