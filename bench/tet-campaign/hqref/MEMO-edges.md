@@ -461,6 +461,36 @@ grew at 1.4; re-mesh 6 stopped at max_tets with 5,974,630 tets, so the stale pea
      choosing it per scene from test would be test selection.
    - None of these is an arm ahead of the edges: 90% of ficus's error.
 
+## The drums arm (2026-11-26)
+
+refine-js-logd-vden on drums ran on 515de92. The 40k fit took 16,063 s wall and was not truncated
+(crosscheck_min 106.70).
+
+| drums, 40k | test | held-out | train | SSIM | LPIPS (vgg) | edges | inside | render |
+|---|---|---|---|---|---|---|---|---|
+| place-sum | 24.961 | 25.705 | 28.491 | 0.9364 | 0.0711 | 18.46 dB | 22.05 dB | 269 ms |
+| vden | 25.450 | 26.087 | 28.392 | 0.9436 | 0.0569 | 18.91 dB | 22.73 dB | 292 ms |
+| change | +0.49 | +0.38 | −0.10 | | | +0.45 | +0.68 | 1.09× |
+
+- The bar is 25.78, so drums is 0.33 short, the closest of the three. Edges carry 86% of the error.
+- The gain is broad: vden leads place-sum on 96% of test views and in every 20-view band (+0.24 to +0.73). Outside
+  error falls too (54.13 dB against 49.53), as on lego.
+- As on lego and ficus, train is a little lower and test higher than place-sum's.
+- **The stale peak capped drums.** All six re-meshes stopped at "budget": growth 1.396, then 1.317 five times, with
+  the reserved peak stuck at 6,224 MiB while allocated peaks ran 3,344 to 5,359. The final mesh has 5,567,238 tets
+  against place-sum's 5,997,979. Lego at 5.04M said the cap costs little; drums at 5.57M doesn't test that. Ship on
+  b13c970 is the first run without it.
+- **No late drift.** Test rises monotonically: 25.403, 25.426, 25.443, 25.450. Per view the change averages
+  +0.046, and it correlates with place-sum's at 0.84.
+  - camgap: drums's fitted cameras cover the upper hemisphere (elevation 7° to 88°), as lego's do. Test gaps have
+    a median of 7.9° and a maximum of 22.1°.
+  - The change still follows the gap (Spearman −0.63), but the far third barely moves: +0.206, −0.004, −0.064 dB.
+    Ficus, at −0.42, stays the outlier: of the three, the one scene whose fitted cameras cover the whole sphere.
+  - Held-out gaps reach only 8.9°, so the held-out far third (8.3° to 8.9°, 26.38 dB) is not far. On drums the
+    far-gap figure says little.
+- errsplit, 10k against 40k: edges 18.87 to 18.91 dB, inside 23.02 to 22.73 (share .133 to .142). The 40k gain is
+  at the edges; inside gives back 0.29 dB, which is small and shows no floater (outside stays at 0.1% of the error).
+
 ## Adoption summary (for Book and the user)
 
 - **The change.** Density is stored per mesh vertex, as a log value. Inside each tet it is log-linear, from the
@@ -470,20 +500,31 @@ grew at 1.4; re-mesh 6 stopped at max_tets with 5,974,630 tets, so the stale pea
   25.62 dB (+0.94).
   - The gain is broad: inside +1.07 (32.13 against place-sum's 31.06), and outside floaters are nearly gone.
   - Lego's bar is 34.70, so it is still 1.82 short. Edges still carry 89% of the error.
-  - Ficus and drums run tonight on 515de92, so lego, ficus and drums share one recipe and one cap behaviour (the
-    stale peak). Lego at 5.04M against 6.0M says the cap costs little under per-vertex density.
-  - Ship runs after drums on b13c970. It is the first run under fresh_stage_memory, so its tet count is not
-    directly comparable to the other three's.
+  - Ficus and drums ran on 515de92, so lego, ficus and drums share one recipe and one cap behaviour (the stale
+    peak). Lego stopped at 5.04M and drums at 5.57M; ficus reached max_tets. Lego says the cap costs little under
+    per-vertex density.
+  - Ship runs on b13c970. It is the first run under fresh_stage_memory, so its tet count is not directly
+    comparable to the other three's.
 - **Ficus, at 40k.** test 29.821 (place-sum 28.950, +0.87), held-out 30.130 (+0.76). Edges +0.81 dB, inside
   +1.32. The bar is 32.23, so it is 2.41 short. Fit wall 12,910 s against 5,818 (2.22×); render 226 ms against 212.
   - Test peaks at 10k (29.906) and drifts −0.085 by 40k. The drift is camera coverage: ficus's fitted cameras
     cover the whole sphere, so the test orbit is sparsely seen, and late iterations lose on its far views. It is
     shared with place-sum and doesn't change the adoption case (see the ficus section).
+- **Drums, at 40k.** test 25.450 (place-sum 24.961, +0.49), held-out 26.087 (+0.38). Edges +0.45 dB, inside
+  +0.68. The bar is 25.78, so it is 0.33 short. Fit wall 16,063 s against 6,981 (2.30×); render 292 ms against 269.
+  No late drift (test rises at every snapshot).
+- **Three scenes together.** Test +1.18, +0.87, +0.49 and held-out +1.31, +0.76, +0.38 (lego, ficus, drums). The
+  gain is positive in every view band of every scene. Edges, still 86–90% of the error, gain +0.45 to +0.94 dB.
 - **Cost.**
   - Training: 0.444 s/it against 0.178 at 6M (2.49×). This is unfused torch per-hit work around the unchanged
     kernel. The 40k lego fit took 15,043 s wall, against place-sum's 6,901.
-  - Vertex at 10k already beats per-tet at 40k (sanity pair: 32.53 against 31.83). A shorter vertex schedule may
-    recover much of the time; it is not measured.
+  - Fit wall on the three scenes: 2.18×, 2.22×, 2.30× place-sum's.
+  - Vertex at 10k already beats per-tet at 40k (sanity pair: 32.53 against 31.83), and the arms say the same on
+    all three scenes. Vden's 10k snapshot against place-sum's 40k: test 32.483 / 31.701, 29.906 / 28.950,
+    25.403 / 24.961, and held-out 32.693 / 31.914, 29.910 / 29.372, 26.041 / 25.705. Wall to that snapshot:
+    3,612 / 6,901 s, 2,941 / 5,818, 3,712 / 6,981, about half. A shorter vertex schedule is a cost option that loses
+    0.40 on lego against vden's own 40k and nothing on ficus; fixing one schedule for all scenes is not test
+    selection.
   - Memory: about +1.4 GiB allocated at 6M (259 B a band hit). Budget 8200 fits lego's 6M on the 11 GiB card.
     Ship's cap under per-vertex density is not measured.
   - Render, the reference scorer (torch, not the fast kernel): 268 ms a frame at 400 px with 5.04M tets, against
