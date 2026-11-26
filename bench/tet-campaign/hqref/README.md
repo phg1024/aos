@@ -18,6 +18,7 @@ stays in node scratch and reports/tet-campaign/hqref/, never in reference/.
 | `moving.py` | stage 2 step 3: the vertices move by gradient between Delaunay rebuilds (budgets, guard, async rebuilds, exact-match transfer, freeze) |
 | `BAR.md` | the design note on what decision 20's 1 dB bar would take, levers ranked by gain per card-hour |
 | `errsplit.py` | numpy/Pillow: where a fit's test error is (outside the mask, at edges, flat inside), from score.py's renders |
+| `camgap.py` | numpy: where the test and held-out cameras sit against the fitted ones, and whether a snapshot-to-snapshot per-view PSNR change follows that |
 | `calibrate.py` | stage 1's node check: the CUDA image against tetref's, its gradients against tetref's float64 autograd, a training step's time against tetref's |
 
 ## Running it on the node (eval)

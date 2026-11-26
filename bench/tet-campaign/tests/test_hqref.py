@@ -2827,3 +2827,70 @@ class StageMemoryTest(unittest.TestCase):
             for n, f in saved.items():
                 setattr(torch.cuda, n, f)
         self.assertEqual(calls, list(names))
+
+
+class CamGapTest(unittest.TestCase):
+    """camgap.py (numpy only): the gap to the nearest fitted camera skips held-out ones, and the change's correlation
+    with it comes out of the study's per-view scores."""
+
+    @staticmethod
+    def frame(split, name, azimuth, elevation, radius=4.0):
+        a, e = math.radians(azimuth), math.radians(elevation)
+        m = np.eye(4)
+        m[:3, 3] = radius * np.array([math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)])
+        return {"file_path": f"./{split}/{name}", "transform_matrix": m.tolist()}
+
+    def setUp(self):
+        import camgap
+        self.cg = camgap
+        self.tmp = tempfile.TemporaryDirectory()
+        self.scene = Path(self.tmp.name) / "ring"
+        self.scene.mkdir()
+        train = [self.frame("train", f"r_{k}", 60 * k, 0) for k in range(6)]  # r_1 (azimuth 60) is held out
+        test = [self.frame("test", "r_0", 0, 0), self.frame("test", "r_1", 60, 0), self.frame("test", "r_2", 0, 30)]
+        for split, frames in (("train", train), ("test", test)):
+            (self.scene / f"transforms_{split}.json").write_text(json.dumps({"camera_angle_x": ANGLE, "frames": frames}))
+
+        def score(test_psnr, held_psnr):
+            return {"test": {"names": ["r_0", "r_1", "r_2"], "psnr_per_view": test_psnr},
+                    "heldout": {"names": ["r_1"], "psnr_per_view": held_psnr}}
+        self.study = {"arm": "a", "scene": "ring", "plan": {"merged": {"holdout": [1]}},
+                      "snapshots": [{"iteration": 10, "score": score([30.0, 30.0, 30.0], [29.0])},
+                                    {"iteration": 20, "score": score([31.0, 29.0, 30.0], [29.5])},
+                                    {"iteration": 30, "score": None}]}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_gaps_and_the_change(self):
+        rep = self.cg.run(self.scene, self.study, Path(self.tmp.name) / "out", 10, 20)
+        self.assertEqual(rep["fitted_views"], 5)
+        self.assertAlmostEqual(rep["groups"]["fitted"]["gap_deg"]["median"], 60.0)  # to its nearest other fitted one
+        rows = {r["name"]: r for r in rep["per_view"]["test"]}
+        self.assertAlmostEqual(rows["r_0"]["gap_deg"], 0.0, places=5)
+        self.assertAlmostEqual(rows["r_1"]["gap_deg"], 60.0, places=5)  # the held-out camera is not a neighbour
+        self.assertAlmostEqual(rows["r_2"]["gap_deg"], 30.0, places=5)
+        self.assertAlmostEqual(rows["r_2"]["elevation_deg"], 30.0, places=5)
+        self.assertAlmostEqual(rows["r_1"]["distance"], 4.0)
+        ch = rep["change"]["test"]
+        self.assertAlmostEqual(ch["mean_db"], 0.0)
+        self.assertAlmostEqual(ch["worse_share"], 1 / 3)
+        self.assertAlmostEqual(ch["correlation"]["gap_deg"]["spearman"], -1.0)
+        self.assertIsNone(ch["correlation"]["distance"]["pearson"])  # every camera at the same distance
+        self.assertEqual([t["mean_db"] for t in ch["by_gap_third"]], [1.0, 0.0, -1.0])
+        held = rep["per_view"]["heldout"][0]
+        self.assertEqual(held["name"], "r_1")
+        self.assertAlmostEqual(held["gap_deg"], 60.0, places=5)
+        self.assertAlmostEqual(rep["change"]["heldout"]["mean_db"], 0.5)
+        self.assertTrue((Path(self.tmp.name) / "out" / "camgap.json").exists())
+
+    def test_main_fails_on_an_unscored_snapshot(self):
+        import contextlib
+        import io
+        path = Path(self.tmp.name) / "study.json"
+        path.write_text(json.dumps(self.study))
+        args = ["--scene-dir", str(self.scene), "--study", str(path), "--out", str(Path(self.tmp.name) / "o")]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.cg.main(args + ["--from", "10", "--to", "20"]), 0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.cg.main(args + ["--from", "10", "--to", "30"]), 1)
