@@ -20,9 +20,9 @@ A segment then adds T [c_in A + (c_out - c_in) B], A = 1 - exp(-X), B = (1/L) in
 q tau / L with q = l_out - l_in, so with p = L sigma_in
     (1/L) int_0^L exp(-tau(s)) ds = int_0^X exp(-tau) / (p + q tau) dtau
                                   = [e1s(z1) - exp(-X) e1s(z2)] / q,   z1 = p / q, z2 = z1 exp(q),
-e1s(z) = exp(z) E1(z), with E1's real continuation -Ei(-z) for z < 0 (segment_b; exact, no quadrature). Under
-|q| < Q_SMALL it is phi(q) sum_n (-expm1(q))^n m_n(X), m_n(X) = int_0^1 v^n exp(-X v) dv, from the same integral
-expanded in q. With constant density (q = 0) B is spec's A / X - exp(-X).
+e1s(z) = exp(z) E1(z), with E1's real continuation -Ei(-z) for z < 0 (segment_b, which is vdensity.segment_b: exact,
+no quadrature, pure torch). Under |q| < vdensity.Q_SMALL it is phi(q) sum_n (-expm1(q))^n m_n(X),
+m_n(X) = int_0^1 v^n exp(-X v) dv, from the same integral expanded in q. With constant density (q = 0) B is spec's A / X - exp(-X).
 
 fit_frozen(scene_dir, mesh, layout, ...) trains a layout from scratch on a fixed mesh with fit.py's loss (L1 and
 SSIM), view order, jitter, rate decay and holdout; score(...) renders the pixel centres and splits the error with
@@ -49,9 +49,7 @@ LAYOUTS = ("tet", "vertex", "corner")
 COLORS = ("tet", "vertex")
 LOG_MAX = 30.0
 PHI_SERIES = 1e-4  # |x| under this: phi's series
-Q_SMALL = 0.05  # |l_out - l_in| under this: segment_b's series in q, to n = 8 (the rest under 1e-11)
-E1_ASYMPTOTIC = 50.0  # |z| at or over this: e1s's asymptotic series (13 terms, error under 1e-11)
-MOMENT_SERIES = 1.0  # X under this: the moments' Taylor series, else their upward recurrence
+E1_ASYMPTOTIC = 50.0  # |z| at or over this: e1s_numpy's asymptotic series (13 terms, error under 1e-11)
 
 
 def phi(x):
@@ -84,68 +82,17 @@ def e1s_numpy(z) -> np.ndarray:
     return out
 
 
-_E1S = None
-
-
 def e1s(z):
-    """exp(z) E1(z) of a float64 tensor, differentiable: d/dz = e1s(z) - 1/z (CPU, through scipy)."""
-    global _E1S
-    import torch
-    if _E1S is None:
-        class E1S(torch.autograd.Function):
-            @staticmethod
-            def forward(ctx, x):
-                v = torch.as_tensor(e1s_numpy(x.detach().cpu().numpy()), dtype=x.dtype, device=x.device)
-                ctx.save_for_backward(x, v)
-                return v
-
-            @staticmethod
-            def backward(ctx, g):
-                x, v = ctx.saved_tensors
-                return g * (v - 1.0 / x)
-        _E1S = E1S
-    return _E1S.apply(z)
-
-
-def moments(X, n_max: int = 8) -> list:
-    """[m_0 .. m_n_max] of float64 X >= 0: m_n = int_0^1 v^n exp(-X v) dv."""
-    import torch
-    small = X < MOMENT_SERIES
-    xs = torch.where(small, X, torch.zeros_like(X))
-    xb = torch.where(small, torch.ones_like(X), X)
-    series = []
-    for n in range(n_max + 1):
-        term, acc = torch.ones_like(xs), torch.zeros_like(xs)
-        for j in range(21):
-            acc = acc + term / (n + j + 1)
-            term = term * (-xs) / (j + 1)
-        series.append(acc)
-    ex = torch.exp(-xb)
-    rec = [-torch.expm1(-xb) / xb]
-    for n in range(1, n_max + 1):
-        rec.append((n * rec[-1] - ex) / xb)
-    return [torch.where(small, a, b) for a, b in zip(series, rec)]
+    """exp(z) E1(z), differentiable (vdensity.e1s, pure torch; e1s_numpy is scipy's, the tests' reference)."""
+    import vdensity
+    return vdensity.e1s(z)
 
 
 def segment_b(length, l_in, l_out):
     """(X, B) in float64 of segments whose log density runs linearly from l_in to l_out (each clamped): the optical
-    depth, and B of the linear-colour term, exactly (the module's docstring)."""
-    import torch
-    a = l_in.clamp(-LOG_MAX, LOG_MAX).double()
-    q = l_out.clamp(-LOG_MAX, LOG_MAX).double() - a
-    p = length.double() * torch.exp(a)
-    X = p * phi(q)
-    small = q.abs() < Q_SMALL
-    qs = torch.where(small, q, torch.zeros_like(q))
-    eps = torch.expm1(qs)
-    m = moments(X)
-    mean_t = phi(qs) * sum((-eps) ** n * m[n] for n in range(len(m)))
-    qe = torch.where(small, torch.ones_like(q), q)
-    z1 = torch.where(small, torch.ones_like(q), p / qe)
-    z2 = torch.where(small, torch.full_like(q, 2.0), z1 * torch.exp(qe))
-    xe = torch.where(small, torch.ones_like(X), X)
-    mean_e = (e1s(z1) - torch.exp(-xe) * e1s(z2)) / qe
-    return X, torch.where(small, mean_t, mean_e) - torch.exp(-X)
+    depth, and B of the linear-colour term, exactly (the module's docstring; vdensity.segment_b)."""
+    import vdensity
+    return vdensity.segment_b(length, l_in, l_out)
 
 
 def end_logs(prepared: dict, layout: str, logd, tet, lam_in, lam_out):

@@ -519,7 +519,9 @@ class VertexComposite(torch.autograd.Function):
     torch) as a per-hit "sigma" over unit lengths and per-hit colours, so the kernel's dL/dsigma is dL/dtau per hit
     and its colour gradient is per hit. The backward recomputes the barycentrics and tau (nothing per hit is kept
     beyond Composite's tet, entry and length), and carries dL/dtau to the vertices through dtau/dl_in, dtau/dl_out and
-    the barycentrics; a vertex past the clamp has no gradient."""
+    the barycentrics; a vertex past the clamp has no gradient. With corner colours [T, 4, 3] (per-vertex colour,
+    decision 23) each hit's colour is its segment's effective colour (_effective_colour), and the backward goes
+    through _vertex_colour_backward."""
 
     @staticmethod
     def forward(ctx, vlog, rgb, normals, offsets, heights, tets, origin, dirs, boxes, W, H, background, backend):
@@ -538,10 +540,14 @@ class VertexComposite(torch.autograd.Function):
             o = order_key(pix, t_in) if len(pix) else pix
             pix, tet, t_in, length = pix[o], tet[o], t_in[o], length[o]
             starts = starts_of(pix, n_pixels)
-            *_, tau = _vertex_band(normals, offsets, heights, tets, vlog, origin, dirs, pix + row0 * W, tet, t_in,
-                                   length)
+            lam_in, lam_out, _, a, b, tau = _vertex_band(normals, offsets, heights, tets, vlog, origin, dirs,
+                                                         pix + row0 * W, tet, t_in, length)
+            if rgb.dim() == 2:
+                rgb_hit = rgb[tet]
+            else:
+                tau, rgb_hit = _effective_colour(rgb, tet, lam_in, lam_out, length, a, b)
             img = _vertex_forward(backend, mesh, origin, dirs, row0, W, starts, t_in, tau.to(rgb.dtype),
-                                  rgb[tet].contiguous(), background)
+                                  rgb_hit.contiguous(), background)
             bands.append((row0, starts, tet, t_in, length, img))
             out.append(img)
         ctx.save_for_backward(vlog, rgb, normals, offsets, heights, tets)
@@ -556,6 +562,8 @@ class VertexComposite(torch.autograd.Function):
         origin, dirs, W, bands, backend, background = ctx.extra
         mesh = {"normals": normals, "offsets": offsets, "heights": heights}
         grad = grad_image.reshape(-1, 3).contiguous()
+        if rgb.dim() == 3:
+            return _vertex_colour_backward(ctx, vlog, rgb, normals, offsets, heights, tets, grad_image)
         grad_v = torch.zeros(len(vlog), dtype=torch.float64, device=vlog.device)
         grad_rgb = torch.zeros_like(rgb)
         for row0, starts, tet, t_in, length, img in bands:
@@ -575,6 +583,48 @@ class VertexComposite(torch.autograd.Function):
         inside = vlog.abs() <= vdensity.LOG_MAX
         grad_v = torch.where(inside, grad_v, torch.zeros_like(grad_v)).to(vlog.dtype)
         return grad_v, grad_rgb, None, None, None, None, None, None, None, None, None, None, None
+
+
+def _effective_colour(corner_rgb, tet, lam_in, lam_out, length, a, b):
+    """(tau float64, the colour each hit hands the kernels [M, 3]) for per-vertex colour (decision 23): the segment's
+    exact contribution T [c_in (A - B) + c_out B] is T A c_eff with c_eff = c_in + (c_out - c_in) B / A, so the
+    tet-colour kernels composite it unchanged (vdensity.segment_b's B; tau is its X, segment_tau's arithmetic)."""
+    import vdensity
+    X, B = vdensity.segment_b(length, a, b)
+    ratio = vdensity.colour_ratio(X, B).to(corner_rgb.dtype)
+    corners = corner_rgb[tet]  # [M, 4, 3]
+    c_in = (lam_in.to(corner_rgb.dtype)[:, :, None] * corners).sum(1)
+    c_out = (lam_out.to(corner_rgb.dtype)[:, :, None] * corners).sum(1)
+    return X, c_in + (c_out - c_in) * ratio[:, None]
+
+
+def _vertex_colour_backward(ctx, vlog, corner_rgb, normals, offsets, heights, tets, grad_image):
+    """VertexComposite's backward for corner colours [T, 4, 3]: per band, the kernels' dL/dtau and dL/dc_eff per hit,
+    carried to the vertex logs and the corner colours by autograd through the band's small per-hit graph (the
+    barycentrics, the end values, segment_b and c_eff; vdensity's Functions keep it lean)."""
+    import vdensity
+    origin, dirs, W, bands, backend, background = ctx.extra
+    mesh = {"normals": normals, "offsets": offsets, "heights": heights}
+    grad = grad_image.reshape(-1, 3).contiguous()
+    vl = vlog.detach().requires_grad_(True)
+    cr = corner_rgb.detach().requires_grad_(True)
+    for row0, starts, tet, t_in, length, img in bands:
+        g = grad[row0 * W: row0 * W + len(starts) - 1].contiguous()
+        with torch.no_grad():
+            lam_in, lam_out, corners, *_ = _vertex_band(normals, offsets, heights, tets, vlog, origin, dirs,
+                                                        _pixels(starts) + row0 * W, tet, t_in, length)
+        with torch.enable_grad():
+            v = vl.clamp(-vdensity.LOG_MAX, vdensity.LOG_MAX)[corners].double()
+            a = (lam_in.double() * v).sum(1)
+            b = (lam_out.double() * v).sum(1)
+            tau, c_eff = _effective_colour(cr, tet, lam_in, lam_out, length, a, b)
+        g_tau, g_c = _vertex_backward(backend, mesh, origin, dirs, row0, W, starts, t_in,
+                                      tau.detach().to(corner_rgb.dtype), c_eff.detach().contiguous(), img, g,
+                                      background)
+        torch.autograd.backward([tau, c_eff], [g_tau.double(), g_c])
+    grad_v = vl.grad if vl.grad is not None else torch.zeros_like(vlog)
+    grad_c = cr.grad if cr.grad is not None else torch.zeros_like(corner_rgb)
+    return grad_v, grad_c, None, None, None, None, None, None, None, None, None, None, None
 
 
 def _pixels(starts):
@@ -611,16 +661,17 @@ def _vertex_backward(backend, mesh, origin, dirs, row0, W, starts, t_in, tau, rg
 
 def render_vertex(mesh: dict, params: dict, camera: dict, background: float = spec.BACKGROUND,
                   backend: str = "cuda"):
-    """[H, W, 3] of a per-vertex density model (vdensity.KEY [V] and "sh" [T, 4, 3]) on a prepared mesh,
-    differentiable in both; camera["jitter"] as render()'s."""
+    """[H, W, 3] of a per-vertex density model (vdensity.KEY [V] and "sh" [T, 4, 3], or per-vertex colour
+    "vertex_sh" [V, 4, 3]) on a prepared mesh, differentiable in both; camera["jitter"] as render()'s."""
     import vdensity
     if backend not in ("cuda", "torch"):
         raise ValueError(f"backend is cuda or torch, not {backend!r}")
     if backend == "cuda" and _ext is None:
         raise RuntimeError("build() and load_extension() first")
-    if vdensity.layout(params) != "vertex" or spec.color_kind(params) != "tet":
-        raise ValueError(f"render_vertex takes {vdensity.KEY} and the tet colour layout (sh)")
-    vlog, sh = params[vdensity.KEY], params["sh"]
+    kind = spec.color_kind(params)
+    if vdensity.layout(params) != "vertex" or kind not in vdensity.COLORS:
+        raise ValueError(f"render_vertex takes {vdensity.KEY} and the colour layout sh or vertex_sh")
+    vlog, sh = params[vdensity.KEY], params[spec.COLOR_KEYS[kind]]
     if backend == "cuda" and (vlog.dtype != torch.float32 or sh.dtype != torch.float32):
         raise ValueError("the CUDA path is float32")
     dtype, device = sh.dtype, sh.device
@@ -632,7 +683,7 @@ def render_vertex(mesh: dict, params: dict, camera: dict, background: float = sp
     else:
         origin, dirs, w2c, K = jittered_rays(camera, jitter, dtype, device)
         boxes = widened(tv.screen_boxes(mesh, w2c, K, W, H), W, H)
-    rgb = tv.colors(mesh, sh, origin)
+    rgb = tv.colors(mesh, sh, origin) if kind == "tet" else tv.corner_colors(mesh, params, "vertex", origin)
     return VertexComposite.apply(vlog, rgb.contiguous(), mesh["normals"].contiguous(), mesh["offsets"].contiguous(),
                                  mesh["heights"].contiguous(), mesh["tets"], origin.contiguous(), dirs.contiguous(),
                                  boxes, W, H, float(background), backend)

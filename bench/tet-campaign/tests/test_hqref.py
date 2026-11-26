@@ -786,6 +786,36 @@ class FitTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             lindens.fit_frozen(self.scene, mesh, "face", SIZE, 1)
 
+    def test_vertex_colour_over_the_vertex_field(self):
+        """density_layout vertex with colour vertex (decision 23), refined with error placement: each re-mesh keeps the
+        image (the vertex colours carried and interpolated as the field is), the cross-check against vdensity's exact
+        colour term holds, the snapshot holds vertex_sh [V, 4, 3] and score.py scores it."""
+        import score
+        import tetloop
+        import vdensity
+        recipe = self.fitmod.merged({
+            "size": SIZE, "iterations": 60, "points": 400, "snapshots": [], "renderer": "torch", "jitter": True,
+            "density_param": "log", "density_layout": "vertex", "color": "vertex", "holdout": [1, 5],
+            "crosscheck_every": 20,
+            "refine": {"every": 20, "until": 40, "growth": 1.5, "score_views": 6, "place": "error"}})
+        out = self.root / "vertex-colour-refine"
+        self.fitmod.run(self.scene, out, recipe, "cpu")
+        log = json.loads((out / "fit.json").read_text())
+        self.assertTrue(log["complete"])
+        for x in log["remesh"]:
+            self.assertGreater(x["added"], 0)
+            self.assertGreater(x["check_psnr"], 25.0)
+        self.assertGreater(log["crosscheck_min"]["psnr"], 100.0)
+        last = log["snapshots"][-1]
+        arrays, meta = tetloop.load_model(out / last["model"])
+        mesh = tetmesh.load(out / last["mesh"])
+        self.assertEqual((meta["density"], meta["color"]), ("vertex", "vertex"))
+        self.assertEqual(arrays["vertex_sh"].shape, (len(mesh.vertices), 4, 3))
+        self.assertEqual(arrays[vdensity.KEY].shape, (len(mesh.vertices),))
+        sc = score.score(self.scene, out / last["mesh"], out / last["model"], self.root / "vc.npz", train_views=None,
+                         device="cpu", holdout=[1, 5])
+        self.assertTrue(math.isfinite(sc["test"]["psnr"]))
+
     def test_a_vertex_density_fit_on_a_given_mesh(self):
         """density_layout vertex, from scratch on a snapshot's mesh (init mesh only): the fit learns, its cross-checks
         agree with vdensity, its snapshot is a per-vertex model score.py scores; from a per-tet snapshot it starts on
@@ -902,6 +932,36 @@ class FitTest(unittest.TestCase):
         around = np.nonzero((mesh.tets == v).any(1))[0]
         raw = np.asarray(arrays["density"], np.float64)[around]
         self.assertAlmostEqual(float(field[v]), float(np.mean(np.log(np.log1p(np.exp(raw))))), places=4)
+
+    def test_calib_vcolour_runs_on_the_ball(self):
+        """calib_vcolour on the CPU (torch backend) on a vden snapshot: both forwards agree, the constant-colour check
+        holds, every prefix mode's gradients pass, both steps time; the vertex colours are the mean of the tets'."""
+        import calib_vcolour
+        import tetloop
+        snap = [s for s in self.log["snapshots"] if s["color"] == "tet"][-1]
+        vden = self.root / "vden-for-calib"
+        self.fitmod.run(self.scene, vden, self.fitmod.merged({
+            "size": SIZE, "iterations": 4, "snapshots": [], "renderer": "torch", "jitter": True,
+            "density_param": "log", "density_layout": "vertex", "holdout": [1, 5], "crosscheck_every": 100,
+            "init": {"mesh": str(self.out / snap["mesh"])}}), "cpu")
+        last = json.loads((vden / "fit.json").read_text())["snapshots"][-1]
+        out = self.root / "calib-vcolour.json"
+        code = calib_vcolour.main(["--scene-dir", str(self.scene), "--mesh", str(vden / last["mesh"]), "--model",
+                                   str(vden / last["model"]), "--out", str(out), "--views", "2", "--grad-size", "12",
+                                   "--grad-views", "1", "--iterations", "3", "--device", "cpu", "--backend", "torch"])
+        rep = json.loads(out.read_text())
+        self.assertEqual(code, 0, rep.get("error"))
+        self.assertGreater(rep["forward"]["vertex_colour"]["psnr_min"], 100.0)
+        self.assertLessEqual(rep["forward"]["constant"]["max_abs"], calib_vcolour.CONSTANT_ABS)
+        self.assertTrue(all(rep["gradients"]["passed"].values()))
+        for k in ("vden", "vertex_colour"):
+            self.assertGreater(rep["speed"][k]["seconds_per_iteration"], 0.0)
+        arrays, _ = tetloop.load_model(vden / last["model"])
+        mesh = tetmesh.load(vden / last["mesh"])
+        vsh = calib_vcolour.vertex_colours(mesh, arrays["sh"])
+        v = int(mesh.tets[0, 0])
+        around = np.nonzero((mesh.tets == v).any(1))[0]
+        np.testing.assert_allclose(vsh[v], np.asarray(arrays["sh"], np.float64)[around].mean(0), atol=1e-6)
 
     def test_the_drift_check_on_the_ball(self):
         """The trainer on float64 planes is the fixed path, tetref on render_geom's float32 planes is render_geom: the
@@ -3165,3 +3225,72 @@ class DistortionTest(unittest.TestCase):
         np.testing.assert_array_equal(img.numpy(), plain.numpy())
         self.assertEqual(tuple(dist.shape), (7, 7))
         self.assertTrue((dist >= 0).all() and (dist > 0).any())
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch; CPU only")
+class VertexColourTrainerTest(unittest.TestCase):
+    """trainer.render_vertex with per-vertex colour (decision 23): the effective colour fed to the unchanged kernels.
+    Torch backend here; the CUDA kernels' entry points are the same (calib_vcolour on the card)."""
+
+    def setUp(self):
+        import torch
+        import tetref
+        mesh, vlog, sh, cam = VDensityTest.case(11, points=14, size=9)
+        self.mesh, self.cam, self.vlog, self.sh = mesh, cam, vlog, sh
+        self.vsh = np.random.default_rng(5).normal(0.0, 0.3, (len(mesh.vertices), 4, 3))
+        self.vsh[:, 0] += 0.2
+        self.prep = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                                   dtype=torch.float64)
+
+    def test_the_image_and_gradients_are_vdensitys(self):
+        import torch
+        import trainer
+        import vdensity
+        p = {vdensity.KEY: torch.as_tensor(self.vlog), "vertex_sh": torch.as_tensor(self.vsh)}
+        with torch.no_grad():
+            torch.testing.assert_close(trainer.render_vertex(self.prep, p, self.cam, backend="torch"),
+                                       vdensity.render(self.prep, p, self.cam), atol=1e-12, rtol=0)
+        G = torch.as_tensor(np.random.default_rng(12).normal(0, 1, (9, 9, 3)))
+        grads = []
+        for f in (lambda q: trainer.render_vertex(self.prep, q, self.cam, backend="torch"),
+                  lambda q: vdensity.render(self.prep, q, self.cam)):
+            v = torch.tensor(self.vlog, requires_grad=True)
+            s = torch.tensor(self.vsh, requires_grad=True)
+            (f({vdensity.KEY: v, "vertex_sh": s}) * G).sum().backward()
+            grads.append((v.grad.clone(), s.grad.clone()))
+        (gv, gs), (wv, ws) = grads
+        self.assertGreater(float(wv.abs().max()), 1e-3)
+        torch.testing.assert_close(gv, wv, atol=1e-12, rtol=1e-9)
+        torch.testing.assert_close(gs, ws, atol=1e-12, rtol=1e-9)
+
+    def test_a_constant_colour_per_tet_is_the_tet_path(self):
+        """Book (2026-11-26): corner colours equal within each tet give the per-tet path's image, to rounding."""
+        import torch
+        import trainer
+        from tetref import vectorized as tv
+        origin, dirs, w2c, K = tv.camera_rays(self.cam, torch.float64, "cpu")
+        rgb = tv.colors(self.prep, torch.as_tensor(self.sh), origin)
+        args = (self.prep["normals"].contiguous(), self.prep["offsets"].contiguous(),
+                self.prep["heights"].contiguous(), self.prep["tets"], origin.contiguous(), dirs.contiguous(),
+                tv.screen_boxes(self.prep, w2c, K, 9, 9), 9, 9, 1.0, "torch")
+        v = torch.as_tensor(self.vlog)
+        with torch.no_grad():
+            per_tet = trainer.VertexComposite.apply(v, rgb.contiguous(), *args)
+            corners = trainer.VertexComposite.apply(v, rgb[:, None, :].expand(-1, 4, -1).contiguous(), *args)
+        torch.testing.assert_close(corners, per_tet, atol=1e-14, rtol=0)
+
+    def test_the_small_slope_branch_has_its_gradient(self):
+        import torch
+        import vdensity
+        X = torch.tensor([1e-6, 0.3, 2.0, 40.0, 0.0], dtype=torch.float64, requires_grad=True)
+        q = torch.tensor([0.01, -0.04, 0.03, -0.02, 0.001], dtype=torch.float64, requires_grad=True)
+        self.assertTrue(torch.autograd.gradcheck(vdensity.mean_transmittance_small, (X, q), eps=1e-7, atol=1e-8))
+
+    def test_e1s_is_scipys(self):
+        import torch
+        import lindens
+        import vdensity
+        z = np.concatenate([np.geomspace(1e-12, 49.99, 300), -np.geomspace(1e-12, 49.99, 300),
+                            [50.0, -50.0, 80.0, -80.0, 1e3, -1e3, 0.999999, 1.0, 1.000001]])
+        got = vdensity._e1s_forward(torch.tensor(z)).numpy()
+        np.testing.assert_allclose(got, lindens.e1s_numpy(z), rtol=1e-13)

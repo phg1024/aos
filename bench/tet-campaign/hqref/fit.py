@@ -119,9 +119,10 @@ RECIPE = {
     # Where the density lives (decision 21; vdensity.py, MEMO-edges.md lever 1): "tet", one per tet as tetref's; or
     # "vertex", a log density per mesh vertex, interpolated inside each tet (sigma log-linear along a ray), saved as
     # vdensity's model and rendered by trainer.render_vertex. "vertex" takes density_param "log" (the parameter is
-    # the log density itself), the tet colour layout, the trainer, and no moving vertices, tv or corner switch. With
-    # refinement, an added vertex takes the field's log density at its point, the density demand is each tet's mean
-    # over its corners, and the probe, the opacity and the placement read the field (Fit.density_params, Fit.sigma).
+    # the log density itself), the tet colour layout or (decision 23) the vertex one, the trainer, and no moving
+    # vertices, tv or corner switch. With refinement, an added vertex takes the field's log density (and, with vertex
+    # colour, its SH) at its point, the density demand is each tet's mean over its corners, and the probe, the
+    # opacity and the placement read the field (Fit.density_params, Fit.sigma).
     "density_layout": "tet",
 }
 MASK_STOP = 50
@@ -239,10 +240,10 @@ def check(recipe: dict) -> None:
     if recipe["density_layout"] not in ("tet", "vertex"):
         raise ValueError("density_layout is tet or vertex")
     if recipe["density_layout"] == "vertex" and (
-            recipe["density_param"] != "log" or recipe["color"] != "tet" or recipe["renderer"] == "tetref"
+            recipe["density_param"] != "log" or recipe["renderer"] == "tetref"
             or recipe["vertices"] is not None or recipe["tv"] is not None or c is not None):
-        raise ValueError("density_layout vertex: density_param log, tet colour, the trainer (cuda or torch), and no "
-                         "vertices, tv or corner_at")
+        raise ValueError("density_layout vertex: density_param log, the trainer (cuda or torch), and no vertices, tv "
+                         "or corner_at (colour tet, or vertex: decision 23)")
 
 
 def refine_at(recipe: dict) -> list:

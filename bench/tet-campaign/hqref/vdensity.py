@@ -18,7 +18,9 @@ layout(params): "tet" (tetref's "density") or "vertex" ("vertex_log_density"), e
 save_model(path, params, meta): tetloop's file (tetloop.load_model reads either layout), meta density "vertex".
 render(mesh, params, camera): a "tet" model is tetref.render itself (the same call, the same image); a "vertex"
 model goes through tetref's own pieces (camera_rays, screen_boxes, band_pairs, segments, plane_barycentrics,
-order, runs, the float64 scan), with tau from the vertex field, and only the "sh" colour layout.
+order, runs, the float64 scan), with tau from the vertex field, in the "sh" colour layout or (decision 23) the
+"vertex_sh" one: each corner's colour at the direction to its vertex, linear along a segment, which adds
+T [c_in (A - B) + c_out B] with segment_b's exact B (pure torch: e1s runs on the card).
 oracle_render(...): ray by ray and tet by tet, the segment from spec.segment_barycentric (barycentric coordinates,
 not face planes: an independent route), for tests on small meshes.
 """
@@ -40,6 +42,7 @@ KEY = "vertex_log_density"
 LOG_MAX = 30.0
 PHI_SERIES = 1e-4
 LAYOUTS = ("tet", "vertex")
+COLORS = ("tet", "vertex")  # the colour layouts over the vertex field: per tet (sh), per vertex (vertex_sh)
 
 
 def layout(params: dict) -> str:
@@ -52,21 +55,25 @@ def layout(params: dict) -> str:
 
 def save_model(path: Path, params: dict, meta: dict) -> None:
     """A model file tetloop.load_model reads: a "tet" model through tetloop.save_model; a "vertex" model as KEY
-    (float32 [V]) and "sh" (float32 [T, 4, 3]) beside the same meta, marked density "vertex"."""
+    (float32 [V]) and its colour, "sh" (float32 [T, 4, 3]) or "vertex_sh" ([V, 4, 3]), beside the same meta, marked
+    density "vertex" and its colour layout."""
     import json
     import tetloop
     if layout(params) == "tet":
         tetloop.save_model(path, params, meta)
         return
     vlog = np.asarray(params[KEY], np.float32)
-    if spec.color_kind(params) != "tet":
-        raise ValueError(f"{KEY} takes the per-tet colour layout (sh) only")
-    sh = np.asarray(params["sh"], np.float32)
-    if vlog.ndim != 1 or sh.ndim != 3 or sh.shape[1:] != (4, 3):
-        raise ValueError(f"shapes {vlog.shape} and {sh.shape}: {KEY} [V], sh [T, 4, 3]")
+    kind = spec.color_kind(params)
+    if kind not in COLORS:
+        raise ValueError(f"{KEY} takes the colour layouts {COLORS}")
+    key = spec.COLOR_KEYS[kind]
+    sh = np.asarray(params[key], np.float32)
+    if vlog.ndim != 1 or sh.ndim != 3 or sh.shape[1:] != (4, 3) or (kind == "vertex" and len(sh) != len(vlog)):
+        lead = "V" if kind == "vertex" else "T"
+        raise ValueError(f"shapes {vlog.shape} and {sh.shape}: {KEY} [V], {key} [{lead}, 4, 3]")
     with open(path, "wb") as f:
-        np.savez(f, **{KEY: vlog, "sh": sh},
-                 meta=np.array(json.dumps(dict(meta, format=tetloop.MODEL_FORMAT, color="tet", density="vertex"),
+        np.savez(f, **{KEY: vlog, key: sh},
+                 meta=np.array(json.dumps(dict(meta, format=tetloop.MODEL_FORMAT, color=kind, density="vertex"),
                                           sort_keys=True)))
 
 
@@ -100,6 +107,177 @@ def segment_tau(length, l_in, l_out):
     return length.double() * torch.exp(a) * phi(b - a)
 
 
+# --- per-vertex colour over the vertex field (decision 23; lindens.py's derivation): the linear-colour term B --------
+
+Q_SMALL = 0.05  # |l_out - l_in| under this: B's series in q, to n = 8 (lindens.segment_b's)
+E1_ASYMPTOTIC = 50.0
+EULER_GAMMA = 0.5772156649015329
+E1_SERIES_BELOW = 1.0  # 0 < z under this: E1's power series; from it to E1_ASYMPTOTIC its continued fraction
+E1_FRACTION_TERMS = 80
+EI_SERIES_TERMS = 140  # Ei(x)'s series for 0 < x < E1_ASYMPTOTIC: the terms x^k / (k k!) are past their peak by then
+
+
+def _e1s_forward(z):
+    """exp(z) E1(z) of a float64 tensor (any device), E1's real continuation -Ei(-z) for z < 0; z != 0. Each branch
+    runs on its own elements: the asymptotic series at |z| >= E1_ASYMPTOTIC, the power series under E1_SERIES_BELOW,
+    the continued fraction (modified Lentz, fixed terms) between, and Ei's series for -E1_ASYMPTOTIC < z < 0."""
+    import torch
+    out = torch.empty_like(z)
+    big = z.abs() >= E1_ASYMPTOTIC
+    if big.any():
+        zb = z[big]
+        acc, term = torch.ones_like(zb), torch.ones_like(zb)
+        for n in range(1, 13):
+            term = term * n / (-zb)
+            acc = acc + term
+        out[big] = acc / zb
+    small = (z > 0) & (z < E1_SERIES_BELOW)
+    if small.any():
+        zs = z[small]
+        acc, term = torch.zeros_like(zs), torch.ones_like(zs)
+        for k in range(1, 26):
+            term = term * (-zs) / k
+            acc = acc + term / k
+        out[small] = torch.exp(zs) * (-EULER_GAMMA - torch.log(zs) - acc)
+    mid = (z >= E1_SERIES_BELOW) & ~big
+    if mid.any():
+        zm = z[mid]
+        b = zm + 1.0
+        c = torch.full_like(zm, 1e300)
+        d = 1.0 / b
+        h = d.clone()
+        for i in range(1, E1_FRACTION_TERMS):
+            an = -float(i * i)
+            b = b + 2.0
+            d = 1.0 / (an * d + b)
+            c = b + an / c
+            h = h * (c * d)
+        out[mid] = h
+    neg = (z < 0) & ~big
+    if neg.any():
+        x = -z[neg]
+        acc, term = torch.zeros_like(x), torch.ones_like(x)
+        for k in range(1, EI_SERIES_TERMS):
+            term = term * x / k
+            acc = acc + term / k
+        out[neg] = -torch.exp(-x) * (EULER_GAMMA + torch.log(x) + acc)
+    return out
+
+
+_E1S = None
+
+
+def e1s(z):
+    """exp(z) E1(z), differentiable: d/dz = e1s(z) - 1/z. Pure torch, so it runs where z is (the card)."""
+    global _E1S
+    import torch
+    if _E1S is None:
+        class E1S(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                v = _e1s_forward(x)
+                ctx.save_for_backward(x, v)
+                return v
+
+            @staticmethod
+            def backward(ctx, g):
+                x, v = ctx.saved_tensors
+                return g * (v - 1.0 / x)
+        _E1S = E1S
+    return _E1S.apply(z)
+
+
+def moments(X, n_max: int = 8) -> list:
+    """[m_0 .. m_n_max] of float64 X >= 0: m_n = int_0^1 v^n exp(-X v) dv (a Taylor series under 1, else the upward
+    recurrence)."""
+    import torch
+    small = X < 1.0
+    xs = torch.where(small, X, torch.zeros_like(X))
+    xb = torch.where(small, torch.ones_like(X), X)
+    series = []
+    for n in range(n_max + 1):
+        term, acc = torch.ones_like(xs), torch.zeros_like(xs)
+        for j in range(21):
+            acc = acc + term / (n + j + 1)
+            term = term * (-xs) / (j + 1)
+        series.append(acc)
+    ex = torch.exp(-xb)
+    rec = [-torch.expm1(-xb) / xb]
+    for n in range(1, n_max + 1):
+        rec.append((n * rec[-1] - ex) / xb)
+    return [torch.where(small, a, b) for a, b in zip(series, rec)]
+
+
+def dphi(x):
+    """phi'(x) = (e^x (x - 1) + 1) / x^2, 1/2 + x/3 + x^2/8 under PHI_SERIES."""
+    import torch
+    small = x.abs() < PHI_SERIES
+    safe = torch.where(small, torch.ones_like(x), x)
+    return torch.where(small, 0.5 + x / 3 + x * x / 8, (torch.exp(safe) * (safe - 1) + 1) / (safe * safe))
+
+
+_MSMALL = None
+
+
+def mean_transmittance_small(X, q):
+    """(1/L) int_0^L exp(-tau(s)) ds for |q| < Q_SMALL: phi(q) sum_{n<=8} (-expm1(q))^n m_n(X), as a Function whose
+    backward is closed form (dm_n/dX = -m_{n+1}) and keeps only X and q, so a band's graph stays small."""
+    global _MSMALL
+    import torch
+    if _MSMALL is None:
+        class MSmall(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, X, q):
+                m = moments(X, 8)
+                eps = torch.expm1(q)
+                ctx.save_for_backward(X, q)
+                return phi(q) * sum((-eps) ** n * m[n] for n in range(9))
+
+            @staticmethod
+            def backward(ctx, g):
+                X, q = ctx.saved_tensors
+                m = moments(X, 9)
+                eps = torch.expm1(q)
+                ph = phi(q)
+                d_x = -ph * sum((-eps) ** n * m[n + 1] for n in range(9))
+                d_q = (dphi(q) * sum((-eps) ** n * m[n] for n in range(9))
+                       - ph * torch.exp(q) * sum(n * (-eps) ** (n - 1) * m[n] for n in range(1, 9)))
+                return g * d_x, g * d_q
+        _MSMALL = MSmall
+    return _MSMALL.apply(X, q)
+
+
+def segment_b(length, l_in, l_out):
+    """(X, B) in float64: a segment's optical depth and its linear-colour term B = (1/L) int_0^L exp(-tau(s)) ds -
+    exp(-X), exact for log-linear density (lindens.py's docstring): [e1s(z1) - exp(-X) e1s(z2)] / q, z1 = L sigma_in /
+    q, z2 = z1 exp(q), q = l_out - l_in, and under |q| < Q_SMALL phi(q) sum_n (-expm1(q))^n m_n(X). A segment adds
+    T [c_in (A - B) + c_out B], A = 1 - exp(-X)."""
+    import torch
+    a = l_in.double().clamp(-LOG_MAX, LOG_MAX)
+    q = l_out.double().clamp(-LOG_MAX, LOG_MAX) - a
+    p = length.double() * torch.exp(a)
+    X = p * phi(q)
+    small = q.abs() < Q_SMALL
+    qs = torch.where(small, q, torch.zeros_like(q))
+    xs = torch.where(small, X, torch.zeros_like(X))
+    mean_t = mean_transmittance_small(xs, qs)
+    qe = torch.where(small, torch.ones_like(q), q)
+    z1 = torch.where(small, torch.ones_like(q), p / qe)
+    z2 = torch.where(small, torch.full_like(q, 2.0), z1 * torch.exp(qe))
+    xe = torch.where(small, torch.ones_like(X), X)
+    mean_e = (e1s(z1) - torch.exp(-xe) * e1s(z2)) / qe
+    return X, torch.where(small, mean_t, mean_e) - torch.exp(-X)
+
+
+def colour_ratio(X, B):
+    """B / A in [0, 1] (A = 1 - exp(-X)): the weight of c_out in the segment's effective colour c_in + (c_out - c_in)
+    B / A; 1/2 where A underflows (the segment adds nothing then)."""
+    import torch
+    A = -torch.expm1(-X)
+    ok = A > 1e-300
+    return torch.where(ok, B / torch.where(ok, A, torch.ones_like(A)), torch.full_like(A, 0.5)).clamp(0.0, 1.0)
+
+
 def end_logs(mesh: dict, vertex_log, tet, lam_in, lam_out):
     """(l_in, l_out) of each segment from its tet's four vertex values and its entry and exit barycentrics."""
     corners = vertex_log.clamp(-LOG_MAX, LOG_MAX)[mesh["tets"][tet]]  # [M, 4]: clamped per vertex, then interpolated
@@ -115,15 +293,16 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
     sort = tv.SORT if sort is None else sort
     if layout(params) == "tet":
         return tv.render(mesh, params, camera, background, chunk_rows, sort)
-    if spec.color_kind(params) != "tet":
-        raise ValueError(f"{KEY} takes the per-tet colour layout (sh) only")
+    kind = spec.color_kind(params)
+    if kind not in COLORS:
+        raise ValueError(f"{KEY} takes the colour layouts {COLORS}")
     vlog = params[KEY]
-    sh = params["sh"]
+    sh = params[spec.COLOR_KEYS[kind]]
     dtype, device = sh.dtype, sh.device
     W, H = int(camera["width"]), int(camera["height"])
     origin, dirs, w2c, K = tv.camera_rays(camera, dtype, device)
     c0, c1, r0, r1 = tv.screen_boxes(mesh, w2c, K, W, H)
-    rgb = tv.colors(mesh, sh, origin)
+    rgb = tv.colors(mesh, sh, origin) if kind == "tet" else tv.corner_colors(mesh, params, "vertex", origin)
     bands = []
     for row0 in range(0, H, chunk_rows):
         row1 = min(row0 + chunk_rows, H)
@@ -137,10 +316,22 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
             pix, tet, length, lam_in, lam_out = pix[o] - row0 * W, tet[o], length[o], lam_in[o], lam_out[o]
             first, run = tv.runs(pix)
         l_in, l_out = end_logs(mesh, vlog, tet, lam_in.to(vlog.dtype), lam_out.to(vlog.dtype))
-        tau = segment_tau(length, l_in, l_out)
+        if kind == "tet":
+            tau = segment_tau(length, l_in, l_out)
+        else:
+            tau, B = segment_b(length, l_in, l_out)
         log_t, total = tv.log_transmittance_float64(tau, first, run)
-        weight = (torch.exp(log_t) * -torch.expm1(-tau)).to(dtype)
-        image = torch.zeros(n_pixels, 3, dtype=dtype, device=device).index_add(0, pix, weight[:, None] * rgb[tet])
+        if kind == "tet":
+            weight = (torch.exp(log_t) * -torch.expm1(-tau)).to(dtype)
+            seg = weight[:, None] * rgb[tet]
+        else:  # T [c_in (A - B) + c_out B]
+            trans = torch.exp(log_t)
+            corners = rgb[tet]
+            c_in = (lam_in.to(dtype)[:, :, None] * corners).sum(1)
+            c_out = (lam_out.to(dtype)[:, :, None] * corners).sum(1)
+            seg = ((trans * (-torch.expm1(-tau) - B)).to(dtype)[:, None] * c_in
+                   + (trans * B).to(dtype)[:, None] * c_out)
+        image = torch.zeros(n_pixels, 3, dtype=dtype, device=device).index_add(0, pix, seg)
         left = torch.zeros(n_pixels, dtype=total.dtype, device=device).index_add(0, pix[first], total)
         bands.append(image + background * torch.exp(-left).to(dtype)[:, None])
     return torch.cat(bands).reshape(H, W, 3)
