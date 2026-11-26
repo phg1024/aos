@@ -570,7 +570,7 @@ are unchanged. hqref/vdensity.py is the staged form, with its oracle.
 4. **The format name.** I propose MODEL_FORMAT stays "aos-ch13-tet-1", with a meta "density" key of "tet" or
    "vertex". A missing key means "tet", so Part 1's frozen models still load. The alternative is a new
    "aos-ch13-tet-2" for vertex models only.
-5. **The margin and the bake (a question for Part 2, not the port).**
+5. **The margin and the bake (a question for Part 2, not the port).** Resolved by decision 24; see "Decision 24" below.
    - The 5% margin in PSNR is about 1.5 to 1.6 dB at lego's and ficus's levels.
    - A per-tet model trained on the same mesh is about 1.1 dB under vden (the sanity pair). A bake followed by a
      per-tet re-fit in prepare would likely land inside the margin.
@@ -610,6 +610,39 @@ The fitter itself (fit.py, trainer.py with render_vertex, refine.py, the CUDA ke
 the freeze anyway (DESIGN.md, decision 19). Per-vertex density adds trainer.render_vertex, vdensity's maths and the
 refinement's interpolated new-vertex values to that move. Their tests are VDensityTest, VertexTrainerTest and the
 refine transfer tests, which move with them.
+
+### Decision 24: the photo bar becomes an offset (the user, 2026-11-26)
+
+Part 2's quality bar, per scene on the 200 test views: mean PSNR at least the reference's − 0.5 dB, and mean SSIM at
+least the reference's − 0.01. This replaces 0.95 × each from the new Part 2 freeze on. It changes inside the freeze,
+together with the per-vertex port, not before.
+
+Where the 0.95 lives today:
+
+| file | what carries 0.95 | change | tests |
+|---|---|---|---|
+| reference/photobar.py | BAR = 0.95 (:31); psnr_min = BAR × psnr, ssim_min = BAR × ssim (:71–72); the report's "bar" (:52) | PSNR_DROP_DB = 0.5 and SSIM_DROP = 0.01; psnr_min = psnr − 0.5, ssim_min = ssim − 0.01; "bar" becomes {"psnr_db": 0.5, "ssim": 0.01} | test_photobar (:42–43): the offsets on its fixture, and the report's bar field |
+| reference/guardcal.py | BAR = 0.95 (:73); scene["bar"] (:210); its report's text (:284, :308) | the same offsets, from photobar's constants, so the two can't disagree | test_guardcal (:149–152) |
+| reference/freezepkg.py | the docstring's "0.95 x each" (:44); photo_block (:345) only checks 0 < psnr_min < psnr and 0 < ssim_min < ssim | the text; photo_block also checks psnr − psnr_min = 0.5 and ssim − ssim_min = 0.01 (to rounding), so a bar measured under the old rule is refused | test_freezepkg (:318–320, :359): the fixture's rows and the new refusal |
+| reference/renderqual.py | text only: the docstring (:34) and a message (:305); it reads psnr_min and ssim_min from photo.json | the text | none beyond its existing ones |
+| reference/README.md | :94, "at least 0.95 x the reference model's own" | the offsets | – |
+| campaign/make_workflow.py | the agents' TASK text (:118), "at least 0.95 times the reference model's" | "within 0.5 dB PSNR and 0.01 SSIM of the reference model's" | any test that pins the TASK text or its hash |
+
+- gatefit.py does not carry it. Its quality bar is Part 1's fit gate, mean − max(margin, 3 sd), and it stays.
+- photobar, renderqual, freezepkg and the README are measured or frozen files, so the change is a new freeze by
+  definition. That is the one the port lands in.
+
+**What the bake measurement says under it** (PSNR binds; every bake's SSIM is within 0.01):
+
+| scene | volume bake | centroid bake | refit 5k |
+|---|---|---|---|
+| lego | −1.48, fails | −1.00, fails | −0.46, passes by 0.04 (still rising at 5k) |
+| ficus | −0.18, passes | −0.05, passes | −0.26, passes |
+| drums | −0.34, passes | −0.18, passes | −0.09, passes |
+
+So on lego, a candidate that bakes needs a refit in its prepare to pass, and a 5k one barely does. Ficus and
+drums pass with a plain centroid bake. A baked start2 would fail lego outright, which is one more reason for D2's
+native path.
 
 ### The bake, measured before the freeze (hqref only, no reference change)
 
