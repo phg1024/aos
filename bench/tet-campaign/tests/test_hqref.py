@@ -3296,3 +3296,27 @@ class VertexColourTrainerTest(unittest.TestCase):
                             [50.0, -50.0, 80.0, -80.0, 1e3, -1e3, 0.999999, 1.0, 1.000001]])
         got = vdensity._e1s_forward(torch.tensor(z)).numpy()
         np.testing.assert_allclose(got, lindens.e1s_numpy(z), rtol=1e-13)
+
+
+class StudyBudgetTest(unittest.TestCase):
+    """study.py's refine budget is derived from the guard (Book, 2026-11-26): no arm's budget leaves room for the
+    process's memory beyond reserved to reach LIMIT_MIB, and arm_plan refuses one that would."""
+
+    def test_the_budget_stays_under_the_guard(self):
+        import study
+        self.assertEqual(study.MAX_BUDGET_MIB, study.LIMIT_MIB - study.CONTEXT_MIB - study.BUDGET_MARGIN_MIB)
+        self.assertGreater(study.MAX_BUDGET_MIB, study.MIN_BUDGET_MIB)
+        for name in study.ARMS:
+            r = study.arm_plan(name)["merged"]["refine"]
+            if r is not None:
+                self.assertLessEqual(r["budget_mib"] + study.CONTEXT_MIB, study.LIMIT_MIB, name)
+        self.assertEqual(study.arm_plan("refine-js-logd-vden")["merged"]["refine"]["budget_mib"],
+                         study.MAX_BUDGET_MIB)
+        old = study.ARMS["refine-js-logd-vden"]
+        study.ARMS["refine-js-logd-vden"] = dict(old, recipe=dict(old["recipe"], refine=dict(
+            old["recipe"]["refine"], budget_mib=8200)))
+        try:
+            with self.assertRaisesRegex(ValueError, "MAX_BUDGET_MIB"):
+                study.arm_plan("refine-js-logd-vden")
+        finally:
+            study.ARMS["refine-js-logd-vden"] = old

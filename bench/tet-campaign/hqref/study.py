@@ -79,6 +79,19 @@ TIMING_VIEWS = 24
 # A refine budget below this cannot grow the reference's first mesh at all: fixed-200k-lego's measured peak, 4792 MiB
 # reserved at 1.34M tets (64ecd04).
 MIN_BUDGET_MIB = 4800
+# The card memory a fit's process holds beyond PyTorch's reserved pool (the CUDA context and the extension): NVML's
+# peak less the fit's largest stage torch_peak_reserved_mib, 232 MiB on each of the three vden arms on 515de92 (lego
+# 7016 - 6784, ficus 6896 - 6664, drums 7536 - 7304). The re-mesh budget (refine.growth_plan) reads reserved and the
+# guard (watched, memcap) the whole process, so a budget over LIMIT_MIB - CONTEXT_MIB lets a stage grow into the
+# guard: refine-js-logd-vden-ship on b13c970 (fresh_stage_memory, budget 8200) was killed at NVML 8084 MiB in stage 4
+# at 3.41M tets (Book, 2026-11-26). The stale peak had held lego, ficus and drums under it. A stage's reserved peak
+# has come in under its projection (the stage before's peak times the growth) every time: drums stage 6 7304
+# against 8200, lego 6784 against 8200, ship stages 1 to 3 5776, 6034 and 6832 against 8200, 8086 and 8200, and
+# ship's stage 4 had about 7852 reserved (8084 less the context) when it was killed, against 8198. So
+# BUDGET_MARGIN_MIB covers a stage that meets its projection, plus reserved's block rounding.
+CONTEXT_MIB = 232
+BUDGET_MARGIN_MIB = 168
+MAX_BUDGET_MIB = LIMIT_MIB - CONTEXT_MIB - BUDGET_MARGIN_MIB  # 7600
 FORMAT = "aos-ch13-hqref-study-1"
 
 ARMS = {
@@ -241,12 +254,12 @@ ARMS.update({
     # scratch, no refinement): vertex 32.930 test against tet 31.825 (+1.105; edges +0.89, inside +0.75, held-out
     # +1.29), 0.4436 s/it against 0.1779, peak allocated 6686 MiB (calib_vertex: 6749). The budget check reads a
     # refinement stage's reserved peak: logd's at 6.0M is 6362 MiB, plus calib's vertex excess (+1762) is about
-    # 8124, so budget_mib 8200 (Book, 2026-11-25: under Ray's 8500 reservation on the card) lets lego reach about
-    # 6M; under 6800 it would have capped near 4.7M. Ship, budget-capped at 4.2M under logd, would cap lower again
-    # (not measured). fit_seconds: logd's loop shape (first 10k at 0.72 of the steady rate) at 0.4436 s/it is about
+    # 8124, so budget_mib was 8200 (Book, 2026-11-25) for lego, ficus and drums (515de92, held under the guard by the
+    # stale peak: NVML 7016, 6896, 7536). From 2026-11-26 it is MAX_BUDGET_MIB, 7600: at 8200 ship grew into the
+    # guard under fresh_stage_memory. fit_seconds: logd's loop shape (first 10k at 0.72 of the steady rate) at 0.4436 s/it is about
     # 16.5k s, with re-mesh and snapshot overhead about 17k; 26000 is 1.5x that.
     "refine-js-logd-vden": {"recipe": dict(_JS, density_param="log", density_layout="vertex",
-                                           refine=dict(_JS["refine"], place="error", budget_mib=8200)),
+                                           refine=dict(_JS["refine"], place="error", budget_mib=MAX_BUDGET_MIB)),
                             "fit_seconds": 26000, "expect_tets": 6_000_000},
 })
 # Ficus (Book, 2026-11-22): refine-jit-sh1lo-ficus-r2 tested 25.85, its foliage semi-transparent; its re-meshes put
@@ -285,6 +298,9 @@ def arm_plan(name: str, iterations: int | None = None, snapshots: list | None = 
     if r is not None and r["budget_mib"] < MIN_BUDGET_MIB:
         raise ValueError(f"refine budget {r['budget_mib']} MiB is under the first mesh's peak ({MIN_BUDGET_MIB}): "
                          "it would never grow")
+    if r is not None and r["budget_mib"] > MAX_BUDGET_MIB:
+        raise ValueError(f"refine budget {r['budget_mib']} MiB is over MAX_BUDGET_MIB ({MAX_BUDGET_MIB}): reserved plus "
+                         f"the process's {CONTEXT_MIB} MiB beyond it would reach the guard's {LIMIT_MIB}")
     arm.setdefault("test_views", None)
     arm.setdefault("train_views", 25)
     arm.setdefault("timing_views", TIMING_VIEWS)
