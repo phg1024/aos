@@ -6,7 +6,10 @@ Density layouts, each a log density (sigma = exp(l), l clamped to [-LOG_MAX, LOG
 - "tet": one l per tet (today's layout, rendered by the same code, so the gate compares layouts, not renderers);
 - "vertex": one l per mesh vertex; inside a tet l is the barycentric interpolation of its four vertices' l, so the
   field is continuous across faces and a boundary can sit anywhere inside a tet;
-- "corner": four l per tet, interpolated the same way but not shared: the sub-tet boundary without the coupling.
+- "corner": four l per tet, interpolated the same way but not shared: the sub-tet boundary without the coupling;
+- "p2": l on the P2 nodes, the V vertices then the E edge midpoints (p2_edges), shared, quadratic inside a tet
+  (p2_eval), so iso-surfaces curve and l can peak inside a tet; tau is exact through erf, erfcx or Dawson's integral
+  (p2_tau), with per-tet colour.
 Along a segment from entry to exit l is linear, l_in to l_out, so sigma is exp of a linear function and the
 segment's optical depth is exact: tau = length exp(l_in) phi(l_out - l_in), phi(x) = expm1(x) / x (1 at 0, its
 series near 0). Colour is per tet (degree-1 SH at the view direction to the centroid, tetref's "tet" layout), so a
@@ -45,7 +48,7 @@ import blender  # noqa: E402
 import errsplit  # noqa: E402
 import tetloop  # noqa: E402
 
-LAYOUTS = ("tet", "vertex", "corner")
+LAYOUTS = ("tet", "vertex", "corner", "p2")
 COLORS = ("tet", "vertex")
 LOG_MAX = 30.0
 PHI_SERIES = 1e-4  # |x| under this: phi's series
@@ -95,6 +98,173 @@ def segment_b(length, l_in, l_out):
     return vdensity.segment_b(length, l_in, l_out)
 
 
+# --- P2: quadratic log density on the 10 nodes of each tet (MEMO-edges.md's rim candidate 1, Book 2026-11-26) -------
+
+P2_EDGES = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
+C2_SMALL = 0.05  # |c2| under this: p2_tau's series in c2 (to c2^4 / 4!; the rest under 1e-9 of the integral)
+DAWSON_SERIES_BELOW = 7.0
+
+
+def p2_edges(tets: np.ndarray) -> tuple[np.ndarray, int]:
+    """([T, 6] int64 edge index of each tet's P2_EDGES, E): the mesh's unique edges, shared by the tets around them;
+    the P2 nodes are the V vertices then the E edge midpoints."""
+    tets = np.asarray(tets, np.int64)
+    pairs = np.stack([np.sort(tets[:, [i, j]], axis=1) for i, j in P2_EDGES], axis=1)  # [T, 6, 2]
+    uniq, inv = np.unique(pairs.reshape(-1, 2), axis=0, return_inverse=True)
+    return inv.reshape(-1, 6).astype(np.int64), len(uniq)
+
+
+def p2_eval(prepared: dict, nodes, tet, lam):
+    """l at barycentrics lam [M, 4] of tets tet [M]: sum_i l_i lam_i (2 lam_i - 1) + sum_e 4 l_e lam_a lam_b, the node
+    values clamped to [-LOG_MAX, LOG_MAX] first."""
+    import torch
+    V = len(prepared["vertices"])
+    n = nodes.clamp(-LOG_MAX, LOG_MAX)
+    lv = n[prepared["tets"][tet]]  # [M, 4]
+    le = n[V + prepared["p2_edges"][tet]]  # [M, 6]
+    lam = lam.to(n.dtype)
+    out = (lv * lam * (2 * lam - 1)).sum(1)
+    for k, (i, j) in enumerate(P2_EDGES):
+        out = out + 4 * le[:, k] * lam[:, i] * lam[:, j]
+    return out
+
+
+def _dawson_forward(x):
+    """Dawson's integral D(x) = exp(-x^2) int_0^x exp(t^2) dt (float64): its positive series exp(-x^2) sum x^(2n+1) /
+    (n! (2n + 1)) under DAWSON_SERIES_BELOW, the asymptotic (1 / 2x) sum (2n - 1)!! / (2x^2)^n beyond."""
+    import torch
+    out = torch.empty_like(x)
+    big = x.abs() >= DAWSON_SERIES_BELOW
+    if big.any():
+        xb = x[big]
+        acc, term = torch.ones_like(xb), torch.ones_like(xb)
+        for n in range(1, 13):
+            term = term * (2 * n - 1) / (2 * xb * xb)
+            acc = acc + term
+        out[big] = acc / (2 * xb)
+    if (~big).any():
+        xs = x[~big]
+        x2 = xs * xs
+        term, acc = xs.clone(), torch.zeros_like(xs)
+        for n in range(140):
+            acc = acc + term / (2 * n + 1)
+            term = term * x2 / (n + 1)
+        out[~big] = torch.exp(-x2) * acc
+    return out
+
+
+_DAWSON = None
+
+
+def dawson(x):
+    """D(x), differentiable: D'(x) = 1 - 2 x D(x)."""
+    global _DAWSON
+    import torch
+    if _DAWSON is None:
+        class Dawson(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, z):
+                v = _dawson_forward(z)
+                ctx.save_for_backward(z, v)
+                return v
+
+            @staticmethod
+            def backward(ctx, g):
+                z, v = ctx.saved_tensors
+                return g * (1 - 2 * z * v)
+        _DAWSON = Dawson
+    return _DAWSON.apply(x)
+
+
+def p2_tau(length, l0, lm, l1):
+    """Optical depth (float64) of segments whose log density is quadratic in u in [0, 1] through l0 (entry), lm (the
+    midpoint) and l1 (exit): L int_0^1 exp(c0 + c1 u + c2 u^2) du, exactly:
+    - |c2| < C2_SMALL: reversed where c1 > 0 so the linear term falls, L e^c0 sum_k c2^k / k! m_2k(-c1)
+      (vdensity.moments);
+    - c2 < 0 (concave, a = -c2): completing the square about u* = c1 / 2a, sqrt(pi / a) / 2 times
+      e^peak (erf(y1) - erf(y0)) when u* lies inside, else the erfcx difference of the end values;
+    - c2 > 0 (convex): (1 / sqrt(c2)) (e^l1 D(y1) - e^l0 D(y0)), D Dawson's integral, y = sqrt(|c2|) (u - u*)."""
+    import torch
+    import vdensity
+    l0, lm, l1 = l0.double(), lm.double(), l1.double()
+    c2 = 2 * (l0 + l1 - 2 * lm)
+    c1 = l1 - l0 - c2
+    one = torch.ones_like(c2)
+    small = c2.abs() < C2_SMALL
+    rev = c1 > 0
+    s0 = torch.where(rev, l1, l0)
+    s1 = torch.where(rev, -c1 - 2 * c2, c1)
+    c2s = torch.where(small, c2, torch.zeros_like(c2))
+    xs = torch.where(small, -s1, torch.zeros_like(s1))
+    m = vdensity.moments(xs, 8)
+    series = torch.exp(torch.where(small, s0, torch.zeros_like(s0))) * sum(
+        c2s ** k / math.factorial(k) * m[2 * k] for k in range(5))
+    conc = (~small) & (c2 < 0)
+    a = torch.where(conc, -c2, one)
+    us = torch.where(conc, c1 / (2 * a), 0.5 * one)
+    sa = torch.sqrt(a)
+    y0, y1 = -sa * us, sa * (1 - us)
+    inside = conc & (y0 < 0) & (y1 > 0)
+    before = conc & (y0 >= 0)
+    after = conc & (y1 <= 0)
+    zero = torch.zeros_like(c2)
+    peak = torch.where(inside, l0 + sa * sa * us * us, zero)  # l(u*) = l0 + a u*^2
+    v_in = torch.exp(peak) * (torch.erf(torch.where(inside, y1, one)) - torch.erf(torch.where(inside, y0, -one)))
+    e0 = torch.exp(torch.where(conc, l0, zero))
+    e1 = torch.exp(torch.where(conc, l1, zero))
+    v_before = e0 * torch.special.erfcx(torch.where(before, y0, zero)) - e1 * torch.special.erfcx(
+        torch.where(before, y1, zero))
+    v_after = e1 * torch.special.erfcx(torch.where(after, -y1, zero)) - e0 * torch.special.erfcx(
+        torch.where(after, -y0, zero))
+    concave = (math.sqrt(math.pi) / 2) / sa * torch.where(inside, v_in, torch.where(before, v_before, v_after))
+    conv = (~small) & (c2 > 0)
+    b = torch.where(conv, c2, one)
+    sb = torch.sqrt(b)
+    ub = torch.where(conv, -c1 / (2 * b), 0.5 * one)
+    z0, z1 = -sb * ub, sb * (1 - ub)
+    convex = (torch.exp(torch.where(conv, l1, zero)) * dawson(torch.where(conv, z1, one))
+              - torch.exp(torch.where(conv, l0, zero)) * dawson(torch.where(conv, z0, zero))) / sb
+    integral = torch.where(small, series, torch.where(conc, concave, convex))
+    return length.double() * integral
+
+
+def p2_stats(prepared: dict, nodes, steps: int = 6, opaque: float = 0.1) -> dict:
+    """Whether the quadratic part is used (Book, 2026-11-26): per tet, the edge nodes' departure from the linear
+    (vertex) interpolant, |l_e - (l_a + l_b) / 2|, and the field's maximum over a barycentric grid of the given steps
+    against its vertices' maximum. Over all tets and over the "active" ones (1 - exp(-sigma_max h) >= opaque, h the
+    tet's scale): the share with max departure over 1 (a strongly curved iso-surface, in log units) and with an
+    interior maximum more than 0.5 over every vertex's (a peak inside the tet: a sheet thinner than it)."""
+    import torch
+    import refine
+    V = len(prepared["vertices"])
+    tets = prepared["tets"]
+    n = nodes.detach().double().clamp(-LOG_MAX, LOG_MAX)
+    lv = n[tets]
+    le = n[V + prepared["p2_edges"]]
+    dev = torch.stack([(le[:, k] - (lv[:, i] + lv[:, j]) / 2).abs() for k, (i, j) in enumerate(P2_EDGES)], 1)
+    grid = np.array([(a, b, c, steps - a - b - c) for a in range(steps + 1) for b in range(steps + 1 - a)
+                     for c in range(steps + 1 - a - b)], np.float64) / steps
+    best = torch.full((len(tets),), -math.inf, dtype=torch.float64)
+    T = len(tets)
+    for g in grid:
+        lam = torch.as_tensor(np.broadcast_to(g, (T, 4)).copy())
+        best = torch.maximum(best, p2_eval(prepared, n, torch.arange(T), lam).double())
+    vmax = lv.max(1).values
+    h = torch.as_tensor(refine.tet_scale(prepared["vertices"].double().cpu().numpy(), tets.cpu().numpy()))
+    active = (-torch.expm1(-torch.exp(best) * h)) >= opaque
+    curved = dev.max(1).values > 1.0
+    peak = best > vmax + 0.5
+
+    def share(m, among):
+        k = int(among.sum())
+        return float((m & among).sum()) / k if k else 0.0
+    allt = torch.ones(T, dtype=torch.bool)
+    return {"tets": T, "active": int(active.sum()),
+            "curved_share": share(curved, allt), "curved_share_active": share(curved, active),
+            "peak_share": share(peak, allt), "peak_share_active": share(peak, active),
+            "departure_median_active": float(dev.max(1).values[active].median()) if active.any() else 0.0}
+
+
 def end_logs(prepared: dict, layout: str, logd, tet, lam_in, lam_out):
     """(l_in, l_out) of each segment, from its barycentrics at entry and exit."""
     if layout == "tet":
@@ -120,6 +290,8 @@ def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, bac
         boxes = trainer.widened(tv.screen_boxes(prepared, w2c, K, W, H), W, H)
     if color not in COLORS:
         raise ValueError(f"color is one of {COLORS}")
+    if layout == "p2" and color != "tet":
+        raise ValueError("p2 takes the tet colour layout")
     rgb = (tv.colors(prepared, sh, origin) if color == "tet" else
            tv.corner_colors(prepared, {"vertex_sh": sh}, "vertex", origin))  # [T, 3] or [T, 4, 3]
     out, dist = [], []
@@ -134,11 +306,16 @@ def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, bac
             g = pix + row0 * W
             _, _, _, nd, room = tv.segments(prepared, origin, dirs, g, tet, planes=True)
             lam_in, lam_out = tv.plane_barycentrics(prepared, tet, t_in, length, nd, room)
-        l_in, l_out = end_logs(prepared, layout, logd, tet, lam_in.to(logd.dtype), lam_out.to(logd.dtype))
-        if color == "tet":
-            tau = segment_tau(length, l_in, l_out)
+        if layout == "p2":
+            mid = (lam_in + lam_out) / 2
+            tau = p2_tau(length, p2_eval(prepared, logd, tet, lam_in), p2_eval(prepared, logd, tet, mid),
+                         p2_eval(prepared, logd, tet, lam_out))
         else:
-            tau, B = segment_b(length, l_in, l_out)
+            l_in, l_out = end_logs(prepared, layout, logd, tet, lam_in.to(logd.dtype), lam_out.to(logd.dtype))
+            if color == "tet":
+                tau = segment_tau(length, l_in, l_out)
+            else:
+                tau, B = segment_b(length, l_in, l_out)
         local, excl, total = trainer._scan(tau, starts, n_pixels)
         if color == "tet":
             w = (torch.exp(-excl) * -torch.expm1(-tau)).to(dtype)
@@ -177,8 +354,8 @@ def ray_distortion(w, mid, length, starts, n_pixels: int):
     return torch.zeros(n_pixels, dtype=w.dtype, device=w.device).index_add(0, pix, per)
 
 
-def initial(layout: str, n_tets: int, n_vertices: int, sigma0: float):
-    shape = {"tet": (n_tets,), "vertex": (n_vertices,), "corner": (n_tets, 4)}[layout]
+def initial(layout: str, n_tets: int, n_vertices: int, sigma0: float, n_edges: int = 0):
+    shape = {"tet": (n_tets,), "vertex": (n_vertices,), "corner": (n_tets, 4), "p2": (n_vertices + n_edges,)}[layout]
     return np.full(shape, np.log(sigma0), np.float32)
 
 
@@ -197,10 +374,14 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
     if color not in COLORS:
         raise ValueError(f"color is one of {COLORS}")
     prepared = tv.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+    n_edges = 0
+    if layout == "p2":
+        edges, n_edges = p2_edges(mesh.tets)
+        prepared["p2_edges"] = torch.as_tensor(edges)
     train = blender.load_split(scene_dir, "train", size)
     images = torch.as_tensor(train.images).float() / 255.0
     T, V = len(mesh.tets), len(mesh.vertices)
-    logd = torch.tensor(initial(layout, T, V, sigma0), requires_grad=True)
+    logd = torch.tensor(initial(layout, T, V, sigma0, n_edges), requires_grad=True)
     N = T if color == "tet" else V
     sh0 = torch.zeros((N, 1, 3), requires_grad=True)
     sh1 = torch.zeros((N, 3, 3), requires_grad=True)
@@ -310,4 +491,43 @@ def oracle_render(vertices, tets, vertex_log, vertex_sh, camera: dict, backgroun
                                                           limit=400)[0]
             transmittance *= math.exp(-tau(1.0))
         out[k] = acc + transmittance * background
+    return out.reshape(int(camera["height"]), int(camera["width"]), 3)
+
+
+def p2_oracle_render(vertices, tets, nodes, sh, camera: dict, background: float = 1.0) -> np.ndarray:
+    """[H, W, 3] float64 of P2 log density (nodes [V + E]: the vertices, then p2_edges' edges) with per-tet colour,
+    ray by ray and tet by tet (spec.segment_barycentric), each segment's optical depth by adaptive quadrature of
+    exp(l) along it, l the P2 interpolant at the segment's barycentrics (not p2_tau's closed form). For tests."""
+    from scipy import integrate
+    from tetref import spec
+    vertices = np.asarray(vertices, np.float64)
+    tets = np.asarray(tets)
+    edges, _ = p2_edges(tets)
+    n = np.clip(np.asarray(nodes, np.float64), -LOG_MAX, LOG_MAX)
+    V = len(vertices)
+    origin, dirs = spec.rays(camera)
+    view = vertices[tets].mean(axis=1) - origin
+    colour = spec.sh_color(sh, view / np.linalg.norm(view, axis=1, keepdims=True))
+
+    def l_at(t, lam):
+        out = float((n[tets[t]] * lam * (2 * lam - 1)).sum())
+        for k, (i, j) in enumerate(P2_EDGES):
+            out += 4 * n[V + edges[t, k]] * lam[i] * lam[j]
+        return out
+
+    out = np.empty((len(dirs), 3))
+    for p, d in enumerate(dirs):
+        segs = []
+        for t, tet in enumerate(tets):
+            seg = spec.segment_barycentric(vertices[tet], origin, d, full=True)
+            if seg is not None:
+                segs.append((seg[0], seg[1] - seg[0], t, seg[2], seg[3]))
+        segs.sort(key=lambda s: s[0])
+        acc, transmittance = np.zeros(3), 1.0
+        for _, length, t, lam_in, lam_out in segs:
+            tau = length * integrate.quad(lambda u: math.exp(l_at(t, lam_in + u * (lam_out - lam_in))), 0.0, 1.0,
+                                          epsabs=0.0, epsrel=1e-11, limit=400)[0]
+            acc += transmittance * -math.expm1(-tau) * colour[t]
+            transmittance *= math.exp(-tau)
+        out[p] = acc + transmittance * background
     return out.reshape(int(camera["height"]), int(camera["width"]), 3)

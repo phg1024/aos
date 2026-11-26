@@ -8,7 +8,8 @@ on test, the fitted train views and the held-out ones. CPU only. Two kinds of ru
 - base: fit.py's recipe as on lego (log density, jitter, error placement, held-out views edgeball.HOLD, refinement
   to max_tets, the torch trainer), the snapshot scored with score.py (split renders kept) and errsplit;
 - layout: lindens.fit_frozen of one density layout (and colour layout, --color) from scratch on a base run's final
-  mesh, scored by lindens; the row adds each part's edges split into rim and interior (lindens.edge_parts).
+  mesh, scored by lindens; the row adds each part's edges split into rim and interior (lindens.edge_parts), and for
+  the p2 layout lindens.p2_stats (whether the quadratic part is used).
 
 Calibration (before any lever is gated; Book's criteria): base at the chosen size shows lego's signature: edges
 at least 80% of test error, an edge train-to-held-out gap of at least 3 dB, and 1.25 times the tets within 0.2 dB on
@@ -85,6 +86,8 @@ def layout(root: Path, base_run: Path, layout_name: str, seed: int, iterations: 
                                        None if v["psnr"] is None else round(v["psnr"], 2)]
                                    for k, v in res["edge_parts"].items()}
     extra = {}
+    if layout_name == "p2":
+        extra["p2_stats"] = lindens.p2_stats(r["prepared"], r["logd"])
     if distortion > 0:
         d = r["distortion"]
         extra = {"distortion": distortion, "distortion_mean": {"first_100": sum(d[:100]) / max(len(d[:100]), 1),

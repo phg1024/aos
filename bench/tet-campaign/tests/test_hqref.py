@@ -3320,3 +3320,106 @@ class StudyBudgetTest(unittest.TestCase):
                 study.arm_plan("refine-js-logd-vden")
         finally:
             study.ARMS["refine-js-logd-vden"] = old
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch; CPU only")
+class P2DensityTest(unittest.TestCase):
+    """lindens' P2 layout (MEMO-edges.md's rim candidate 1): quadratic log density on vertex and edge nodes, its
+    optical depth exact, the render against a quadrature oracle, a linear P2 field equal to the vertex layout."""
+
+    def setup_case(self, seed):
+        import torch
+        import tetref
+        import lindens
+        mesh, vlog, _, cam, rng = VertexColourTest.case(seed)
+        edges, E = lindens.p2_edges(mesh.tets)
+        T = len(mesh.tets)
+        sh = rng.normal(0.0, 0.3, (T, 4, 3))
+        sh[:, 0] += 0.2
+        prepared = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                                  dtype=torch.float64)
+        prepared["p2_edges"] = torch.as_tensor(edges)
+        return mesh, vlog, sh, cam, rng, edges, E, prepared
+
+    def test_the_edges_are_shared(self):
+        import lindens
+        mesh, *_ = self.setup_case(0)
+        edges, E = lindens.p2_edges(mesh.tets)
+        self.assertEqual(edges.shape, (len(mesh.tets), 6))
+        self.assertEqual(int(edges.max()) + 1, E)
+        self.assertLess(E, 6 * len(mesh.tets))  # interior edges are shared
+        a, b = lindens.P2_EDGES[0]
+        t = 0
+        pair = tuple(sorted(mesh.tets[t, [a, b]]))
+        for u in range(len(mesh.tets)):
+            for k, (i, j) in enumerate(lindens.P2_EDGES):
+                if tuple(sorted(mesh.tets[u, [i, j]])) == pair:
+                    self.assertEqual(edges[u, k], edges[t, 0])
+
+    def test_tau_is_exact(self):
+        import torch
+        import lindens
+        from scipy import integrate, special
+        x = np.concatenate([np.linspace(-15, 15, 301), [6.999, 7.0, 7.001, -7.0]])
+        np.testing.assert_allclose(lindens._dawson_forward(torch.tensor(x)).numpy(), special.dawsn(x), rtol=1e-12,
+                                   atol=1e-300)
+        d = torch.float64
+        for L in (0.01, 1.0):
+            for l0 in (-30.0, 0.0, 20.0):
+                for c1 in (-40.0, -0.01, 0.0, 3.0, 40.0):
+                    for c2 in (-60.0, -1.0, -0.04, 0.0, 1e-4, 0.06, 8.0, 60.0):
+                        l1, lm = l0 + c1 + c2, l0 + c1 / 2 + c2 / 4
+                        if max(abs(l0), abs(l1), abs(lm)) > 30:
+                            continue
+                        got = lindens.p2_tau(*(torch.tensor([v], dtype=d) for v in (L, l0, lm, l1))).item()
+                        pts = [min(max(-c1 / (2 * c2), 0.0), 1.0)] if c2 else None
+                        want = L * integrate.quad(lambda u: math.exp(l0 + c1 * u + c2 * u * u), 0, 1, epsabs=0,
+                                                  epsrel=1e-13, limit=500, points=pts)[0]
+                        self.assertLess(abs(got - want) / want, 1e-9, (L, l0, c1, c2))
+        args = [torch.tensor(v, dtype=d, requires_grad=True) for v in
+                ([0.1, 0.4, 0.2, 0.3, 0.5], [0.0, -2.0, 1.0, 0.3, -1.0], [1.5, -1.0, 1.01, 2.0, -0.5],
+                 [0.5, 2.0, 1.02, -1.0, 3.0])]
+        self.assertTrue(torch.autograd.gradcheck(lindens.p2_tau, args, eps=1e-6, atol=1e-7))
+        z = torch.tensor([0.1, 3.0, 6.9, 7.1, 20.0, -2.0], dtype=d, requires_grad=True)
+        self.assertTrue(torch.autograd.gradcheck(lindens.dawson, (z,), eps=1e-6, atol=1e-7))
+
+    def test_the_render_is_the_oracle_and_linear_p2_is_the_vertex_layout(self):
+        import torch
+        import lindens
+        for seed in (0, 1, 2):
+            mesh, vlog, sh, cam, rng, edges, E, prepared = self.setup_case(seed)
+            nodes = np.concatenate([vlog, rng.normal(0.0, 1.5 if seed < 2 else 4.0, E)])
+            img = lindens.render(prepared, "p2", torch.as_tensor(nodes), torch.as_tensor(sh), cam).numpy()
+            ora = lindens.p2_oracle_render(mesh.vertices, mesh.tets, nodes, sh, cam)
+            self.assertGreater(np.abs(ora - 1.0).max(), 0.3)
+            np.testing.assert_allclose(img, ora, atol=1e-10)
+            pairs = np.unique(np.stack([np.sort(mesh.tets[:, [i, j]], 1) for i, j in lindens.P2_EDGES], 1)
+                              .reshape(-1, 2), axis=0)
+            linear = np.concatenate([vlog, (vlog[pairs[:, 0]] + vlog[pairs[:, 1]]) / 2])
+            a = lindens.render(prepared, "p2", torch.as_tensor(linear), torch.as_tensor(sh), cam)
+            b = lindens.render(prepared, "vertex", torch.as_tensor(vlog), torch.as_tensor(sh), cam)
+            torch.testing.assert_close(a, b, atol=1e-12, rtol=0)
+        mesh, vlog, sh, cam, rng, edges, E, prepared = self.setup_case(0)
+        nodes = torch.tensor(np.concatenate([vlog, rng.normal(0.0, 1.5, E)]), requires_grad=True)
+        small = dict(cam, width=4, height=4, K=blender.intrinsics(ANGLE, 4, 4))
+        self.assertTrue(torch.autograd.gradcheck(
+            lambda n: lindens.render(prepared, "p2", n, torch.as_tensor(sh), small), (nodes,), eps=1e-6, atol=1e-6))
+        with self.assertRaises(ValueError):
+            lindens.render(prepared, "p2", nodes, torch.as_tensor(sh), cam, color="vertex")
+
+    def test_stats_see_curvature_and_peaks(self):
+        import torch
+        import lindens
+        mesh, vlog, sh, cam, rng, edges, E, prepared = self.setup_case(1)
+        pairs = np.unique(np.stack([np.sort(mesh.tets[:, [i, j]], 1) for i, j in lindens.P2_EDGES], 1)
+                          .reshape(-1, 2), axis=0)
+        flat = np.full(len(vlog) + E, 2.0)
+        st = lindens.p2_stats(prepared, torch.as_tensor(flat))
+        self.assertEqual((st["curved_share"], st["peak_share"]), (0.0, 0.0))
+        self.assertEqual(st["tets"], len(mesh.tets))
+        bump = flat.copy()
+        bump[len(vlog) + edges[0, 0]] = 6.0  # one edge node far over its ends: a peak inside the tets around it
+        st = lindens.p2_stats(prepared, torch.as_tensor(bump))
+        self.assertGreater(st["peak_share"], 0.0)
+        self.assertGreater(st["curved_share"], 0.0)
+        self.assertGreater(st["active"], 0)
