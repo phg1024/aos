@@ -410,6 +410,10 @@ grew at 1.4; re-mesh 6 stopped at max_tets with 5,974,630 tets, so the stale pea
    - The worst views are r_108 to r_110 (about −1.8 to −2.7). At 40k, 40–46% of their error is inside the object,
      against 9.7% over the scene. Without the 10k split it can't be said whether that inside error grew late or was
      there at 10k.
+   - Eval's errsplit-40k-views settles what that inside error is. On r_109 and r_110 it is a colour mismatch on the
+     pot, not a floater: the body renders lighter and greyer with a silvery sheen, where the photo is dark bronze, and
+     outside error is 0. These views are low and side-on, about 17° from any fitted camera, so view-dependent colour
+     (sh1) is fitting too tightly there. That points at the sh1 penalty over density TV, if point 3's regulariser is tried.
    - Place-sum ficus has the same bands. The per-view changes of the two arms correlate at 0.63. Per-vertex density
      sits about 0.13 dB lower on that shared pattern, and still leads place-sum at 40k in every 10-view band
      (+0.26 to +1.65).
@@ -440,6 +444,9 @@ grew at 1.4; re-mesh 6 stopped at max_tets with 5,974,630 tets, so the stale pea
    - Per-vertex density's extra freedom shows up where coverage is thin. Its far-third drift is −0.42, against
      place-sum's −0.13; the near thirds match (+0.31, +0.35).
 3. **Levers the evidence fits, without test selection.**
+   - The held-out far-gap figure (the far third's mean PSNR at 40k, reported next to held-out from now on; camgap
+     gives it per third) is 29.28 for vden ficus and 28.61 for place-sum (+0.67), against the held-out means of
+     30.130 and 29.372. On test the far third is 28.85 and 28.15. Vden lego's is 30.65 against 33.226.
    - Held-out shows the slope on its own: its gain shrinks from +0.335 to +0.017 across its gap thirds. So a
      held-out check can see the effect. It can't measure the far regime well, though: three held-out views lie at
      14.5° to 18.2°, and none past 18.2°, where test reaches 27.5°.

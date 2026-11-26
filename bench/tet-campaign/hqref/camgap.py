@@ -11,7 +11,8 @@ train split less the study's holdout). Per group (fitted, held-out, test): those
 being to its nearest other fitted camera (the spacing a held-out camera's gap compares with). Per held-out and test
 view, its PSNR at --from and --to from the study's per-view scores, and per group the change's mean (of per-view
 PSNR, as score.py averages), its correlation (Pearson and Spearman) with the gap, the elevation, the distance and
-the --from PSNR, and its mean in thirds of the gap. OUT/camgap.json.
+the --from PSNR, and per third of the gap the change's mean and the mean PSNR at --from and at --to (the far
+third's held-out PSNR is the held-out far-gap figure Book asked to report next to held-out). OUT/camgap.json.
 Exit status: 0 written, 1 failed, 2 usage.
 """
 
@@ -94,7 +95,10 @@ def change(rows: list[dict]) -> dict:
            "correlation": {f: correlation([r[f] for r in rows], d) for f in FEATURES}}
     gap = np.array([r["gap_deg"] for r in rows])
     order = np.argsort(gap, kind="stable")
-    out["by_gap_third"] = [{"gap_deg": quantiles(gap[part]), "views": len(part), "mean_db": float(d[part].mean())}
+    p_from = np.array([r["psnr_from"] for r in rows])
+    p_to = np.array([r["psnr_to"] for r in rows])
+    out["by_gap_third"] = [{"gap_deg": quantiles(gap[part]), "views": len(part), "mean_db": float(d[part].mean()),
+                            "psnr_from": float(p_from[part].mean()), "psnr_to": float(p_to[part].mean())}
                            for part in np.array_split(order, 3) if len(part)]
     return out
 

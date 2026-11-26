@@ -2878,6 +2878,8 @@ class CamGapTest(unittest.TestCase):
         self.assertAlmostEqual(ch["correlation"]["gap_deg"]["spearman"], -1.0)
         self.assertIsNone(ch["correlation"]["distance"]["pearson"])  # every camera at the same distance
         self.assertEqual([t["mean_db"] for t in ch["by_gap_third"]], [1.0, 0.0, -1.0])
+        self.assertEqual([t["psnr_to"] for t in ch["by_gap_third"]], [31.0, 30.0, 29.0])  # the far third's level
+        self.assertEqual([t["psnr_from"] for t in ch["by_gap_third"]], [30.0, 30.0, 30.0])
         held = rep["per_view"]["heldout"][0]
         self.assertEqual(held["name"], "r_1")
         self.assertAlmostEqual(held["gap_deg"], 60.0, places=5)
