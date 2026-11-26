@@ -538,3 +538,195 @@ refine-js-logd-vden on drums ran on 515de92. The 40k fit took 16,063 s wall and 
 - **Adoption, when Book and the user take it.** tetref and spec get the per-vertex density layout (vdensity.py is
   the staged form, with its oracle), the artifact format adds the density "vertex" layout, and calib and Part 2's
   format check are re-run. All of it lands in the high-quality reference's new freeze (decision 19).
+
+## The port plan: per-vertex density into reference/ (decision 22, for Book's review; no code yet)
+
+Decision 22 (the user, 2026-11-26): the reference recipe is refine-js-logd-vden at 40k. Nothing under reference/
+moves before the new Part 2 freeze (decision 19); all of this lands inside it. Every file named below that is in
+freezepkg's MEASURED_FILES or MEASURED_DIRS (tetref, start, start2, artifact, preparechild, renderchild, candidate,
+prepare, renderqual, bench) is a new freeze by definition. Line references are to today's tree.
+
+**The layout.** Per scene: vertices [V, 3], tets [T, 4], neighbors [T, 4], `vertex_log_density` [V] float32 (log
+sigma, clamped to [−30, 30] before interpolation) and `sh` [T, 4, 3] float32. In a tet, l is the barycentric
+interpolation of its corners; a segment's optical depth is L·exp(l_in)·phi(l_out − l_in); colour and compositing
+are unchanged. hqref/vdensity.py is the staged form, with its oracle.
+
+### Decisions before code
+
+1. **Can a candidate's artifact be in either density layout?** I propose yes. A candidate's prepare may bake the
+   field to per-tet density, judged like any other approximation by renderqual under the 5% margin. The size cap
+   then has to admit both:
+   - a per-tet artifact is 12V + 84T bytes, a per-vertex one 16V + 80T;
+   - at V ≈ T/6.6, the per-tet one is about 4% larger;
+   - so a cap of the reference's own size would refuse an honest bake.
+   I propose the cap be size(V, T) in the per-tet layout, the larger of the two.
+2. **start2: a native path, or a bake in its prepare?** I recommend native, so the campaign starts from the
+   reference model as it is, and the speed denominator is measured on that model. Baking stays a candidate's own
+   choice, measured under the margin. The bake option is cheaper (a Python function in start2's prepare, no CUDA)
+   but makes Part 2 start from an approximation.
+3. **Is honest in Part 2's scope?** Its forward path is the render campaign's "correct, untuned" baseline, and its
+   backward is the fit campaign's. If Part 2 records it, it needs the native path both ways (the backward scatters
+   dτ/dl_in and dτ/dl_out to four vertices). If Part 2 doesn't record it, it stays per-tet and is marked so.
+4. **The format name.** I propose MODEL_FORMAT stays "aos-ch13-tet-1", with a meta "density" key of "tet" or
+   "vertex". A missing key means "tet", so Part 1's frozen models still load. The alternative is a new
+   "aos-ch13-tet-2" for vertex models only.
+5. **The margin and the bake (a question for Part 2, not the port).**
+   - The 5% margin in PSNR is about 1.5 to 1.6 dB at lego's and ficus's levels.
+   - A per-tet model trained on the same mesh is about 1.1 dB under vden (the sanity pair). A bake followed by a
+     per-tet re-fit in prepare would likely land inside the margin.
+   - So Part 2 candidates could discard most of vden's gain and still pass. If that is not intended, the margin
+     needs restating against the reference's level before the freeze.
+   - The bake measurement below says how much a plain bake keeps.
+6. **Colour coupling (the next-levers section, lever 1).** If a per-vertex colour layout is to follow, its ruling
+   should come before the port, so tetref, the format and start2 change once.
+
+### What changes, file by file, with its tests
+
+| # | component | change | size | tests |
+|---|---|---|---|---|
+| 1 | tetref/spec.py | an oracle for the vertex layout: vdensity.oracle_render's route through segment_barycentric(full=True) (:90); the docstring's "constant in a tet" | ~40 | move VDensityTest's oracle cases into test_tetref SpecTest: equal corners equal the per-tet oracle; a one-tet ramp against a fine numeric integral; the clamp |
+| 2 | tetref/vectorized.py | render() switches on the layout (:291 reads params["density"]); the vertex branch is vdensity.render's: planes=True, plane_barycentrics (:158), end_logs, segment_tau in float64, the same scan; tet colour only | ~60 | VectorizedTest: vertex against the spec oracle on small meshes; per-tet unchanged byte for byte (the hash of a fixed render); a vertex model with equal corners equals the per-tet render of the same sigma |
+| 3 | tetloop.py | save_model takes either layout (today it requires density, :96–104) and writes meta density; load_model checks keys against meta (today it checks only format and colour, :107, and would load a file with no density at all) | ~20 | ModelFormatTest: vertex round trip; refusals (both keys, neither, a [T] vertex array, a meta and key mismatch); a Part 1 file without the meta key loads as tet |
+| 4 | artifact.py | PARAMS by layout, {density: [T]} or {vertex_log_density: [V]}, plus sh [T, 4, 3]; check() admits exactly one layout, checks shapes, dtype and finiteness, and that the vertex values lie in [−30, 30]; size(V, T, layout); the docstring | ~40 | FormatTest: the vertex reference model passes, with bytes and max_bytes; refusals (mixed keys, a [T] vertex array, an out-of-range value, a NaN); a baked per-tet artifact of a vertex model passes under decision 1's cap |
+| 5 | scorechild.check_model, gatefit.model_bytes | the key set, (V,) shape, meta density, the recipe rule (:38–50); the cap 4V + 48T + 1 MiB in place of 52T + 1 MiB (gatefit :99) | ~15 | ScoreChildTest: the vertex model passes; the per-tet refusals still refuse; the photo bar path (photobar → gatefit.score → scorechild) on a vertex model |
+| 6 | preparechild.py, candidate.py, README | the model dict carries vertex_log_density [V] for a vertex reference (preparechild :51–55); the prepare contract and artifact list (README :39–40, :53, the "84 a tet" note, "constant-density segments" at :85); candidate.py's docstring | ~15 + docs | PrepareTest: a vertex model through prepare to a checked artifact, both by passing it on and by baking |
+| 7 | renderchild.py | the tetref branch loads either layout (:54 reads z["density"]) | ~8 | through renderqual's and bench's existing child tests, with a vertex fixture |
+| 8 | freezepkg.py | no new logic: assemble's cap (:302) takes the layout; part2()'s max_bytes (:402) follows decision 1 | ~5 | Part2Test: max_bytes on a vertex freeze |
+| 9 | start (startpkg.py) | regenerated from the new tetref; its prepare and load pass the field (__init__ :17–24; startpkg's INIT template :38–45) | ~10 | StartTest; ChildrenTest.test_the_start_package_renders_as_tetref on a vertex model |
+| 10 | start2, Python | the cull bound becomes exp(max corner l)·max_edge (_keep_mask :47); the cull compacts tets only, so the [V] field is never re-indexed (load :59–68) | ~20 | a CPU test that the cull keeps every tet a ray can darken on a vertex model |
+| 11 | start2, CUDA | fast.for_mesh stores the face heights (:51); the walk (candidates.cu :302, segment :83) already holds each face's room and nd in registers, so it computes λ_in and λ_out, gathers the four l, and writes τ into o_len; composite (:129) reads τ in place of sigma[stet]·slen. No workspace change | ~80–100 | new: start2 against tetref on vertex and per-tet models, on the card (none exists today; start2 is pinned only by its hash); re-pin test_photobar's start2 tree hash; test_preflight's patch anchors |
+| 12 | honest (if in scope) | barycentrics in the double-precision walk (it has room, normals and corners, not heights); the forward's τ; the backward scatters to four vertices (render.cu :280, :314, :320) | ~80–150 | test_honest's KernelOnCpuTest with a vertex model; gradients against tetref's float64 autograd |
+| 13 | simplify, meshstats, guardcal, distillchild | simplify re-indexes the field with `used` (:121), so a surviving vertex keeps its value; meshstats' cull bound (:150) and soup cap (:159); guardcal saves the layout; distillchild needs a vertex fitter, the hqref trainer's vertex path through tetloop.render_params | ~60–120 | test_simplify, test_meshstats, test_guardcal's DistillChildTest on vertex fixtures |
+| 14 | make_workflow.py, preflight.py | the TASK text ("a density and SH per tet", :101–113, :158); preflight's attack cases that write model["density"] (:104–175) | ~20 | test_preflight |
+| 15 | gradcheck, gradchild, graddiag, renderdiff | Part 1 only: stay per-tet, marked so. gatefit's freeze mode imports gradcheck.sample_params (:259); if the Part 2 freeze uses that mode, it samples a vertex field | 0–10 | – |
+| 16 | calib | hqref/calibrate.py and calib_vertex, re-run on the freeze's code against the new tetref | 0 | a card run, about 15 minutes |
+
+The fitter itself (fit.py, trainer.py with render_vertex, refine.py, the CUDA kernel) moves into the reference at
+the freeze anyway (DESIGN.md, decision 19). Per-vertex density adds trainer.render_vertex, vdensity's maths and the
+refinement's interpolated new-vertex values to that move. Their tests are VDensityTest, VertexTrainerTest and the
+refine transfer tests, which move with them.
+
+### The bake, measured before the freeze (hqref only, no reference change)
+
+A bake function in hqref: per-tet sigma as the tet's volume-mean of exp(l), which has a closed form (a divided
+difference over the four corners, with a series for near-equal corners), written as density = softplus⁻¹(sigma).
+Then score.py on the three vden 40k models, the bake as is, plus an optional short per-tet re-fit from the bake (5k
+iterations).
+- Code: about half a day, with tests: the closed form against Monte Carlo, and equal corners being exact.
+- Card: scoring only, about 10 minutes a scene, plus about 30 minutes a scene for the re-fit.
+- What it answers: decision 5, how much of vden's gain the cheapest candidate keeps, and whether start2's native
+  path is worth its cost against a bake.
+
+### Work estimate
+
+| step | days |
+|---|---|
+| the bake measurement (hqref) | 0.5 |
+| tetref and spec (1, 2) | 0.5 |
+| the format chain (3 to 8) | 1 |
+| start (9) | 0.25 |
+| start2, Python and CUDA, with its card test (10, 11) | 1.5 to 2 |
+| the guard tools (13) | 1 |
+| the campaign text and preflight (14) | 0.25 |
+| node checks: calib, start2 against tetref, a freeze dry run | card about 1 to 2 h; my time 0.5 |
+| honest (12), if in scope | 1 to 1.5 |
+
+About 5.5 to 6 days without honest, and 6.5 to 7.5 with it. All of it lands together in the new freeze. Order:
+- the bake first (it informs decisions 2 and 5);
+- then tetref and spec, the format chain, start, start2;
+- then the guard tools and the text;
+- the node checks last.
+Each step gets its own commit, sha to Book, and nothing syncs before Book confirms.
+
+## Next edges levers on top of vden (2026-11-26, for Book's review)
+
+Book's ask: the bar is unmet on every scene so far. Rank the next edges levers on top of per-vertex density (decision
+22) by evidence, with the card cost of each, and use the ball first where it can screen a lever cheaply.
+
+**Where vden leaves us.**
+
+| scene | test 40k | bar | short | edges' share of error | edges dB |
+|---|---|---|---|---|---|
+| lego | 32.878 | 34.70 | 1.82 | 89% | 25.62 |
+| ficus | 29.821 | 32.23 | 2.41 | 90% | 22.04 |
+| drums | 25.450 | 25.78 | 0.33 | 86% | 18.91 |
+
+At those shares, closing the gap takes about +2.1 dB on lego's edges, +2.7 on ficus's and +0.4 on drums's. Ship
+lands today.
+
+**What the evidence says so far.**
+- The one lever that moved edges by about 1 dB tied neighbouring tets together (per-vertex density). The sub-tet
+  boundary alone (per-corner density) bought train and lost on test (ball: −0.74 on test edges).
+- With density coupled, colour is the only quantity still free per tet. On the inside class, vden still leaves
+  10–14% of the error on ficus and drums. Ficus's worst late losses are a colour mismatch (the pot's sh1).
+- More tets bought train, not test, under vden: lego at 5.04M matched sanity-vertex at 6.0M on test and held-out.
+  Ship on b13c970 is the clean test of that.
+- The schedule is converged (the probe) and sampling is a fixed 0.5 dB (aliasing.py).
+
+**The ranking.**
+
+1. **Couple colour: per-vertex colour on top of per-vertex density.** spec already defines the "vertex" colour
+   layout (vertex_sh [V, 4, 3], linear inside a tet), so the format has a precedent.
+   - Why first: it applies the same coupling that worked, to the one free quantity left. It also targets ficus's
+     pot and the inside class.
+   - The risk is blur. A colour edge inside a tet becomes a ramp, and per-tet colour allowed a jump at every face.
+     The ball's striped faces measure exactly this.
+   - The maths is new. spec's linear colour assumes constant density in the segment (linear_segment's A and B).
+     With log-linear density and linear colour, the segment integral has no elementary closed form, so it needs
+     a quadrature (for example 4 to 8 sub-segments, each with constant colour and exact tau) or a series. The
+     prototype would measure the quadrature's error against a fine reference.
+   - **Ball screen (CPU, no card).** lindens.py gains a "vertex colour" option, about a day with tests. Then 3 seeds
+     on the base meshes (minutes to tens of minutes a fit on the Mac). The gate is lever 1's: +1 dB on test edges
+     over 3 seeds, held-out agreeing. A softer pass worth reporting: +0.5 on edges with inside up.
+   - **Card, if it passes.** The trainer's per-hit torch work grows again, from four gathered values per hit to
+     four values plus four SH sets, and the quadrature. My guess is 1.3 to 1.8× vden's 0.444 s/it, so a 40k arm is
+     about 5 to 8 h per scene, against vden's 3.6 to 4.5. Memory is about +0.6 GiB at 6M (it trades [T, 4, 3]
+     for [V, 4, 3] parameters, but the per-hit SH gather grows).
+   - **A ruling first.** It changes the adopted format again (decision 22 adopted per-vertex density with per-tet
+     colour). It is the user's call before any card time, and should be settled before the port (below), or the
+     port is done twice.
+2. **A training-time field for colour (lever 2), baked to the adopted format.** A multi-resolution grid queried at
+   the tet centroids gives per-tet colour, coupled at several scales without per-vertex colour's ramp. It is baked
+   at the end, so the artifact stays decision 22's.
+   - Evidence: the published tet method nearest 3DGS (Radiance Meshes) couples through such a field. Our only
+     uniform coupling (face TV, refine-jit-tv-lo) cost 1.1 dB, but it penalised every face equally.
+   - **Ball screen.** About 2 days of hqref code (the grid, its tests, the bake). Then 3 seeds. On the ball the grid
+     is small, so the screen shows the coupling's sign, not lego's size.
+   - **Card.** An estimated +0.1 s/it over vden, so about 4 to 5 h per scene for 40k, with about +0.5 GB for the
+     grid and its Adam state.
+   - **A ruling first.** Whether the reference may train through a field (GENERALISE.md lever 6). The artifact
+     doesn't change.
+   - Second, not first: it is costlier to build, and it keeps per-tet colour's freedom at the tet scale, which is
+     where the edges are.
+3. **Secondary: refit on the final mesh.** sanity-tet beat its own refined fit by +0.19 on test, but only +0.05 on
+   held-out. Under vden the pair is even: sanity-vertex 32.930, vden 32.878 at fewer tets.
+   - It needs a second scene or seed before the recipe takes it. The cheapest test is sanity-vertex on ficus's or
+     drums's final vden mesh. That needs no code: the sanity arm exists. It is one fit, about 4 h of card.
+   - Expected 0 to +0.2. The ball can't screen it, since it is about schedule and run-to-run noise at lego's scale.
+4. **Secondary: an sh1 penalty, for ficus.** It targets ficus's far-orbit colour drift (the pot, about 17° from any
+   fitted camera).
+   - Expected about +0.1 on ficus overall. Its cost is the far third's −0.42 from 10k to 40k, on a third of the
+     views.
+   - Code: a few lines in fit.py's loss plus a test. Card: one ficus arm, about 3.6 h.
+   - The ball can't screen it: the ball is Lambert, so it has no view-dependent colour to overfit. Held-out can
+     only partly judge it: ficus's held-out far third is 3 views at 14.5° to 18.2°.
+   - It belongs after 1 or 2. If colour is coupled, the pot's drift may go with it.
+
+**Not levers now.**
+- More tets beyond 6M. The vden observation says extra tets buy train; ship's run will confirm or refute.
+- The schedule (converged) and sampling (scoring protocol, not the model).
+- Corner colour, lever 3. On lego it gave +0.1 to +0.2, mostly train, and per-corner density failed the ball.
+  Coupling, not sub-tet freedom, is what generalises.
+- Moving vertices: shelved (Book).
+
+**Honest expectation.** Lever 1 gave +0.9 to +1.2 on lego and ficus. A colour coupling of the same size would bring
+drums over its bar and lego to within about 1 dB. Ficus would still be about 1.5 short. Nothing in the evidence
+closes lego and ficus fully. If 1 and 2 both fall short, the bar against the cost (decision 20) is Book's and the
+user's question, and so is whether the Part 2 freeze waits.
+
+**Order I propose.**
+1. The colour-coupling ruling, asked together with the port plan, so the port is done once.
+2. The ball screens of 1 and 2: CPU only, in parallel with the port's first steps.
+3. Any card arm only after a ball pass: one lego arm first, then ficus, drums, ship.
+4. Refit and sh1 as one-scene card fits in idle card time. Neither needs code first: sh1 needs a few lines,
+   refit none.
