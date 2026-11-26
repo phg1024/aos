@@ -859,3 +859,33 @@ Candidates, ranked by evidence:
 
 Order: 2 and 3 can be screened without a ruling. 1 is the strongest mechanism and needs one. If lever 1's lego arm
 lands near its projection, the rim decides the bar on all three scenes.
+
+### Rim candidate 2, the distortion loss, on the edge ball (2026-11-26)
+
+lindens' distortion term (67a3d64) ran over per-vertex density with per-tet colour, at weights 0.1 and 1.0, on the
+three b60 base meshes. eval ran it on the node CPU. The control is the same layout without the term
+(ball-vcolor/vc-tet). The rows are in reports/.../ball-distortion/. Change against the control, mean ± s.e. over 3
+seeds, dB:
+
+| weight | part | overall | edges | rim | interior | inside |
+|---|---|---|---|---|---|---|
+| 0.1 | test | +0.23 ± 0.01 | +0.21 | **+0.20 ± 0.01** | +0.26 | −0.02 |
+| 0.1 | held-out | +0.14 ± 0.03 | +0.17 | **+0.19 ± 0.03** | −0.08 | +0.06 |
+| 0.1 | train | −0.17 ± 0.02 | −0.17 | −0.15 | −0.38 | −0.23 |
+| 1.0 | test | −1.14 ± 0.04 | −1.09 | −0.81 | −2.81 | −0.89 |
+| 1.0 | held-out | −0.70 ± 0.11 | −0.68 | −0.45 | −2.70 | +0.26 |
+
+- **At 0.1, a small, consistent gain that comes from generalisation.** Every seed gains on test (+0.22 to +0.25)
+  and held-out (+0.09 to +0.18), and train falls 0.17. The rim gains +0.20 on test and +0.19 on held-out, which is
+  what the term was for. The interior is flat.
+- **At 1.0 it over-regularises.** Everything falls, the interior most (−2.8). Concentrating each ray's weight
+  flattens the colour and shading edges inside the object.
+- **The term's size.** Its pixel mean falls about 3.2× in each run, from about 0.024 to 0.0075 at weight 0.1. At
+  the end it is about 4% of the loss.
+- **Against the need.** The rim is 96% of ficus's edge error, which is 2.41 dB short. The ball's +0.2 on the rim
+  would be about +0.2 on ficus. It's real but small. It doesn't reach the +0.5 a lever needs on the ball before it
+  earns card code: the trainer would need the term through its per-hit scan, about a day.
+- **Not yet ruled out at its best weight.** The optimum may lie between 0.1 and 1.0, or under 0.1. Bracketing it at
+  0.03 and 0.3 is another six CPU fits on the node, about an hour. If no weight reaches about +0.5 on the rim, the
+  distortion loss is parked, and the rim goes to candidate 1 (the per-vertex signed field, which needs a ruling) or
+  candidate 3 (silhouette-consistent placement).
