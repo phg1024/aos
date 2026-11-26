@@ -394,8 +394,10 @@ The arm ran on 515de92: place-sum's recipe with per-vertex density, refined with
   25.62 dB (+0.94).
   - The gain is broad: inside +1.07 (32.13 against place-sum's 31.06), and outside floaters are nearly gone.
   - Lego's bar is 34.70, so it is still 1.82 short. Edges still carry 89% of the error.
-  - Ficus and drums run tonight on 515de92. Ship waits for fresh_stage_memory, because its refinement under logd
-    was budget-bound.
+  - Ficus and drums run tonight on 515de92, so lego, ficus and drums share one recipe and one cap behaviour (the
+    stale peak). Lego at 5.04M against 6.0M says the cap costs little under per-vertex density.
+  - Ship runs after drums on b13c970. It is the first run under fresh_stage_memory, so its tet count is not
+    directly comparable to the other three's.
 - **Cost.**
   - Training: 0.444 s/it against 0.178 at 6M (2.49×). This is unfused torch per-hit work around the unchanged
     kernel. The 40k lego fit took 15,043 s wall, against place-sum's 6,901.
