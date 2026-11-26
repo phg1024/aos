@@ -157,9 +157,9 @@ def end_logs(prepared: dict, layout: str, logd, tet, lam_in, lam_out):
 
 
 def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, background: float = 1.0,
-           color: str = "tet"):
+           color: str = "tet", distortion: bool = False):
     """[H, W, 3]: differentiable in logd and sh (the hits chosen without gradient); sh [T, 4, 3] for colour "tet",
-    [V, 4, 3] for "vertex"."""
+    [V, 4, 3] for "vertex". With distortion, ([H, W, 3], [H, W] float64 ray_distortion, t in world units)."""
     import torch
     import trainer
     from tetref import vectorized as tv
@@ -175,7 +175,7 @@ def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, bac
         raise ValueError(f"color is one of {COLORS}")
     rgb = (tv.colors(prepared, sh, origin) if color == "tet" else
            tv.corner_colors(prepared, {"vertex_sh": sh}, "vertex", origin))  # [T, 3] or [T, 4, 3]
-    out = []
+    out, dist = [], []
     for row0 in range(0, H, trainer.BAND_ROWS):
         row1 = min(row0 + trainer.BAND_ROWS, H)
         n_pixels = (row1 - row0) * W
@@ -205,7 +205,29 @@ def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, bac
             seg = (trans * (A - B)).to(dtype)[:, None] * c_in + (trans * B).to(dtype)[:, None] * c_out
         img = torch.zeros(n_pixels, 3, dtype=dtype, device=sh.device).index_add(0, local, seg)
         out.append(img + background * torch.exp(-total).to(dtype)[:, None])
-    return torch.cat(out).reshape(H, W, 3)
+        if distortion:
+            wd = torch.exp(-excl) * -torch.expm1(-tau)
+            dist.append(ray_distortion(wd, (t_in + length / 2).double(), length.double(), starts, n_pixels))
+    image = torch.cat(out).reshape(H, W, 3)
+    return (image, torch.cat(dist).reshape(H, W)) if distortion else image
+
+
+def ray_distortion(w, mid, length, starts, n_pixels: int):
+    """[n_pixels] Mip-NeRF 360's distortion of each ray (MEMO-edges.md's rim candidate 2): sum_ij w_i w_j |m_i - m_j|
+    + 1/3 sum_i w_i^2 L_i over its segments, with weights w (T_i (1 - exp(-tau_i))), midpoints m and lengths L, the
+    segments pixel-major and front to back (starts as trainer.starts_of; within a pixel the midpoints ascend). The
+    pair sum is 2 sum_i w_i (m_i W_i - S_i), W_i and S_i the in-pixel exclusive sums of w and w m."""
+    import torch
+    counts = starts[1:] - starts[:-1]
+    pix = torch.repeat_interleave(torch.arange(n_pixels, device=w.device), counts)
+
+    def excl(x):
+        cum = torch.cumsum(x, 0)
+        before = torch.cat([cum.new_zeros(1), cum])[starts[:-1]]
+        return cum - x - before[pix]
+
+    per = 2 * w * (mid * excl(w) - excl(w * mid)) + w * w * length / 3
+    return torch.zeros(n_pixels, dtype=w.dtype, device=w.device).index_add(0, pix, per)
 
 
 def initial(layout: str, n_tets: int, n_vertices: int, sigma0: float):
@@ -216,9 +238,10 @@ def initial(layout: str, n_tets: int, n_vertices: int, sigma0: float):
 def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, holdout=(), seed: int = 0,
                lr_density: float = 0.05, lr_sh0: float = 0.01, lr_sh1: float = 0.0005, lr_final: float = 0.1,
                sigma0: float = 0.05, ssim_lambda: float = 0.2, jitter: bool = True, log_every: int = 0,
-               color: str = "tet") -> dict:
-    """{"logd", "sh", "losses"}: the layout trained from sigma0 and grey on the fixed mesh; sh per tet or per vertex
-    (color), at the same rates."""
+               color: str = "tet", distortion: float = 0.0) -> dict:
+    """{"logd", "sh", "losses", "distortion"}: the layout trained from sigma0 and grey on the fixed mesh; sh per tet
+    or per vertex (color), at the same rates; with distortion > 0 the loss adds that weight times the mean
+    ray_distortion over the view's pixels ("distortion" holds that mean per step, unweighted)."""
     import torch
     import trainer  # noqa: F401 - jittered_rays
     from tetref import vectorized as tv
@@ -241,7 +264,9 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
     fitted = [v for v in range(len(train.names)) if v not in held]
     gen = torch.Generator().manual_seed(seed)
     jgen = torch.Generator().manual_seed(seed + 1)
-    order, losses = None, []
+    if distortion < 0:
+        raise ValueError("distortion is a weight, at least 0")
+    order, losses, dists = None, [], []
     for it in range(iterations):
         if it % len(fitted) == 0:
             order = torch.randperm(len(fitted), generator=gen).tolist()
@@ -250,16 +275,23 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
             group["lr"] = lr * lr_final ** (it / iterations)
         cam = tetloop.camera(train, i)
         jit = (torch.rand((train.height, train.width, 2), generator=jgen, dtype=torch.float64) - 0.5) if jitter else None
-        img = render(prepared, layout, logd, torch.cat([sh0, sh1], 1), cam, jit, color=color)
+        out = render(prepared, layout, logd, torch.cat([sh0, sh1], 1), cam, jit, color=color,
+                     distortion=distortion > 0)
+        img, dist = out if distortion > 0 else (out, None)
         gt = images[i]
         loss = (1 - ssim_lambda) * (img - gt).abs().mean() + ssim_lambda * (1 - tetloop.ssim_torch(img, gt))
+        if dist is not None:
+            d_mean = dist.mean()
+            loss = loss + distortion * d_mean.to(loss.dtype)
+            dists.append(d_mean.item())
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
         losses.append(loss.item())
         if log_every and (it + 1) % log_every == 0:
             print(f"lindens {layout}/{color} {it + 1} loss {np.mean(losses[-log_every:]):.4f}", flush=True)
-    return {"logd": logd.detach(), "sh": torch.cat([sh0, sh1], 1).detach(), "losses": losses, "prepared": prepared}
+    return {"logd": logd.detach(), "sh": torch.cat([sh0, sh1], 1).detach(), "losses": losses, "prepared": prepared,
+            "distortion": dists}
 
 
 edge_parts = errsplit.edge_parts  # the edges class split into rim and interior (errsplit.py)

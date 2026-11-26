@@ -2343,6 +2343,7 @@ class EdgeBallTest(unittest.TestCase):
                 b = edgegate.base(root, "b", 0, size=12, iterations=40, max_tets=2000, points=150, until=20, every=20)
                 lay = edgegate.layout(root, root / "b-0", "vertex", 0, iterations=10, size=12)
                 col = edgegate.layout(root, root / "b-0", "vertex", 0, iterations=10, size=12, color="vertex")
+                dis = edgegate.layout(root, root / "b-0", "vertex", 0, iterations=10, size=12, distortion=0.01)
             finally:
                 edgeball.write_scene = real
         for row in (b, lay, col):
@@ -2352,6 +2353,9 @@ class EdgeBallTest(unittest.TestCase):
         self.assertEqual(lay["tets"], b["tets"])
         self.assertEqual((lay["color"], col["color"]), ("tet", "vertex"))
         self.assertEqual(set(col["test"]["edge_parts"]), {"rim", "interior"})
+        self.assertEqual(dis["distortion"], 0.01)
+        self.assertGreater(dis["distortion_mean"]["first_100"], 0.0)
+        self.assertNotIn("distortion", lay)
 
 
 class ErrSplitTest(unittest.TestCase):
@@ -3115,3 +3119,49 @@ class ErrSplitEdgePartsTest(unittest.TestCase):
         if HAVE_TORCH:
             import lindens
             self.assertIs(lindens.edge_parts, errsplit.edge_parts)
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch; CPU only")
+class DistortionTest(unittest.TestCase):
+    """lindens.ray_distortion (MEMO-edges.md's rim candidate 2) against the double sum, and through the render."""
+
+    def test_against_the_double_sum(self):
+        import torch
+        import lindens
+        rng = np.random.default_rng(3)
+        counts = [0, 1, 3, 5, 2]
+        starts = torch.tensor(np.concatenate([[0], np.cumsum(counts)]), dtype=torch.long)
+        n = int(sum(counts))
+        w = torch.tensor(rng.uniform(0, 0.5, n), dtype=torch.float64)
+        L = torch.tensor(rng.uniform(0.01, 0.3, n), dtype=torch.float64)
+        mid = torch.zeros(n, dtype=torch.float64)
+        k = 0
+        for c in counts:  # contiguous segments front to back within each pixel
+            t = 1.0 + rng.uniform(0, 0.1)
+            for _ in range(c):
+                mid[k] = t + L[k] / 2
+                t += float(L[k])
+                k += 1
+        got = lindens.ray_distortion(w, mid, L, starts, len(counts)).numpy()
+        want, k = [], 0
+        for c in counts:
+            sl = slice(k, k + c)
+            ww, mm, ll = w[sl].numpy(), mid[sl].numpy(), L[sl].numpy()
+            want.append(float((ww[:, None] * ww[None, :] * np.abs(mm[:, None] - mm[None, :])).sum()
+                               + (ww * ww * ll).sum() / 3))
+            k += c
+        np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-15)
+
+    def test_the_render_returns_it_and_keeps_the_image(self):
+        import torch
+        import tetref
+        import lindens
+        mesh, vlog, vsh, cam, _ = VertexColourTest.case(1)
+        prepared = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                                  dtype=torch.float64)
+        sh = torch.as_tensor(np.random.default_rng(4).normal(0, 0.3, (len(mesh.tets), 4, 3)))
+        plain = lindens.render(prepared, "vertex", torch.as_tensor(vlog), sh, cam)
+        img, dist = lindens.render(prepared, "vertex", torch.as_tensor(vlog), sh, cam, distortion=True)
+        np.testing.assert_array_equal(img.numpy(), plain.numpy())
+        self.assertEqual(tuple(dist.shape), (7, 7))
+        self.assertTrue((dist >= 0).all() and (dist > 0).any())
