@@ -2896,3 +2896,95 @@ class CamGapTest(unittest.TestCase):
             self.assertEqual(self.cg.main(args + ["--from", "10", "--to", "20"]), 0)
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.cg.main(args + ["--from", "10", "--to", "30"]), 1)
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (matrix_exp); CPU only")
+class BakeTest(unittest.TestCase):
+    """bake.py: a per-vertex model to per-tet density, the volume mean exact for any corner spread."""
+
+    @classmethod
+    def setUpClass(cls):
+        import bake
+        cls.bk = bake
+
+    def test_the_volume_mean_is_exact(self):
+        bk = self.bk
+        rng = np.random.default_rng(0)
+        x = rng.uniform(-20, 20, size=(50, 4))  # well separated: the explicit divided difference is accurate
+        explicit = np.array([6 * sum(math.exp(r[i]) / np.prod([r[i] - r[j] for j in range(4) if j != i])
+                                     for i in range(4)) for r in x])
+        np.testing.assert_allclose(bk.volume_mean_exp(x), explicit, rtol=1e-9)
+        same = np.array([[1.5] * 4, [-30.0] * 4, [30.0] * 4])
+        np.testing.assert_allclose(bk.volume_mean_exp(same), np.exp(same[:, 0]), rtol=1e-12)
+        near = 0.3 + np.array([[0.0, 1e-9, 2e-9, -1e-9]])  # where the explicit form cancels
+        np.testing.assert_allclose(bk.volume_mean_exp(near), [math.exp(0.3)], rtol=1e-8)
+        lam = rng.dirichlet(np.ones(4), size=400_000)  # uniform over the tet, in barycentric coordinates
+        r = np.array([-3.0, 0.5, 2.0, 4.0])
+        self.assertAlmostEqual(bk.volume_mean_exp(r[None])[0] / np.exp(lam @ r).mean(), 1.0, delta=0.01)
+
+    def test_centroid_and_the_raw_density(self):
+        bk = self.bk
+        rng = np.random.default_rng(1)
+        tets = np.array([[0, 1, 2, 3], [1, 2, 3, 4]])
+        vlog = rng.uniform(-5, 5, size=5)
+        vol, cen = bk.tet_sigma(tets, vlog, "volume"), bk.tet_sigma(tets, vlog, "centroid")
+        np.testing.assert_allclose(cen, np.exp(vlog[tets].mean(1)), rtol=1e-12)
+        self.assertTrue((cen <= vol).all())  # Jensen
+        clamped = bk.tet_sigma(np.array([[0, 1, 2, 3]]), np.array([40.0] * 4), "volume")
+        np.testing.assert_allclose(clamped, [math.exp(30.0)], rtol=1e-12)  # clamped per vertex first
+        with self.assertRaises(ValueError):
+            bk.tet_sigma(tets, vlog, "mean")
+        sigma = np.exp(np.linspace(-30, 30, 61))
+        import torch
+        back = torch.nn.functional.softplus(torch.as_tensor(bk.raw_of_sigma(sigma), dtype=torch.float64)).numpy()
+        np.testing.assert_allclose(back, sigma, rtol=1e-6)
+
+    def test_a_model_bakes_and_renders_as_its_field_where_the_field_is_flat(self):
+        import torch
+        import tetloop
+        import tetref
+        import vdensity
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        mesh = tetmesh.build(12, seed=5, extent=1.0)
+        tetmesh.save(mesh, d / "mesh.npz")
+        rng = np.random.default_rng(2)
+        V, T = len(mesh.vertices), len(mesh.tets)
+        sh = rng.normal(0.0, 0.3, size=(T, 4, 3)).astype(np.float32)
+        meta = {"mesh_sha256": mesh.meta["sha256"], "iterations": 7, "recipe": {"x": 1}}
+        vdensity.save_model(d / "flat.npz", {vdensity.KEY: np.full(V, 0.4, np.float32), "sh": sh}, meta)
+        rep = self.bk.bake(d / "mesh.npz", d / "flat.npz", d / "baked.npz")
+        self.assertEqual((rep["tets"], rep["mode"], rep["spread"]["1.0"]), (T, "volume", 0.0))
+        params, got = tetloop.load_model(d / "baked.npz")
+        self.assertEqual(vdensity.layout(params), "tet")
+        self.assertEqual((got["iterations"], got["mesh_sha256"], got["baked"]),
+                         (7, mesh.meta["sha256"], {"mode": "volume", "model": "flat.npz"}))
+        np.testing.assert_allclose(torch.nn.functional.softplus(torch.as_tensor(params["density"])).numpy(),
+                                   math.exp(0.4), rtol=1e-6)
+        np.testing.assert_array_equal(params["sh"], sh)
+        prepared = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                                  dtype=torch.float64)
+        c2w = ring_camera_gl(0.7, elevation=0.5)
+        cam = {"w2c": np.linalg.inv(blender.opengl_to_opencv(c2w)), "K": blender.intrinsics(ANGLE, 6, 6),
+               "width": 6, "height": 6}
+        a = vdensity.render(prepared, {vdensity.KEY: torch.full((V,), 0.4, dtype=torch.float64),
+                                       "sh": torch.as_tensor(sh, dtype=torch.float64)}, cam)
+        b = vdensity.render(prepared, {k: torch.as_tensor(v, dtype=torch.float64) for k, v in params.items()}, cam)
+        np.testing.assert_allclose(a.numpy(), b.numpy(), atol=1e-6)
+        # refusals: a per-tet source, another mesh, an existing output (usage)
+        with self.assertRaises(ValueError):
+            self.bk.bake(d / "mesh.npz", d / "baked.npz", d / "again.npz")
+        other = tetmesh.build(12, seed=6, extent=1.0)
+        tetmesh.save(other, d / "other.npz")
+        with self.assertRaises(ValueError):
+            self.bk.bake(d / "other.npz", d / "flat.npz", d / "again.npz")
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.bk.main(["--mesh", str(d / "mesh.npz"), "--model", str(d / "flat.npz"),
+                                           "--out", str(d / "baked.npz")]), 2)
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(self.bk.main(["--mesh", str(d / "mesh.npz"), "--model", str(d / "flat.npz"),
+                                           "--out", str(d / "c.npz"), "--mode", "centroid"]), 0)
+        self.assertEqual(json.loads(printed.getvalue())["mode"], "centroid")

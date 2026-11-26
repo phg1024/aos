@@ -580,6 +580,11 @@ are unchanged. hqref/vdensity.py is the staged form, with its oracle.
 6. **Colour coupling (the next-levers section, lever 1).** If a per-vertex colour layout is to follow, its ruling
    should come before the port, so tetref, the format and start2 change once.
 
+**Rulings (Book, 2026-11-26).** D1, D2 and D4 accepted as proposed. D3: honest is in scope, native forward and
+backward (the correct, untuned baseline renders the reference as it is). D5 goes to the user with the bake numbers
+in hand. D6: Book is asking the user. Order: the bake measurement first, then lever 1's ball code; the refit on
+drums's final vden mesh runs after ship; the sh1 penalty waits.
+
 ### What changes, file by file, with its tests
 
 | # | component | change | size | tests |
@@ -728,5 +733,5 @@ user's question, and so is whether the Part 2 freeze waits.
 1. The colour-coupling ruling, asked together with the port plan, so the port is done once.
 2. The ball screens of 1 and 2: CPU only, in parallel with the port's first steps.
 3. Any card arm only after a ball pass: one lego arm first, then ficus, drums, ship.
-4. Refit and sh1 as one-scene card fits in idle card time. Neither needs code first: sh1 needs a few lines,
-   refit none.
+4. Refit and sh1 as one-scene card fits in idle card time. Refit needs no code; sh1 needs a few lines in fit.py's
+   loss.
