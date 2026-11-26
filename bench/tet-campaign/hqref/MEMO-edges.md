@@ -830,12 +830,15 @@ Ruled out:
 
 What is known about the rim:
 - Per-vertex density helped it (lego +1.41, ficus +0.79, drums +0.56). Coupling the geometry works.
-- What per-vertex log density cannot do is put a sharp boundary inside a tet. Its log is linear across the tet, so
-  the opacity along a grazing ray ramps over the tet's whole width.
+- What per-vertex log density cannot do is curve a boundary or thin a sheet inside a tet. (Corrected 2026-11-26:
+  this line first said its opacity "ramps over the tet's whole width". It doesn't. A steep l, say −30 to +10 across
+  a tet, puts the rise in a sliver where tau reaches 1, so a sharp boundary can sit anywhere in a tet.) Its log is
+  linear in a tet, so its iso-surfaces are planes per tet, C0 across faces. It can't peak inside a tet, so it can't
+  hold a sheet thinner than the tet, such as a ficus leaf.
 - Per-corner density had sub-tet boundaries without the coupling, and overfitted.
 
 Candidates, ranked by evidence:
-1. **A per-vertex signed field with a VolSDF-style density.** f per vertex, linear inside a tet, and sigma =
+1. **(Replaced; see the note after this list.) A per-vertex signed field with a VolSDF-style density.** f per vertex, linear inside a tet, and sigma =
    alpha · Psi_beta(−f), the Laplace CDF.
    - This gives a planar boundary at f = 0 anywhere inside a tet, sharp at scale beta, and continuous across faces.
      It is the coupling that worked, plus the sub-tet boundary that coupling alone couldn't give.
@@ -856,6 +859,19 @@ Candidates, ranked by evidence:
    - No format change, hqref only (placement.py).
    - Ball screen: base runs with hull placement at re-mesh. Its limit is the visual hull: concavities and ficus's
      leaf rims fall outside it (the ficus checks).
+
+**Candidate 1 replaced by quadratic (P2) per-node log density (Book, 2026-11-26).**
+- Under its surface, the Laplace-CDF field is sigma = (alpha / 2) exp(−f / beta), which is per-vertex log density
+  with a cap at alpha. Linear f has vden's planar iso-surfaces, so candidate 1 would re-measure vden.
+- P2 stores log density at each tet's 10 nodes: its 4 vertices and 6 edge midpoints, shared across tets. The field
+  is continuous and quadratic inside a tet. Its iso-surfaces curve, and it can peak inside a tet, which holds a
+  sheet thinner than the tet.
+- Along a segment, l is quadratic in arc length. tau is the integral of exp(quadratic), which has a closed form
+  through erf (or Dawson's function when the curvature is positive).
+- The ball screen is against vden on b60, with rim and interior reported separately, plus how many tets learn an
+  interior peak or a strongly curved iso-surface.
+- The same +0.5 rim bar applies before any trainer work. A ruling (a tet mesh with edge nodes) is needed only if
+  it clears the ball.
 
 Order: 2 and 3 can be screened without a ruling. 1 is the strongest mechanism and needs one. If lever 1's lego arm
 lands near its projection, the rim decides the bar on all three scenes.
