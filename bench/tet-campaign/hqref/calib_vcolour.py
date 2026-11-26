@@ -13,6 +13,8 @@ model keeps the field and gives each vertex the mean of the SH of the tets aroun
    - "vertex_colour": render_vertex against vdensity.render (float32), PSNR, max_abs and bad_share against
      calibrate's FORWARD_DB and BAD_SHARE;
    - "tet_control": the vden model the same way (vden's own agreement);
+   - each render timed (trainer_ms, vdensity_ms; the medians skip the first view's warmup), and vdensity_ms_ratio,
+     score.py's render of per-vertex colour over vden's: the arm's scoring factor;
    - "constant": Book's check, trainer.VertexComposite fed each tet's colour at its four corners against the same
      call fed the per-tet colours, which must agree to rounding (max_abs at most CONSTANT_ABS);
 2. gradients: --grad-views test cameras at --grad-size, loss sum(image * w) with fixed random w; the truth is
@@ -81,26 +83,44 @@ def constant_check(prepared, vlog, sh, cam, backend: str) -> dict:
     return m
 
 
+def timed(f, cuda: bool):
+    """(f(), milliseconds), synchronised on the card."""
+    import torch
+    if cuda:
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    r = f()
+    if cuda:
+        torch.cuda.synchronize()
+    return r, 1e3 * (time.perf_counter() - t0)
+
+
 def forward(prepared, tet_params, vc_params, test, views: int, backend: str) -> dict:
     import torch
     import trainer
     import vdensity
+    cuda = prepared["tets"].is_cuda
     out = {"vertex_colour": [], "tet_control": [], "constant": []}
     with torch.no_grad():
         for i in range(min(views, len(test.names))):
             cam = tetloop.camera(test, i)
             for key, params in (("vertex_colour", vc_params), ("tet_control", tet_params)):
-                a = trainer.render_vertex(prepared, params, cam, backend=backend).clamp(0, 1).cpu().numpy()
-                b = vdensity.render(prepared, params, cam).clamp(0, 1).cpu().numpy()
-                out[key].append(calibrate.image_metrics(a, b))
+                a, ms_a = timed(lambda: trainer.render_vertex(prepared, params, cam, backend=backend), cuda)
+                b, ms_b = timed(lambda: vdensity.render(prepared, params, cam), cuda)
+                row = calibrate.image_metrics(a.clamp(0, 1).cpu().numpy(), b.clamp(0, 1).cpu().numpy())
+                out[key].append(dict(row, trainer_ms=ms_a, vdensity_ms=ms_b))
             if i < 2:
                 out["constant"].append(constant_check(prepared, tet_params[vdensity.KEY], tet_params["sh"], cam,
                                                       backend))
     for k in ("vertex_colour", "tet_control"):
         rows = out[k]
         out[k] = {"views": rows, "psnr_min": min(r["psnr"] for r in rows),
-                  "bad_share_max": max(r["bad_share"] for r in rows)}
+                  "bad_share_max": max(r["bad_share"] for r in rows),
+                  "trainer_ms_median": float(np.median([r["trainer_ms"] for r in rows[1:] or rows])),
+                  "vdensity_ms_median": float(np.median([r["vdensity_ms"] for r in rows[1:] or rows]))}
     out["constant"] = {"views": out["constant"], "max_abs": max(r["max_abs"] for r in out["constant"])}
+    # the score's render (vdensity.render, score.py's) of per-vertex colour against vden's: the arm's scoring factor
+    out["vdensity_ms_ratio"] = out["vertex_colour"]["vdensity_ms_median"] / out["tet_control"]["vdensity_ms_median"]
     v = out["vertex_colour"]
     out["passed"] = bool(v["psnr_min"] >= calibrate.FORWARD_DB and v["bad_share_max"] <= calibrate.BAD_SHARE
                          and out["constant"]["max_abs"] <= CONSTANT_ABS)
@@ -261,6 +281,7 @@ def main(argv=None) -> int:
         return 1
     print(json.dumps({"forward_psnr_min": round(report["forward"]["vertex_colour"]["psnr_min"], 1),
                       "constant_max_abs": report["forward"]["constant"]["max_abs"],
+                      "vdensity_ms_ratio": round(report["forward"]["vdensity_ms_ratio"], 2),
                       "gradients": report["gradients"]["passed"], "speed": report["speed"]["vertex_colour_over_vden"]}))
     return 0 if report["passed"] else 1
 

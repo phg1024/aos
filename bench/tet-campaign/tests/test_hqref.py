@@ -953,6 +953,8 @@ class FitTest(unittest.TestCase):
         self.assertEqual(code, 0, rep.get("error"))
         self.assertGreater(rep["forward"]["vertex_colour"]["psnr_min"], 100.0)
         self.assertLessEqual(rep["forward"]["constant"]["max_abs"], calib_vcolour.CONSTANT_ABS)
+        self.assertGreater(rep["forward"]["vdensity_ms_ratio"], 0.0)
+        self.assertIn("trainer_ms", rep["forward"]["vertex_colour"]["views"][0])
         self.assertTrue(all(rep["gradients"]["passed"].values()))
         for k in ("vden", "vertex_colour"):
             self.assertGreater(rep["speed"][k]["seconds_per_iteration"], 0.0)
