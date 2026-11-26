@@ -735,3 +735,55 @@ user's question, and so is whether the Part 2 freeze waits.
 3. Any card arm only after a ball pass: one lego arm first, then ficus, drums, ship.
 4. Refit and sh1 as one-scene card fits in idle card time. Refit needs no code; sh1 needs a few lines in fit.py's
    loss.
+
+## Lever 1 (per-vertex colour) on the edge ball (2026-11-26)
+
+Decision 23 (the user, 2026-11-26): colour may go per vertex. lindens (29ca0c3) renders spec's "vertex" colour
+layout under log-linear density with the colour term exact (e1s; no quadrature). The screen ran on the Mac CPU.
+Book has since ruled that ball screens go to the node's CPU through eval, and this one was let finish.
+
+**Setup.** On each calibrated base mesh (eb4 b60, seeds 0–2, about 60k tets), per-vertex density was trained from
+scratch for 6000 iterations in two variants: with per-tet colour (the vden control) and with per-vertex colour.
+- The control reproduces the earlier lever-1 rows exactly (seed 0 test 31.122).
+- lindens.edge_parts splits the edges class into rim (within EDGE_RADIUS of the silhouette) and interior (the
+  stripes and shading edges inside the object).
+- On the ball, rim is 79% of the test edge pixels and 88% of the edge error.
+
+**Change, per-vertex colour against per-tet colour, both over per-vertex density** (mean ± s.e. over 3 seeds, dB):
+
+| part | overall | edges | rim | interior (stripes) | inside |
+|---|---|---|---|---|---|
+| test | +0.43 ± 0.11 | **+0.43 ± 0.12** | +0.31 ± 0.13 | +1.44 ± 0.01 | +1.81 ± 0.27 |
+| held-out | +0.43 ± 0.09 | **+0.41 ± 0.08** | +0.32 ± 0.08 | +1.55 ± 0.06 | +2.19 ± 0.24 |
+| train | +0.08 ± 0.12 | +0.08 ± 0.12 | +0.01 ± 0.14 | +0.81 ± 0.04 | +0.98 ± 0.24 |
+
+- **It fails lever 1's gate** (+1 dB on test edges over 3 seeds). Test edges gain +0.43 (+0.21 to +0.61 by seed),
+  and held-out agrees (+0.41).
+- **No colour-edge blur. The opposite.** The stripes gain +1.44 on test and +1.55 on held-out, on every seed
+  (s.e. 0.01 and 0.06). The flat insides gain +1.8 and +2.2. A linear colour inside a tet did not smear the
+  stripes; coupling the colour fixed them.
+- **The gain is generalisation.** Train moves +0.08 overall while test and held-out move +0.43. This is the same
+  signature as per-vertex density on the ball.
+- **The rim barely moves** (+0.31). The silhouette is geometry, which per-vertex density already couples. On the
+  ball, the rim is most of the edge error, so the edges class gains little.
+- **Cost.** About 2.4× a fit on the CPU (about 1,880 s against 790 s). The card's cost is not measured.
+
+**What the ball can't say: lego's interior share.**
+- The ball's edges are mostly silhouette: thin studs, and boxes against white.
+- Lego's edges are mostly the object's detail (MEMO-edges: stud rims, gaps between bricks, the tracks).
+- If the ball's rim and interior gains carry over, lego's edge gain depends on the interior share s of its edge
+  error:
+
+  | s | 0.12 (the ball) | 0.3 | 0.5 | 0.7 |
+  |---|---|---|---|---|
+  | edge gain (dB) | 0.43 | 0.62 | 0.84 | 1.07 |
+
+  On top of that, lego's inside class (about 11% of its error) would gain something like the ball's +1.8.
+- That share is a free measurement. errsplit now reports edge_parts for every renders file (this commit). Re-running
+  errsplit on the three vden 40k test renders already on the node takes CPU minutes and no fit.
+
+**Proposed next, for Book.** errsplit's edge_parts on vden's 40k test renders (lego, ficus, drums) via eval, CPU
+only. If the interior share is at least about 0.5 on lego, the projected edge gain is about 0.8 dB, about 0.9 test
+with the inside gain. That would justify measuring s/it and memory as calib_vertex did, then a lego card arm. If
+the share is near the ball's, lever 1 stops here, and lever 2 (a colour field) has the same problem: the rim is
+geometry.

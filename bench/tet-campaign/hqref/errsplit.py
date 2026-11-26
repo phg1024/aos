@@ -17,7 +17,8 @@ Per renders file and class: the pixel share, the share of the summed squared err
 mean over views of the PSNR each view would have with that class's error removed (score.py's mean of per-view
 PSNR, so the gain is in the same units as the study's test PSNR; the renders are score.py's uint8
 copies, so the PSNR can differ from score.py's in the second decimal). Outside, the share of its squared error
-where the render is darker than the photo (something there that should not be). OUT/errsplit.json, and with --figure-views
+where the render is darker than the photo (something there that should not be). Per renders file also edge_parts: the edges class split into rim (within EDGE_RADIUS of the silhouette) and
+interior (colour and shading edges inside the object). OUT/errsplit.json, and with --figure-views
 OUT/<view>-<iteration>.png: photo | render | classes (outside grey, edges red, inside blue) | squared error.
 Exit status: 0 written, 1 failed, 2 usage.
 """
@@ -89,6 +90,29 @@ def classes(photo: np.ndarray, alpha: np.ndarray) -> np.ndarray:
     return out
 
 
+def edge_parts(photos, renders, alpha_maps) -> dict:
+    """The edges class split in two: "rim", edge pixels within EDGE_RADIUS of the silhouette (where the mask
+    at alpha 0.5 changes, or alpha is partial), and "interior", the rest (colour and shading edges inside the object, the ball's stripes). Per part:
+    pixel share of the edges, error share of the edges' error, PSNR."""
+    rim_px = rim_sse = int_px = int_sse = 0.0
+    for photo, img, a in zip(photos, renders, alpha_maps):
+        edges = classes(photo, a) == CLASSES.index("edges")
+        solid = a >= 0.5
+        silhouette = (dilate(solid, 1) & dilate(~solid, 1)) | (
+            (a > ALPHA_EMPTY) & (a < ALPHA_FULL))
+        border = dilate(silhouette, EDGE_RADIUS)
+        err = ((img - photo) ** 2).mean(axis=2)
+        rim, interior = edges & border, edges & ~border
+        rim_px += rim.sum()
+        int_px += interior.sum()
+        rim_sse += err[rim].sum()
+        int_sse += err[interior].sum()
+    px, sse = rim_px + int_px, rim_sse + int_sse
+    return {name: {"pixel_share": float(n / px) if px else 0.0, "error_share": float(e / sse) if sse else 0.0,
+                   "psnr": psnr_of(e / n) if n else None}
+            for name, n, e in (("rim", rim_px, rim_sse), ("interior", int_px, int_sse))}
+
+
 def psnr_of(mse: float) -> float:
     return PSNR_CAP if mse <= 10 ** (-PSNR_CAP / 10) else -10.0 * math.log10(mse)
 
@@ -129,6 +153,7 @@ def split(photos, renders, alpha_maps) -> dict:
             "gain_db": float(np.mean(without[c])) - mean_psnr,
         }
     result["outside_darker_share"] = dark / sse["outside"] if sse["outside"] else 0.0
+    result["edge_parts"] = edge_parts(photos, renders, alpha_maps)
     result["per_view"] = views
     return result
 

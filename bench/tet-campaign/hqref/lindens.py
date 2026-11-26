@@ -262,27 +262,7 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
     return {"logd": logd.detach(), "sh": torch.cat([sh0, sh1], 1).detach(), "losses": losses, "prepared": prepared}
 
 
-def edge_parts(photos, renders, alpha_maps) -> dict:
-    """The edges class split in two: "rim", edge pixels within errsplit.EDGE_RADIUS of the silhouette (where the mask
-    at alpha 0.5 changes, or alpha is partial), and "interior", the rest (colour and shading edges inside the object, the ball's stripes). Per part:
-    pixel share of the edges, error share of the edges' error, PSNR."""
-    rim_px = rim_sse = int_px = int_sse = 0.0
-    for photo, img, a in zip(photos, renders, alpha_maps):
-        edges = errsplit.classes(photo, a) == errsplit.CLASSES.index("edges")
-        solid = a >= 0.5
-        silhouette = (errsplit.dilate(solid, 1) & errsplit.dilate(~solid, 1)) | (
-            (a > errsplit.ALPHA_EMPTY) & (a < errsplit.ALPHA_FULL))
-        border = errsplit.dilate(silhouette, errsplit.EDGE_RADIUS)
-        err = ((img - photo) ** 2).mean(axis=2)
-        rim, interior = edges & border, edges & ~border
-        rim_px += rim.sum()
-        int_px += interior.sum()
-        rim_sse += err[rim].sum()
-        int_sse += err[interior].sum()
-    px, sse = rim_px + int_px, rim_sse + int_sse
-    return {name: {"pixel_share": float(n / px) if px else 0.0, "error_share": float(e / sse) if sse else 0.0,
-                   "psnr": errsplit.psnr_of(e / n) if n else None}
-            for name, n, e in (("rim", rim_px, rim_sse), ("interior", int_px, int_sse))}
+edge_parts = errsplit.edge_parts  # the edges class split into rim and interior (errsplit.py)
 
 
 def score(scene_dir: Path, prepared: dict, layout: str, logd, sh, size: int, holdout=(), color: str = "tet") -> dict:

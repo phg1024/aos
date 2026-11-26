@@ -3092,3 +3092,26 @@ class VertexColourTest(unittest.TestCase):
         self.assertAlmostEqual(parts["rim"]["error_share"] + parts["interior"]["error_share"], 1.0)
         self.assertAlmostEqual(parts["interior"]["error_share"], 0.5)
         self.assertAlmostEqual(parts["rim"]["pixel_share"] + parts["interior"]["pixel_share"], 1.0)
+
+
+class ErrSplitEdgePartsTest(unittest.TestCase):
+    """errsplit.split reports the edges class split into rim and interior (edge_parts, which lindens re-exports)."""
+
+    def test_split_reports_edge_parts(self):
+        import errsplit
+        photo = np.ones((1, 12, 12, 3))
+        alpha = np.zeros((1, 12, 12))
+        alpha[0, 2:10, 2:10] = 1.0
+        photo[0, 2:10, 2:10] = 0.5
+        photo[0, 2:10, 6:10] = 0.1  # a colour edge inside the object
+        render = photo.copy()
+        render[0, 5, 6] += 0.2  # interior
+        render[0, 2, 3] += 0.1  # rim
+        res = errsplit.split(photo, render, alpha)
+        parts = res["edge_parts"]
+        self.assertAlmostEqual(parts["interior"]["error_share"], 0.8)  # 0.04 against 0.01
+        self.assertAlmostEqual(parts["rim"]["error_share"], 0.2)
+        self.assertAlmostEqual(parts["rim"]["pixel_share"] + parts["interior"]["pixel_share"], 1.0)
+        if HAVE_TORCH:
+            import lindens
+            self.assertIs(lindens.edge_parts, errsplit.edge_parts)
