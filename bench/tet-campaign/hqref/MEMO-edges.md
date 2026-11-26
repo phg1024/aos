@@ -355,3 +355,62 @@ reports/tet-campaign/hqref/sanity-{tet,vertex}-lego/.
 - **Against the bar.** Lego's bar is 34.70, so the sanity vertex fit is 1.77 short. The lego arm (refine-js-logd-vden)
   refines with the vertex field on place-sum's recipe, so its mesh grows under per-vertex density rather than
   being inherited from per-tet.
+
+## The lego arm: refine-js-logd-vden (2026-11-25)
+
+The arm ran on 515de92: place-sum's recipe with per-vertex density, refined with the vertex field, at budget_mib
+8200. Results are in reports/tet-campaign/hqref/refine-js-logd-vden-lego/.
+
+| run | tets | test 10k / 20k / 30k / 40k | held-out | train | test edges | ms a frame |
+|---|---|---|---|---|---|---|
+| place-sum (per-tet) | 6.00M | … / 31.701 | 31.914 | 36.265 | 24.68 | 243 |
+| sanity-vertex (fixed mesh) | 5.99M | 32.534 / 32.794 / 32.891 / 32.930 | 33.189 | 37.304 | 25.62 | – |
+| vden | 5.04M | 32.483 / 32.775 / 32.849 / 32.878 | 33.226 | 36.959 | 25.62 | 268 |
+
+- **+1.18 test over place-sum**, held-out +1.31. Edges are 25.62 (+0.94), inside 32.13, and outside 53.7 dB at
+  0.4% of the error. The crosscheck minimum is 113.6 dB; there were no warnings.
+- **An observation, not a lever.** At 5.04M tets, vden's train is 0.35 under sanity-vertex's at 6.0M, while test
+  (−0.05) and held-out (+0.04) are about equal. With per-vertex density, the extra tets bought fit on the train
+  views, not on new views. Tet count may matter less than it did per tet.
+- **Why it stopped at 5.04M: the budget read a stale peak, not real demand.**
+  - Every re-mesh's growth factor was min(1.4, budget / the stage's peak reserved), so 8200 / 6404 = 1.28.
+  - From stage 1 to stage 5, peak reserved stayed at 6404 MiB while allocated was 3519 to 5089.
+    reset_peak_memory_stats resets the peak to the current reserved, and the caching allocator kept the blocks of
+    an earlier high-water mark (stage 0's coarse mesh, 26M hits a render).
+  - The fix (fit.fresh_stage_memory): each stage starts by releasing the cached, unused blocks (empty_cache), then
+    resets the peaks. So the stage's reserved peak measures that stage's own demand.
+  - It changes nothing in runs whose growth never hit the budget. Runs that did hit it grow more from now on. Under
+    logd, that includes ship: its stage reserved rose with allocated, so its cap is partly real.
+- **What 6M would have needed.** Allocated grew about 690 MiB a million tets over stages 4 to 6, so about 6.5 GiB
+  allocated at 6.0M. sanity-vertex measured 6686 allocated and 7730 reserved at 5.99M over 40k. That is under 8200,
+  so with the fix, lego would reach max_tets.
+
+## Adoption summary (for Book and the user)
+
+- **The change.** Density is stored per mesh vertex, as a log value. Inside each tet it is log-linear, from the
+  barycentric interpolation of the tet's four vertices, and a ray segment's optical depth is exact:
+  tau = L·exp(l_in)·phi(l_out − l_in). Colour stays per tet. Decision 21 (the user, 2026-11-24) allows it.
+- **Lego, at 40k.** test 32.878 (place-sum 31.701, +1.18), held-out 33.226 (+1.31), train 36.959. Edges are
+  25.62 dB (+0.94).
+  - The gain is broad: inside +1.07 (32.13 against place-sum's 31.06), and outside floaters are nearly gone.
+  - Lego's bar is 34.70, so it is still 1.82 short. Edges still carry 89% of the error.
+  - Ficus and drums run tonight on 515de92. Ship waits for fresh_stage_memory, because its refinement under logd
+    was budget-bound.
+- **Cost.**
+  - Training: 0.444 s/it against 0.178 at 6M (2.49×). This is unfused torch per-hit work around the unchanged
+    kernel. The 40k lego fit took 15,043 s wall, against place-sum's 6,901.
+  - Vertex at 10k already beats per-tet at 40k (sanity pair: 32.53 against 31.83). A shorter vertex schedule may
+    recover much of the time; it is not measured.
+  - Memory: about +1.4 GiB allocated at 6M (259 B a band hit). Budget 8200 fits lego's 6M on the 11 GiB card.
+    Ship's cap under per-vertex density is not measured.
+  - Render, the reference scorer (torch, not the fast kernel): 268 ms a frame at 400 px with 5.04M tets, against
+    place-sum's 243 at 6.0M. That is about 1.1× a frame, and roughly 1.3× a tet.
+- **Open for Part 2.** Part 2's task is render speed against this reference, so the reference's per-hit work is
+  the task's starting point.
+  - A per-vertex model reads four values a tet instead of one, needs the entry and exit barycentrics, and takes
+    one exp and one expm1 a hit.
+  - How much that costs in a fused renderer is not measured. Nor is how much of the +1.2 dB survives baking the
+    field to per-tet density (an approximation Part 2's 5% margin may allow).
+- **Adoption, when Book and the user take it.** tetref and spec get the per-vertex density layout (vdensity.py is
+  the staged form, with its oracle), the artifact format adds the density "vertex" layout, and calib and Part 2's
+  format check are re-run. All of it lands in the high-quality reference's new freeze (decision 19).

@@ -566,6 +566,17 @@ def score(fit: Fit, train, images, views: list, gen_grad: np.ndarray, grad_weigh
     return combine_scores(probe_np, gen_grad, grad_weight), probe_np
 
 
+def fresh_stage_memory() -> None:
+    """Start a stage's memory measure: release the allocator's cached, unused blocks, then reset the peaks. The
+    re-mesh budget (refine.growth_plan) reads a stage's peak reserved; without the release, reserved holds every
+    earlier stage's high-water mark (refine-js-logd-vden-lego, 2026-11-25: 6404 MiB through stages 1 to 5 while
+    allocated was 3519 to 5089, so each re-mesh took budget / 6404 = 1.28, not 1.4, and refinement ended at 5.04M)."""
+    import torch
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+
+
 def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, peak_mib: float, check_cam: dict,
                  log: dict, region: np.ndarray | None = None) -> None:
     import torch
@@ -834,7 +845,7 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         import trainer
     loop_seconds, loss_value, order, truncated = 0.0, math.nan, None, False
     if cuda:
-        torch.cuda.reset_peak_memory_stats()
+        fresh_stage_memory()
     t_loop = time.perf_counter()
     paused = 0.0  # re-mesh and snapshot time, outside the loop's seconds
 
@@ -896,8 +907,7 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
                 log["corner"] = {"iteration": it, "tets": int(len(fit.mesh.tets))}
             write()
             if cuda:
-                torch.cuda.synchronize()
-                torch.cuda.reset_peak_memory_stats()
+                fresh_stage_memory()
             paused += time.perf_counter() - t_pause
             stage, stage_start, stage_t = stage + 1, it, time.perf_counter()
         if it % views == 0:

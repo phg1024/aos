@@ -2808,3 +2808,22 @@ class MovingTest(unittest.TestCase):
                     {"vertices": {"orient": "auto"}, "renderer": "torch"}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 m(bad)
+
+
+@unittest.skipUnless(HAVE_TORCH, "torch")
+class StageMemoryTest(unittest.TestCase):
+    def test_a_stage_releases_the_cache_before_its_peaks_reset(self):
+        # refine-js-logd-vden-lego: without the release, reserved kept stage 1's high-water mark through stage 5
+        import torch
+        import fit
+        calls = []
+        names = ("synchronize", "empty_cache", "reset_peak_memory_stats")
+        saved = {n: getattr(torch.cuda, n) for n in names}
+        try:
+            for n in names:
+                setattr(torch.cuda, n, lambda *a, _n=n, **k: calls.append(_n))
+            fit.fresh_stage_memory()
+        finally:
+            for n, f in saved.items():
+                setattr(torch.cuda, n, f)
+        self.assertEqual(calls, list(names))
