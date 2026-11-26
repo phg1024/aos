@@ -404,7 +404,7 @@ def added_figure(scene_dir: Path, view: str, points: np.ndarray, transparent: np
 
 
 def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str | None, window_check: bool,
-        device: str = "cuda", rescore: bool = False) -> int:
+        device: str = "cuda", rescore: bool = False, build_dir: Path | None = None) -> int:
     """The arm on the scene into out; with rescore, out's fit again (it must hold one): every snapshot without a
     score is scored, and LPIPS taken where it is missing, the rest of study.json kept."""
     if rescore:
@@ -439,7 +439,7 @@ def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str
         recipe_path.write_text(json.dumps(arm["recipe"]))
         fit_cmd = [sys.executable, "-I", str(HERE / "fit.py"), "--scene-dir", str(scene_dir), "--out", str(fit_dir),
                    "--recipe", str(recipe_path), "--seconds", str(arm["fit_seconds"]), "--device", device,
-                   "--build-dir", str(out / "build")]
+                   "--build-dir", str(build_dir or out / "build")]
         report["steps"]["fit"] = watched(fit_cmd, arm["fit_seconds"] + PAUSE_SECONDS)
         failed = report["steps"]["fit"]["exit"] != 0
     fit_log = json.loads((fit_dir / "fit.json").read_text()) if (fit_dir / "fit.json").exists() else None
@@ -525,6 +525,8 @@ def main(argv=None) -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--rescore", action="store_true", help="score OUT's fit again where a snapshot has no score")
     ap.add_argument("--renderer", choices=("tetref", "cuda"), help="the training renderer (default the arm's: tetref)")
+    ap.add_argument("--build-dir", help="a trainer build to load (trainer.py --prebuild; its build.json and ext/), "
+                                        "not compiled again; default OUT/build, built on first use")
     args = ap.parse_args(argv)
     try:
         snaps = None if args.snapshots is None else [int(s) for s in args.snapshots.split(",") if s]
@@ -537,7 +539,7 @@ def main(argv=None) -> int:
         print(f"study: {out} " + ("holds no study to rescore" if args.rescore else "exists"), file=sys.stderr)
         return 2
     return run(args.arm, Path(args.scene_dir), out, arm, args.gsplat_python, not args.no_window_check, args.device,
-               args.rescore)
+               args.rescore, Path(args.build_dir) if args.build_dir else None)
 
 
 if __name__ == "__main__":

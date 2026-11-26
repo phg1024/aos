@@ -3423,3 +3423,41 @@ class P2DensityTest(unittest.TestCase):
         self.assertGreater(st["peak_share"], 0.0)
         self.assertGreater(st["curved_share"], 0.0)
         self.assertGreater(st["active"], 0)
+
+
+class PrebuiltTrainerTest(unittest.TestCase):
+    """A trainer build made on the node for another card (Book, 2026-11-26: the borrowed 3080, sm_86, no nvcc): the
+    arch override reaches the build's environment, and study hands fit.py a given build dir rather than OUT/build."""
+
+    def test_the_arch_reaches_the_build_env(self):
+        import trainer
+        with tempfile.TemporaryDirectory() as d:
+            env = trainer.build_env(sys.prefix, Path(d) / "work")
+            self.assertEqual(env["TORCH_CUDA_ARCH_LIST"], "7.5")  # reference/build.py's, unchanged
+            env = trainer.build_env(sys.prefix, Path(d) / "work", "7.5;8.6")
+            self.assertEqual(env["TORCH_CUDA_ARCH_LIST"], "7.5;8.6")
+            for bad in ("sm_86", "7.5 8.6", "7.5;", ""):
+                with self.assertRaises(ValueError, msg=bad):
+                    trainer.build_env(sys.prefix, Path(d) / "work", bad)
+
+    def test_study_passes_the_build_dir(self):
+        sys.path.insert(0, str(CAMPAIGN / "node"))
+        import study
+        seen = []
+
+        def fake_watched(cmd, seconds, env=None, limit_mib=None):
+            seen.append(cmd)
+            return {"exit": 1, "timed_out": False, "wall_seconds": 0.0, "nvml": {}, "stderr_tail": "stub"}
+        old = study.watched
+        study.watched = fake_watched
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                arm = study.arm_plan("refine-js-logd-vden")
+                study.run("refine-js-logd-vden", Path(d), Path(d) / "a", arm, None, False, device="cpu",
+                          build_dir=Path(d) / "shipped")
+                study.run("refine-js-logd-vden", Path(d), Path(d) / "b", arm, None, False, device="cpu")
+        finally:
+            study.watched = old
+        builds = [c[c.index("--build-dir") + 1] for c in seen]
+        self.assertEqual(Path(builds[0]).name, "shipped")
+        self.assertEqual(Path(builds[1]), Path(d) / "b" / "build")

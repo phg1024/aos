@@ -71,19 +71,32 @@ def sources_sha256() -> dict:
     return {s: hashlib.sha256((HERE / s).read_bytes()).hexdigest() for s in SOURCES}
 
 
-def build_env(prefix: str, work: Path) -> dict:
+def build_env(prefix: str, work: Path, arch: str | None = None) -> dict:
     """The build child's whole environment: reference/build.py's child_env (a candidate's): the env's toolchain
     first on PATH, CUDA_HOME the env, TORCH_CUDA_ARCH_LIST 7.5, MAX_JOBS 3, and HOME, TMPDIR and every cache under
-    work, so nothing is built with /usr/local/cuda and nothing lands under $HOME."""
+    work, so nothing is built with /usr/local/cuda and nothing lands under $HOME. With arch (such as "7.5;8.6",
+    ARCH_PATTERN) the list is that instead: one module with code for each card, so a build made on the node runs on
+    a borrowed card without nvcc (load_extension imports it; nothing compiles on import)."""
+    import re
     import build
-    return build.child_env(prefix, work)
+    env = build.child_env(prefix, work)
+    if arch is not None:
+        if not re.fullmatch(ARCH_PATTERN, arch):
+            raise ValueError(f"arch {arch!r} is not a TORCH_CUDA_ARCH_LIST such as 7.5;8.6")
+        env["TORCH_CUDA_ARCH_LIST"] = arch
+    return env
 
 
-def build(build_dir: str | os.PathLike, prefix: str | None = None, limit: float = BUILD_SECONDS) -> dict:
+ARCH_PATTERN = r"\d+\.\d+(;\d+\.\d+)*(\+PTX)?"
+
+
+def build(build_dir: str | os.PathLike, prefix: str | None = None, limit: float = BUILD_SECONDS,
+          arch: str | None = None) -> dict:
     """Compiles the module into build_dir (which must not hold one) in a child of its own session, with
     build_env(), killed past limit; refuses unless the env's own nvcc is the one that child's PATH finds.
-    Writes and returns build_dir/build.json: the environment, the toolchain (build.toolchain), the sources'
-    sha256, the seconds, and the log's file. RuntimeError when the build fails."""
+    Writes and returns build_dir/build.json: the environment (its TORCH_CUDA_ARCH_LIST, arch when given), the
+    toolchain (build.toolchain), the sources' sha256, the seconds, and the log's file. RuntimeError when the build
+    fails. "trainer.py --prebuild DIR [--arch LIST]" runs it from the shell."""
     import shutil
     import build as refbuild
     build_dir = Path(build_dir).resolve()
@@ -91,7 +104,7 @@ def build(build_dir: str | os.PathLike, prefix: str | None = None, limit: float 
     if (build_dir / "build.json").exists():
         raise RuntimeError(f"{build_dir} holds a build")
     work = build_dir / "work"
-    env = build_env(prefix, work)
+    env = build_env(prefix, work, arch)
     nvcc = shutil.which("nvcc", path=env["PATH"])
     if nvcc is None or Path(nvcc).resolve() != Path(prefix, "bin", "nvcc").resolve():
         raise RuntimeError(f"the build would use nvcc {nvcc!r}, not the env's {prefix}/bin/nvcc")
@@ -688,8 +701,29 @@ def render_vertex(mesh: dict, params: dict, camera: dict, background: float = sp
                                  mesh["heights"].contiguous(), mesh["tets"], origin.contiguous(), dirs.contiguous(),
                                  boxes, W, H, float(background), backend)
 
+def prebuild_main(argv) -> int:
+    """trainer.py --prebuild BUILD_DIR [--arch LIST]: build() into BUILD_DIR, for fits elsewhere (study.py
+    --build-dir, fit.py --build-dir) that load it without compiling."""
+    import argparse
+    ap = argparse.ArgumentParser(prog="trainer.py --prebuild")
+    ap.add_argument("build_dir")
+    ap.add_argument("--arch")
+    args = ap.parse_args(argv)
+    try:
+        record = build(args.build_dir, arch=args.arch)
+    except (RuntimeError, ValueError) as e:
+        print(f"trainer: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps({"arch": record["env"]["TORCH_CUDA_ARCH_LIST"], "seconds": record["seconds"],
+                      "sources": record["sources"]}))
+    return 0
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--build":
         sys.exit(build_child(sys.argv[2]))
-    print("trainer: run as build()'s child only: trainer.py --build EXT_DIR", file=sys.stderr)
+    if len(sys.argv) >= 3 and sys.argv[1] == "--prebuild":
+        sys.exit(prebuild_main(sys.argv[2:]))
+    print("trainer: trainer.py --prebuild BUILD_DIR [--arch LIST], or as build()'s child: trainer.py --build EXT_DIR",
+          file=sys.stderr)
     sys.exit(2)
