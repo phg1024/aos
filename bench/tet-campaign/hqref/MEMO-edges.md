@@ -787,3 +787,75 @@ only. If the interior share is at least about 0.5 on lego, the projected edge ga
 with the inside gain. That would justify measuring s/it and memory as calib_vertex did, then a lego card arm. If
 the share is near the ball's, lever 1 stops here, and lever 2 (a colour field) has the same problem: the rim is
 geometry.
+
+### Lego's interior share, and the projection (2026-11-26)
+
+eval ran errsplit's edge_parts (07c710f) on the 40k test renders of the vden and place-sum arms. CPU only. Results
+are in reports/.../<arm>/errsplit-parts/. Rim / interior, as a share of the edges' error, and their PSNR:
+
+| scene | edges' error share | rim share | interior share | vden rim / interior | place-sum rim / interior |
+|---|---|---|---|---|---|
+| lego | .891 | .358 | **.643** | 25.53 / 25.66 | 24.12 / 25.02 |
+| ficus | .903 | .965 | .035 | 22.01 / 22.60 | 21.22 / 21.72 |
+| drums | .857 | .575 | .425 | 19.67 / 17.61 | 19.11 / 17.30 |
+
+- Lego's edge error is mostly interior detail (.64), unlike the ball (.12). Ficus's is almost all rim: leaves
+  against the background. Drums is in between, and its interior is its worst part (17.6 dB).
+- Per-vertex density lifted the rim more than the interior on lego (+1.41 against +0.64). That fits the ball:
+  coupled density fixes geometry, and the interior is left to colour.
+- **The projection.** Apply the ball's per-part gains to each scene's vden error shares (rim +0.31, interior
+  +1.44, inside +1.81 on test; held-out's gains in brackets):
+
+  | scene | edges | overall test | lands at | bar |
+  |---|---|---|---|---|
+  | lego | +1.00 (+1.07) | **+1.08 (+1.17)** | 33.95 | 34.70 |
+  | ficus | +0.35 (+0.36) | +0.47 (+0.51) | 30.29 | 32.23 |
+  | drums | +0.75 (+0.80) | +0.89 (+0.97) | 26.34 | 25.78 |
+
+  It assumes the ball's per-part gains carry over, which is the same leap the ball made for vden. On lego that leap
+  came out at the low end: the ball promised +2.3 test and lego delivered +1.1.
+- **Book's rule (interior share ≥ about 0.5 on lego) is met.** Next: per-vertex colour in the card trainer, a
+  calib_vertex-style measurement (correctness, s/it, memory at 6M), then a lego arm on refine-js-logd-vden.
+
+## The rim: what addresses silhouette geometry with fixed vertices (2026-11-26, desk work)
+
+Book's ask: the remaining error after lever 1 sits at the rim (lego .36, drums .58, ficus .96 of the edges). Have a
+candidate ready.
+
+Ruled out:
+- moving vertices (move5: −1.3 at 10k, 3–6× slower; shelved);
+- error placement (place-sum: +0.06 to +0.14);
+- the random background (−1.22 on the old ball);
+- more tets (lego's 5.04M against 6M under vden).
+
+What is known about the rim:
+- Per-vertex density helped it (lego +1.41, ficus +0.79, drums +0.56). Coupling the geometry works.
+- What per-vertex log density cannot do is put a sharp boundary inside a tet. Its log is linear across the tet, so
+  the opacity along a grazing ray ramps over the tet's whole width.
+- Per-corner density had sub-tet boundaries without the coupling, and overfitted.
+
+Candidates, ranked by evidence:
+1. **A per-vertex signed field with a VolSDF-style density.** f per vertex, linear inside a tet, and sigma =
+   alpha · Psi_beta(−f), the Laplace CDF.
+   - This gives a planar boundary at f = 0 anywhere inside a tet, sharp at scale beta, and continuous across faces.
+     It is the coupling that worked, plus the sub-tet boundary that coupling alone couldn't give.
+   - A segment's optical depth has a closed form: the Laplace CDF of a linear function integrates piecewise to
+     exponentials.
+   - Ball screen: a lindens layout "sdf" (about a day), 3 seeds against vden, judged on the rim.
+   - It changes the density layout again, so it needs a ruling like decisions 21–23.
+   - Risk: an SDF wants a closed surface. Ficus's semi-transparent foliage is not one. A per-vertex alpha, or an
+     added log-density residual, may be needed there.
+2. **A distortion loss** (BAR.md lever 3, never run). Mip-NeRF 360's loss pulls each ray's weight into one short
+   interval, so a grazing ray's opacity concentrates at the surface.
+   - No format change. A second loss term in the trainer and its backward. About a day with its check.
+   - Ball screen against vden, judged on the rim. Cheap, but its mechanism sharpens along rays, and the rim's blur
+     is across rays.
+3. **Silhouette-consistent placement.** Re-meshes insert vertices on the surface of a finer visual hull (256³ or
+   512³ against 128³). Faces then align with the silhouettes the train masks define, and the masks are already
+   used.
+   - No format change, hqref only (placement.py).
+   - Ball screen: base runs with hull placement at re-mesh. Its limit is the visual hull: concavities and ficus's
+     leaf rims fall outside it (the ficus checks).
+
+Order: 2 and 3 can be screened without a ruling. 1 is the strongest mechanism and needs one. If lever 1's lego arm
+lands near its projection, the rim decides the bar on all three scenes.
