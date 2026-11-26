@@ -385,6 +385,75 @@ The arm ran on 515de92: place-sum's recipe with per-vertex density, refined with
   allocated at 6.0M. sanity-vertex measured 6686 allocated and 7730 reserved at 5.99M over 40k. That is under 8200,
   so with the fix, lego would reach max_tets.
 
+## The ficus arm, and why its test falls after 10k (2026-11-25)
+
+refine-js-logd-vden on ficus ran on 515de92. The 40k fit took 12,910 s wall and was not truncated. Re-meshes 1–5
+grew at 1.4; re-mesh 6 stopped at max_tets with 5,974,630 tets, so the stale peak did not bind here.
+
+| ficus, 40k | test | held-out | train | SSIM | LPIPS (vgg) | edges | inside | render |
+|---|---|---|---|---|---|---|---|---|
+| place-sum | 28.950 | 29.372 | 34.563 | 0.9717 | 0.0379 | 21.23 dB | 21.76 dB | 212 ms |
+| vden | 29.821 | 30.130 | 34.204 | 0.9761 | 0.0286 | 22.04 dB | 23.08 dB | 226 ms |
+| change | +0.87 | +0.76 | −0.36 | | | +0.81 | +1.32 | 1.07× |
+
+- Edges still carry 90% of the error. The bar is 32.23, so ficus is 2.41 short.
+- As on lego, train is lower and test is higher than place-sum's. The train–test gap is 4.38 dB, against 5.61.
+
+**Test peaks at 10k.** Test runs 29.906, 29.869, 29.848, 29.821 at 10k, 20k, 30k, 40k. Held-out runs 29.910 to
+30.130, and train 32.79 to 34.20. Book asked three questions (2026-11-25).
+
+1. **Where the 10k-to-40k loss sits.** The class split at 10k cannot be made. prune_plan.py removed the 10k test
+   render and model after the report copy. Only 40k's render and model are on the node.
+   - Per view, the change averages −0.084 dB and 55% of views lose. It ranges from −2.70 (r_110) to +1.50 (r_168).
+   - It comes in azimuth bands, because the test orbit's index runs in azimuth. Views 110–119 average −0.96 and
+     80–99 average +0.5.
+   - The worst views are r_108 to r_110 (about −1.8 to −2.7). At 40k, 40–46% of their error is inside the object,
+     against 9.7% over the scene. Without the 10k split it can't be said whether that inside error grew late or was
+     there at 10k.
+   - Place-sum ficus has the same bands. The per-view changes of the two arms correlate at 0.63. Per-vertex density
+     sits about 0.13 dB lower on that shared pattern, and still leads place-sum at 40k in every 10-view band
+     (+0.26 to +1.65).
+2. **Held-out rises while test falls: it is camera coverage.** camgap.py (1944d7d) ran on the node (CPU only) on
+   both ficus arms and on vden lego.
+   - Ficus's fitted cameras cover the whole sphere, with elevations −85° to +68° (median −4.6°). The test orbit
+     sits at 7° to 47°. So the orbit gets about half the cameras' density: the gap from a test camera to its nearest
+     fitted camera has a median of 11.6° and a maximum of 27.5°. Lego's fitted cameras cover only the upper
+     hemisphere (9° to 89°), and its test gaps are 8.0° and 23.4°.
+   - Held-out cameras are train-split cameras, drawn as the fitted ones are. Their gaps are smaller: median 8.7°,
+     maximum 18.2°. A third of the test views (66) lie beyond 14.7°, where two held-out views are.
+   - The change follows the gap:
+
+     | 10k to 40k, by gap third | near | middle | far | Spearman with gap |
+     |---|---|---|---|---|
+     | vden ficus, test (1.1–8.9°, 9.0–14.7°, 14.7–27.5°) | +0.307 | −0.144 | −0.422 | −0.70 |
+     | vden ficus, held-out (3.3–6.1°, 8.3–9.7°, 14.5–18.1°) | +0.335 | +0.269 | +0.017 | −0.59 |
+     | place-sum ficus, test | +0.345 | −0.068 | −0.131 | −0.46 |
+     | vden lego, test (0.3–6.2°, 6.2–9.7°, 9.7–23.4°) | +0.527 | +0.348 | +0.311 | −0.44 |
+
+     Later iterations sharpen what the cameras see closely and lose a little where they don't. On ficus the far
+     third goes negative; on lego every third still gains.
+   - The worst views fit this. r_108 to r_110 sit at about 8° elevation, azimuth 119° to 126°, 15° to 18° from a
+     fitted camera. The best, r_167 and r_168, are 1° to 3° from one.
+   - The gap is not the whole story. On ficus the 10k PSNR also predicts the change (Spearman +0.72), and gap and
+     10k PSNR are themselves related (−0.52). Partialling each on the other: gap −0.25, the 10k level +0.52.
+     Far views start worse and lose more.
+   - Per-vertex density's extra freedom shows up where coverage is thin. Its far-third drift is −0.42, against
+     place-sum's −0.13; the near thirds match (+0.31, +0.35).
+3. **Levers the evidence fits, without test selection.**
+   - Held-out shows the slope on its own: its gain shrinks from +0.335 to +0.017 across its gap thirds. So a
+     held-out check can see the effect. It can't measure the far regime well, though: three held-out views lie at
+     14.5° to 18.2°, and none past 18.2°, where test reaches 27.5°.
+   - A regulariser against view-specific detail where cameras are sparse matches the evidence: a small density TV
+     on the vertex field, or a sh1 penalty. Judge it on held-out views and the far third's held-out change. It
+     targets the far-third drift, a few tenths of a dB on a third of the views, about 0.1 dB overall. That is small
+     against the 2.41 dB gap.
+   - A lower max_tets for ficus is not supported. Every snapshot uses the same 5.97M-tet mesh (growth ends at
+     9,000 iterations), so the drift is over iterations, not tet count.
+   - A shorter schedule would cost ficus nothing on test (10k is 29.906 against 29.821) and would cut fit time to
+     about a quarter. On lego it loses 0.40 (32.483 against 32.878). It is a cost lever, not a quality one, and
+     choosing it per scene from test would be test selection.
+   - None of these is an arm ahead of the edges: 90% of ficus's error.
+
 ## Adoption summary (for Book and the user)
 
 - **The change.** Density is stored per mesh vertex, as a log value. Inside each tet it is log-linear, from the
@@ -398,6 +467,11 @@ The arm ran on 515de92: place-sum's recipe with per-vertex density, refined with
     stale peak). Lego at 5.04M against 6.0M says the cap costs little under per-vertex density.
   - Ship runs after drums on b13c970. It is the first run under fresh_stage_memory, so its tet count is not
     directly comparable to the other three's.
+- **Ficus, at 40k.** test 29.821 (place-sum 28.950, +0.87), held-out 30.130 (+0.76). Edges +0.81 dB, inside
+  +1.32. The bar is 32.23, so it is 2.41 short. Fit wall 12,910 s against 5,818 (2.22×); render 226 ms against 212.
+  - Test peaks at 10k (29.906) and drifts −0.085 by 40k. The drift is camera coverage: ficus's fitted cameras
+    cover the whole sphere, so the test orbit is sparsely seen, and late iterations lose on its far views. It is
+    shared with place-sum and doesn't change the adoption case (see the ficus section).
 - **Cost.**
   - Training: 0.444 s/it against 0.178 at 6M (2.49×). This is unfused torch per-hit work around the unchanged
     kernel. The 40k lego fit took 15,043 s wall, against place-sum's 6,901.
