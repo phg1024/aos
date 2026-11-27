@@ -1686,3 +1686,61 @@ A NaN late in a 14 h 40k run therefore costs the whole run.
   (params, Adam state, log), across a re-mesh and the colour switch.
 - **Cost:** 4 to 6 hours of work, plus one CPU test fit. Snapshots grow by Adam's moments, about 2x the model.
 - **When:** Book decides when a long run actually dies, or at the freeze.
+
+## vcol-10k on ficus (2026-11-27, 2080 Ti, 36d1a89, r2)
+
+**The result.** refine-js-logd-vcol-10k on ficus, rerun on the guarded colour weights after the NaN stop. It ran
+01:50 to 03:54 and passed iteration 881. Unlike drums, it is ahead of vden at 10k on every split, train included.
+At 10k vcol has 5,961,263 tets and vden 5,974,630:
+
+| split | vden 10k | vden 40k | vcol 10k | vs vden 10k | vs vden 40k |
+|---|---|---|---|---|---|
+| test | 29.906 | 29.821 | 30.194 | +0.29 | +0.37 |
+| held-out | 29.910 | 30.130 | 30.058 | +0.15 | −0.07 |
+| train | 32.790 | 34.204 | 32.997 | +0.21 | −1.21 |
+| SSIM (test) | 0.9762 | 0.9761 | 0.9786 | +0.0024 | +0.0025 |
+| LPIPS (VGG) | 0.0306 | 0.0286 | 0.0242 | −21% | −15% |
+
+- On test, vcol at 10k is above vden at 40k. vden-ficus falls on test from 10k to 40k while train rises, so
+  whether vcol keeps its lead to 40k is not known from this run.
+- It is 2.04 short of ficus's 32.23 bar.
+
+**By class, test, against vden-ficus's 40k errsplit** (gsplat's test row from Job A for reference):
+
+| class | vden 40k | vcol 10k | change | gsplat | vcol's gap |
+|---|---|---|---|---|---|
+| edges (16% of pixels) | 22.04 | 22.38 | +0.35 | 24.97 | −2.59 |
+| edges: rim | 22.01 | 22.33 | +0.32 | 24.89 | −2.56 |
+| edges: interior | 22.60 | 23.82 | +1.22 | 27.90 | −4.08 |
+| inside (2.2%) | 23.08 | 24.80 | +1.72 | 31.33 | −6.53 |
+
+- **Item 1 is answered: per-vertex colour lifts ficus's inside by 1.72 dB on test**, against drums's +0.47. The
+  inside is the class where sharing colour across a vertex's tets helps most.
+- The inside's error share falls from 9.7% to 7.2%, so even all of it removed is now worth at most 0.29 dB
+  (gain_db). The edges are 92.8% of the error (from 90.3%), and removing them is worth 12.8 dB. They remain the
+  PSNR lever, 2.59 dB behind gsplat.
+
+**Tets per stage.** Stage 0 reserved 5796 MiB against vden's 5034. It is the same per-hit cost as on drums
+(23.6M hits a render in both arms). So re-mesh 1 was budget-bound at 1.311 (7600 / 5796), where vden took 1.4:
+
+| stage | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| vden | 1,338,748 | 1,437,191 | 1,942,809 | 2,682,469 | 3,726,340 | 5,192,211 | 5,974,630 |
+| vcol | 1,338,748 | 1,309,942 | 1,751,938 | 2,398,084 | 3,314,549 | 4,600,641 | 5,961,263 |
+
+- Re-meshes 2 to 5 were growth-bound at 1.4 in both arms, so vcol trailed by 9% to 11% through stages 1 to 5.
+- Re-mesh 6 was max_tets-bound in both (6M cap: 1.354 and 1.361), so the final meshes are within 0.2%.
+- On ficus, growth_credit would change stages 1 to 5, not the final count. The 10k comparison is at matched final
+  tets, with vcol's mid-run meshes smaller.
+
+**Cost.**
+- Stage 6 ran at 0.812 s/it against vden's 0.332 (2.4×; drums was 1.9×). Stage 0 ran at 1.029 against 0.389.
+- The 10k loop took 6,733 s against vden's 2,527 (2.7×).
+- The reference scorer took 315 ms a frame against vden's 226 at 40k.
+- Peak NVML was 6668 MiB in stage 6, under the 8000 guard.
+- A 40k ficus vcol arm at this rate would take about 5,900 s for the first 9k and about 25,200 s for stage 6, so
+  about 8.6 h of loop against vden's 3.5 h.
+- colour_rows_guarded isn't in this run's rows: 36d1a89 predates the counter.
+
+**What's next is Book's call.** Item 5 (motion with a Laplacian penalty on top of vcol, on the ball first) was
+gated on this run. It targets thin-leaf geometry, which would act on the edges as well as the inside.
