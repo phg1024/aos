@@ -3942,6 +3942,47 @@ class UnitSumTest(unittest.TestCase):
         w = vdensity.colour_weights(lam_bad)
         torch.testing.assert_close(w, torch.tensor([[1.0, 0.0, 0.0, 0.0]]), atol=0, rtol=0)  # clamped, scaled
 
+    def test_ficus_vcol_10ks_sliver_hit(self):
+        """The real hit (vcol_nonfinite.py on ficus vcol-10k's nonfinite.npz, 2026-11-27, node CPU): the mesh's thinnest
+        tet (486291, smallest height 6.76e-7, 1e-4 of the median) at pixel [217, 196], where the 18,172 non-finite
+        gradient vertices centre (217.3, 197.3). The ray crosses it in one float32 ulp of t (t_in 4.42, length
+        4.77e-7), and over that ulp a barycentric swings by up to 0.71, so float32 rounding alone puts the sum's error
+        on the order of the sum (0.881 here, on the CPU). The row as found passes the guard bit for bit; the same row
+        with its first coordinate rounded the other way, by under two of its ulp swings, to a sum of exactly 0 (the
+        card's 0 / 0, which the CPU's last bits missed) is NaN unguarded and finite guarded."""
+        import torch
+        import trainer
+        import vdensity
+        lam_in = torch.tensor([[0.5852135419845581, 0.295818030834198, 0.0, 0.0]], dtype=torch.float32)
+        lam_out = torch.tensor([[0.0, 0.0, 0.7057739496231079, 0.1752576380968094]], dtype=torch.float32)
+        length = torch.tensor([4.76837158203125e-07], dtype=torch.float32)
+        t_in = torch.tensor([4.419266223907471], dtype=torch.float32)
+        a = torch.tensor([-0.22845134697163022], dtype=torch.float64)
+        b = torch.tensor([0.5836189762832058], dtype=torch.float64)
+        self.assertEqual(float(length[0]), float(torch.nextafter(t_in, torch.tensor(9.0))[0] - t_in[0]))  # one ulp
+        self.assertAlmostEqual(float(lam_in.sum()), 0.8810315728187561, places=6)
+        self.assertGreater(float((lam_out - lam_in).abs().max()), vdensity.LAM_SLACK)
+        for lam in (lam_in, lam_out):
+            self.assertTrue(torch.equal(vdensity.colour_weights(lam), lam / lam.sum(1, keepdim=True)))
+        zero = lam_in.clone()
+        zero[0, 0] = -zero[0, 1]
+        self.assertEqual(float(zero.sum()), 0.0)
+        self.assertLess(float(lam_in[0, 0] - zero[0, 0]), 2 * float((lam_out - lam_in)[0, 0].abs()))
+        corners = torch.rand(1, 4, 3, generator=torch.Generator().manual_seed(1))
+        starts = torch.tensor([0, 1])
+        images = {}
+        for name, fn in (("plain", lambda lam: lam / lam.sum(1, keepdim=True)), ("guarded", trainer.unit_sum)):
+            old = trainer.unit_sum
+            trainer.unit_sum = fn
+            try:
+                X, c = trainer._effective_colour(corners, torch.arange(1), zero, lam_out, length, a, b, "const")
+                images[name] = trainer._vertex_forward("torch", {}, None, None, 0, 1, starts, t_in, X.float(),
+                                                       c.contiguous(), 1.0)
+            finally:
+                trainer.unit_sum = old
+        self.assertEqual(int((~torch.isfinite(images["plain"])).sum()), 3)
+        self.assertTrue(torch.isfinite(images["guarded"]).all())
+
     def test_the_guard_only_touches_rows_that_are_not_barycentrics(self):
         import torch
         import vdensity

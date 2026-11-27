@@ -1622,6 +1622,26 @@ inf and NaN, so the hit's colour poisons all three channels of its pixel, and th
 vden's tet colour doesn't divide, which is why it ran clean on the same stage-0 mesh. vcol_nonfinite.py checks this
 from the dump on the node CPU. The finding goes here when it reports, with the failing row as a fixture test.
 
+**The finding (vcol_nonfinite.py on the node CPU, 36d1a89; reports/tet-campaign/hqref/vcol-nonfinite-ficus/).**
+The CPU did not reproduce the NaN: over 23.4M hits no sum is 0, none is more than 0.25 from 1 (26 are more than
+0.01 off), no pixel is non-finite either way, and the guarded backward is finite. The smallest sum, 0.881, points
+at the cause all the same:
+- It is the mesh's thinnest tet (486291, smallest height 6.76e-7, 1e-4 of the median: the dump's height_min), at
+  pixel [217, 196] of view 14. The 18,172 non-finite-gradient vertices centre at (217.3, 197.3), on that pixel.
+- The ray crosses it in one float32 ulp of t (t_in 4.42, length 4.77e-7). The entry lies on one edge, the exit on
+  the opposite one, and a barycentric swings by up to 0.71 over that ulp.
+- So float32 rounding of room - t n.d moves each coordinate by a sizeable fraction of 1: the CPU's sum is already
+  0.12 off. The card computes the hits in find_hits and the dot products in its own order, so its last bits differ
+  from the CPU's, and a sum of exactly 0 there is a rounding of the same kind. That 0 / 0 is not reproduced;
+  the evidence for it is the tet, the pixel and the scale.
+- **rows_guarded is 0** on this view: on the real 1.34M mesh, the guard changes no row the CPU computes.
+  On the card, it would change that one sliver row and any like it.
+- The fixture test (UnitSumTest.test_ficus_vcol_10ks_sliver_hit) holds the real row. As found, it passes the guard
+  bit for bit. With its first coordinate rounded the other way to a sum of exactly 0 (under two of its ulp swings),
+  it gives 3 non-finite values unguarded and none guarded.
+- If a card-side confirmation is wanted, it is the same script with the CUDA hits (find_hits) and the old weights,
+  about a minute of card time; not built.
+
 **The fix (36d1a89, accepted).** vdensity.colour_weights is lam / sum(lam) bit for bit on any barycentric row. On
 any other row (a value outside [-0.25, 1.25], a sum more than 0.25 from 1, or a non-finite quotient) it clamps the
 row to [0, 1] and rescales. The tau path is unchanged. On a normal render the guard is bit-identical: images and
