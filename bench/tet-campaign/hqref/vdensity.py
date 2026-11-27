@@ -303,6 +303,27 @@ def colour_ratio(X, B):
     return torch.where(ok, B / torch.where(ok, A, torch.ones_like(A)), torch.full_like(A, 0.5)).clamp(0.0, 1.0)
 
 
+LAM_SLACK = 0.25  # colour_weights: barycentrics within [-LAM_SLACK, 1 + LAM_SLACK], their sum within LAM_SLACK of 1
+
+
+def colour_weights(lam):
+    """The corner colours' weights [M, 4] at a segment's end from its plane barycentrics: lam / sum(lam), so a
+    constant colour stays constant (float32 plane barycentrics of thin tets miss the sum by about 1e-4 on the 6M
+    meshes, calib_vcolour's check, 2026-11-26). On a row that is not a barycentric (a value outside [-LAM_SLACK,
+    1 + LAM_SLACK], a sum more than LAM_SLACK from 1, or a non-finite quotient: a sliver's float32 planes, where
+    the sum can come out 0 and 0 / 0 is NaN; ficus vcol-10k, 2026-11-27) the row clamped to [0, 1] and scaled to
+    sum 1 (a quarter each where nothing is left). Bit for bit lam / sum(lam) on every other row."""
+    import torch
+    s = lam.sum(1, keepdim=True)
+    plain = lam / s
+    ok = ((lam >= -LAM_SLACK) & (lam <= 1 + LAM_SLACK)).all(1, keepdim=True) & ((s - 1).abs() <= LAM_SLACK)
+    ok = ok & torch.isfinite(plain).all(1, keepdim=True)
+    c = torch.nan_to_num(lam, nan=0.0).clamp(0.0, 1.0)
+    cs = c.sum(1, keepdim=True)
+    fallback = torch.where(cs > 0, c / torch.where(cs > 0, cs, torch.ones_like(cs)), torch.full_like(c, 0.25))
+    return torch.where(ok, plain, fallback)
+
+
 def end_logs(mesh: dict, vertex_log, tet, lam_in, lam_out):
     """(l_in, l_out) of each segment from its tet's four vertex values and its entry and exit barycentrics."""
     corners = vertex_log.clamp(-LOG_MAX, LOG_MAX)[mesh["tets"][tet]]  # [M, 4]: clamped per vertex, then interpolated
@@ -357,8 +378,8 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
         else:  # T [c_in (A - B) + c_out B]
             trans = torch.exp(log_t)
             corners = rgb[tet]  # the colour weights sum to 1 (trainer.unit_sum's reason)
-            c_in = ((lam_in / lam_in.sum(1, keepdim=True)).to(dtype)[:, :, None] * corners).sum(1)
-            c_out = ((lam_out / lam_out.sum(1, keepdim=True)).to(dtype)[:, :, None] * corners).sum(1)
+            c_in = (colour_weights(lam_in).to(dtype)[:, :, None] * corners).sum(1)
+            c_out = (colour_weights(lam_out).to(dtype)[:, :, None] * corners).sum(1)
             seg = ((trans * (-torch.expm1(-tau) - B)).to(dtype)[:, None] * c_in
                    + (trans * B).to(dtype)[:, None] * c_out)
         image = torch.zeros(n_pixels, 3, dtype=dtype, device=device).index_add(0, pix, seg)

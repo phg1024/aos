@@ -56,7 +56,7 @@ recipe), `refine-js-sh1x` (SH1 at 1.5e-4), `refine-js-vertex` (replaces refine-j
 (after refine-jit-move2's rerun completes). `refine-jit-move3` is move2 with degenerate tets counted as inverted.
 For ficus, `refine-js-margin` (the margin seeded like the inside, placement.py) and `refine-js-fill` (uniform in
 the region). A fit that meets a non-finite loss or gradient stops with its state in OUT/nonfinite.npz and
-nonfinite.json; `nonfinite_repro.py --dump OUT/nonfinite.npz [--render]` traces it on the CPU. `ficus_checks.py
+nonfinite.json; `nonfinite_repro.py --dump OUT/nonfinite.npz [--render]` traces it on the CPU, and `vcol_nonfinite.py --dump OUT/nonfinite.npz` a per-vertex-colour fit's non-finite pixels to their hits (plain against guarded colour weights). `ficus_checks.py
 reproject` and `ficus_checks.py opacity` are the CPU checks behind the ficus arms (outputs under reports/).
 `refine-jit-move4` is move3 with non-finite gradient rows masked (fit.py "nonfinite": "mask"). `refine-js-logd`
 and `refine-js-tau` train the density as log sigma and as optical thickness (fit.py "density_param").

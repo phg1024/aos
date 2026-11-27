@@ -620,8 +620,10 @@ def _effective_colour(corner_rgb, tet, lam_in, lam_out, length, a, b, colour_ter
 def unit_sum(lam):
     """Barycentrics [M, 4] scaled to sum to 1: float32 plane barycentrics of thin tets miss it by about 1e-4 on the
     6M meshes (calib_vcolour's constant check, 2026-11-26), which a colour sum c . lam turns into a colour error. The
-    vertex field's end logs keep the plain barycentrics (vden's arithmetic, as vdensity's)."""
-    return lam / lam.sum(1, keepdim=True)
+    vertex field's end logs keep the plain barycentrics (vden's arithmetic, as vdensity's). vdensity.colour_weights:
+    lam / sum(lam) bit for bit, but on a row that is not a barycentric (a sliver's, whose sum can be 0)."""
+    import vdensity
+    return vdensity.colour_weights(lam)
 
 
 def _vertex_colour_backward(ctx, vlog, corner_rgb, normals, offsets, heights, tets, grad_image):

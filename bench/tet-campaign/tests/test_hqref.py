@@ -3902,6 +3902,171 @@ class UnitSumTest(unittest.TestCase):
         torch.testing.assert_close(ceff, c, atol=1e-7, rtol=0)
         torch.testing.assert_close(trainer.unit_sum(lam).sum(1), torch.ones(2), atol=1e-7, rtol=0)
 
+    def test_a_zero_sum_row_gives_a_nonfinite_pixel_unguarded_and_none_guarded(self):
+        """ficus vcol-10k (2026-11-27): a sliver's float32 plane barycentrics can sum to exactly 0, and lam / 0 is
+        inf and NaN; the effective colour then poisons its pixel (3 image values) and the backward spreads it. The
+        guarded weights keep the colour, the pixel and every gradient finite."""
+        import torch
+        import trainer
+        import vdensity
+        lam_bad = torch.tensor([[0.5, -0.5, 0.0, 0.0]], dtype=torch.float32)
+        self.assertEqual(float(lam_bad.sum()), 0.0)
+        self.assertFalse(torch.isfinite(lam_bad / lam_bad.sum(1, keepdim=True)).all())
+        lam_in = torch.cat([torch.tensor([[0.1, 0.2, 0.3, 0.4]]), lam_bad])
+        lam_out = torch.tensor([[0.4, 0.3, 0.2, 0.1], [0.25, 0.25, 0.25, 0.25]])
+        length = torch.tensor([0.3, 0.2], dtype=torch.float32)
+        a = torch.tensor([0.5, 1.0], dtype=torch.float64)
+        b = torch.tensor([1.0, 0.2], dtype=torch.float64)
+        starts = torch.tensor([0, 2])  # one pixel, both hits
+        t_in = torch.tensor([0.1, 0.5])
+        corner_rgb = torch.rand(2, 4, 3, generator=torch.Generator().manual_seed(0))
+        results = {}
+        for name, fn in (("plain", lambda lam: lam / lam.sum(1, keepdim=True)), ("guarded", trainer.unit_sum)):
+            old = trainer.unit_sum
+            trainer.unit_sum = fn
+            try:
+                cr = corner_rgb.clone().requires_grad_(True)
+                aa, bb = a.clone().requires_grad_(True), b.clone().requires_grad_(True)
+                X, c = trainer._effective_colour(cr, torch.arange(2), lam_in, lam_out, length, aa, bb, "const")
+                img = trainer._vertex_forward("torch", {}, None, None, 0, 1, starts, t_in, X.detach().float(),
+                                              c.detach().contiguous(), 1.0)
+                torch.autograd.backward([X, c], [torch.ones_like(X), torch.ones_like(c)])
+            finally:
+                trainer.unit_sum = old
+            results[name] = (img, cr.grad, aa.grad)
+        img, g_c, g_a = results["plain"]
+        self.assertEqual(int((~torch.isfinite(img)).sum()), 3)
+        self.assertFalse(torch.isfinite(g_c).all())
+        img, g_c, g_a = results["guarded"]
+        self.assertTrue(torch.isfinite(img).all() and torch.isfinite(g_c).all() and torch.isfinite(g_a).all())
+        w = vdensity.colour_weights(lam_bad)
+        torch.testing.assert_close(w, torch.tensor([[1.0, 0.0, 0.0, 0.0]]), atol=0, rtol=0)  # clamped, scaled
+
+    def test_the_guard_only_touches_rows_that_are_not_barycentrics(self):
+        import torch
+        import vdensity
+        S = vdensity.LAM_SLACK
+        rng = np.random.default_rng(7)
+        for dtype in (torch.float32, torch.float64):
+            lam = torch.as_tensor(rng.dirichlet(np.ones(4), 5000), dtype=dtype)
+            lam = lam + torch.as_tensor(rng.normal(0, 1e-4, lam.shape), dtype=dtype)  # thin tets' float32 error
+            lam[:50, 0] -= 0.2  # still within the slack
+            lam[50:100, 1] += 0.2
+            torch.testing.assert_close(vdensity.colour_weights(lam), lam / lam.sum(1, keepdim=True), atol=0, rtol=0)
+        bad = torch.tensor([[1.3, -0.3, 0.0, 0.0],           # sums to 1, values past the slack
+                            [0.5, 0.5, 0.5, 0.5],            # sum 2
+                            [0.1, 0.1, 0.1, 0.1],            # sum 0.4
+                            [-0.1, -0.1, -0.1, -0.1],        # nothing left after the clamp
+                            [float("nan"), 0.5, 0.5, 0.0],
+                            [float("inf"), 0.0, 0.0, 0.0]])
+        w = vdensity.colour_weights(bad)
+        self.assertTrue(torch.isfinite(w).all())
+        self.assertTrue(((w >= 0) & (w <= 1)).all())
+        torch.testing.assert_close(w.sum(1), torch.ones(len(bad)), atol=1e-7, rtol=0)
+        torch.testing.assert_close(w[0], torch.tensor([1.0, 0.0, 0.0, 0.0]), atol=0, rtol=0)
+        torch.testing.assert_close(w[1], torch.full((4,), 0.25), atol=0, rtol=0)
+        torch.testing.assert_close(w[3], torch.full((4,), 0.25), atol=0, rtol=0)
+        torch.testing.assert_close(w[4], torch.tensor([0.0, 0.5, 0.5, 0.0]), atol=0, rtol=0)
+        edge = torch.tensor([[-S, 1.0 + S, 0.0, 0.0], [0.25, 0.25, 0.25, 0.25 + S]], dtype=torch.float64)
+        torch.testing.assert_close(vdensity.colour_weights(edge), edge / edge.sum(1, keepdim=True), atol=0, rtol=0)
+
+    def test_the_guard_is_a_noop_on_a_normal_render(self):
+        """On a mesh with no sliver the guarded weights change nothing, bit for bit: the trainer's image and both
+        gradients (float32, the card's arithmetic, and float64) and vdensity.render's image, under each colour term."""
+        import torch
+        import tetref
+        import trainer
+        import vdensity
+        mesh, vlog, _, cam = VDensityTest.case(11, points=14, size=9)
+        vsh = np.random.default_rng(5).normal(0.0, 0.3, (len(mesh.vertices), 4, 3))
+        vsh[:, 0] += 0.2
+        G = np.random.default_rng(12).normal(0, 1, (9, 9, 3))
+        guarded = vdensity.colour_weights
+
+        def plain(lam):
+            return lam / lam.sum(1, keepdim=True)
+        for dtype in (torch.float32, torch.float64):
+            prep = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                                  dtype=dtype)
+            for term in vdensity.COLOUR_TERMS:
+                got = []
+                for fn in (plain, guarded):
+                    vdensity.colour_weights = fn  # trainer.unit_sum and vdensity.render both call it
+                    try:
+                        v = torch.tensor(vlog, dtype=dtype, requires_grad=True)
+                        s = torch.tensor(vsh, dtype=dtype, requires_grad=True)
+                        img = trainer.render_vertex(prep, {vdensity.KEY: v, "vertex_sh": s}, cam, backend="torch",
+                                                    colour_term=term)
+                        (img * torch.as_tensor(G, dtype=dtype)).sum().backward()
+                        with torch.no_grad():
+                            ref = vdensity.render(prep, {vdensity.KEY: v.detach(), "vertex_sh": s.detach()}, cam,
+                                                  colour_term=term)
+                    finally:
+                        vdensity.colour_weights = guarded
+                    got.append((img.detach(), v.grad, s.grad, ref))
+                self.assertGreater(float(got[0][1].abs().max()), 1e-4, (dtype, term))
+                for x, y in zip(*got):
+                    self.assertTrue(torch.equal(x, y), (dtype, term))
+
+    def test_vcol_nonfinite_finds_the_zero_sum_hit(self):
+        """vcol_nonfinite.py on a dump: no non-finite pixel on a normal mesh either way; with one hit's entry
+        barycentrics forced to a zero-sum row, the plain weights' non-finite pixel at that hit's pixel and none
+        guarded."""
+        import torch
+        import trainer
+        import vcol_nonfinite
+        import vdensity
+        mesh, vlog, _, cam = VDensityTest.case(11, points=14, size=9)
+        V = len(mesh.vertices)
+        rng = np.random.default_rng(5)
+        vsh = rng.normal(0.0, 0.3, (V, 4, 3)).astype(np.float32)
+        vsh[:, 0] += 0.2
+        grad = np.zeros(V, np.float32)
+        grad[[1, 2]] = np.nan
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            np.savez(out / "nonfinite.npz", vertices=mesh.vertices, tets=mesh.tets, iteration=np.int64(881),
+                     view=np.int64(14), background=np.float64(1.0), w2c=cam["w2c"], K=cam["K"],
+                     width=np.int64(9), height=np.int64(9), jitter=rng.uniform(-0.5, 0.5, (9, 9, 2)),
+                     param_density=vlog.astype(np.float32), param_sh0=vsh[:, :1], param_sh1=vsh[:, 1:],
+                     grad_density=grad)
+            (out / "fit.json").write_text(json.dumps({"recipe": {"colour_term": "const"}}))
+            r = vcol_nonfinite.analyse(out / "nonfinite.npz", rows=4, backward=True)
+            self.assertEqual(r["colour_term"], "const")
+            self.assertGreater(r["counts"]["hits"], 0)
+            self.assertEqual((r["ways"]["plain"]["nonfinite_pixels"], r["ways"]["guarded"]["nonfinite_pixels"]),
+                             ([], []))
+            self.assertEqual((r["counts"]["rows_guarded"], r["pixels_differing"], r["image_diff_max_on_finite"]),
+                             (0, 0, 0.0))
+            self.assertEqual(r["nonfinite_grad_vertices"]["vertices"], 2)
+            self.assertEqual(r["backward_guarded"]["image_nonfinite"], 0)
+            self.assertEqual(r["backward_guarded"][vdensity.KEY]["nonfinite"], 0)
+            band = trainer._vertex_band
+            hit = {}
+
+            def zero_first(*args):
+                lam_in, lam_out, corners, a, b, tau = band(*args)
+                if len(tau) and not hit:
+                    hit["pixel"] = int(args[7][0])
+                    lam_in = lam_in.clone()
+                    lam_in[0] = torch.tensor([0.5, -0.5, 0.0, 0.0], dtype=lam_in.dtype)
+                return lam_in, lam_out, corners, a, b, tau
+            trainer._vertex_band = zero_first
+            try:
+                r = vcol_nonfinite.analyse(out / "nonfinite.npz", rows=4)
+            finally:
+                trainer._vertex_band = band
+            p = hit["pixel"]
+            self.assertEqual(r["ways"]["plain"]["nonfinite_pixels"], [[p // 9, p % 9]])
+            self.assertEqual(r["ways"]["guarded"]["nonfinite_pixels"], [])
+            self.assertEqual(r["counts"]["sum_zero"], 1)
+            self.assertEqual(r["counts"]["rows_guarded"], 1)
+            self.assertEqual(r["abs_sum_min"], 0.0)
+            self.assertEqual(r["smallest_sums"][0]["pixel"], [p // 9, p % 9])
+            self.assertEqual(r["nonfinite_plain_hits"][0]["sum_in"], 0.0)
+            self.assertEqual(vcol_nonfinite.main(["--dump", str(out / "none.npz")]), 1)
+            self.assertEqual(vcol_nonfinite.main(["--dump", str(out / "nonfinite.npz"), "--rows", "0"]), 2)
+
 
 @unittest.skipUnless(HAVE_TORCH, "needs torch; CPU only")
 class ColourTermTest(unittest.TestCase):
