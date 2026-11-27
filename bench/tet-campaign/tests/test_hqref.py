@@ -855,6 +855,44 @@ class FitTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=str(bad)):
                 self.fitmod.check(self.fitmod.merged(dict({"size": SIZE, "iterations": 40, "snapshots": []}, **bad)))
 
+    def test_stop_at_is_the_full_runs_prefix(self):
+        """stop_at (Book, 2026-11-26: the vcol arm's first 10k): the run stops there under the full run's schedule, so
+        its last snapshot is the full run's snapshot at that iteration on a fixed mesh, to float32's last place, not
+        a shorter fit's; with refinement, the same stages and re-meshes (a re-mesh isn't bit-reproducible run to run)."""
+        import tetloop
+        base = {"size": SIZE, "iterations": 40, "points": 400, "snapshots": [20], "renderer": "torch", "jitter": True,
+                "density_param": "log", "density_layout": "vertex", "color": "vertex", "colour_term": "const",
+                "holdout": [1, 5], "crosscheck_every": 20}
+        refine = {"refine": {"every": 10, "until": 10, "growth": 1.5, "score_views": 6, "place": "error"}}
+        logs, models = {}, {}
+        for name, extra in (("full", {}), ("stop", {"stop_at": 20}), ("full-r", refine),
+                            ("stop-r", dict(refine, stop_at=20))):
+            out = self.root / f"stop-at-{name}"
+            self.fitmod.run(self.scene, out, self.fitmod.merged(dict(base, **extra)), "cpu")
+            logs[name] = json.loads((out / "fit.json").read_text())
+            models[name] = tetloop.load_model(out / "model-000020.npz")[0]
+        for f, s in (("full", "stop"), ("full-r", "stop-r")):
+            full, stop = logs[f], logs[s]
+            self.assertEqual([x["iteration"] for x in full["snapshots"]], [20, 40])
+            self.assertEqual([x["iteration"] for x in stop["snapshots"]], [20])
+            self.assertEqual((stop["iterations_run"], stop["truncated"], stop["stopped_at"]), (20, False, 20))
+            self.assertIsNone(full["stopped_at"])
+            self.assertFalse(stop["snapshots"][0]["truncated"])
+            self.assertEqual([x["stage"] for x in stop["remesh"]], [x["stage"] for x in full["remesh"]])
+            self.assertEqual(sorted(models[s]), sorted(models[f]))
+        self.assertEqual(len(logs["stop-r"]["remesh"]), 1)
+        self.assertEqual(logs["stop"]["snapshots"][0]["mesh"], logs["full"]["snapshots"][0]["mesh"])
+        out = self.root / "stop-at-short"  # a 20-iteration fit: its rates decay over 20, so a different model
+        self.fitmod.run(self.scene, out, self.fitmod.merged(dict(base, iterations=20, snapshots=[])), "cpu")
+        short = tetloop.load_model(out / "model-000020.npz")[0]
+        for k in models["full"]:  # float32 sums on the CPU's threads differ in the last place run to run
+            np.testing.assert_allclose(models["stop"][k], models["full"][k], rtol=1e-6, atol=1e-6, err_msg=k)
+            self.assertGreater(float(np.abs(short[k] - models["full"][k]).max()), 1e-3, k)
+        for bad in ({"stop_at": 0}, {"stop_at": 40}, {"stop_at": 41}, {"stop_at": 20.0}, {"stop_at": True},
+                    {"stop_at": 20, "renderer": "torch", "vertices": {}}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self.fitmod.merged(dict({"size": SIZE, "iterations": 40, "snapshots": []}, **bad))
+
     def test_a_vertex_density_fit_on_a_given_mesh(self):
         """density_layout vertex, from scratch on a snapshot's mesh (init mesh only): the fit learns, its cross-checks
         agree with vdensity, its snapshot is a per-vertex model score.py scores; from a per-tet snapshot it starts on
@@ -3775,3 +3813,38 @@ class CheapColourTermTrainerTest(unittest.TestCase):
         self.assertEqual(vdensity.colour_term({"recipe": {"colour_term": "const"}}), "const")
         with self.assertRaises(ValueError):
             vdensity.colour_term({"recipe": {"colour_term": "linear"}})
+
+
+class VcolArmTest(unittest.TestCase):
+    """refine-js-logd-vcol and its -10k stop (Book, 2026-11-26, after calib r2): vden's recipe with colour per vertex
+    under the const term, and the -10k arm the same run stopped at 10k, planned with its one snapshot."""
+
+    def test_the_vcol_arms_are_vden_with_vertex_colour(self):
+        import study
+        vden = study.arm_plan("refine-js-logd-vden")["merged"]
+        for name, stop in (("refine-js-logd-vcol", None), ("refine-js-logd-vcol-10k", 10000)):
+            arm = study.arm_plan(name)
+            r = arm["merged"]
+            changed = {"color", "colour_term"} | ({"stop_at"} if stop else set())
+            self.assertEqual({k for k in r if r[k] != vden[k]}, changed, name)
+            self.assertEqual((r["color"], r["colour_term"], r["stop_at"]), ("vertex", "const", stop))
+            self.assertEqual(r["refine"]["budget_mib"], study.MAX_BUDGET_MIB)
+            self.assertEqual(study.arm_plan(name, limit_mib=9000)["merged"]["refine"]["budget_mib"],
+                             9000 - study.CONTEXT_MIB - study.BUDGET_MARGIN_MIB)
+            self.assertEqual(arm["expect_tets"], 6_000_000)
+        self.assertEqual((study.ARMS["refine-js-logd-vcol"]["fit_seconds"],
+                          study.ARMS["refine-js-logd-vcol-10k"]["fit_seconds"]), (53000, 11000))
+
+    @unittest.skipUnless(HAVE_TORCH, "score.py's renders count needs the tet env")
+    def test_the_stopped_arm_plans_one_snapshot(self):
+        import study
+        arm = study.arm_plan("refine-js-logd-vcol-10k")
+        last = study.score_limit(6_000_000, study.snapshot_renders(arm, True), "vertex")
+        self.assertAlmostEqual(study.planned_seconds(arm),
+                               11000 + study.PAUSE_SECONDS + last + study.lpips_limit(1), places=6)
+        self.assertLess(study.planned_seconds(arm), 3.5 * 3600)
+        full = study.arm_plan("refine-js-logd-vcol")
+        self.assertAlmostEqual(study.planned_seconds(full) - 53000 - study.PAUSE_SECONDS,
+                         study.planned_seconds(study.arm_plan("refine-js-logd-vden")) - 26000 - study.PAUSE_SECONDS
+                         + 0.5 * sum(study.score_limit(6_000_000, study.snapshot_renders(full, k == 3), "tet")
+                                     for k in range(4)), places=6)

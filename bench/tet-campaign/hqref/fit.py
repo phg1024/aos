@@ -29,7 +29,9 @@ RECIPE.json holds the fields of RECIPE that differ (study.py writes it). The fit
   each step's photo (premultiplied()) and render are over one random grey; both in training only, each from a
   generator of its own, so the view order is unchanged;
 - stops at --seconds of loop time if it gets there first, writing the last model as a snapshot marked
-  "truncated" (a moving fit is frozen first, so it ends on a Delaunay mesh).
+  "truncated" (a moving fit is frozen first, so it ends on a Delaunay mesh);
+- with "stop_at", stops after that many iterations of the full run's schedule (its rates decayed for "iterations",
+  its re-meshes where they fall), the model there its last snapshot: the full run's prefix, not a shorter fit.
 A snapshot inside the run is the run's state at that iteration, under a rate already decayed for the full
 length: not the result of a shorter fit. Every stage, snapshot and re-mesh goes to OUT/fit.json as it happens,
 and the summary is printed as one JSON line. Exit status: 0 fitted, 1 failed, 2 usage.
@@ -129,6 +131,10 @@ RECIPE = {
     # or "mid" (Book, 2026-11-26, after the edge ball: within 0.06 dB of exact). A snapshot's recipe carries it, and
     # score.py renders the model under it (vdensity.colour_term).
     "colour_term": "exact",
+    # Stop after this many iterations (Book, 2026-11-26: the vcol arm's first 10k on a night's card): None, or an
+    # iteration inside the run. The schedule stays the full run's (lr_scale over "iterations", refine's stages), so
+    # the last snapshot is the full run's state there, comparable with its snapshot at that iteration.
+    "stop_at": None,
 }
 MASK_STOP = 50
 PROFILE_EVERY = 50  # every this many steps, one synchronized: its render, backward, Adam and vertex step timed
@@ -255,6 +261,10 @@ def check(recipe: dict) -> None:
     if recipe["colour_term"] != "exact" and (recipe["density_layout"] != "vertex" or recipe["color"] != "vertex"):
         raise ValueError("a cheap colour_term is per-vertex colour's over the vertex field (density_layout vertex, "
                          "color vertex)")
+    stop = recipe["stop_at"]
+    if stop is not None and (isinstance(stop, bool) or not isinstance(stop, int) or not 0 < stop < its
+                             or recipe["vertices"] is not None):
+        raise ValueError("stop_at: None, or an iteration inside the run (without moving vertices)")
 
 
 def refine_at(recipe: dict) -> list:
@@ -980,6 +990,8 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     write()
     it = 0
     for it in range(recipe["iterations"]):
+        if it == recipe["stop_at"]:
+            break
         if seconds is not None and time.perf_counter() - t_loop - paused > seconds:
             truncated = True
             break
@@ -1126,7 +1138,8 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     if memory is not None:
         memory.sample()
         log["guard"] = dict(memory.record(), guard_mib=guard_mib)
-    log.update(complete=True, iterations_run=it, truncated=truncated, loop_seconds=loop_seconds,
+    log.update(complete=True, iterations_run=it, truncated=truncated, stopped_at=recipe["stop_at"],
+               loop_seconds=loop_seconds,
                paused_seconds=paused, wall_seconds=time.perf_counter() - t_start)
     write()
     return {k: log[k] for k in ("iterations_run", "truncated", "loop_seconds", "paused_seconds", "wall_seconds")} | {

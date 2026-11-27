@@ -293,6 +293,22 @@ ARMS.update({
                                            refine=dict(_JS["refine"], place="error", budget_mib=MAX_BUDGET_MIB)),
                             "budget_from_limit": True, "fit_seconds": 26000, "expect_tets": 6_000_000},
 })
+# Lever 1, per-vertex colour (decision 23; MEMO-edges.md): refine-js-logd-vden with colour per vertex under the
+# const colour term (Book, 2026-11-26, after the edge ball: test +0.43 and held-out +0.47 over vden, within 0.01 of
+# exact). Calib r2 (calib_vcolour on 1935229, 2080 Ti, vden's fitted drums and lego): a step is 2.27 and 2.30 times
+# vden's (0.917 and 0.862 s/it against 0.404 and 0.375), the scoring render 1.25 and 1.26 times (COLOR_FACTOR's
+# vertex 1.5 covers it); torch peak allocated 220 and 86 MiB under vden's (per-vertex colour's parameters and Adam
+# state are a sixth of per-tet's), reserved 320 MiB over. fit_seconds: vden-drums' loop (15556 s) at 2.27 is about
+# 35.3k s, 53000 is 1.5x that. The -10k arm is the same run stopped at 10k (fit.py stop_at; Book: one night on the
+# 2080 Ti, against vden-drums' own 10k snapshot): vden-drums' 10k loop (3221 s) at 2.27 is about 7.3k s, 11000 is
+# 1.5x that.
+_VCOL = dict(ARMS["refine-js-logd-vden"]["recipe"], color="vertex", colour_term="const")
+ARMS.update({
+    "refine-js-logd-vcol": {"recipe": dict(_VCOL), "budget_from_limit": True, "fit_seconds": 53000,
+                            "expect_tets": 6_000_000},
+    "refine-js-logd-vcol-10k": {"recipe": dict(_VCOL, stop_at=10000), "budget_from_limit": True,
+                                "fit_seconds": 11000, "expect_tets": 6_000_000},
+})
 # Ficus (Book, 2026-11-22): refine-jit-sh1lo-ficus-r2 tested 25.85, its foliage semi-transparent; its re-meshes put
 # 80 to 92% of the points they added outside the hull into opaque tets a median 0.5 to 0.9 voxel past it. Shell
 # placement seeds a canopy's envelope, not the leaves inside it, and its margin at exp(-d). refine-js-margin weights
@@ -366,8 +382,10 @@ def last_color(merged: dict) -> str:
 
 def planned_seconds(arm: dict, rescore: bool = False) -> float:
     """The arm's whole span for the window check, the sum of its children's limits: its fit (unless rescoring), every
-    snapshot's scoring at the arm's expected largest mesh and in its last layout, and LPIPS."""
-    n = len(arm["merged"]["snapshots"]) + 1
+    snapshot's scoring at the arm's expected largest mesh and in its last layout, and LPIPS. With stop_at, only the
+    snapshots before it and the last."""
+    stop = arm["merged"].get("stop_at")
+    n = len([s for s in arm["merged"]["snapshots"] if stop is None or s < stop]) + 1
     color = last_color(arm["merged"])
     scoring = sum(score_limit(arm["expect_tets"], snapshot_renders(arm, k == n - 1), color) for k in range(n))
     return (0 if rescore else arm["fit_seconds"] + PAUSE_SECONDS) + scoring + lpips_limit(n)
@@ -483,8 +501,8 @@ def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str
         failed = report["steps"]["fit"]["exit"] != 0
     fit_log = json.loads((fit_dir / "fit.json").read_text()) if (fit_dir / "fit.json").exists() else None
     report["fit"] = None if fit_log is None else {k: fit_log.get(k) for k in (
-        "stages", "remesh", "corner", "complete", "truncated", "iterations_run", "loop_seconds", "paused_seconds",
-        "wall_seconds", "mesh_seconds")}
+        "stages", "remesh", "corner", "complete", "truncated", "stopped_at", "iterations_run", "loop_seconds",
+        "paused_seconds", "wall_seconds", "mesh_seconds")}
     save()
     snaps = fit_log["snapshots"] if fit_log else []
     size = arm["merged"]["size"]

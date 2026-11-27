@@ -1158,3 +1158,66 @@ against the vden fit that grew that mesh.
   against logd) doesn't repeat under vden.
 
 Rows: reports/tet-campaign/hqref/sanity-vertex-drums/ and sanity-vertex-lego-3080-s1/.
+
+## Calib r2 and the vcol arms (2026-11-26)
+
+Calib r2 is calib_vcolour (format 2) on 1935229, on the 2080 Ti, run on vden's fitted drums (5,567,238 tets) and
+lego (5,038,270) models. Overall "passed" is false on both.
+
+**Forward and speed** (drums / lego):
+
+| term | psnr_min | vdensity_ms_ratio | s/it | over vden's step |
+|---|---|---|---|---|
+| exact | 117.7 / 121.8 | 6.68 / 6.77 | 5.02 / 4.73 | 12.4× / 12.6× |
+| const | 115.9 / 120.4 | 1.25 / 1.26 | 0.917 / 0.862 | 2.27× / 2.30× |
+| vden | | | 0.404 / 0.375 | |
+
+**Gradients** (float / kahan / double): exact fails float and kahan on both scenes, and fails double on drums. const
+fails float and kahan and passes double on both. vden's own control, with per-tet colour on the same model, fails
+float and kahan and passes double on both.
+
+**Book's ruling: const passes for the vcol arm.** vden fails the same two modes on the same models, so the failures
+belong to the check on fitted 5M-tet models, not to the colour path. Under float, const's vertex rel_l2 (9e-4 to
+3.6e-3) is no worse than vden's (1.5e-3 to 3.2e-2).
+
+**Three readings, at Book's request:**
+- **(a) exact's double fail on drums is a criterion edge.** The rule passes a mode if rel_l2 and bad_fraction are
+  within the absolute bars (1e-3 each), or no worse than the float32 autograd control's. On view 0, rel_l2 is
+  2.08e-4 against the control's 2.11e-4, and the vertex bad_fraction is 0.0031767 against 0.0031720: four of the
+  851,834 vertices. vertex_sh is likewise a hair over, 0.00155 against 0.00152. Both are equal to the control
+  within noise. A tolerance on the control's bad_fraction (say 5% over it) would pass this. I haven't changed the
+  rule after the result; it is Book's call for the next calib.
+- **(b) const's lower peak allocated is real, not an ordering effect.** speed() resets the peak stats and empties
+  the cache before each measurement. The difference is in the parameters. vden trains per-tet SH,
+  [T, 4, 3] = 255 MiB each for the parameter, its gradient and Adam's two moments, about 1 GiB in all. Per-vertex
+  colour's [V, 4, 3] is 39 MiB each. That saving outweighs const's per-band autograd graph, so allocated comes out
+  220 / 86 MiB under vden's. Reserved is 320 MiB over, from the graph's block churn. bytes_per_band_hit assumed
+  equal parameter sizes, so it isn't meaningful here.
+- **(c) vden trains at that float error.** trainer.PREFIX defaults to float, so vden's fits trained with vertex
+  gradients at rel_l2 1e-3 to 3e-2 of float64 on these models. Per view the error is heavy-tailed (drums view 0
+  3.2e-2, view 1 4.1e-3). calib_vertex's float check passed at 2–3e-4 on the earlier 6M meshes inherited from
+  logd. Between that check and HEAD, the per-tet-colour path through VertexComposite changed only in arguments, so
+  the larger error belongs to the vden-grown models. kahan is consistently worse than float, which a compensated
+  sum shouldn't be. Neither blocks the arm, since vden reached its scores under float. Whether double's prefix
+  would train better is untested.
+
+**The arms (study.py):**
+- **refine-js-logd-vcol**: refine-js-logd-vden with color vertex and colour_term const. Nothing else differs.
+  - budget_from_limit: 7600 MiB under the 2080 Ti's 8000 guard, and 8600 under the 3080's 9000.
+  - fit_seconds 53000: vden-drums' 15,556 s loop at 2.27 is about 35.3k s, and 53000 is 1.5× that. The planned
+    span is 54,756 s. On the 3080, eval can pass --fit-seconds for that card.
+- **refine-js-logd-vcol-10k**: the same recipe with stop_at 10000.
+  - fit.py's new stop_at ends the loop after that many iterations of the full 40k schedule: rates decayed for 40k
+    and re-meshes at 1500 to 9000 as before. The 10k model is the full run's state there.
+  - fit_seconds 11000: vden-drums' 10k loop of 3221 s at 2.27 is about 7.3k s, and 11000 is 1.5× that.
+  - planned_seconds counts only the 10k snapshot: 11,939 s (3.32 h). Expected about 2.2 h: fit wall about 7.8k s,
+    plus scoring about 110 s (vden's 89 at 1.25×; limit 272) and LPIPS about 60 s.
+- **Scoring needs no new factor.** COLOR_FACTOR's vertex 1.5 covers const's 1.25 to 1.26.
+- **One caveat for the 10k comparison.** The 2080 Ti budget is now 7600, where vden-drums ran at 8200, and const
+  reserves about 320 MiB more. So the vcol mesh may stop growing below vden's 5.57M tets. Compare at the tets
+  each reached.
+
+**A finding from the tests: re-meshes aren't bit-reproducible run to run on the CPU ball.** Two identical refining
+fits give different meshes. Without refinement they agree to float32's last place. That is one source of the
+unmeasured run-to-run spread. stop_at's test checks the refining case by its stages, and the fixed-mesh case
+model for model.
