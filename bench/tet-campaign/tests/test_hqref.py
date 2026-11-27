@@ -855,6 +855,24 @@ class FitTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=str(bad)):
                 self.fitmod.check(self.fitmod.merged(dict({"size": SIZE, "iterations": 40, "snapshots": []}, **bad)))
 
+    def test_a_guarded_fit_plans_each_remesh_under_the_ratio(self):
+        """Ship r3 (Book, 2026-11-26): each re-mesh row says whether another follows it and the ratio it planned
+        under; off the card no peak is read, so the ratio is 1 and the budget the guarded one."""
+        base = {"size": SIZE, "iterations": 40, "points": 400, "snapshots": [], "renderer": "torch", "jitter": True,
+                "density_param": "log", "density_layout": "vertex", "holdout": [1, 5], "crosscheck_every": 20,
+                "refine": {"every": 10, "until": 30, "growth": 1.5, "score_views": 6, "place": "error",
+                           "budget_mib": 8600}}
+        out = self.root / "guarded-remesh"
+        self.fitmod.run(self.scene, out, self.fitmod.merged(base), "cpu", guard_mib=9000)
+        rows = json.loads((out / "fit.json").read_text())["remesh"]
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertEqual([r["remesh_follows"] for r in rows], [True] * (len(rows) - 1) + [False])
+        for r in rows:
+            self.assertEqual((r["guard_mib"], r["overhead_mib"], r["remesh_ratio_used"], r["score_peak_reserved_mib"]),
+                             (9000, self.fitmod.OVERHEAD_FALLBACK_MIB, 1.0, None))
+            self.assertEqual(r["budget_mib"], 9000 - self.fitmod.OVERHEAD_FALLBACK_MIB - self.fitmod.GUARD_MARGIN_MIB)
+            self.assertNotIn("peak_reserved_mib", r)  # the card's alone
+
     def test_stop_at_is_the_full_runs_prefix(self):
         """stop_at (Book, 2026-11-26: the vcol arm's first 10k): the run stops there under the full run's schedule, so
         its last snapshot is the full run's snapshot at that iteration on a fixed mesh, to float32's last place, not
@@ -3684,6 +3702,68 @@ class GuardedBudgetTest(unittest.TestCase):
         gone = fit.ProcessMemory(FakeNvml(100), "h", lambda: 0.0, pid=7)  # NVML lists no memory for our pid
         self.assertIsNone(gone.sample())
         self.assertEqual(gone.record()["samples"], 0)
+
+    def test_the_remesh_ratio_and_the_window_overhead(self):
+        """Ship r3 on the 3080 (2026-11-26): NVML 8948 MiB against a largest stage peak of 8274 reserved and 306 of
+        sampled overhead. A stage that a re-mesh follows is capped so the re-mesh fits (guarded_budget's ratio), and a
+        window's NVML peak over its reserved peak raises the overhead."""
+        import fit
+        top = 9000 - 306 - fit.GUARD_MARGIN_MIB
+        self.assertEqual(fit.guarded_budget(8600, 9000, 306), top)
+        self.assertAlmostEqual(fit.guarded_budget(8600, 9000, 306, 8642 / 8112), top * 8112 / 8642)
+        self.assertEqual(fit.guarded_budget(8600, 9000, 306, 0.9), top)  # a ratio under 1 is 1
+        self.assertEqual(fit.guarded_budget(8000, 9000, 306, 1.01), 8000)  # the recipe's when it is lower
+        self.assertEqual(fit.guarded_budget(8600, None, 306, 2.0), 8600)  # no guard: as before
+        self.assertEqual(fit.remesh_ratio(None, None, 8112), 1.0)
+        self.assertEqual(fit.remesh_ratio(None, 8642, None), 1.0)
+        self.assertAlmostEqual(fit.remesh_ratio(None, 8642, 8112), 8642 / 8112)
+        self.assertEqual(fit.remesh_ratio(1.2, 8642, 8112), 1.2)  # the largest seen
+        self.assertEqual(fit.remesh_ratio(None, 7000, 8112), 1.0)
+
+        class FakeNvml:
+            used = 6306
+
+            def processes(self, handle):
+                return [(42, self.used * 2 ** 20)]
+        m = fit.ProcessMemory(FakeNvml(), "h", lambda: 6000.0, pid=42)
+        self.assertAlmostEqual(m.sample(), 306.0)
+        self.assertEqual(m.used_mib(), 6306.0)
+        m.window(None, 8274)
+        m.window(8948, None)
+        self.assertEqual(m.overhead_mib(), 306.0)  # nothing to compare
+        m.window(8580, 8274)
+        self.assertEqual(m.overhead_mib(), 306.0)
+        m.window(8948, 8274)
+        self.assertEqual(m.overhead_mib(), 674.0)  # the guard saw more than the samples did
+        m.window(8500, 8274)
+        self.assertEqual((m.overhead_mib(), m.record()["window_overhead_max_mib"], m.record()["overhead_max_mib"]),
+                         (674.0, 674.0, 306.0))
+        blind = fit.ProcessMemory(None, None, lambda: 0.0)
+        self.assertIsNone(blind.used_mib())
+        blind.window(500.0, 100.0)
+        self.assertEqual(blind.overhead_mib(), 400.0)
+
+    def test_the_peak_watch_keeps_each_windows_peak(self):
+        import threading
+        import fit
+        values = iter([100.0, None, 300.0, 200.0, 50.0])
+        w = fit.PeakWatch(lambda: next(values))
+        w.poll()
+        w.poll()
+        w.poll()
+        self.assertEqual(w.take(), 300.0)  # 100, nothing, 300, then take's own 200
+        self.assertEqual(w.take(), 50.0)  # a fresh window
+        seen = threading.Event()
+
+        def read():
+            seen.set()
+            return 7.0
+        live = fit.PeakWatch(read, interval=0.001).start()
+        self.assertTrue(seen.wait(5.0))
+        live.close()
+        self.assertFalse(live.thread.is_alive())
+        self.assertEqual(live.take(), 7.0)
+        fit.PeakWatch(lambda: None).close()  # never started: nothing to join
 
     def test_study_passes_its_guard(self):
         sys.path.insert(0, str(CAMPAIGN / "node"))

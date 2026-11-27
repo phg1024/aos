@@ -591,6 +591,7 @@ def score(fit: Fit, train, images, views: list, gen_grad: np.ndarray, grad_weigh
         img = fit.render(cam, dict(density, sh=probe), fixed=True)
         (err * img).mean(-1).sum().backward()
         probe_total += probe.grad[:, 0, :].sum(-1).double().clamp_min(0.0)
+        probe = img = err = None  # not held (with probe.grad) through the next view's renders
     probe_np = probe_total.cpu().numpy()
     return combine_scores(probe_np, gen_grad, grad_weight), probe_np
 
@@ -615,6 +616,7 @@ class ProcessMemory:
         self.reserved = reserved
         self.pid = os.getpid() if pid is None else pid
         self.samples, self.max_mib, self.errors = 0, None, []
+        self.window_max_mib = None
 
     @classmethod
     def open(cls) -> "ProcessMemory":
@@ -631,6 +633,16 @@ class ProcessMemory:
 
     def sample(self) -> float | None:
         """The overhead now in MiB (and the max so far updated), or None when NVML gives none for our pid."""
+        used = self.used_mib()
+        if used is None:
+            return None
+        o = used - self.reserved()
+        self.samples += 1
+        self.max_mib = o if self.max_mib is None else max(self.max_mib, o)
+        return o
+
+    def used_mib(self) -> float | None:
+        """NVML's usedGpuMemory for our pid in MiB, or None (no NVML, an error, or no entry for us)."""
         if self.nvml is None:
             return None
         try:
@@ -639,27 +651,84 @@ class ProcessMemory:
             if len(self.errors) < 5:
                 self.errors.append(f"{type(e).__name__}: {e}")
             return None
-        if used is None:
-            return None
-        o = used / 2 ** 20 - self.reserved()
-        self.samples += 1
-        self.max_mib = o if self.max_mib is None else max(self.max_mib, o)
-        return o
+        return None if used is None else used / 2 ** 20
+
+    def window(self, nvml_peak_mib: float | None, reserved_peak_mib: float | None) -> None:
+        """A stage's or a re-mesh's NVML peak (PeakWatch) less its torch peak reserved: never more than the largest
+        overhead in that window (NVML is reserved plus the overhead at every instant), so it raises the overhead
+        when the samples between iterations missed a transient (ship r3 on the 3080, 2026-11-26)."""
+        if nvml_peak_mib is None or reserved_peak_mib is None:
+            return
+        o = nvml_peak_mib - reserved_peak_mib
+        self.window_max_mib = o if self.window_max_mib is None else max(self.window_max_mib, o)
 
     def overhead_mib(self) -> float:
-        return OVERHEAD_FALLBACK_MIB if self.max_mib is None else self.max_mib
+        seen = [m for m in (self.max_mib, self.window_max_mib) if m is not None]
+        return max(seen) if seen else OVERHEAD_FALLBACK_MIB
 
     def record(self) -> dict:
-        return {"samples": self.samples, "overhead_max_mib": self.max_mib, "fallback_mib": OVERHEAD_FALLBACK_MIB,
-                "errors": self.errors}
+        return {"samples": self.samples, "overhead_max_mib": self.max_mib, "window_overhead_max_mib": self.window_max_mib,
+                "fallback_mib": OVERHEAD_FALLBACK_MIB, "errors": self.errors}
 
 
-def guarded_budget(budget_mib: float, guard_mib: float | None, overhead_mib: float) -> float:
-    """The re-mesh budget in torch reserved MiB: the recipe's, and with a guard at most guard - overhead -
-    GUARD_MARGIN_MIB."""
+class PeakWatch:
+    """NVML's peak for our pid between take() calls, polled every interval seconds on a thread (the guard's own view
+    of us at its own rate, memcap.Watch's 0.05 s), so a stage row and a re-mesh row each carry the peak the guard saw
+    in that window. read() -> MiB or None (ProcessMemory.used_mib)."""
+
+    def __init__(self, read, interval: float = 0.05):
+        import threading
+        self.read, self.interval = read, interval
+        self.peak = None
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def poll(self) -> None:
+        with self.lock:  # read under the lock: a poll under way when take() is called lands before it, not after
+            v = self.read()
+            if v is not None:
+                self.peak = v if self.peak is None else max(self.peak, v)
+
+    def run(self) -> None:
+        while not self.stop.is_set():
+            self.poll()
+            self.stop.wait(self.interval)
+
+    def take(self) -> float | None:
+        """The peak since the last take (one poll now included), and a fresh window. Taken (and dropped) after each
+        fresh_stage_memory too, so no window holds the pool from before a release against reserved peaks after it."""
+        self.poll()
+        with self.lock:
+            p, self.peak = self.peak, None
+        return p
+
+    def start(self) -> "PeakWatch":
+        self.thread.start()
+        return self
+
+    def close(self) -> None:
+        self.stop.set()
+        if self.thread.is_alive():
+            self.thread.join()
+
+
+def guarded_budget(budget_mib: float, guard_mib: float | None, overhead_mib: float, remesh_ratio: float = 1.0) -> float:
+    """The re-mesh budget in torch reserved MiB: the recipe's, and with a guard at most (guard - overhead -
+    GUARD_MARGIN_MIB) / remesh_ratio. remesh_ratio (at least 1) is the largest re-mesh peak reserved seen over the
+    peak of the stage it re-meshed (remesh_ratio()): a stage that another re-mesh follows is capped so that re-mesh
+    fits too, and the last stage (no re-mesh after it) takes 1."""
     if guard_mib is None:
         return budget_mib
-    return min(budget_mib, guard_mib - overhead_mib - GUARD_MARGIN_MIB)
+    return min(budget_mib, (guard_mib - overhead_mib - GUARD_MARGIN_MIB) / max(1.0, remesh_ratio))
+
+
+def remesh_ratio(seen: float | None, remesh_peak_mib: float | None, stage_peak_mib: float | None) -> float:
+    """The largest re-mesh peak reserved over the peak of the stage before it: seen (or 1), and this one's."""
+    q = 1.0 if seen is None else seen
+    if remesh_peak_mib and stage_peak_mib:
+        q = max(q, remesh_peak_mib / stage_peak_mib)
+    return q
 
 
 def fresh_stage_memory() -> None:
@@ -695,6 +764,15 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
     tet_op = refine.opacity(sigma, refine.tet_scale(mesh.vertices, mesh.tets))
     inside = len(mesh.vertices) - refine.CORNERS
     budget = r["budget_mib"] if budget_mib is None else budget_mib
+    held = {}
+    if guard is not None:
+        # The stage this plans is capped so that the re-mesh after it fits as well (guarded_budget), from the largest
+        # re-mesh peak over its stage's seen so far, this one's scoring included (ship r3, 2026-11-26).
+        on_card = str(fit.device).startswith("cuda")
+        score_peak = torch.cuda.max_memory_reserved() / 2 ** 20 if on_card else None
+        q = remesh_ratio(guard.get("remesh_ratio"), score_peak, peak_mib) if guard.get("remesh_follows") else 1.0
+        budget = guarded_budget(budget, guard["guard_mib"], guard["overhead_mib"], q)
+        held = {"score_peak_reserved_mib": score_peak, "remesh_ratio_used": q}
     plan = refine.growth_plan(inside, len(mesh.tets), peak_mib, r["growth"], budget, r["max_tets"])
     picked = refine.select(s, plan["add"], gen)
     on_error = None
@@ -736,7 +814,7 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
         "stage": stage, "views_scored": len(views), "score_seconds": t_score, "mesh_seconds": t_mesh,
         "seconds": time.perf_counter() - t0, "peak_reserved_mib_before": peak_mib,
         "points_before": inside, "added": int(len(picked)), "pruned": int(drop.sum()),
-        "growth": plan["g"], "growth_reason": plan["reason"], "budget_mib": budget, **({} if guard is None else guard),
+        "growth": plan["g"], "growth_reason": plan["reason"], "budget_mib": budget, **({} if guard is None else guard), **held,
         "density_demand_sum": float(grad_acc.sum()),
         # The budget held this stage under GROWTH_BLOCKED: refine-corner-lego's 4000 MiB against its first stage's
         # 4792 never grew at all (Book, 2026-11-20); fit.json's "warnings" says so too.
@@ -948,6 +1026,8 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         fresh_stage_memory()
     if memory is not None:
         memory.sample()
+    watch = PeakWatch(memory.used_mib).start() if memory is not None and memory.nvml is not None else None
+    ratio = None  # the largest re-mesh peak reserved over its stage's (remesh_ratio)
     t_loop = time.perf_counter()
     paused = 0.0  # re-mesh and snapshot time, outside the loop's seconds
 
@@ -961,6 +1041,9 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
                  "seconds_per_iteration": (now - stage_t) / max(1, it - stage_start),
                  "torch_peak_allocated_mib": torch.cuda.max_memory_allocated() / 2 ** 20 if cuda else None,
                  "torch_peak_reserved_mib": torch.cuda.max_memory_reserved() / 2 ** 20 if cuda else None}
+        if watch is not None:  # the guard's view of this stage (PeakWatch), and what it says of the overhead
+            entry["nvml_peak_mib"] = watch.take()
+            memory.window(entry["nvml_peak_mib"], entry["torch_peak_reserved_mib"])
         if hits["n"]:  # the trainer's hits a training render (trainer.STATS): mean, max, and the max's MiB kept
             entry.update(hits_mean=hits["sum"] / hits["n"], hits_max=hits["max"],
                          hits_max_mib=hits["max"] * trainer.HIT_BYTES / 2 ** 20)
@@ -1000,14 +1083,36 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             t_pause = time.perf_counter()
             if it in refines:
                 fit.sync()
+                # The last step's gradients are spent (the next step sets them to None first): not held through the
+                # re-mesh, whose own peaks are measured from here (ship r3 on the 3080, 2026-11-26: NVML 8948 MiB
+                # against a largest stage peak of 8274 reserved and 306 of overhead; no record covered the re-mesh).
+                fit.optimizer.zero_grad(set_to_none=True)
+                if cuda:
+                    fresh_stage_memory()
+                if watch is not None:
+                    watch.take()  # the stage's pool, held until the release: the stage row has it
                 if memory is not None:
                     memory.sample()
                 over = memory.overhead_mib() if memory is not None else OVERHEAD_FALLBACK_MIB
                 budget = guarded_budget(recipe["refine"]["budget_mib"], guard_mib, over)
+                follows = any(x > it for x in refines)
                 kept, added = remesh_stage(fit, train, images, recipe, len(log["remesh"]) + 1,
                                            fit.per_tet["grad_acc"], peak, check_cam, log, region, budget,
                                            None if guard_mib is None else {"guard_mib": guard_mib,
-                                                                           "overhead_mib": over})
+                                                                           "overhead_mib": over,
+                                                                           "remesh_ratio": ratio,
+                                                                           "remesh_follows": follows})
+                if cuda:  # the re-mesh's own peaks, before the release below
+                    row = log["remesh"][-1]
+                    row.update(peak_reserved_mib=torch.cuda.max_memory_reserved() / 2 ** 20,
+                               peak_allocated_mib=torch.cuda.max_memory_allocated() / 2 ** 20)
+                    ratio = remesh_ratio(ratio, row["peak_reserved_mib"], peak)
+                    row["remesh_ratio_after"] = ratio
+                    if memory is not None:
+                        memory.sample()
+                    if watch is not None:
+                        row["nvml_peak_mib"] = watch.take()
+                        memory.window(row["nvml_peak_mib"], row["peak_reserved_mib"])
                 fit.per_tet["grad_acc"] = torch.zeros(len(fit.mesh.tets), device=device)
                 if fit.moving():
                     fit.motion.after_remesh(kept, added, it)
@@ -1018,6 +1123,8 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             write()
             if cuda:
                 fresh_stage_memory()
+            if watch is not None:
+                watch.take()  # the re-mesh's pool, held until the release: its row has it
             if memory is not None:
                 memory.sample()
                 log["guard"] = dict(memory.record(), guard_mib=guard_mib)
@@ -1135,6 +1242,9 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         v = log["vertices"]
         v["revert_share"] = v["swap_reverts"] / max(1, len(v["rebuilds"]))
     snapshot(it, "truncated" if truncated else None)
+    if watch is not None:
+        log["nvml_peak_after_mib"] = watch.take()  # the last snapshot's window
+        watch.close()
     if memory is not None:
         memory.sample()
         log["guard"] = dict(memory.record(), guard_mib=guard_mib)

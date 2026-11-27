@@ -503,8 +503,8 @@ refine-js-logd-vden on drums ran on 515de92. The 40k fit took 16,063 s wall and 
   - Ficus and drums ran on 515de92, so lego, ficus and drums share one recipe and one cap behaviour (the stale
     peak). Lego stopped at 5.04M and drums at 5.57M; ficus reached max_tets. Lego says the cap costs little under
     per-vertex density.
-  - Ship runs on b13c970. It is the first run under fresh_stage_memory, so its tet count is not directly
-    comparable to the other three's.
+  - Ship ran on the 3080 (r3, 192d5d4, under fresh_stage_memory and the measured-overhead guard), so its tet
+    count is not directly comparable to the other three's.
 - **Ficus, at 40k.** test 29.821 (place-sum 28.950, +0.87), held-out 30.130 (+0.76). Edges +0.81 dB, inside
   +1.32. The bar is 32.23, so it is 2.41 short. Fit wall 12,910 s against 5,818 (2.22×); render 226 ms against 212.
   - Test peaks at 10k (29.906) and drifts −0.085 by 40k. The drift is camera coverage: ficus's fitted cameras
@@ -513,6 +513,9 @@ refine-js-logd-vden on drums ran on 515de92. The 40k fit took 16,063 s wall and 
 - **Drums, at 40k.** test 25.450 (place-sum 24.961, +0.49), held-out 26.087 (+0.38). Edges +0.45 dB, inside
   +0.68. The bar is 25.78, so it is 0.33 short. Fit wall 16,063 s against 6,981 (2.30×); render 292 ms against 269.
   No late drift (test rises at every snapshot).
+- **Ship, at 40k (r3).** test 29.523 (place-sum 28.912, +0.61), held-out 29.565 (+0.47), SSIM 0.8924 (+0.0049).
+  The bar is 30.58, so it is 1.06 short. Unlike the other three, most of ship's gain is outside: +3.83 dB (31.54 to
+  35.37), and the floaters' share of the error halves (21.6% to 10.9%). Edges gain +0.39, inside +0.17. See "Ship r3".
 - **Three scenes together.** Test +1.18, +0.87, +0.49 and held-out +1.31, +0.76, +0.38 (lego, ficus, drums). The
   gain is positive in every view band of every scene. Edges, still 86–90% of the error, gain +0.45 to +0.94 dB.
 - **Cost.**
@@ -1320,3 +1323,85 @@ and the reading that lego's shortfall is mostly fitting, are provisional until g
 - **So the rimcheck's point 1 is withdrawn until Job A reports.** "The train edge gap is representational on lego"
   and "lego's shortfall is mostly fitting" are not findings. Job A measures gsplat's error by class on exactly our
   views, pooled as ours is, and settles both.
+
+## Ship r3, and the 3080's memory margin (2026-11-26)
+
+**The result.** refine-js-logd-vden on ship, on the 3080 under the 9000 MiB guard (192d5d4), completed. At 40k:
+test 29.523, held-out 29.565, train 33.565, at 4,149,400 tets. Place-sum ship (4,134,949 tets) had test 28.912,
+held-out 29.092, train 33.534.
+- So test +0.61 and held-out +0.47 at about the same tet count, SSIM 0.8924 against 0.8876, and LPIPS (VGG)
+  0.1028 against 0.1141. Train gains only +0.03.
+- The bar is 30.58: 1.06 short.
+- Test by snapshot: 29.042, 29.382, 29.478, 29.523 (10k to 40k). It rises at every snapshot, like drums.
+- Where the gain is (errsplit, test):
+
+  | class | pixels | place-sum | vden r3 | gain |
+  |---|---|---|---|---|
+  | outside | 52.4% | 31.54 | 35.37 | +3.83 |
+  | edges | 15.4% | 22.56 | 22.96 | +0.39 |
+  | inside | 32.2% | 28.26 | 28.42 | +0.17 |
+
+- The error shares go from 21.6 / 50.2 / 28.2% to 10.9 / 56.0 / 33.1%. On ship, per-vertex density mainly removes
+  floaters. Edges gain less than on the other three (+0.45 to +0.94), and edges and inside now hold 89% of the error.
+  The rim and interior edge parts are about equal (22.77 and 23.13), as on lego.
+- The fit was on a different card from place-sum's, so the fit time and render time aren't compared here.
+
+**The margin.** The fit's NVML peak was 8948 MiB against the 9000 guard: 52 MiB to spare. The guard had planned a
+floor of 168 (GUARD_MARGIN_MIB). The re-mesh budget was 8526 (9000 − 306 − 168), and the largest stage peak was
+8274 reserved, at stage 6. 8274 + 306 = 8580, so 368 MiB reached NVML that the budget model doesn't account for.
+- **The overhead didn't rise.** The guard's 94 overhead samples (NVML for our pid less torch's reserved pool, every
+  500 iterations and at each stage start) never exceeded 306. So what was missing is torch reserved, or overhead
+  between iterations, in some window the samples miss.
+- **One window had no record: the re-mesh.** close_stage reads a stage's peak before the re-mesh, and
+  fresh_stage_memory resets the peaks after it. So nothing recorded the re-mesh's own reserved peak. The study
+  watch keeps one peak for the whole fit, with no time, so it can't show which window the 8948 came from.
+- **The likely source is the last re-mesh's scoring** (stage 6, at 3.96M tets, starting with stage 5's pool of 8112
+  reserved).
+  - The probe render and its backward happen while the last step's SH gradients are still held (48 B a tet, 181
+    MiB). The per-tet probe and its gradient add another 96 B a tet, and the previous view's probe was held through
+    the next view's renders.
+  - 8948 − 306 = 8642 reserved at the peak, 530 over stage 5's peak. That is the right size for this.
+  - That is an inference, not a measurement. The other in-stage candidates (snapshots, cross-checks) fall inside
+    a stage's reserved peak.
+- **The earlier runs don't separate it.** Every 2080 Ti arm before fresh_stage_memory shows NVML = largest stage
+  peak + 232 exactly. But their peaks were cumulative (no reset), so a re-mesh peak would have been inside a
+  stage's. Ship r1 and r2 were stopped in a stage after a completed re-mesh, so theirs was a stage overrun (the
+  overhead that ProcessMemory now measures).
+
+**The fix (fit.py, this commit).** The fix measures each window, lowers the re-mesh's peak, and budgets for the
+peak that remains.
+- **Measured.**
+  - Each re-mesh row now has its own peak_reserved_mib and peak_allocated_mib.
+  - With NVML, every stage row and re-mesh row also has nvml_peak_mib, from PeakWatch: an in-process NVML poll of
+    our pid at the guard's 0.05 s, one window per row. The window is dropped at each cache release, so no window
+    compares a pool held before a release with peaks after it.
+  - A window's NVML peak minus its reserved peak can't exceed the overhead in that window, so it raises the
+    overhead the budget uses (ProcessMemory.window). An overhead transient between samples is caught that way.
+- **Lowered.**
+  - The last step's gradients are set to None before a re-mesh. The next step sets them to None anyway, so nothing
+    reads them.
+  - The re-mesh starts from a released cache (fresh_stage_memory).
+  - score() drops each view's probe, image and error before the next view.
+  - None of this changes the numbers: the same tensors are computed, and only when they are freed changes.
+- **Budgeted.** A stage that another re-mesh follows is capped at (guard − overhead − margin) / q, where q is the
+  largest ratio seen of a re-mesh's peak reserved to its stage's peak, at least 1. The current re-mesh's scoring
+  phase counts as soon as it is measured, before the plan, so the first re-mesh is covered too. The last stage has
+  no re-mesh after it, so it keeps the full budget. The rows record remesh_ratio_used, remesh_follows and
+  score_peak_reserved_mib.
+- **Tests (CPU).**
+  - guarded_budget and remesh_ratio, including r3's numbers.
+  - The window overhead.
+  - PeakWatch's windows and thread.
+  - A guarded refining fit's rows. Off the card q is 1 and no peaks are read.
+  - The card path itself (the peaks, the watch) runs only on the card. The first 3080 run is its test.
+
+**The expected margin for vcol drums on the 3080.**
+- By construction, at least 168 MiB under the guard at every stage and re-mesh. That holds as long as the overhead
+  doesn't first jump in the last stage (31k iterations with no re-mesh after it).
+- r3's stage 6 came in 252 under its projection. So expect an NVML peak of about 8580 to 8830, a margin of about
+  170 to 420 MiB.
+- The vcol rows will show:
+  - whether the re-mesh was the window (nvml_peak_mib and peak_reserved_mib per row);
+  - its q (expected above vden's, since vcol has no per-tet colour in training but the probe is per tet).
+- vcol's extra reserve only lowers the tets the budget allows. It doesn't lower the margin.
+
