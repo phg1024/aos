@@ -956,6 +956,8 @@ class FitTest(unittest.TestCase):
         self.assertGreater(rep["forward"]["vdensity_ms_ratio"], 0.0)
         self.assertIn("trainer_ms", rep["forward"]["vertex_colour"]["views"][0])
         self.assertTrue(all(rep["gradients"]["passed"].values()))
+        self.assertTrue(all(rep["gradients"]["vden_passed"].values()))
+        self.assertIn("vden", rep["gradients"]["cases"][0])
         for k in ("vden", "vertex_colour"):
             self.assertGreater(rep["speed"][k]["seconds_per_iteration"], 0.0)
         arrays, _ = tetloop.load_model(vden / last["model"])
@@ -3518,3 +3520,21 @@ class GuardedBudgetTest(unittest.TestCase):
             study.watched = old
         cmd, limit = seen[0]
         self.assertEqual((float(cmd[cmd.index("--guard-mib") + 1]), limit, report["limit_mib"]), (9000.0, 9000, 9000))
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch; CPU only")
+class UnitSumTest(unittest.TestCase):
+    """trainer._effective_colour's colour weights sum to 1 (calib_vcolour's constant check on the 6M meshes): a
+    constant colour comes through exactly however far the float32 barycentrics' sum is off."""
+
+    def test_a_constant_colour_survives_an_off_sum(self):
+        import torch
+        import trainer
+        lam = torch.tensor([[0.2, 0.3, 0.1, 0.4 + 1e-4], [0.25, 0.25, 0.25, 0.25 - 2e-4]], dtype=torch.float32)
+        c = torch.tensor([[0.3, 0.6, 0.9], [0.1, 0.2, 0.7]], dtype=torch.float32)
+        corners = c[:, None, :].expand(-1, 4, -1).contiguous()
+        X, ceff = trainer._effective_colour(corners, torch.arange(2), lam, lam.flip(1), torch.tensor([0.1, 0.2]),
+                                            torch.tensor([0.5, -1.0], dtype=torch.float64),
+                                            torch.tensor([2.0, 1.0], dtype=torch.float64))
+        torch.testing.assert_close(ceff, c, atol=1e-7, rtol=0)
+        torch.testing.assert_close(trainer.unit_sum(lam).sum(1), torch.ones(2), atol=1e-7, rtol=0)

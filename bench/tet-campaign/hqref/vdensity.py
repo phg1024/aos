@@ -326,9 +326,9 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
             seg = weight[:, None] * rgb[tet]
         else:  # T [c_in (A - B) + c_out B]
             trans = torch.exp(log_t)
-            corners = rgb[tet]
-            c_in = (lam_in.to(dtype)[:, :, None] * corners).sum(1)
-            c_out = (lam_out.to(dtype)[:, :, None] * corners).sum(1)
+            corners = rgb[tet]  # the colour weights sum to 1 (trainer.unit_sum's reason)
+            c_in = ((lam_in / lam_in.sum(1, keepdim=True)).to(dtype)[:, :, None] * corners).sum(1)
+            c_out = ((lam_out / lam_out.sum(1, keepdim=True)).to(dtype)[:, :, None] * corners).sum(1)
             seg = ((trans * (-torch.expm1(-tau) - B)).to(dtype)[:, None] * c_in
                    + (trans * B).to(dtype)[:, None] * c_out)
         image = torch.zeros(n_pixels, 3, dtype=dtype, device=device).index_add(0, pix, seg)

@@ -323,8 +323,8 @@ def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, bac
         else:  # T [c_in (A - B) + c_out B]
             trans = torch.exp(-excl)
             corners = rgb[tet]
-            c_in = (lam_in.to(dtype)[:, :, None] * corners).sum(1)
-            c_out = (lam_out.to(dtype)[:, :, None] * corners).sum(1)
+            c_in = ((lam_in / lam_in.sum(1, keepdim=True)).to(dtype)[:, :, None] * corners).sum(1)
+            c_out = ((lam_out / lam_out.sum(1, keepdim=True)).to(dtype)[:, :, None] * corners).sum(1)
             A = -torch.expm1(-tau)
             seg = (trans * (A - B)).to(dtype)[:, None] * c_in + (trans * B).to(dtype)[:, None] * c_out
         img = torch.zeros(n_pixels, 3, dtype=dtype, device=sh.device).index_add(0, local, seg)

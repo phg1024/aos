@@ -20,6 +20,8 @@ model keeps the field and gives each vertex the mean of the SH of the tets aroun
 2. gradients: --grad-views test cameras at --grad-size, loss sum(image * w) with fixed random w; the truth is
    vdensity.render's float64 autograd; against it the float32 autograd (the control) and render_vertex in each
    trainer.PREFIX_MODES, for the vertex logs and vertex_sh (calibrate's bar or the control's, as calib_vertex);
+   and the same for vden itself, the model's per-tet colour ("vden", "vden_passed"), so that a miss can be told
+   apart as lever 1's or the fitted model's (Book, 2026-11-26);
 3. speed and memory: --iterations training steps after calibrate.WARMUP on the train views in order, with jitter,
    the fit's loss and Adam at fit.py's rates, for vden (render_vertex, per-tet colour) and for per-vertex colour:
    seconds per step, PyTorch's peaks, the mean hits per render, and the per-vertex-colour step's excess.
@@ -127,7 +129,7 @@ def forward(prepared, tet_params, vc_params, test, views: int, backend: str) -> 
     return out
 
 
-def gradients(mesh, vlog: np.ndarray, vsh: np.ndarray, test, args, device: str) -> dict:
+def gradients(mesh, vlog: np.ndarray, vsh: np.ndarray, test, args, device: str, sh: np.ndarray | None = None) -> dict:
     import torch
     import tetref
     import trainer
@@ -142,27 +144,36 @@ def gradients(mesh, vlog: np.ndarray, vsh: np.ndarray, test, args, device: str) 
         w = torch.as_tensor(np.random.default_rng(100 + g).normal(0, 1, (cam["height"], cam["width"], 3)),
                             device=device)
 
-        def run(f, dtype):
+        def run(f, dtype, colour, key):
             v = torch.tensor(vlog, dtype=dtype, device=device, requires_grad=True)
-            s = torch.tensor(vsh, dtype=dtype, device=device, requires_grad=True)
-            (f({vdensity.KEY: v, "vertex_sh": s}) * w.to(dtype)).sum().backward()
+            s = torch.tensor(colour, dtype=dtype, device=device, requires_grad=True)
+            (f({vdensity.KEY: v, key: s}) * w.to(dtype)).sum().backward()
             return v.grad.double().cpu().numpy(), s.grad.double().cpu().numpy()
-        truth = run(lambda q: vdensity.render(prep64, q, cam), torch.float64)
-        control = run(lambda q: vdensity.render(prep32, q, cam), torch.float32)
-        case = {"view": g, "control": {"vertex": calibrate.grad_metrics(control[0], truth[0]),
-                                       "vertex_sh": calibrate.grad_metrics(control[1], truth[1])}, "modes": {}}
-        for mode in trainer.PREFIX_MODES:
-            trainer.PREFIX = mode
-            got = run(lambda q: trainer.render_vertex(prep32, q, cam, backend=args.backend), torch.float32)
-            m = {"vertex": calibrate.grad_metrics(got[0], truth[0]),
-                 "vertex_sh": calibrate.grad_metrics(got[1], truth[1])}
-            ok = all((m[k]["rel_l2"] <= calibrate.GRAD_REL_L2 and m[k]["bad_fraction"] <= calibrate.GRAD_BAD)
-                     or (m[k]["rel_l2"] <= max(calibrate.GRAD_REL_L2, case["control"][k]["rel_l2"])
-                         and m[k]["bad_fraction"] <= case["control"][k]["bad_fraction"]) for k in m)
-            case["modes"][mode] = dict(m, passed=bool(ok))
-        trainer.PREFIX = "float"
+
+        def judge(colour, key):
+            truth = run(lambda q: vdensity.render(prep64, q, cam), torch.float64, colour, key)
+            control = run(lambda q: vdensity.render(prep32, q, cam), torch.float32, colour, key)
+            case = {"control": {"vertex": calibrate.grad_metrics(control[0], truth[0]),
+                                key: calibrate.grad_metrics(control[1], truth[1])}, "modes": {}}
+            for mode in trainer.PREFIX_MODES:
+                trainer.PREFIX = mode
+                got = run(lambda q: trainer.render_vertex(prep32, q, cam, backend=args.backend), torch.float32,
+                          colour, key)
+                m = {"vertex": calibrate.grad_metrics(got[0], truth[0]), key: calibrate.grad_metrics(got[1], truth[1])}
+                ok = all((m[k]["rel_l2"] <= calibrate.GRAD_REL_L2 and m[k]["bad_fraction"] <= calibrate.GRAD_BAD)
+                         or (m[k]["rel_l2"] <= max(calibrate.GRAD_REL_L2, case["control"][k]["rel_l2"])
+                             and m[k]["bad_fraction"] <= case["control"][k]["bad_fraction"]) for k in m)
+                case["modes"][mode] = dict(m, passed=bool(ok))
+            trainer.PREFIX = "float"
+            return case
+        case = dict(judge(vsh, "vertex_sh"), view=g)
+        if sh is not None:  # vden itself (per-tet colour) on the same model: is a miss lever 1's or the model's?
+            case["vden"] = judge(sh, "sh")
         out["cases"].append(case)
     out["passed"] = {mode: all(c["modes"][mode]["passed"] for c in out["cases"]) for mode in trainer.PREFIX_MODES}
+    if sh is not None:
+        out["vden_passed"] = {mode: all(c["vden"]["modes"][mode]["passed"] for c in out["cases"])
+                              for mode in trainer.PREFIX_MODES}
     return out
 
 
@@ -269,7 +280,7 @@ def main(argv=None) -> int:
         report["tets"], report["vertices"] = int(len(mesh.tets)), int(len(mesh.vertices))
         report["forward"] = forward(prepared, tet_params, vc_params, test, args.views, args.backend)
         write()
-        report["gradients"] = gradients(mesh, vlog, vsh, test, args, dev)
+        report["gradients"] = gradients(mesh, vlog, vsh, test, args, dev, sh)
         write()
         report["speed"] = speed(prepared, vlog, sh, vsh, train, args, dev)
         report["passed"] = bool(report["forward"]["passed"] and report["gradients"]["passed"][trainer.PREFIX])
@@ -282,7 +293,8 @@ def main(argv=None) -> int:
     print(json.dumps({"forward_psnr_min": round(report["forward"]["vertex_colour"]["psnr_min"], 1),
                       "constant_max_abs": report["forward"]["constant"]["max_abs"],
                       "vdensity_ms_ratio": round(report["forward"]["vdensity_ms_ratio"], 2),
-                      "gradients": report["gradients"]["passed"], "speed": report["speed"]["vertex_colour_over_vden"]}))
+                      "gradients": report["gradients"]["passed"],
+                      "vden_gradients": report["gradients"].get("vden_passed"), "speed": report["speed"]["vertex_colour_over_vden"]}))
     return 0 if report["passed"] else 1
 
 
