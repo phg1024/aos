@@ -1302,3 +1302,21 @@ and the reading that lego's shortfall is mostly fitting, are provisional until g
   from p1's in three fields: ssim padding, init colours and init quats.
 - It gives gsplat's PSNR on our own 25 fitted views directly.
 - No drums gsplat model is saved.
+
+**The source, and a method error in the bound (2026-11-26, later still).**
+- **Where 39.5 came from** (Book): eval rendered the o2 lego --visuals step-30000 model (the model Job A uses) on
+  d4cefb0 on 2026-11-20, giving a train mean of 39.47 over all 100 train views and test 35.40. It was in eval's
+  notes only. Three views hold it down: r_27 26.31, r_12 28.61 and r_66 28.90; every other view is ≥ 34.84. So it is
+  o2's number, not p1's, and over 100 views, not our 25.
+- **The bound mixed two kinds of PSNR.** A class's MSE is at most the whole image's MSE over its pixel share, but
+  both have to be pooled over the same pixels. errsplit's class PSNRs are pooled; 39.47 is a mean of per-view PSNRs.
+  A few bad views pull a pooled PSNR far below that mean.
+- **Our 25 fitted views contain two of the outliers.** score.py takes the first 25 train views outside the holdout,
+  r_0 to r_27, so r_12 and r_27 are in.
+  - A rough estimate: the other 97 views at their mean (39.83), plus r_12 and r_27. That puts gsplat's pooled PSNR
+    over our 25 at about 36.1.
+  - Its train-edge bound would then be about 29.6 dB, only about 1 dB above vden's 28.55, not 4.4.
+  - The estimate assumes the 23 other views are uniform, so it is only indicative.
+- **So the rimcheck's point 1 is withdrawn until Job A reports.** "The train edge gap is representational on lego"
+  and "lego's shortfall is mostly fitting" are not findings. Job A measures gsplat's error by class on exactly our
+  views, pooled as ours is, and settles both.
