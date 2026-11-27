@@ -145,18 +145,29 @@ def remesh(mesh: tetmesh.TetMesh, add: np.ndarray, drop: np.ndarray) -> tuple:
 
 
 def growth_plan(inside_points: int, tets: int, peak_mib: float | None, growth: float, budget_mib: float,
-                max_tets: int) -> dict:
+                max_tets: int, credit: float = 1.0) -> dict:
     """How many points a stage adds, and what bounded it: {"add", "g" (the factor taken), "reason"}. The factor is
-    min(growth, budget / peak), so a stage whose peak was near the budget grows little ("budget" when that binds,
-    "growth" otherwise), and no more than the tets per point now allow under max_tets ("max_tets")."""
-    g = growth if not peak_mib else min(growth, budget_mib / peak_mib)
-    reason = "budget" if peak_mib and budget_mib / peak_mib < growth else "growth"
+    min(growth * credit, budget / peak), so a stage whose peak was near the budget grows little ("budget" when that
+    binds, "growth" otherwise), and no more than the tets per point now allow under max_tets ("max_tets"). credit
+    (growth_credit, 1 unless the recipe asks) lets a stage make up what the budget held back earlier."""
+    cap = growth * max(1.0, credit)
+    g = cap if not peak_mib else min(cap, budget_mib / peak_mib)
+    reason = "budget" if peak_mib and budget_mib / peak_mib < cap else "growth"
     want = max(0, int(round(inside_points * (g - 1.0))))
     per_point = tets / max(1, inside_points + CORNERS)
     room = int((max_tets / per_point) - (inside_points + CORNERS)) if per_point > 0 else want
     if room < want:
         want, reason = max(0, room), "max_tets"
     return {"add": want, "g": float(g), "reason": reason}
+
+
+def growth_credit(growth: float, taken) -> float:
+    """The credit (growth_plan) after re-meshes that took the factors in taken: what the budget held them under
+    growth each, in all, so the schedule's size growth ** k can be caught up once the budget allows; at least 1 and
+    at most growth, so no one step takes more than growth squared."""
+    taken = list(taken)
+    have = float(np.prod(np.asarray(taken, np.float64))) if taken else 1.0
+    return float(min(growth, max(1.0, growth ** len(taken) / have)))
 
 
 def growth_points(inside_points: int, tets: int, peak_mib: float | None, growth: float, budget_mib: float,

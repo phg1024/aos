@@ -1410,3 +1410,63 @@ peak that remains.
   - its q (expected above vden's, since vcol has no per-tet colour in training but the probe is per tet).
 - vcol's extra reserve only lowers the tets the budget allows. It doesn't lower the margin.
 
+## vcol-10k on drums (2026-11-26, 2080 Ti, d05c2ee)
+
+**The result.** refine-js-logd-vcol-10k is vden's recipe with colour per vertex under the const term, stopped at
+10k. On drums it is positive on every split except train. Against vden-drums at 10k, at 5,022,235 tets against
+5,567,238:
+
+| split | vden 10k | vcol 10k | change |
+|---|---|---|---|
+| test | 25.403 | 25.620 | +0.22 |
+| held-out | 26.041 | 26.333 | +0.29 |
+| train | 27.670 | 27.502 | −0.17 |
+| LPIPS (VGG) | 0.0593 | 0.0485 | −18% |
+| SSIM (test) | 0.9437 | 0.9483 | +0.0046 |
+
+- At 10k vcol is already above vden-drums at 40k (test 25.450, held-out 26.087), with 10% fewer tets.
+- It is 0.16 short of drums's 25.78 bar.
+- Train falls while held-out and test rise. That is the generalising signature the ball showed: per-vertex colour
+  shares colour across a vertex's tets, so it fits the train views less tightly and the others better.
+- By class, test, against vden-drums's 40k errsplit:
+  - edges 19.10 against 18.91, +0.19 (rim 19.85 against 19.67, interior 17.81 against 17.61);
+  - inside 23.20 against 22.73, +0.47.
+  - Edges are still 86.5% of the error.
+- Cost: stage 6 ran at 0.774 s/it against vden's 0.412 at 5.57M (1.9×). The 10k loop was 7,084 s against vden's
+  3,221. The reference scorer took 297 ms a frame.
+
+**Why stage 0 reserved 6876 MiB against vden's 5872** (Book's question). It is not a transient. It is a steady
+per-hit cost over a stage that has more than twice the hits of any later one.
+- **Stage 0's hits are steady and the same in both arms.** Both start from the same 1,337,878-tet mesh at density
+  0.05. The mean was 26.7M hits a render, and the max was 1.04 times the mean all through the stage. Re-mesh 1
+  prunes the empty space: 52,954 points in vcol and 50,394 in vden. After it, stage 1's hits fall to 12.1M in vcol
+  and 14.6M in vden. So no one moment drives stage 0's peak, such as the colour init or the first probe.
+- **vcol costs more per hit and less per tet.**
+  - At stage 0, vcol allocated 5488 MiB against vden's 4726 (+762) at identical meshes and hits.
+  - vden holds per-tet SH: 48 B a tet for the parameters, 48 for the gradients and 96 for Adam, about 245 MiB at
+    1.34M tets. vcol doesn't.
+  - So vcol's per-hit work costs about 1 GiB more at 27.8M hits (hits_max), about 38 B a hit. That is the const
+    term's entry and exit colours and their autograd.
+  - On a fitted 5M-tet mesh (about 17.7M hits) the same arithmetic gives vcol about 250 MiB below vden. That agrees
+    with calib r2's const-against-vden allocated (−220 and −86).
+  - So the +1 GiB at stage 0 and calib's small difference are the same cost, at different hit counts.
+- **Where it costs tets: the planner.** growth_plan takes a stage's peak to scale with its points: g = budget /
+  peak = 7600 / 6876 = 1.105. Stage 0's peak, though, is mostly hits that the same re-mesh prunes. Stage 1 then
+  peaked at 4116, 46% under the 7600 that growth was planned for.
+  - Re-meshes 2 to 5 were growth-bound at 1.4, so the 1.105 was never made up.
+  - Re-mesh 6 was budget-bound again (1.299), and the run ended at 5.02M.
+  - vden's stage 0 peaked at 5872, which held its re-mesh 1 only to 1.396.
+- **A fix (this commit, opt-in, not in any arm): refine "growth_credit".**
+  - A re-mesh may make up what the budget held earlier ones under growth, still capped by budget over the measured
+    peak.
+  - The credit is growth^k over the product of the factors taken, between 1 and growth, so no step is more than
+    growth² (1.96).
+  - On drums vcol, re-mesh 2 could have taken 1.4 × 1.267 = 1.774, under 7600 / 4116 = 1.85.
+  - It never trusts a projection the data hasn't measured, since each step stays under budget / measured peak.
+  - It does change the schedule: one larger step after a held one.
+  - Off by default, so every arm's recipe and results are as they were. Turning it on for the vcol 40k arms is
+    Book's call. If it is on, the vcol-against-vden comparison changes in two ways at once (colour and schedule),
+    and the tets per stage have to be shown with it.
+- Reducing the per-hit cost itself (fewer saved per-hit tensors in the const path) is kernel and autograd work. It
+  is not cheap before lego 40k.
+

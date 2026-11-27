@@ -149,6 +149,10 @@ REFINE = {
     "every": 1500,
     "until": 9000,
     "growth": 1.4,
+    # True: a re-mesh may make up what the budget held earlier ones under growth (refine.growth_credit), still under
+    # budget / peak. Drums's vcol-10k (2026-11-26): stage 0's peak, 6876 MiB reserved with 2.2 times stage 1's hits
+    # (the empty space re-mesh 1 prunes), held re-mesh 1 to 1.105 when stage 1 then peaked at 4116.
+    "growth_credit": False,
     "budget_mib": 6800,
     "max_tets": 10_000_000,
     "prune_opacity": 1.0 / 255.0,
@@ -205,6 +209,8 @@ def check(recipe: dict) -> None:
     r = recipe["refine"]
     if r is not None and not (0 < r["every"] <= r["until"] < its and r["growth"] >= 1 and r["budget_mib"] > 0):
         raise ValueError("refine: 0 < every <= until < iterations, growth >= 1, budget positive")
+    if r is not None and not isinstance(r["growth_credit"], bool):
+        raise ValueError("refine: growth_credit is true or false")
     if r is not None and r["grad_sign"] not in ("more", "abs"):
         raise ValueError("refine: grad_sign is more or abs")
     if r is not None and (r["score"] not in ("sum", "consistent") or r["place"] not in ("dirichlet", "error")
@@ -773,7 +779,8 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
         q = remesh_ratio(guard.get("remesh_ratio"), score_peak, peak_mib) if guard.get("remesh_follows") else 1.0
         budget = guarded_budget(budget, guard["guard_mib"], guard["overhead_mib"], q)
         held = {"score_peak_reserved_mib": score_peak, "remesh_ratio_used": q}
-    plan = refine.growth_plan(inside, len(mesh.tets), peak_mib, r["growth"], budget, r["max_tets"])
+    credit = refine.growth_credit(r["growth"], [x["growth"] for x in log["remesh"]]) if r["growth_credit"] else 1.0
+    plan = refine.growth_plan(inside, len(mesh.tets), peak_mib, r["growth"], budget, r["max_tets"], credit)
     picked = refine.select(s, plan["add"], gen)
     on_error = None
     if r["place"] == "error":
@@ -814,7 +821,7 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
         "stage": stage, "views_scored": len(views), "score_seconds": t_score, "mesh_seconds": t_mesh,
         "seconds": time.perf_counter() - t0, "peak_reserved_mib_before": peak_mib,
         "points_before": inside, "added": int(len(picked)), "pruned": int(drop.sum()),
-        "growth": plan["g"], "growth_reason": plan["reason"], "budget_mib": budget, **({} if guard is None else guard), **held,
+        "growth": plan["g"], "growth_reason": plan["reason"], "growth_credit": credit, "budget_mib": budget, **({} if guard is None else guard), **held,
         "density_demand_sum": float(grad_acc.sum()),
         # The budget held this stage under GROWTH_BLOCKED: refine-corner-lego's 4000 MiB against its first stage's
         # 4792 never grew at all (Book, 2026-11-20); fit.json's "warnings" says so too.

@@ -873,6 +873,38 @@ class FitTest(unittest.TestCase):
             self.assertEqual(r["budget_mib"], 9000 - self.fitmod.OVERHEAD_FALLBACK_MIB - self.fitmod.GUARD_MARGIN_MIB)
             self.assertNotIn("peak_reserved_mib", r)  # the card's alone
 
+    def test_growth_credit_makes_up_what_the_budget_held(self):
+        """growth_credit (2026-11-26, drums vcol-10k): stage 0's peak (6876 reserved, the empty space re-mesh 1 then
+        prunes) held re-mesh 1 to 1.105 under 7600; with the credit re-mesh 2 may take up to 1.4 * 1.4 / 1.105, still
+        under budget / peak. Off by default: every arm's recipe is as it was."""
+        import refine
+        self.assertEqual(refine.growth_credit(1.4, []), 1.0)
+        self.assertAlmostEqual(refine.growth_credit(1.4, [7600 / 6876]), 1.4 / (7600 / 6876))
+        self.assertEqual(refine.growth_credit(1.4, [1.4, 1.4]), 1.0)
+        self.assertEqual(refine.growth_credit(1.4, [1.0, 1.0, 1.0]), 1.4)  # at most growth: a step is at most growth^2
+        held = refine.growth_plan(200000, 1337878, 6876, 1.4, 7600, 6_000_000)
+        self.assertEqual(held["reason"], "budget")
+        credit = refine.growth_credit(1.4, [held["g"]])
+        up = refine.growth_plan(168000, 1116959, 4116, 1.4, 7600, 6_000_000, credit)
+        self.assertAlmostEqual(up["g"], 1.4 * credit)
+        self.assertEqual(up["reason"], "growth")
+        self.assertAlmostEqual(held["g"] * up["g"], 1.4 ** 2)
+        bound = refine.growth_plan(168000, 1116959, 5000, 1.4, 7600, 6_000_000, credit)  # budget / peak binds first
+        self.assertEqual((bound["g"], bound["reason"]), (7600 / 5000, "budget"))
+        self.assertEqual(refine.growth_plan(168000, 1116959, 4116, 1.4, 7600, 6_000_000, 0.5)["g"], 1.4)  # floor 1
+        self.assertFalse(self.fitmod.merged({"size": SIZE, "iterations": 40, "snapshots": [],
+                                              "refine": {"every": 10, "until": 30}})["refine"]["growth_credit"])
+        with self.assertRaises(ValueError):
+            self.fitmod.merged({"size": SIZE, "iterations": 40, "snapshots": [],
+                                "refine": {"every": 10, "until": 30, "growth_credit": 1}})
+        out = self.root / "credit-on"
+        self.fitmod.run(self.scene, out, self.fitmod.merged(
+            {"size": SIZE, "iterations": 40, "points": 400, "snapshots": [], "renderer": "torch", "jitter": True,
+             "density_param": "log", "density_layout": "vertex", "holdout": [1, 5], "crosscheck_every": 20,
+             "refine": {"every": 10, "until": 30, "growth": 1.5, "score_views": 6, "growth_credit": True}}), "cpu")
+        rows = json.loads((out / "fit.json").read_text())["remesh"]
+        self.assertEqual([r["growth_credit"] for r in rows], [1.0] * len(rows))  # off the card no peak holds growth
+
     def test_stop_at_is_the_full_runs_prefix(self):
         """stop_at (Book, 2026-11-26: the vcol arm's first 10k): the run stops there under the full run's schedule, so
         its last snapshot is the full run's snapshot at that iteration on a fixed mesh, to float32's last place, not
