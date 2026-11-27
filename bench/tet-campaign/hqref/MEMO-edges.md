@@ -1292,3 +1292,13 @@ removing all of it would gain at most 0.44 dB (lego 0.48, drums 0.67). Edges are
   near-train cameras, not from test's orbit. It is small next to the edges.
 - **Re-meshing isn't bit-reproducible** (stop_at's tests, d05c2ee). Two identical refining fits on the CPU ball give
   different meshes, so refinement is part of the run-to-run spread that the lego +0.15 refit fell inside.
+
+**Correction: the gsplat train PSNR is unsourced (2026-11-26, later).** Eval found that the p1 bar runs record
+test PSNR, SSIM and LPIPS but no train PSNR, and that they saved no models. The 39.5 came into MEMO-capacity from
+a message of Book's on 2026-11-23, with no run behind it that can be traced. So the edge bound above (≥ 32.94 dB),
+and the reading that lego's shortfall is mostly fitting, are provisional until gsplat's train PSNR is measured.
+- The measurement: gsplat_renders on the nearest saved gsplat models. These are lego o2 and ficus o1 at step
+  30000, all 100 train views, sh_degree 3. Their test PSNR is 0.25 to 0.28 under p1's, and their recipe differs
+  from p1's in three fields: ssim padding, init colours and init quats.
+- It gives gsplat's PSNR on our own 25 fitted views directly.
+- No drums gsplat model is saved.

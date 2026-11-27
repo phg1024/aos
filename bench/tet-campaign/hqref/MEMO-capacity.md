@@ -12,6 +12,9 @@ change on the logd base (`refine-js-logd`, 40k).
 | refine-js-tau-lego | 31.76 | 31.95 | 36.35 | 4.59 |
 | gsplat p1 (bar + 1 dB) | 35.70 | | 39.5 | 3.8 |
 
+(2026-11-26: the 39.5 is unsourced. The p1 runs record no train PSNR; see MEMO-edges, "the gsplat train PSNR is
+unsourced".)
+
 - Train is 3.3 dB short of gsplat's. The train-test gap is 0.7 dB wider than gsplat's. So about 3.3 of the 4.1 dB
   test shortfall is fitting capacity, and 0.7 is generalisation. Held-out tracks test within 0.2.
 - The curve flattens: from 30k to 40k test gained +0.06 and train +0.23. More iterations alone won't close it.
