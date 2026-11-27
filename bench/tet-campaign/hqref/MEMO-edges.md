@@ -1620,7 +1620,7 @@ barycentrics' sum (trainer.unit_sum, and vdensity.render's c_in and c_out). On a
 can sum to exactly 0: room's cancellation error is about 2e-7, near this mesh's 6.8e-7 smallest height. lam / 0 is
 inf and NaN, so the hit's colour poisons all three channels of its pixel, and the SSIM window spreads the gradient.
 vden's tet colour doesn't divide, which is why it ran clean on the same stage-0 mesh. vcol_nonfinite.py checks this
-from the dump on the node CPU. The finding goes here when it reports, with the failing row as a fixture test.
+from the dump on the node CPU. The card confirmed it (below).
 
 **The finding (vcol_nonfinite.py on the node CPU, 36d1a89; reports/tet-campaign/hqref/vcol-nonfinite-ficus/).**
 The CPU did not reproduce the NaN: over 23.4M hits no sum is 0, none is more than 0.25 from 1 (26 are more than
@@ -1639,8 +1639,27 @@ at the cause all the same:
 - The fixture test (UnitSumTest.test_ficus_vcol_10ks_sliver_hit) holds the real row. As found, it passes the guard
   bit for bit. With its first coordinate rounded the other way to a sum of exactly 0 (under two of its ulp swings),
   it gives 3 non-finite values unguarded and none guarded.
-- If a card-side confirmation is wanted, it is the same script with the CUDA hits (find_hits) and the old weights,
-  about a minute of card time; not built.
+- The card-side confirmation is the same script with the CUDA hits (--device cuda, bc6a5e5). Its result follows.
+
+**The card confirms it (vcol_nonfinite.py --device cuda on the 2080 Ti, bc6a5e5, 2026-11-27 03:54, under a minute;
+vcol_nonfinite-cuda.json).** Same dump and view, with the card's hits (find_hits) through trainer.render_vertex,
+once with the plain weights and once with the guarded ones:
+- **The plain weights reproduce the stop.** There is one non-finite colour hit: pixel [217, 196], tet 486291. Its
+  3 image values are the run's 3. The guarded weights leave no non-finite colour, pixel or gradient
+  (vertex_log_density 0 of 200,008; vertex_sh 0 of 2,400,096).
+- **On the card that hit's entry row is all zeros** (sum exactly 0). Its exit row [-0.585, -0.296, 0.706, 0.175]
+  also sums to 0. The CPU's row at that pixel, [0.585, 0.296, 0, 0], is the card's row at the next pixel,
+  [218, 196]. Every coordinate in the card's four rows for this tet is a small whole multiple of its one-ulp swing
+  (0.585, 0.296, 0.706, 0.175). float32 resolves the position across the sliver only to whole ulps of t, and
+  the last bits of t decide which pixel gets the zero row.
+- **The cause is confirmed:** a zero barycentric sum in the 2080 Ti's float32 hits on the mesh's thinnest tet.
+- **The guard takes 3 rows on the card, against 0 on the CPU.** All three are hits on tet 486291, with sums of 0,
+  0.477 and 0.646. Every finite pixel is bit-identical either way (pixels_differing 0, image_diff_max_on_finite 0).
+  The two non-zero rows' tau is 1.8e-6 and 7.7e-6.
+- **The script's backward is of the image's sum.** The one NaN pixel reaches the 573 density gradients of the
+  vertices along its own ray, and 48 SH values (the tet's 4 vertices × 12). The run's 18,172 came through SSIM's
+  window, which spreads the pixel to its neighbours' rays.
+- ficus vcol-10k r2, on 36d1a89, ran past iteration 881 to the end (01:50 to 03:54). Its write-up is separate.
 
 **The fix (36d1a89, accepted).** vdensity.colour_weights is lam / sum(lam) bit for bit on any barycentric row. On
 any other row (a value outside [-0.25, 1.25], a sum more than 0.25 from 1, or a non-finite quotient) it clamps the
