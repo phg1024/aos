@@ -278,7 +278,7 @@ def end_logs(prepared: dict, layout: str, logd, tet, lam_in, lam_out):
 
 
 def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, background: float = 1.0,
-           color: str = "tet", distortion: bool = False, colour_term: str = "exact"):
+           color: str = "tet", distortion: bool = False, colour_term: str = "exact", geometry_grad: bool = False):
     """[H, W, 3]: differentiable in logd and sh (the hits chosen without gradient); sh [T, 4, 3] for colour "tet",
     [V, 4, 3] for "vertex". With distortion, ([H, W, 3], [H, W] float64 ray_distortion, t in world units)."""
     import torch
@@ -311,6 +311,9 @@ def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, bac
             starts = trainer.starts_of(pix, n_pixels)
             g = pix + row0 * W
             _, _, _, nd, room = tv.segments(prepared, origin, dirs, g, tet, planes=True)
+            lam_in, lam_out = tv.plane_barycentrics(prepared, tet, t_in, length, nd, room)
+        if geometry_grad:  # moving vertices: the hits as chosen, their entry, length and barycentrics under autograd
+            t_in, length, _, nd, room = tv.segments(prepared, origin, dirs, g, tet, planes=True)
             lam_in, lam_out = tv.plane_barycentrics(prepared, tet, t_in, length, nd, room)
         if layout == "p2":
             mid = (lam_in + lam_out) / 2
@@ -372,10 +375,14 @@ def initial(layout: str, n_tets: int, n_vertices: int, sigma0: float, n_edges: i
 def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, holdout=(), seed: int = 0,
                lr_density: float = 0.05, lr_sh0: float = 0.01, lr_sh1: float = 0.0005, lr_final: float = 0.1,
                sigma0: float = 0.05, ssim_lambda: float = 0.2, jitter: bool = True, log_every: int = 0,
-               color: str = "tet", distortion: float = 0.0, colour_term: str = "exact") -> dict:
+               color: str = "tet", distortion: float = 0.0, colour_term: str = "exact",
+               move_lr: float = 0.0) -> dict:
     """{"logd", "sh", "losses", "distortion"}: the layout trained from sigma0 and grey on the fixed mesh; sh per tet
     or per vertex (color), at the same rates; with distortion > 0 the loss adds that weight times the mean
-    ray_distortion over the view's pixels ("distortion" holds that mean per step, unweighted)."""
+    ray_distortion over the view's pixels ("distortion" holds that mean per step, unweighted). With move_lr > 0 the
+    vertex positions train too (Book, 2026-11-26: moving vertices on the coupled field), at move_lr times the mesh's
+    mean edge length, decaying as the other rates, the cube's corners (refine.CORNERS) fixed, the topology kept, and
+    move_guard after each step; "prepared" is then the final mesh's and "moves" the guard's record."""
     import torch
     import trainer  # noqa: F401 - jittered_rays
     from tetref import vectorized as tv
@@ -404,6 +411,18 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
     jgen = torch.Generator().manual_seed(seed + 1)
     if distortion < 0:
         raise ValueError("distortion is a weight, at least 0")
+    moving = move_lr > 0
+    if moving:
+        import refine
+        tets_t = torch.as_tensor(mesh.tets, dtype=torch.long)
+        pos = torch.tensor(np.asarray(mesh.vertices, np.float64), requires_grad=True)
+        start = pos.detach().clone()
+        edge = mean_edge(mesh.vertices, mesh.tets)
+        pos_opt = torch.optim.Adam([pos], lr=move_lr * edge, eps=1e-15)
+        fixed = torch.zeros(V, dtype=torch.bool)
+        fixed[:refine.CORNERS] = True
+        vol0 = tetmesh_volumes(mesh.vertices, mesh.tets)
+        moves = {"move_lr": move_lr, "mean_edge": edge, "reverted": 0, "guard_passes": 0}
     order, losses, dists = None, [], []
     for it in range(iterations):
         if it % len(fitted) == 0:
@@ -413,8 +432,14 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
             group["lr"] = lr * lr_final ** (it / iterations)
         cam = tetloop.camera(train, i)
         jit = (torch.rand((train.height, train.width, 2), generator=jgen, dtype=torch.float64) - 0.5) if jitter else None
+        if moving:
+            pos_opt.param_groups[0]["lr"] = move_lr * edge * lr_final ** (it / iterations)
+            edges_kept = prepared.get("p2_edges")
+            prepared = tv.prepare(pos, tets_t)
+            if edges_kept is not None:
+                prepared["p2_edges"] = edges_kept
         out = render(prepared, layout, logd, torch.cat([sh0, sh1], 1), cam, jit, color=color,
-                     distortion=distortion > 0, colour_term=colour_term)
+                     distortion=distortion > 0, colour_term=colour_term, geometry_grad=moving)
         img, dist = out if distortion > 0 else (out, None)
         gt = images[i]
         loss = (1 - ssim_lambda) * (img - gt).abs().mean() + ssim_lambda * (1 - tetloop.ssim_torch(img, gt))
@@ -423,13 +448,64 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
             loss = loss + distortion * d_mean.to(loss.dtype)
             dists.append(d_mean.item())
         opt.zero_grad(set_to_none=True)
+        if moving:
+            pos_opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
+        if moving:
+            pos.grad[fixed] = 0.0
+            before = pos.detach().clone()
+            pos_opt.step()
+            r, passes = move_guard(pos, before, mesh.tets, vol0)
+            moves["reverted"] += r
+            moves["guard_passes"] += passes
         losses.append(loss.item())
         if log_every and (it + 1) % log_every == 0:
             print(f"lindens {layout}/{color} {it + 1} loss {np.mean(losses[-log_every:]):.4f}", flush=True)
-    return {"logd": logd.detach(), "sh": torch.cat([sh0, sh1], 1).detach(), "losses": losses, "prepared": prepared,
-            "distortion": dists}
+    out = {"logd": logd.detach(), "sh": torch.cat([sh0, sh1], 1).detach(), "losses": losses, "prepared": prepared,
+           "distortion": dists}
+    if moving:
+        final = pos.detach()
+        edges_kept = prepared.get("p2_edges")
+        out["prepared"] = tv.prepare(final, tets_t)
+        if edges_kept is not None:
+            out["prepared"]["p2_edges"] = edges_kept
+        disp = (final - start).norm(dim=1) / edge
+        moves.update(displacement_median=float(disp.median()), displacement_p99=float(disp.quantile(0.99)),
+                     displacement_max=float(disp.max()), min_volume_ratio=float(
+                         (tetmesh_volumes(final.numpy(), mesh.tets) / vol0).min()))
+        out["moves"] = moves
+    return out
+
+
+def mean_edge(vertices, tets) -> float:
+    v = np.asarray(vertices, np.float64)[np.asarray(tets)]
+    return float(np.mean([np.linalg.norm(v[:, i] - v[:, j], axis=1).mean() for i, j in P2_EDGES]))
+
+
+def tetmesh_volumes(vertices, tets) -> np.ndarray:
+    import tetmesh
+    return tetmesh.signed_volumes(np.asarray(vertices, np.float64), np.asarray(tets))
+
+
+def move_guard(pos, before, tets, vol0, floor: float = 0.1, passes: int = 3) -> tuple[int, int]:
+    """After a step of the vertex positions: every vertex of a tet whose signed volume fell under floor times its
+    starting one goes back to before, up to passes times (a revert can shrink a neighbour). (vertices reverted,
+    passes taken)."""
+    import torch
+    tets = np.asarray(tets)
+    reverted, taken = 0, 0
+    with torch.no_grad():
+        for _ in range(passes):
+            bad = tetmesh_volumes(pos.numpy(), tets) < floor * vol0
+            if not bad.any():
+                break
+            taken += 1
+            vs = torch.as_tensor(np.unique(tets[bad]))
+            moved = (pos[vs] != before[vs]).any(1)
+            reverted += int(moved.sum())
+            pos[vs] = before[vs]
+    return reverted, taken
 
 
 edge_parts = errsplit.edge_parts  # the edges class split into rim and interior (errsplit.py)

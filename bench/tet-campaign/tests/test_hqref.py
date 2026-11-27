@@ -3562,3 +3562,68 @@ class ColourTermTest(unittest.TestCase):
         self.assertGreater(float((img(flat, "mid") - img(flat, "exact")).abs().max()), 1e-6)
         with self.assertRaises(ValueError):
             img(flat, "simpson")
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch; CPU only")
+class MovingVdenTest(unittest.TestCase):
+    """lindens' moving vertices over the vertex field (Book, 2026-11-26): the image's gradient in the positions, the
+    inversion guard, and a short moving fit with the cube's corners fixed."""
+
+    def test_the_position_gradient_is_the_image_s(self):
+        import torch
+        from tetref import vectorized as tv
+        import lindens
+        mesh, vlog, _, cam, rng = VertexColourTest.case(0, size=6)
+        sh = torch.as_tensor(rng.normal(0.0, 0.3, (len(mesh.tets), 4, 3)))
+        G = torch.as_tensor(rng.normal(0.0, 1.0, (6, 6, 3)))
+        tets = torch.as_tensor(mesh.tets, dtype=torch.long)
+
+        def loss(p):
+            prep = tv.prepare(p, tets, dtype=torch.float64)
+            return (lindens.render(prep, "vertex", torch.as_tensor(vlog), sh, cam, geometry_grad=True) * G).sum()
+        pos = torch.tensor(np.asarray(mesh.vertices, np.float64), requires_grad=True)
+        loss(pos).backward()
+        g = pos.grad.clone()
+        checked = 0
+        for v in range(8, len(mesh.vertices)):
+            for axis in range(3):
+                if abs(float(g[v, axis])) < 1e-6:
+                    continue
+                e = torch.zeros_like(pos)
+                e[v, axis] = 1e-6
+                with torch.no_grad():
+                    fd = (loss(pos + e) - loss(pos - e)) / 2e-6
+                self.assertAlmostEqual(float(fd), float(g[v, axis]), delta=1e-4 * max(1.0, abs(float(fd))))
+                checked += 1
+        self.assertGreater(checked, 3)
+
+    def test_the_guard_reverts_an_inversion(self):
+        import torch
+        import lindens
+        mesh = tetmesh.build(10, seed=0, extent=1.0)
+        vol0 = lindens.tetmesh_volumes(mesh.vertices, mesh.tets)
+        pos = torch.tensor(np.asarray(mesh.vertices, np.float64))
+        before = pos.clone()
+        t = mesh.tets[0]
+        with torch.no_grad():  # push vertex 0 of tet 0 through its opposite face
+            centre = pos[t[1:]].mean(0)
+            pos[t[0]] = centre + 1.5 * (centre - pos[t[0]])
+        reverted, passes = lindens.move_guard(pos, before, mesh.tets, vol0)
+        self.assertGreaterEqual(reverted, 1)
+        self.assertGreaterEqual(passes, 1)
+        self.assertTrue((lindens.tetmesh_volumes(pos.numpy(), mesh.tets) >= 0.1 * vol0).all())
+
+    def test_a_short_moving_fit(self):
+        import refine
+        import lindens
+        with tempfile.TemporaryDirectory() as d:
+            scene = write_ball_scene(Path(d))
+            mesh = tetmesh.build(60, seed=1)
+            r = lindens.fit_frozen(scene, mesh, "vertex", SIZE, 20, holdout=[1], move_lr=0.01)
+            self.assertLess(np.mean(r["losses"][-4:]), np.mean(r["losses"][:4]))
+            moved = r["prepared"]["vertices"].double().numpy()
+            np.testing.assert_array_equal(moved[:refine.CORNERS], mesh.vertices[:refine.CORNERS].astype(np.float32))
+            self.assertGreater(r["moves"]["displacement_max"], 0.0)
+            self.assertGreaterEqual(r["moves"]["min_volume_ratio"], 0.1 - 1e-9)
+            s = lindens.score(scene, r["prepared"], "vertex", r["logd"], r["sh"], SIZE, holdout=[1])
+            self.assertTrue(math.isfinite(s["test"]["psnr"]))

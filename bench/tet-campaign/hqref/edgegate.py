@@ -3,7 +3,7 @@ on test, the fitted train views and the held-out ones. CPU only. Two kinds of ru
 
     python3 -I edgegate.py base ROOT NAME SEED [--max-tets N] [--iterations N] [--size N] [--points N] [--until N]
     python3 -I edgegate.py layout ROOT BASE_RUN LAYOUT SEED [--iterations N] [--size N] [--color tet|vertex]
-        [--distortion W] [--colour-term exact|const|mid]
+        [--distortion W] [--colour-term exact|const|mid] [--move-lr R]
 
 - base: fit.py's recipe as on lego (log density, jitter, error placement, held-out views edgeball.HOLD, refinement
   to max_tets, the torch trainer), the snapshot scored with score.py (split renders kept) and errsplit;
@@ -70,7 +70,7 @@ def base(root: Path, name: str, seed: int, size: int = 48, iterations: int = 600
 
 
 def layout(root: Path, base_run: Path, layout_name: str, seed: int, iterations: int = 6000, size: int = 48,
-           color: str = "tet", distortion: float = 0.0, colour_term: str = "exact") -> dict:
+           color: str = "tet", distortion: float = 0.0, colour_term: str = "exact", move_lr: float = 0.0) -> dict:
     import lindens
     import tetmesh
     sc = edgeball.write_scene(root, size)
@@ -78,7 +78,7 @@ def layout(root: Path, base_run: Path, layout_name: str, seed: int, iterations: 
     mesh = tetmesh.load(base_run / log["snapshots"][-1]["mesh"])
     t0 = time.time()
     r = lindens.fit_frozen(sc, mesh, layout_name, size, iterations, holdout=edgeball.HOLD, seed=seed, color=color,
-                           distortion=distortion, colour_term=colour_term)
+                           distortion=distortion, colour_term=colour_term, move_lr=move_lr)
     s = lindens.score(sc, r["prepared"], layout_name, r["logd"], r["sh"], size, holdout=edgeball.HOLD, color=color,
                       colour_term=colour_term)
     row = row_of(s)
@@ -95,6 +95,8 @@ def layout(root: Path, base_run: Path, layout_name: str, seed: int, iterations: 
                                                                 "last_100": sum(d[-100:]) / max(len(d[-100:]), 1)}}
     if color == "vertex":
         extra["colour_term"] = colour_term
+    if move_lr > 0:
+        extra["moves"] = r["moves"]
     return {"kind": "layout", "layout": layout_name, "color": color, "mesh": base_run.name, "seed": seed,
             "tets": len(mesh.tets), "seconds": round(time.time() - t0), **extra, **row}
 
@@ -121,6 +123,7 @@ def main(argv=None) -> int:
     lay.add_argument("--color", choices=("tet", "vertex"), default="tet")
     lay.add_argument("--distortion", type=float, default=0.0)
     lay.add_argument("--colour-term", choices=("exact", "const", "mid"), default="exact")
+    lay.add_argument("--move-lr", type=float, default=0.0, help="vertex motion's rate, in mean edges a step")
     args = ap.parse_args(argv)
     try:
         if args.kind == "base":
@@ -128,7 +131,7 @@ def main(argv=None) -> int:
                        args.until)
         else:
             row = layout(Path(args.root), Path(args.base_run), args.layout, args.seed, args.iterations, args.size,
-                         args.color, args.distortion, args.colour_term)
+                         args.color, args.distortion, args.colour_term, args.move_lr)
     except Exception as e:  # noqa: BLE001 - reported, then the run fails
         print(f"edgegate: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
