@@ -1087,3 +1087,54 @@ moves, and the test gain is too small for the rim lever's bar. The three follow-
 Book also cited the cost (about 2×). The fits ran on the node CPU (about 1,200 s) and the control on the Mac (about
 790 s), so the ratio isn't a like-for-like measurement. The parking doesn't rest on it. The rimcheck still reports;
 it now informs the bar question, not motion.
+
+## Lever 1's colour term: the cheap forms on the edge ball (2026-11-26)
+
+On the card, per-vertex colour's exact term (vdensity.segment_b, through e1s) cost about 12× vden's step
+(calib_vcolour r1). lindens (18bd1fc) therefore screened two cheap forms of B in T [c_in (A − B) + c_out B]:
+- "const": the B of a constant density at the segment's depth X, which is tetref's own linear_segment (the
+  corner-colour layout's B over per-tet density);
+- "mid": B = A / 2, so the two ends weigh the same.
+
+Each ran per-vertex colour over vden on the three b60 meshes, 6000 iterations from scratch, on the node CPU. The rows
+are in reports/.../ball-vcolor-cheap/. The paired change is mean ± s.e. over 3 seeds, in dB:
+
+| term | against | part | overall | edges | rim | interior | inside |
+|---|---|---|---|---|---|---|---|
+| const | exact | test | −0.006 ± 0.007 | −0.007 | −0.010 | +0.063 | +0.067 |
+| const | exact | held-out | **+0.045 ± 0.007** | +0.053 | +0.040 | +0.220 | −0.143 |
+| const | exact | train | +0.024 ± 0.008 | +0.023 | +0.023 | +0.057 | −0.017 |
+| mid | exact | test | −0.012 ± 0.007 | −0.010 | −0.013 | +0.017 | +0.000 |
+| mid | exact | held-out | +0.020 ± 0.014 | +0.027 | +0.020 | +0.103 | −0.053 |
+| const | vc-tet (vden) | test | +0.43 ± 0.11 | +0.43 | +0.30 | +1.51 | +1.88 |
+| const | vc-tet (vden) | held-out | +0.47 ± 0.09 | +0.46 | +0.36 | +1.77 | +2.05 |
+
+- **Both cheap forms keep the whole gain.** Against exact, both are within ±0.07 dB overall on every part.
+  Against vden, const keeps lever 1's full signature: test +0.43, held-out +0.47, stripes +1.5 and insides +1.9.
+- **const, as Book ruled.** It edges mid on held-out (+0.045 ± 0.007 against +0.020 ± 0.014) and on test (−0.006
+  against −0.012). Its B is tetref's linear_segment, already in reference/, so the port needs no new colour maths.
+  e1s, the continued fraction and the small-slope moments stay in hqref. mid is shorter arithmetic (B / A = 1/2),
+  but it has no edge in quality.
+- **Cost: this screen doesn't measure it.** The cheap fits took 641–759 s on the node CPU (2 threads), and exact's
+  1874–1898 s were on the Mac. The 2.6× compares two machines. The card's cost is calib_vcolour's to measure,
+  against vden's step (vdensity_ms_ratio and the step's seconds).
+- **What the model now means.** A model fitted under a term is that term's model. fit.py's recipe carries
+  colour_term, the snapshot's recipe keeps it, and score.py renders under it (vdensity.colour_term). If const is
+  adopted, the freeze's per-vertex colour is tetref's linear-colour B over vden's τ, and the meta needs no new
+  term key: there is one formula.
+
+**The port (this commit).** colour_term ("exact", "const", "mid") runs through:
+- vdensity.render and segment_colour_b;
+- trainer.render_vertex: VertexComposite, _effective_colour (mid as ratio ½) and the per-band autograd backward;
+- fit.py's recipe, check() and cross-check: a cheap term needs density_layout vertex and color vertex, and the
+  refinement probe's per-tet colours render with no term;
+- score.py.
+
+calib_vcolour (format 2) now runs every per-vertex-colour check once per --colour-terms (default exact,const): the
+forward against vdensity.render under the same term, the constant check, float64 gradients in each prefix mode,
+and the step's speed and memory against vden's. The vden_passed control runs once. Calib r2 on this commit covers
+both exact and const in one run.
+
+**If the calib passes, the arm (for Book before eval queues it):** refine-js-logd-vden with color vertex and
+colour_term const, at 40k, with the budget from the card's cap, on drums first and then lego. Its fit_seconds,
+expect_tets and scoring factor come from the calib's step ratio and vdensity_ms_ratio.
