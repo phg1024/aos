@@ -91,7 +91,38 @@ MIN_BUDGET_MIB = 4800
 # BUDGET_MARGIN_MIB covers a stage that meets its projection, plus reserved's block rounding.
 CONTEXT_MIB = 232
 BUDGET_MARGIN_MIB = 168
-MAX_BUDGET_MIB = LIMIT_MIB - CONTEXT_MIB - BUDGET_MARGIN_MIB  # 7600
+MAX_BUDGET_MIB = LIMIT_MIB - CONTEXT_MIB - BUDGET_MARGIN_MIB  # 7600, at the 2080 Ti's limit
+# The guard per card (Book, 2026-11-26): the 2080 Ti under Ray's 8500 reservation, the 3080 lent whole (about 9.4 GB
+# usable, a foreign process beside us). --limit-mib overrides; a card not named here gets LIMIT_MIB. fit.py gets the
+# same limit as --guard-mib and caps each re-mesh by its own measured overhead (fit.ProcessMemory), so CONTEXT_MIB is
+# only the plan-time check's assumption.
+CARD_LIMIT_MIB = {"2080 Ti": 8000, "3080": 9000}
+
+
+def max_budget(limit_mib: float) -> float:
+    """The largest refine budget a plan may carry under a guard of limit_mib."""
+    return limit_mib - CONTEXT_MIB - BUDGET_MARGIN_MIB
+
+
+def card_name() -> str | None:
+    """The card CUDA_VISIBLE_DEVICES names, from NVML (nvmlDeviceGetName), or None when it can't be read."""
+    import ctypes
+    try:
+        nvml = memcap.Nvml()
+        handle = nvml.card(os.environ.get("CUDA_VISIBLE_DEVICES", ""))
+        buf = ctypes.create_string_buffer(96)
+        if nvml.lib.nvmlDeviceGetName(handle, buf, ctypes.c_uint(96)) != 0:
+            return None
+        return buf.value.decode(errors="replace")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def card_limit(name: str | None) -> float:
+    for key, limit in CARD_LIMIT_MIB.items():
+        if name and key in name:
+            return limit
+    return LIMIT_MIB
 FORMAT = "aos-ch13-hqref-study-1"
 
 ARMS = {
@@ -260,7 +291,7 @@ ARMS.update({
     # 16.5k s, with re-mesh and snapshot overhead about 17k; 26000 is 1.5x that.
     "refine-js-logd-vden": {"recipe": dict(_JS, density_param="log", density_layout="vertex",
                                            refine=dict(_JS["refine"], place="error", budget_mib=MAX_BUDGET_MIB)),
-                            "fit_seconds": 26000, "expect_tets": 6_000_000},
+                            "budget_from_limit": True, "fit_seconds": 26000, "expect_tets": 6_000_000},
 })
 # Ficus (Book, 2026-11-22): refine-jit-sh1lo-ficus-r2 tested 25.85, its foliage semi-transparent; its re-meshes put
 # 80 to 92% of the points they added outside the hull into opaque tets a median 0.5 to 0.9 voxel past it. Shell
@@ -276,8 +307,9 @@ ARMS.update({
 
 
 def arm_plan(name: str, iterations: int | None = None, snapshots: list | None = None,
-             fit_seconds: float | None = None, renderer: str | None = None) -> dict:
-    """The arm's recipe overrides and limits, with any override applied and checked (fit.merged)."""
+             fit_seconds: float | None = None, renderer: str | None = None, limit_mib: float = LIMIT_MIB) -> dict:
+    """The arm's recipe overrides and limits, with any override applied and checked (fit.merged); an arm with
+    "budget_from_limit" takes max_budget(limit_mib) as its refine budget."""
     import fit
     if name not in ARMS:
         raise ValueError(f"arm is one of {sorted(ARMS)}, not {name!r}")
@@ -293,14 +325,18 @@ def arm_plan(name: str, iterations: int | None = None, snapshots: list | None = 
     if renderer is not None:
         arm["recipe"]["renderer"] = renderer
         arm.setdefault("override", {})["renderer"] = renderer
+    if arm.get("budget_from_limit"):
+        arm["recipe"]["refine"] = dict(arm["recipe"]["refine"], budget_mib=max_budget(limit_mib))
+    arm["limit_mib"] = limit_mib
     arm["merged"] = fit.merged(arm["recipe"])
     r = arm["merged"]["refine"]
     if r is not None and r["budget_mib"] < MIN_BUDGET_MIB:
         raise ValueError(f"refine budget {r['budget_mib']} MiB is under the first mesh's peak ({MIN_BUDGET_MIB}): "
                          "it would never grow")
-    if r is not None and r["budget_mib"] > MAX_BUDGET_MIB:
-        raise ValueError(f"refine budget {r['budget_mib']} MiB is over MAX_BUDGET_MIB ({MAX_BUDGET_MIB}): reserved plus "
-                         f"the process's {CONTEXT_MIB} MiB beyond it would reach the guard's {LIMIT_MIB}")
+    if r is not None and r["budget_mib"] > max_budget(limit_mib):
+        raise ValueError(f"refine budget {r['budget_mib']} MiB is over MAX_BUDGET_MIB ({max_budget(limit_mib)} under "
+                         f"a {limit_mib} MiB guard): reserved plus the process's {CONTEXT_MIB} MiB beyond it would "
+                         "reach the guard")
     arm.setdefault("test_views", None)
     arm.setdefault("train_views", 25)
     arm.setdefault("timing_views", TIMING_VIEWS)
@@ -404,9 +440,11 @@ def added_figure(scene_dir: Path, view: str, points: np.ndarray, transparent: np
 
 
 def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str | None, window_check: bool,
-        device: str = "cuda", rescore: bool = False, build_dir: Path | None = None) -> int:
+        device: str = "cuda", rescore: bool = False, build_dir: Path | None = None,
+        limit_mib: float | None = None) -> int:
     """The arm on the scene into out; with rescore, out's fit again (it must hold one): every snapshot without a
     score is scored, and LPIPS taken where it is missing, the rest of study.json kept."""
+    guard_mib = limit_mib if limit_mib is not None else arm.get("limit_mib", LIMIT_MIB)
     if rescore:
         report = json.loads((out / "study.json").read_text())
         if report["arm"] != arm_name or report["scene"] != scene_dir.name:
@@ -434,13 +472,14 @@ def run(arm_name: str, scene_dir: Path, out: Path, arm: dict, gsplat_python: str
         out.mkdir(parents=True)
         report["started"] = datetime.now(windows.PACIFIC).isoformat()
         report["planned_seconds"] = seconds
+        report["limit_mib"] = guard_mib
         save()
         recipe_path = out / "recipe.json"
         recipe_path.write_text(json.dumps(arm["recipe"]))
         fit_cmd = [sys.executable, "-I", str(HERE / "fit.py"), "--scene-dir", str(scene_dir), "--out", str(fit_dir),
                    "--recipe", str(recipe_path), "--seconds", str(arm["fit_seconds"]), "--device", device,
-                   "--build-dir", str(build_dir or out / "build")]
-        report["steps"]["fit"] = watched(fit_cmd, arm["fit_seconds"] + PAUSE_SECONDS)
+                   "--build-dir", str(build_dir or out / "build"), "--guard-mib", str(guard_mib)]
+        report["steps"]["fit"] = watched(fit_cmd, arm["fit_seconds"] + PAUSE_SECONDS, limit_mib=guard_mib)
         failed = report["steps"]["fit"]["exit"] != 0
     fit_log = json.loads((fit_dir / "fit.json").read_text()) if (fit_dir / "fit.json").exists() else None
     report["fit"] = None if fit_log is None else {k: fit_log.get(k) for k in (
@@ -525,12 +564,14 @@ def main(argv=None) -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--rescore", action="store_true", help="score OUT's fit again where a snapshot has no score")
     ap.add_argument("--renderer", choices=("tetref", "cuda"), help="the training renderer (default the arm's: tetref)")
+    ap.add_argument("--limit-mib", type=float, help="the card-memory guard (default by card: CARD_LIMIT_MIB)")
     ap.add_argument("--build-dir", help="a trainer build to load (trainer.py --prebuild; its build.json and ext/), "
                                         "not compiled again; default OUT/build, built on first use")
     args = ap.parse_args(argv)
     try:
         snaps = None if args.snapshots is None else [int(s) for s in args.snapshots.split(",") if s]
-        arm = arm_plan(args.arm, args.iterations, snaps, args.fit_seconds, args.renderer)
+        limit = args.limit_mib if args.limit_mib is not None else card_limit(card_name())
+        arm = arm_plan(args.arm, args.iterations, snaps, args.fit_seconds, args.renderer, limit)
     except ValueError as e:
         print(f"study: {e}", file=sys.stderr)
         return 2
@@ -539,7 +580,7 @@ def main(argv=None) -> int:
         print(f"study: {out} " + ("holds no study to rescore" if args.rescore else "exists"), file=sys.stderr)
         return 2
     return run(args.arm, Path(args.scene_dir), out, arm, args.gsplat_python, not args.no_window_check, args.device,
-               args.rescore, Path(args.build_dir) if args.build_dir else None)
+               args.rescore, Path(args.build_dir) if args.build_dir else None, limit)
 
 
 if __name__ == "__main__":

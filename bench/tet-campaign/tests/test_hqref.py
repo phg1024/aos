@@ -3312,14 +3312,20 @@ class StudyBudgetTest(unittest.TestCase):
                 self.assertLessEqual(r["budget_mib"] + study.CONTEXT_MIB, study.LIMIT_MIB, name)
         self.assertEqual(study.arm_plan("refine-js-logd-vden")["merged"]["refine"]["budget_mib"],
                          study.MAX_BUDGET_MIB)
-        old = study.ARMS["refine-js-logd-vden"]
-        study.ARMS["refine-js-logd-vden"] = dict(old, recipe=dict(old["recipe"], refine=dict(
-            old["recipe"]["refine"], budget_mib=8200)))
+        # per card (Book, 2026-11-26): the vden arm takes the budget its card's guard allows
+        self.assertEqual(study.arm_plan("refine-js-logd-vden", limit_mib=9000)["merged"]["refine"]["budget_mib"],
+                         9000 - study.CONTEXT_MIB - study.BUDGET_MARGIN_MIB)
+        self.assertEqual((study.card_limit("NVIDIA GeForce RTX 2080 Ti"), study.card_limit("NVIDIA GeForce RTX 3080"),
+                          study.card_limit("Tesla T4"), study.card_limit(None)), (8000, 9000, study.LIMIT_MIB,
+                                                                                study.LIMIT_MIB))
+        old = study.ARMS["refine"]
+        study.ARMS["refine"] = dict(old, recipe=dict(old["recipe"], refine={"budget_mib": 8200}))
         try:
             with self.assertRaisesRegex(ValueError, "MAX_BUDGET_MIB"):
-                study.arm_plan("refine-js-logd-vden")
+                study.arm_plan("refine")
+            self.assertEqual(study.arm_plan("refine", limit_mib=9000)["merged"]["refine"]["budget_mib"], 8200)
         finally:
-            study.ARMS["refine-js-logd-vden"] = old
+            study.ARMS["refine"] = old
 
 
 @unittest.skipUnless(HAVE_TORCH, "needs torch; CPU only")
@@ -3461,3 +3467,54 @@ class PrebuiltTrainerTest(unittest.TestCase):
         builds = [c[c.index("--build-dir") + 1] for c in seen]
         self.assertEqual(Path(builds[0]).name, "shipped")
         self.assertEqual(Path(builds[1]), Path(d) / "b" / "build")
+
+
+class GuardedBudgetTest(unittest.TestCase):
+    """fit's re-mesh budget under the guard (Book, 2026-11-26): the process's measured overhead beyond torch's
+    reserved pool, from NVML for our pid, caps the budget; without NVML the fallback; study passes its limit."""
+
+    def test_the_overhead_and_the_budget(self):
+        import fit
+
+        class FakeNvml:
+            def __init__(self, used):
+                self.used = used
+
+            def processes(self, handle):
+                return [(123, 999 * 2 ** 20), (42, self.used * 2 ** 20)]
+        reserved = {"mib": 6000.0}
+        m = fit.ProcessMemory(FakeNvml(6420), "h", lambda: reserved["mib"], pid=42)
+        self.assertAlmostEqual(m.sample(), 420.0)
+        reserved["mib"] = 7000.0
+        m.nvml.used = 7380
+        self.assertAlmostEqual(m.sample(), 380.0)
+        self.assertEqual((m.samples, m.overhead_mib()), (2, 420.0))  # the largest seen
+        self.assertEqual(fit.guarded_budget(8600, 9000, m.overhead_mib()), 9000 - 420 - fit.GUARD_MARGIN_MIB)
+        self.assertEqual(fit.guarded_budget(7000, 9000, 420), 7000)  # the recipe's when it is lower
+        self.assertEqual(fit.guarded_budget(8200, None, 420), 8200)  # no guard: as before
+        blind = fit.ProcessMemory(None, None, lambda: 0.0)
+        self.assertIsNone(blind.sample())
+        self.assertEqual(blind.overhead_mib(), fit.OVERHEAD_FALLBACK_MIB)
+        gone = fit.ProcessMemory(FakeNvml(100), "h", lambda: 0.0, pid=7)  # NVML lists no memory for our pid
+        self.assertIsNone(gone.sample())
+        self.assertEqual(gone.record()["samples"], 0)
+
+    def test_study_passes_its_guard(self):
+        sys.path.insert(0, str(CAMPAIGN / "node"))
+        import study
+        seen = []
+
+        def fake_watched(cmd, seconds, env=None, limit_mib=None):
+            seen.append((cmd, limit_mib))
+            return {"exit": 1, "timed_out": False, "wall_seconds": 0.0, "nvml": {}, "stderr_tail": "stub"}
+        old = study.watched
+        study.watched = fake_watched
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                arm = study.arm_plan("refine-js-logd-vden", limit_mib=9000)
+                study.run("refine-js-logd-vden", Path(d), Path(d) / "a", arm, None, False, device="cpu")
+                report = json.loads((Path(d) / "a" / "study.json").read_text())
+        finally:
+            study.watched = old
+        cmd, limit = seen[0]
+        self.assertEqual((float(cmd[cmd.index("--guard-mib") + 1]), limit, report["limit_mib"]), (9000.0, 9000, 9000))

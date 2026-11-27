@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -567,6 +568,73 @@ def score(fit: Fit, train, images, views: list, gen_grad: np.ndarray, grad_weigh
     return combine_scores(probe_np, gen_grad, grad_weight), probe_np
 
 
+# The card memory the guard counts beyond torch's reserved pool (the CUDA context, the extension, cuBLAS): measured
+# per run from NVML (ProcessMemory) when the run is given a guard (study's --limit-mib, fit.py --guard-mib); this when
+# NVML can't be read (study.CONTEXT_MIB's 2080 Ti measurement; the 3080 holds at least 404, ship's r2 on 8bca348).
+OVERHEAD_FALLBACK_MIB = 232
+GUARD_MARGIN_MIB = 168  # study.BUDGET_MARGIN_MIB: a stage that meets its projection, and reserved's block rounding
+OVERHEAD_EVERY = 500  # iterations between NVML samples (and one after each stage's fresh_stage_memory)
+
+
+class ProcessMemory:
+    """This process's card memory beyond torch's reserved pool, as the guard sees it: NVML's usedGpuMemory for our pid
+    on the card CUDA_VISIBLE_DEVICES names (memcap.Nvml, study's own reader), less torch.cuda.memory_reserved(). The
+    re-mesh budget then caps a stage so that its projected reserved plus the largest overhead seen stays
+    GUARD_MARGIN_MIB under the guard (Book, 2026-11-26: ship r2 on the 3080 crossed 8000 with reserved capped at a
+    7600 projection, against 232 MiB of overhead measured on the 2080 Ti)."""
+
+    def __init__(self, nvml=None, handle=None, reserved=None, pid=None):
+        self.nvml, self.handle = nvml, handle
+        self.reserved = reserved
+        self.pid = os.getpid() if pid is None else pid
+        self.samples, self.max_mib, self.errors = 0, None, []
+
+    @classmethod
+    def open(cls) -> "ProcessMemory":
+        import torch
+        reserved = lambda: torch.cuda.memory_reserved() / 2 ** 20  # noqa: E731
+        try:
+            import memcap
+            nvml = memcap.Nvml()
+            return cls(nvml, nvml.card(os.environ.get("CUDA_VISIBLE_DEVICES", "")), reserved)
+        except Exception as e:  # noqa: BLE001 - no NVML: the fallback, and the record says why
+            m = cls(None, None, reserved)
+            m.errors.append(f"{type(e).__name__}: {e}")
+            return m
+
+    def sample(self) -> float | None:
+        """The overhead now in MiB (and the max so far updated), or None when NVML gives none for our pid."""
+        if self.nvml is None:
+            return None
+        try:
+            used = dict(self.nvml.processes(self.handle)).get(self.pid)
+        except Exception as e:  # noqa: BLE001
+            if len(self.errors) < 5:
+                self.errors.append(f"{type(e).__name__}: {e}")
+            return None
+        if used is None:
+            return None
+        o = used / 2 ** 20 - self.reserved()
+        self.samples += 1
+        self.max_mib = o if self.max_mib is None else max(self.max_mib, o)
+        return o
+
+    def overhead_mib(self) -> float:
+        return OVERHEAD_FALLBACK_MIB if self.max_mib is None else self.max_mib
+
+    def record(self) -> dict:
+        return {"samples": self.samples, "overhead_max_mib": self.max_mib, "fallback_mib": OVERHEAD_FALLBACK_MIB,
+                "errors": self.errors}
+
+
+def guarded_budget(budget_mib: float, guard_mib: float | None, overhead_mib: float) -> float:
+    """The re-mesh budget in torch reserved MiB: the recipe's, and with a guard at most guard - overhead -
+    GUARD_MARGIN_MIB."""
+    if guard_mib is None:
+        return budget_mib
+    return min(budget_mib, guard_mib - overhead_mib - GUARD_MARGIN_MIB)
+
+
 def fresh_stage_memory() -> None:
     """Start a stage's memory measure: release the allocator's cached, unused blocks, then reset the peaks. The
     re-mesh budget (refine.growth_plan) reads a stage's peak reserved; without the release, reserved holds every
@@ -579,7 +647,8 @@ def fresh_stage_memory() -> None:
 
 
 def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, peak_mib: float, check_cam: dict,
-                 log: dict, region: np.ndarray | None = None) -> None:
+                 log: dict, region: np.ndarray | None = None, budget_mib: float | None = None,
+                 guard: dict | None = None) -> None:
     import torch
     r = recipe["refine"]
     t0 = time.perf_counter()
@@ -598,7 +667,8 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
     sigma = fit.sigma().detach().double().cpu().numpy()
     tet_op = refine.opacity(sigma, refine.tet_scale(mesh.vertices, mesh.tets))
     inside = len(mesh.vertices) - refine.CORNERS
-    plan = refine.growth_plan(inside, len(mesh.tets), peak_mib, r["growth"], r["budget_mib"], r["max_tets"])
+    budget = r["budget_mib"] if budget_mib is None else budget_mib
+    plan = refine.growth_plan(inside, len(mesh.tets), peak_mib, r["growth"], budget, r["max_tets"])
     picked = refine.select(s, plan["add"], gen)
     on_error = None
     if r["place"] == "error":
@@ -639,7 +709,7 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
         "stage": stage, "views_scored": len(views), "score_seconds": t_score, "mesh_seconds": t_mesh,
         "seconds": time.perf_counter() - t0, "peak_reserved_mib_before": peak_mib,
         "points_before": inside, "added": int(len(picked)), "pruned": int(drop.sum()),
-        "growth": plan["g"], "growth_reason": plan["reason"],
+        "growth": plan["g"], "growth_reason": plan["reason"], "budget_mib": budget, **({} if guard is None else guard),
         "density_demand_sum": float(grad_acc.sum()),
         # The budget held this stage under GROWTH_BLOCKED: refine-corner-lego's 4000 MiB against its first stage's
         # 4792 never grew at all (Book, 2026-11-20); fit.json's "warnings" says so too.
@@ -659,7 +729,7 @@ def remesh_stage(fit: Fit, train, images, recipe: dict, stage: int, grad_acc, pe
     if plan["g"] < GROWTH_BLOCKED:
         log.setdefault("warnings", []).append(
             f"re-mesh {stage}: growth {plan['g']:.3f} ({plan['reason']}): peak {peak_mib:.0f} MiB against a budget of "
-            f"{r['budget_mib']} MiB")
+            f"{budget:.0f} MiB")
     np.save(fit_out(log) / f"added-{stage}.npy", added.astype(np.float32))
     np.save(fit_out(log) / f"added-{stage}-transparent.npy", transparent)
     kept = np.arange(refine.CORNERS, len(mesh.vertices))[~drop[refine.CORNERS:]]
@@ -776,7 +846,7 @@ def fit_out(log: dict) -> Path:
 
 
 def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds: float | None = None,
-        build_dir: Path | None = None) -> dict:
+        build_dir: Path | None = None, guard_mib: float | None = None, memory: ProcessMemory | None = None) -> dict:
     import torch
     t_start = time.perf_counter()
     out.mkdir(parents=True, exist_ok=True)
@@ -845,8 +915,12 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
     if recipe["renderer"] != "tetref":
         import trainer
     loop_seconds, loss_value, order, truncated = 0.0, math.nan, None, False
+    if memory is None and cuda and guard_mib is not None:
+        memory = ProcessMemory.open()
     if cuda:
         fresh_stage_memory()
+    if memory is not None:
+        memory.sample()
     t_loop = time.perf_counter()
     paused = 0.0  # re-mesh and snapshot time, outside the loop's seconds
 
@@ -897,8 +971,14 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             t_pause = time.perf_counter()
             if it in refines:
                 fit.sync()
+                if memory is not None:
+                    memory.sample()
+                over = memory.overhead_mib() if memory is not None else OVERHEAD_FALLBACK_MIB
+                budget = guarded_budget(recipe["refine"]["budget_mib"], guard_mib, over)
                 kept, added = remesh_stage(fit, train, images, recipe, len(log["remesh"]) + 1,
-                                           fit.per_tet["grad_acc"], peak, check_cam, log, region)
+                                           fit.per_tet["grad_acc"], peak, check_cam, log, region, budget,
+                                           None if guard_mib is None else {"guard_mib": guard_mib,
+                                                                           "overhead_mib": over})
                 fit.per_tet["grad_acc"] = torch.zeros(len(fit.mesh.tets), device=device)
                 if fit.moving():
                     fit.motion.after_remesh(kept, added, it)
@@ -909,8 +989,13 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             write()
             if cuda:
                 fresh_stage_memory()
+            if memory is not None:
+                memory.sample()
+                log["guard"] = dict(memory.record(), guard_mib=guard_mib)
             paused += time.perf_counter() - t_pause
             stage, stage_start, stage_t = stage + 1, it, time.perf_counter()
+        if memory is not None and it % OVERHEAD_EVERY == 0:
+            memory.sample()
         if it % views == 0:
             order = torch.randperm(views, generator=gen).tolist()
         i = fitted[order[it % views]]
@@ -1021,6 +1106,9 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         v = log["vertices"]
         v["revert_share"] = v["swap_reverts"] / max(1, len(v["rebuilds"]))
     snapshot(it, "truncated" if truncated else None)
+    if memory is not None:
+        memory.sample()
+        log["guard"] = dict(memory.record(), guard_mib=guard_mib)
     log.update(complete=True, iterations_run=it, truncated=truncated, loop_seconds=loop_seconds,
                paused_seconds=paused, wall_seconds=time.perf_counter() - t_start)
     write()
@@ -1037,6 +1125,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seconds", type=float)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--build-dir", help="where the cuda renderer is built (recipe renderer cuda)")
+    ap.add_argument("--guard-mib", type=float, help="the card-memory guard this fit runs under (study's limit): "
+                                                    "re-meshes keep reserved + the measured overhead under it")
     args = ap.parse_args(argv)
     try:
         recipe = merged(json.loads(Path(args.recipe).read_text()))
@@ -1049,7 +1139,7 @@ def main(argv=None) -> int:
         return 2
     try:
         summary = run(Path(args.scene_dir), out, recipe, args.device, args.seconds,
-                      Path(args.build_dir) if args.build_dir else None)
+                      Path(args.build_dir) if args.build_dir else None, args.guard_mib)
     except Exception as e:  # noqa: BLE001 - reported, then the run fails
         print(f"fit: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
