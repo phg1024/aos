@@ -3134,6 +3134,73 @@ class StageMemoryTest(unittest.TestCase):
         self.assertEqual(calls, list(names))
 
 
+class InsideGapTest(unittest.TestCase):
+    """insidegap.py (numpy only; Book, 2026-11-26, after Jobs A and B): per gap third, a set's pooled inside PSNR
+    against the reference's, from errsplit.json rows and camgap's gaps."""
+
+    def setUp(self):
+        import insidegap
+        self.ig = insidegap
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.scene = self.root / "ring"
+        self.scene.mkdir()
+        f = CamGapTest.frame
+        train = [f("train", f"r_{k}", 60 * k, 0) for k in range(6)]  # r_1 held out
+        test = [f("test", f"r_{k}", 0, 10 * k) for k in range(6)]  # gaps 0, 10, ..., 50 degrees
+        for split, frames in (("train", train), ("test", test)):
+            (self.scene / f"transforms_{split}.json").write_text(json.dumps({"camera_angle_x": ANGLE, "frames": frames}))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def errsplit(self, name, inside_sse, names, extra=False):
+        rows = [{"psnr": 30.0 + k, "inside": {"pixels": 100, "sse": e}, "edges": {"pixels": 50, "sse": 1.0},
+                 "outside": {"pixels": 10, "sse": 0.0}} for k, e in enumerate(inside_sse)]
+        renders = {"test-040000.npz": {"names": names, "per_view": rows}}
+        if extra:
+            renders["test-010000.npz"] = {"names": names, "per_view": rows}
+        path = self.root / f"{name}.json"
+        path.write_text(json.dumps({"renders": renders}))
+        return str(path)
+
+    def test_thirds_and_the_reference(self):
+        names = [f"r_{k}" for k in range(6)]
+        ref = self.errsplit("s1", [1.0] * 6, names, extra=True)
+        far = self.errsplit("s0", [2.0, 2.0, 1.0, 1.0, 0.5, 0.5], names)  # loses near, wins far
+        held_ref = self.errsplit("h1", [1.0], ["r_1"])
+        held = self.errsplit("h0", [4.0], ["r_1"])
+        with self.assertRaises(ValueError):  # two renders, none named
+            self.ig.run(self.scene, [("s1", ref, None), ("s0", far, None)], self.root / "o", "s1", [1])
+        rep = self.ig.run(self.scene, [("s1", ref + "::test-040000.npz", held_ref), ("s0", far, held),
+                                       ("gs", far, None)], self.root / "out", "s1", [1])
+        t = rep["groups"]["test"]
+        self.assertEqual((t["views"], [x["views"] for x in t["thirds"]]), (6, [2, 2, 2]))
+        self.assertAlmostEqual(t["thirds"][0]["gap_deg"]["max"], 10.0, places=5)
+        self.assertAlmostEqual(t["thirds"][0]["sets"]["s1"]["inside"], -10 * math.log10(1.0 / 100))
+        a = t["against_reference"]["s0"]
+        self.assertAlmostEqual(a["by_third"][0]["inside_db"], -10 * math.log10(2.0))
+        self.assertAlmostEqual(a["by_third"][1]["inside_db"], 0.0)
+        self.assertAlmostEqual(a["by_third"][2]["inside_db"], 10 * math.log10(2.0))
+        self.assertEqual([x["inside_win_share"] for x in a["by_third"]], [0.0, 0.0, 1.0])
+        self.assertAlmostEqual(a["by_third"][0]["edges_db"], 0.0)
+        self.assertGreater(a["gap_vs_inside_db"]["spearman"], 0.9)
+        self.assertEqual(rep["groups"]["heldout"]["sets"], ["s0", "s1"])  # gs has no held-out file
+        self.assertAlmostEqual(rep["groups"]["heldout"]["against_reference"]["s0"]["by_third"][0]["inside_db"],
+                               -10 * math.log10(4.0))
+        self.assertTrue((self.root / "out" / "insidegap.json").exists())
+        with self.assertRaises(ValueError):
+            self.ig.run(self.scene, [("s0", far, None)], self.root / "o2", "s1", [1])  # no reference
+        with self.assertRaises(ValueError):
+            self.ig.run(self.scene, [("s1", ref + "::none.npz", None)], self.root / "o3", "s1", [1])
+        argv = ["--scene-dir", str(self.scene), "--out", str(self.root / "cli"), "--reference", "s1", "--holdout", "1",
+                "--set", "s1", ref + "::test-040000.npz", "-", "--set", "s0", far, "-"]
+        self.assertEqual(self.ig.main(argv), 0)
+        self.assertEqual(self.ig.main(argv[:-4] + ["--set", "s0", str(self.root / "none.json"), "-"]), 1)
+        self.assertEqual(self.ig.main(["--scene-dir", str(self.scene), "--out", str(self.root / "x"), "--reference",
+                                       "s1", "--holdout", "a", "--set", "s1", ref, "-"]), 2)
+
+
 class CamGapTest(unittest.TestCase):
     """camgap.py (numpy only): the gap to the nearest fitted camera skips held-out ones, and the change's correlation
     with it comes out of the study's per-view scores."""

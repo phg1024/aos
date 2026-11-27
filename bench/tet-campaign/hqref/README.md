@@ -23,6 +23,7 @@ stays in node scratch and reports/tet-campaign/hqref/, never in reference/.
 | `shscale.py` | a fitted model with its SH linear terms scaled (`--scale 0` is degree 0), everything else kept, for score.py and errsplit (does view-dependent colour memorise?) |
 | `bake.py` | numpy/torch, CPU: a per-vertex density model baked to per-tet density (volume mean of exp(l), exact; or sigma at the centroid), tetloop's format |
 | `camgap.py` | numpy: where the test and held-out cameras sit against the fitted ones, and whether a snapshot-to-snapshot per-view PSNR change follows that |
+| `insidegap.py` | numpy: per camera-gap third, a set's pooled inside and edges PSNR from errsplit.json rows, against a reference set (does a truncated SH win on far views?) |
 | `calibrate.py` | stage 1's node check: the CUDA image against tetref's, its gradients against tetref's float64 autograd, a training step's time against tetref's |
 
 ## Running it on the node (eval)
