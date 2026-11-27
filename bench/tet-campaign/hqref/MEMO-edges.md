@@ -1747,3 +1747,131 @@ At 10k vcol has 5,961,263 tets and vden 5,974,630:
 
 **What's next is Book's call.** Item 5 (motion with a Laplacian penalty on top of vcol, on the ball first) was
 gated on this run. It targets thin-leaf geometry, which would act on the edges as well as the inside.
+
+## Item 5: motion with a Laplacian on top of vcol, on the edge ball (2026-11-27, node CPU, 46bf7c2)
+
+**Verdict: parked. No λ passes Book's bar, so there is no card run.** The blocker is held-out rim. It is +0.13 to
++0.18 in every arm, against a bar of +0.5.
+
+**The screen.** lindens.fit_frozen with per-vertex density, per-vertex colour (const term) and 6000 iterations, on
+the three b60 meshes (seeds 0–2). The arms are:
+- C: fixed vertices;
+- M0: moving vertices at move_lr 0.001 with no Laplacian;
+- L0.1, L1, L10: the same motion with a Laplacian on the displacement at λ 0.1, 1 and 10.
+
+The Laplacian is the Dirichlet energy of pos − start over the mesh's unique edges, normalised by the mean edge
+squared. move_guard is unchanged: it reverts any tet under 10% of its starting volume, up to 3 passes. eval ran all 15
+rows on the node CPU (nice 19, 2 threads each, three serial jobs side by side, beside lego 40k on the card). The rows
+and their /usr/bin/time files are in reports/.../ball-item5/.
+
+C reproduces the earlier vcol const control (ball-vcolor-cheap const-0): test 31.591 against 31.590, with the same
+rim, interior, edges and inside. Test PSNR by seed, with the arm's mean:
+
+| arm | seed 0 | seed 1 | seed 2 | mean |
+|---|---|---|---|---|
+| C | 31.591 | 30.858 | 31.196 | 31.215 |
+| M0 | 31.898 | 31.539 | 31.706 | 31.714 |
+| L0.1 | 31.965 | 31.502 | 31.814 | 31.760 |
+| L1 | 31.838 | 31.367 | 31.804 | 31.670 |
+| L10 | 31.673 | 30.993 | 31.389 | 31.352 |
+
+Change against C, paired by seed, mean ± s.e. over 3 seeds (dB):
+
+| arm | part | overall | edges | rim | interior | inside |
+|---|---|---|---|---|---|---|
+| M0 | test | +0.50 ± 0.11 | +0.46 | **+0.55 ± 0.13** | −0.37 | −0.26 |
+| M0 | held-out | +0.06 ± 0.13 | +0.11 | **+0.13 ± 0.16** | −0.18 | −0.01 |
+| M0 | train | +1.17 ± 0.05 | +1.18 | +1.27 ± 0.07 | +0.23 | +0.49 |
+| L0.1 | test | +0.55 ± 0.09 | +0.50 | **+0.58 ± 0.10** | −0.19 | −0.13 |
+| L0.1 | held-out | +0.14 ± 0.05 | +0.17 | **+0.18 ± 0.08** | +0.03 | +0.08 |
+| L0.1 | train | +1.20 ± 0.04 | +1.21 | +1.33 ± 0.07 | +0.08 | +0.20 |
+| L1 | test | +0.45 ± 0.11 | +0.44 | **+0.49 ± 0.11** | −0.07 | +0.06 |
+| L1 | held-out | +0.13 ± 0.01 | +0.16 | **+0.18 ± 0.02** | −0.02 | +0.15 |
+| L1 | train | +0.82 ± 0.06 | +0.84 | +0.92 ± 0.08 | −0.01 | +0.06 |
+| L10 | test | +0.14 ± 0.03 | +0.14 | **+0.15 ± 0.04** | −0.03 | +0.11 |
+| L10 | held-out | +0.12 ± 0.07 | +0.14 | **+0.15 ± 0.08** | −0.02 | +0.02 |
+| L10 | train | +0.20 ± 0.04 | +0.22 | +0.24 ± 0.04 | −0.02 | +0.04 |
+
+Held-out rim by seed:
+- M0: +0.13, +0.41, −0.15;
+- L0.1: +0.21, +0.30, +0.04;
+- L1: +0.22, +0.18, +0.14;
+- L10: +0.28, +0.17, +0.01.
+
+The outside class's dB swings, for example −2.3 on M0's test or +4 to +8 on held-out and train, sit at 55–73 dB on
+0% to 0.6% of the error, so they are left out of the table.
+
+**Book's bar, per arm** (against C, mean over 3 seeds; a dash is a pass):
+
+| arm | test rim ≥ +0.5 | held-out rim ≥ +0.5 | held-out rim > 0 every seed | test ≥ C | test inside ≥ −0.1 | 0 inverted | passes |
+|---|---|---|---|---|---|---|---|
+| M0 | — | +0.13 | −0.15 on seed 2 | — | −0.26 | — | no |
+| L0.1 | — | +0.18 | — | — | −0.13 | — | no |
+| L1 | +0.49 | +0.18 | — | — | — | — | no |
+| L10 | +0.15 | +0.15 | — | — | — | — | no |
+
+**The train-vs-held-out rim gap** (ruling 3: train rim's change, then held-out rim's):
+
+| arm | train rim | held-out rim | gap |
+|---|---|---|---|
+| vden motion, move 0.001 (parked screen) | +1.27 | +0.08 | 1.19 |
+| M0 | +1.27 | +0.13 | 1.14 |
+| L0.1 | +1.33 | +0.18 | 1.15 |
+| L1 | +0.92 | +0.18 | 0.74 |
+| L10 | +0.24 | +0.15 | 0.09 |
+
+- **The Laplacian closes the gap by taking the train gain away, not by lifting held-out.** Held-out rim stays at
+  +0.13 to +0.18 from λ 0 to 10. Train rim falls from +1.33 to +0.24. Test rim falls with train: it is +0.55 to
+  +0.58 at λ ≤ 0.1, +0.49 at 1 and +0.15 at 10. So the part of the motion that a smoothness penalty removes is the
+  part test also gets. On the ball, held-out rim has no λ at which it moves.
+- **Per-vertex colour doesn't change motion's signature.** M0 on vcol gives +1.27 / +0.13, against vden motion's
+  +1.27 / +0.08, with test rim +0.55 against +0.52. Motion on top of colour adds roughly what motion alone adds.
+- **L0.1 is the best arm on test** (+0.55, every seed ≥ +0.37) **and fails on two counts**: held-out rim +0.18,
+  and test inside −0.13. Its test interior falls by 0.19. L1 keeps the inside (+0.06) and holds held-out rim above 0
+  on every seed, the steadiest arm (s.e. 0.02), but its +0.18 is about a third of the bar.
+- **Test and held-out still disagree**, as in the vden screen. The test gain at λ ≤ 1 is about 3× held-out's, on
+  the same three rings. Held-out has 6 views against test's 16, but L1's held-out s.e. is 0.02, so this isn't noise.
+
+**Geometry and steering** (reported, not gated):
+- inverted_tets is 0 in every row.
+- tets_under_floor is 1 in M0-2 only (min volume ratio 0.094: the guard's 3-pass cap). Every other moving row ends
+  at the 10% floor (0.100), except L10-0 at 0.42.
+- Displacement in mean edges (median / p99 / max over the seeds):
+
+  | arm | median | p99 | max |
+  |---|---|---|---|
+  | M0 | 0.13 | 0.39–0.41 | 1.12–1.54 |
+  | L0.1 | 0.09 | 0.24–0.25 | 0.42–0.64 |
+  | L1 | 0.07 | 0.17–0.20 | 0.25–0.41 |
+  | L10 | 0.02 | 0.05–0.07 | 0.08–0.11 |
+
+- Guard reverts over 6000 steps:
+  - M0: 5.75M–6.00M, about 970 a step (vden motion about 1,050), and 2.3–3.0 passes a step;
+  - L0.1: 0.77M–0.88M;
+  - L1: 0.19M–0.26M;
+  - L10: 33k–90k.
+
+  So the Laplacian takes over the steering from the guard: from λ 0.1 the floor refuses a seventh as much.
+- height_rel_min (the per-tet smallest height over its median) at the start is 0.0060, 0.00096 and 0.0086 by seed.
+  At the end:
+  - M0: 0.0021 / 0.00091 / 0.0023;
+  - L1: 0.0026 / 0.00070 / 0.0026;
+  - L10: 0.0042 / 0.0012 / 0.0025.
+
+  So motion thins the meshes' thinnest tets, and less so as λ rises.
+- colour_rows_guarded is non-zero only on seed 1: M0 1, L1 11 and L10 18 rows. Seed 1's mesh starts 6× thinner than
+  the others (0.00096), so the zero-sum rows come with the slivers, as on ficus. It is 0 in every C row and in every
+  row on seeds 0 and 2. Every row is finite.
+- Laplacian energy rises over the fit at every λ. Its mean over the first 100 steps against the last 100:
+  - L0.1: 0.0007 → 0.0023;
+  - L1: 0.00011 → 0.00024–0.00031;
+  - L10: 0.000011 → 0.000012–0.000019.
+
+**Cost.**
+- C took 589–759 s a fit. Moving rows took 1,065–1,365 s, about 1.8× C1 and C2, which ran under the same
+  three-job load. C0 ran alone.
+- Peak RSS was 0.87 GiB for C and 0.95–0.98 GiB moving.
+
+**Parked, with the numbers above.** Item 5 stops here (Book's ruling 2: no λ passes, no card run). What the ball
+says: at fixed connectivity, vertex motion's rim gain is fitting the views it trains on. A Laplacian at any strength
+trades that gain away without moving held-out rim. Per-vertex colour underneath doesn't change this.
