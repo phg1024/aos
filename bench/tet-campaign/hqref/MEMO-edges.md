@@ -1470,3 +1470,97 @@ per-hit cost over a stage that has more than twice the hits of any later one.
 - Reducing the per-hit cost itself (fewer saved per-hit tensors in the const path) is kernel and autograd work. It
   is not cheap before lego 40k.
 
+## Jobs A and B: gsplat's error by class, and ficus's SH scaled (2026-11-26, 2080 Ti, 64e8307)
+
+**The models.** Job A rendered the saved gsplat models nearest to p1 with gsplat_renders: lego o2 and ficus o1,
+both at step 30000, SH degree 3, 400 px. They are labelled substitutes. Their test PSNR is 35.40 and 32.97, 0.25
+to 0.28 under p1's, and their recipe differs from p1's in three fields. Drums has no saved gsplat model. errsplit
+then split both models' error by class on the same views, with the same masks.
+- Train is our 25 fitted views, r_0 to r_27 without r_5, r_15 and r_25.
+- **The held-out views are not comparable.** gsplat fitted all 100 train views, so its "held-out" rows are fitted
+  views. They are kept only for view-by-view comparison.
+- Class PSNRs are pooled over each class's pixels, the same for both models. The split PSNR is score.py's mean
+  over views.
+
+**Lego: both fitting and generalisation.**
+
+| | gsplat train | vden train | gap | gsplat test | vden test | gap |
+|---|---|---|---|---|---|---|
+| split PSNR | 38.72 | 36.95 | −1.77 | 35.39 | 32.88 | −2.51 |
+| edges | 29.73 | 28.55 | −1.18 | 27.56 | 25.62 | −1.94 |
+| inside | 38.52 | 37.41 | −1.11 | 34.23 | 32.13 | −2.10 |
+
+- Of the −2.51 on test, about 1.77 is already there on the fitted views. That part is fitting, which more capacity
+  or motion can address. The other ~0.75 is generalisation.
+- From train to test, gsplat's edges fall 2.17 dB and ours 2.93: 0.76 more. Inside falls 4.29 against 5.28: 0.99
+  more. So both classes generalise about 0.75 to 1.0 dB worse than gsplat's.
+- **The withdrawn bound, settled.** The train edge gap is −1.18, not the −4.4 the unsourced 39.5 implied, and
+  about 1 dB smaller than the pooling-corrected estimate's ≈29.6 suggested. The bound pointed the right way but was
+  about 3× too large. "The train edge gap is representational" and "lego's shortfall is mostly fitting" are
+  replaced by the split above: about 70% fitting and 30% generalisation on test.
+- **r_12 and r_27 are hard for both models.** gsplat scores 28.61 and 26.31 on them, vden 28.12 and 25.47. They
+  are the two lowest train views for both, so they are not a gsplat quirk.
+- gsplat's error is 90% edges on test, the same as ours (89%).
+
+**Ficus: the inside is the biggest gap in dB, but the edges are the bigger PSNR lever.**
+
+| | gsplat train | vden train | gsplat test | vden test | test gap |
+|---|---|---|---|---|---|
+| split PSNR | 36.27 | 34.20 | 32.97 | 29.82 | −3.15 |
+| edges (16% of pixels) | 27.74 | 25.71 | 24.97 | 22.04 | −2.93 |
+| inside (2.2%) | 36.49 | 33.21 | 31.33 | 23.08 | −8.25 |
+
+- Inside falls 10.1 dB from train to test in vden, against gsplat's 5.2. It is the largest single gap.
+- But inside is 2.2% of the pixels and 9.7% of vden's test error. Even all of it removed is worth at most 0.44 dB
+  of test PSNR. Edges carry 90%, and they are 2.93 dB behind gsplat: a train gap of 2.03 and a train-to-test drop
+  0.90 worse (3.67 against 2.77).
+- Note the SH degrees: gsplat runs degree 3 and we run 1, and gsplat's inside still generalises better. So the
+  gap isn't too much view dependence in itself. It is view dependence fitted to the wrong thing.
+
+**Job B: post-hoc SH truncation doesn't help.** This is the vden ficus model at 40k, its SH linear terms scaled by
+s, scored on the same views.
+
+| s | test | held-out | train | inside test | inside held-out | edges test |
+|---|---|---|---|---|---|---|
+| 0 (degree 0) | 28.41 | 28.81 | 30.70 | 20.53 | 22.82 | 20.89 |
+| 0.5 | 29.50 | 29.85 | 32.91 | 22.22 | 25.27 | 21.81 |
+| 1 (as fitted) | 29.82 | 30.13 | 34.20 | 23.08 | 26.39 | 22.04 |
+
+- s = 1 is best on every split and class. Truncation loses most on train, but test and held-out lose too, and
+  inside on test loses 2.55 dB at degree 0.
+- So the inside's view-dependent colour carries real signal on unseen views. It isn't pure memorisation that a
+  cheaper SH could cut.
+- If there is a fix, it is in training: how the colour and the geometry are fitted together (a regulariser, a
+  later SH start, or thin-leaf geometry). It isn't a smaller SH at render time.
+
+**What is left for ficus's inside, ranked** (no card runs; each with a screen):
+1. **Wait for vcol on ficus.** Per-vertex colour shares colour across a vertex's tets, which is the kind of
+   constraint the inside lacks. On drums at 10k it gained +0.47 inside on test against vden's 40k.
+   - Cost: none beyond a ficus vcol-10k (about 2.5 h on the 2080 Ti), whose rimcheck and errsplit give the inside
+     rows directly.
+   - Screen: already passed on the ball (vcol generalised there).
+2. **A desk check on existing renders: inside error against camera gap.** Use the test and held-out per-view
+   errsplit rows at s = 0, 0.5 and 1, with camgap.py's distance to the nearest fitted camera.
+   - If s < 1 wins on the far-gap views while losing on average, view dependence extrapolates badly, and items 3
+     and 4 have a case.
+   - If s = 1 wins at every gap, the colour is right and the fault is geometry (item 5).
+   - Cost: under an hour, Mac only, no new runs.
+3. **A later SH start.** sh1 is held at 0 until a set iteration (for example the end of refinement at 9k), so
+   geometry and DC colour settle first, as 3DGS's degree schedule does.
+   - Cost: a few lines in fit.py (sh1 masked in the optimizer), and a recipe key.
+   - Screen: the CPU ball, held-out and test inside. Caveat: the ball must have view-dependent colour, or it can't
+     show the trade-off. If it doesn't, the screen is the item 2 analysis plus a ball variant with a specular
+     target, which is more work.
+4. **An sh1 penalty** (an L2 on the linear terms, MEMO-edges's earlier sh1 lever). Same cost and screen as item 3.
+   It is a softer form of the same idea. Item 3 first, because it adds no weight to tune.
+5. **Thin-leaf geometry.** If items 2 to 4 point at geometry, leaves fitted too thick or fuzzy make the colour
+   compensate per view. The parked motion screen (motion with a Laplacian displacement penalty on top of vcol) is
+   the candidate.
+   - Cost: the most; a ball screen first, as already planned.
+6. **SH degree 2 or 3.** gsplat's degree 3 generalises better here, but on Gaussians. Ours would be a change to
+   trusted spec and tetref, and MEMO-capacity's verdict is "not now".
+   - Screen: none cheap.
+
+For ficus's PSNR, though, the edges are the lever (90% of the error, 2.9 dB behind gsplat). The inside is worth at
+most 0.44 dB.
+
