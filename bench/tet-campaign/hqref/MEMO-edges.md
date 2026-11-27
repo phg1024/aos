@@ -1494,9 +1494,9 @@ then split both models' error by class on the same views, with the same masks.
   or motion can address. The other ~0.75 is generalisation.
 - From train to test, gsplat's edges fall 2.17 dB and ours 2.93: 0.76 more. Inside falls 4.29 against 5.28: 0.99
   more. So both classes generalise about 0.75 to 1.0 dB worse than gsplat's.
-- **The withdrawn bound, settled.** The train edge gap is −1.18, not the −4.4 the unsourced 39.5 implied, and
-  about 1 dB smaller than the pooling-corrected estimate's ≈29.6 suggested. The bound pointed the right way but was
-  about 3× too large. "The train edge gap is representational" and "lego's shortfall is mostly fitting" are
+- **The withdrawn bound, settled.** The train edge gap is −1.18 (gsplat 29.73), not the −4.4 the unsourced 39.5
+  implied. The bound pointed the right way but was about 3.7× too large. The pooling-corrected estimate (≈29.6, a
+  gap of about 1 dB) was close. "The train edge gap is representational" and "lego's shortfall is mostly fitting" are
   replaced by the split above: about 70% fitting and 30% generalisation on test.
 - **r_12 and r_27 are hard for both models.** gsplat scores 28.61 and 26.31 on them, vden 28.12 and 25.47. They
   are the two lowest train views for both, so they are not a gsplat quirk.
