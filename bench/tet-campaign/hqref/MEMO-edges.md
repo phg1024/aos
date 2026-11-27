@@ -1564,3 +1564,49 @@ s, scored on the same views.
 For ficus's PSNR, though, the edges are the lever (90% of the error, 2.9 dB behind gsplat). The inside is worth at
 most 0.44 dB.
 
+## insidegap on ficus: view dependence against camera gap (2026-11-26, node CPU, 14ca25c)
+
+**The check.** The ficus test and held-out views are split into thirds by their gap to the nearest fitted camera
+(camgap's gap). Each third gets the pooled inside PSNR of the vden ficus model at 40k with its SH linear terms
+scaled by s = 1, 0.5 and 0 (Job B's copies), and of gsplat o1. Inputs were the reports' errsplit rows. Eval ran
+it as a CPU job on the node, and its rows are in reports/tet-campaign/hqref/insidegap-ficus/.
+
+**Test** (67, 67 and 66 views; median gap 6.3°, 11.7° and 19.2°), pooled inside PSNR:
+
+| set | near | mid | far | near to far |
+|---|---|---|---|---|
+| s1 (as fitted) | 27.25 | 22.72 | 21.29 | −5.96 |
+| s0.5 | 25.78 | 21.87 | 20.58 | −5.20 |
+| s0 (degree 0) | 22.95 | 20.26 | 19.23 | −3.72 |
+| gsplat o1 | 33.89 | 31.61 | 29.61 | −4.28 |
+
+- Against s1 by third, with the share of views where the set's inside beats s1's:
+  - s0.5: −1.47 (0), −0.85 (0), −0.70 (0.06);
+  - s0: −4.30, −2.46, −2.06, winning no view;
+  - gsplat: +6.64, +8.90, +8.32, winning every view.
+- Edges against s1: s0.5 −0.42, −0.33, +0.01; s0 −1.61, −1.29, −0.66; gsplat +2.91, +3.00, +2.90.
+- The gap correlates with the per-view inside difference against s1 (Pearson / Spearman):
+  - s0.5 0.58 / 0.54;
+  - s0 0.60 / 0.61;
+  - gsplat 0.07 / 0.06.
+- Held-out (10 views, thirds of 4, 3 and 3): s0.5 −1.61, −0.87, −0.81; s0 −4.27, −3.32, −3.01, the same
+  pattern.
+
+**What it says.**
+- **Truncation loses in every third, near and far.** By the reading rule set before the run, view dependence
+  doesn't extrapolate badly: s = 1 wins on every third, and a truncated SH wins almost no single view. Items 3 and 4
+  (a later SH start, an sh1 L2 penalty) are dropped (Book).
+- **What SH buys shrinks with the gap**, from +4.30 dB near to +2.06 far (s1 against s0). It is worth most on views
+  close to a fitted camera and less on far ones, but it is still positive at 19°. That is why s1 falls faster with
+  gap (−5.96) than gsplat (−4.28), while s0's own fall (−3.72) is no steeper than gsplat's. The steeper fall is the
+  decaying benefit of view dependence, not a second fault.
+- **The main gap doesn't depend on the gap.** gsplat leads by 6.6 dB even in the near third, where cameras are
+  within 9° of a fitted one, and by about 8.3 to 8.9 beyond. Its lead over s1 is uncorrelated with gap (0.07). So
+  most of ficus's inside gap is not about generalising to unseen views. It is there at the views we fit around:
+  representation, meaning thin leaves at our tet density, and how colour and geometry are fitted together.
+- **Item 5 is the remaining candidate**: motion with a Laplacian displacement penalty on top of vcol, on the ball
+  first. It comes after vcol ficus-10k reports, since per-vertex colour may move the inside by itself.
+- **The weight.** Ficus's inside is worth at most 0.44 dB of test PSNR (2.2% of pixels, 9.7% of the error). The
+  edges are the real lever: 90% of the error, and 2.9 dB behind gsplat, a gap that is the same in every third
+  (+2.91, +3.00, +2.90). So the edge gap does not depend on camera gap either.
+
