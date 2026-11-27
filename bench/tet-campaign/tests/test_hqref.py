@@ -893,6 +893,103 @@ class FitTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=str(bad)):
                 self.fitmod.merged(dict({"size": SIZE, "iterations": 40, "snapshots": []}, **bad))
 
+    def test_gsplat_renders_are_scores_views_for_errsplit(self):
+        """gsplat_renders (Book, 2026-11-26): score.py's test, fitted and held-out views, in its split-renders
+        layout, so errsplit reads them back to the summary's PSNR (uint8 copies: within 0.1 dB). A stand-in renderer
+        here; the gsplat one needs its env and a card."""
+        import errsplit
+        import gsplat_renders
+        import score
+        self.assertEqual(gsplat_renders.HOLDOUT, self.fitmod.HOLDOUT)
+        self.assertEqual(gsplat_renders.split_views(16, [5, 1], 3), ([0, 2, 3], [1, 5]))
+        self.assertEqual(gsplat_renders.split_views(16, [5, 1, 20], None), ([i for i in range(16) if i not in (1, 5)],
+                                                                            [1, 5]))
+        snap = [x for x in self.log["snapshots"] if x["color"] == "tet"][-1]
+        sc = score.score(self.scene, self.out / snap["mesh"], self.out / snap["model"], self.root / "gs-s.npz",
+                         train_views=3, device="cpu", holdout=[1, 5])
+        rng = np.random.default_rng(3)
+
+        def render(data, i):
+            return data.images[i] / 255.0 + rng.normal(0.0, 0.03, data.images[i].shape)
+        out = self.root / "gsplat-renders"
+        summary = gsplat_renders.write_splits(self.scene, SIZE, out, render, [1, 5], 3)
+        for name, part in (("test", "test"), ("train", "train"), ("heldout", "heldout")):
+            self.assertEqual(summary[name]["names"], sc[part]["names"], name)
+            with np.load(out / f"{name}.npz") as z:
+                self.assertEqual([Path(str(n)).stem for n in z["names"]], sc[part]["names"])
+                self.assertEqual(z["images"].dtype, np.uint8)
+            rep = errsplit.run(self.scene, [out / f"{name}.npz"], self.root / f"gs-es-{name}",
+                               split_name="test" if name == "test" else "train")
+            self.assertAlmostEqual(rep["renders"][f"{name}.npz"]["psnr"], summary[name]["psnr"], delta=0.1)
+            self.assertLess(summary[name]["psnr"], 40.0)
+        with self.assertRaises(FileExistsError):
+            gsplat_renders.write_splits(self.scene, SIZE, out, render, [1, 5], 3)
+        self.assertEqual(gsplat_renders.main([str(self.root / "none.npz"), "--scene-dir", str(self.scene), "--out",
+                                              str(out)]), 2)
+        self.assertEqual(gsplat_renders.main([str(self.root / "none.npz"), "--scene-dir", str(self.scene), "--out",
+                                              str(self.root / "gs-fail")]), 1)
+        self.assertEqual(gsplat_renders.main([str(self.root / "none.npz"), "--scene-dir", str(self.scene), "--out",
+                                              str(self.root / "gs-bad"), "--holdout", "a,b"]), 2)
+
+    def test_shscale_scales_the_linear_terms_only(self):
+        """shscale (Book, 2026-11-26: ficus's view dependence): scale 0 is degree 0 and renders as the model with its
+        linear terms zeroed, scale 1 is the model; density, the DC terms and the meta are kept, for every layout, and
+        score.py scores the copy."""
+        import torch
+        import score
+        import shscale
+        import tetloop
+        import tetref
+        import vdensity
+        from tetref import spec
+        cam = tetloop.camera(blender.load_split(self.scene, "test", SIZE, with_images=False), 0)
+        for snap in (self.log["snapshots"][0], self.log["snapshots"][-1]):  # tet colour, then corner
+            arrays, meta = tetloop.load_model(self.out / snap["model"])
+            key = spec.COLOR_KEYS[spec.color_kind(arrays)]
+            for scale in (0.0, 0.5, 1.0):
+                path = self.root / f"shscale-{snap['iteration']}-{scale}.npz"
+                self.assertEqual(shscale.main(["--model", str(self.out / snap["model"]), "--scale", str(scale),
+                                               "--out", str(path)]), 0)
+                got, gmeta = tetloop.load_model(path)
+                np.testing.assert_array_equal(got["density"], arrays["density"])
+                np.testing.assert_array_equal(got[key][..., :1, :], arrays[key][..., :1, :])
+                np.testing.assert_array_equal(got[key][..., 1:, :],
+                                              (arrays[key][..., 1:, :].astype(np.float64) * scale).astype(np.float32))
+                self.assertEqual((gmeta["sh1_scale"], gmeta["scaled_from"]), (scale, snap["model"]))
+                self.assertEqual({k: v for k, v in gmeta.items() if k not in ("sh1_scale", "scaled_from")}, meta)
+            zeroed = dict(arrays, **{key: np.concatenate([arrays[key][..., :1, :],
+                                                          np.zeros_like(arrays[key][..., 1:, :])], axis=-2)})
+            mesh = tetmesh.load(self.out / snap["mesh"])
+            prep = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+            got, _ = tetloop.load_model(self.root / f"shscale-{snap['iteration']}-0.0.npz")
+            with torch.no_grad():
+                a = tetref.render(prep, {k: torch.as_tensor(v) for k, v in got.items()}, cam)
+                b = tetref.render(prep, {k: torch.as_tensor(v) for k, v in zeroed.items()}, cam)
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+        snap = self.log["snapshots"][0]
+        sc = score.score(self.scene, self.out / snap["mesh"], self.root / f"shscale-{snap['iteration']}-0.0.npz",
+                         self.root / "shscale-s.npz", train_views=2, device="cpu", holdout=[1, 5])
+        self.assertTrue(math.isfinite(sc["test"]["psnr"]))
+        V = 30
+        rng = np.random.default_rng(2)
+        params = {vdensity.KEY: rng.normal(0, 1, V).astype(np.float32),
+                  "vertex_sh": rng.normal(0, 1, (V, 4, 3)).astype(np.float32)}
+        p2, m2 = shscale.scaled(params, {"recipe": {"colour_term": "const"}, "mesh_sha256": "x"}, 0.0, "v.npz")
+        shscale.write(self.root / "shscale-v.npz", p2, m2)
+        got, gmeta = tetloop.load_model(self.root / "shscale-v.npz")
+        self.assertEqual((gmeta["density"], gmeta["color"], vdensity.colour_term(gmeta)), ("vertex", "vertex", "const"))
+        np.testing.assert_array_equal(got[vdensity.KEY], params[vdensity.KEY])
+        np.testing.assert_array_equal(got["vertex_sh"][:, 0], params["vertex_sh"][:, 0])
+        self.assertFalse(got["vertex_sh"][:, 1:].any())
+        for bad in (-0.5, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                shscale.scaled(params, {}, bad)
+        with self.assertRaises(ValueError):
+            shscale.scaled(p2, m2, 0.5)  # already a scaled copy
+        self.assertEqual(shscale.main(["--model", "m", "--scale", "0", "--out", str(self.root / "shscale-v.npz")]), 2)
+        self.assertEqual(shscale.main(["--model", str(self.root / "none.npz"), "--scale", "0", "--out",
+                                       str(self.root / "shscale-none.npz")]), 1)
+
     def test_a_vertex_density_fit_on_a_given_mesh(self):
         """density_layout vertex, from scratch on a snapshot's mesh (init mesh only): the fit learns, its cross-checks
         agree with vdensity, its snapshot is a per-vertex model score.py scores; from a per-tet snapshot it starts on

@@ -19,6 +19,8 @@ stays in node scratch and reports/tet-campaign/hqref/, never in reference/.
 | `BAR.md` | the design note on what decision 20's 1 dB bar would take, levers ranked by gain per card-hour |
 | `errsplit.py` | numpy/Pillow: where a fit's test error is (outside the mask, at edges, flat inside), from score.py's renders |
 | `calib_vcolour.py` | the card check of per-vertex colour over the vertex field (decision 23): render_vertex with vertex_sh against vdensity and float64 autograd, the constant-colour check, s/it and memory against vden, each under every `--colour-terms` (exact, const, mid; default exact,const) |
+| `gsplat_renders.py` | gsplat env, render only: a train_blender.py `--visuals` model's renders of score.py's test, fitted-train and held-out views, in score.py's split-renders layout, for errsplit (gsplat's error by class beside ours) |
+| `shscale.py` | a fitted model with its SH linear terms scaled (`--scale 0` is degree 0), everything else kept, for score.py and errsplit (does view-dependent colour memorise?) |
 | `bake.py` | numpy/torch, CPU: a per-vertex density model baked to per-tet density (volume mean of exp(l), exact; or sigma at the centroid), tetloop's format |
 | `camgap.py` | numpy: where the test and held-out cameras sit against the fitted ones, and whether a snapshot-to-snapshot per-view PSNR change follows that |
 | `calibrate.py` | stage 1's node check: the CUDA image against tetref's, its gradients against tetref's float64 autograd, a training step's time against tetref's |
