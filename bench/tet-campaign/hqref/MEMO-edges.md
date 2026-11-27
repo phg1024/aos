@@ -1221,3 +1221,74 @@ belong to the check on fitted 5M-tet models, not to the colour path. Under float
 fits give different meshes. Without refinement they agree to float32's last place. That is one source of the
 unmeasured run-to-run spread. stop_at's test checks the refining case by its stages, and the fixed-mesh case
 model for model.
+
+## The rimcheck: where vden's train-view error is (2026-11-26)
+
+The data: errsplit (edge_parts) on vden's fitted and held-out train renders at 40k, from score.py's 25 fitted train
+views and the 10 held-out ones, beside the 200-view test split. Rows are in
+reports/tet-campaign/hqref/rimcheck-{lego,ficus,drums}/.
+
+PSNR by class (dB), fitted train / held-out / test:
+
+| scene | edges | rim | interior edges | inside | outside |
+|---|---|---|---|---|---|
+| lego | 28.55 / 26.11 / 25.62 | 28.46 / 24.72 / 25.53 | 28.59 / 27.34 / 25.66 | 37.41 / 32.56 / 32.13 | 82.4 / 41.8 / 53.7 |
+| ficus | 25.71 / 22.00 / 22.04 | 25.71 / 22.02 / 22.01 | 25.83 / 21.47 / 22.60 | 33.21 / 26.39 / 23.08 | 76.1 / 68.4 / 65.7 |
+| drums | 22.35 / 19.44 / 18.91 | 23.08 / 20.33 / 19.67 | 21.10 / 18.10 / 17.61 | 24.45 / 23.77 / 22.73 | 70.1 / 58.5 / 54.1 |
+
+Edges hold 76–97% of the error in every split. On ficus the rim is 95% of the edge pixels.
+
+**My hand-off rule, applied as written (c90e632).** It said: "If the fitted rim sits well below the inside, the
+real scenes have what the ball has, and motion has something to fit." On train, edges sit 8.9 dB below inside on
+lego and 7.5 on ficus, but only 2.1 on drums, whose inside is weak as well. So by its own wording the rule fires on
+lego and ficus. I wrote the rule too loosely, though, in two ways:
+- **The gap isn't the rim's.** Rim and interior edges are within 0.15 dB at train on lego and ficus. On drums the
+  interior edges are 2 dB worse than the rim. The ball's signature (a rim far below everything else) isn't on the
+  real scenes.
+- **"Below the inside" doesn't separate representation from pixels.** Any renderer at 400 px fits a high-frequency
+  edge worse than a flat inside. The question is how far below a good fit we are.
+
+**1. The train edge gap is representational on lego.** A class's MSE is at most the whole image's MSE over the
+class's pixel share. So gsplat's train PSNR on lego (39.5, MEMO-capacity) bounds its train edges at
+39.5 + 10 log10(0.221) ≥ 32.94 dB. vden's train edges are 28.55: at least 4.4 dB short, or about 3.9 after
+pixel-centre scoring's 0.5 dB. A Gaussian model at the same resolution fits these edges far better, so at least 4 dB
+of this is the representation (or its fit), not the pixels. On test the same bound gives gsplat's edges ≥ 29.04
+against vden's 25.62.
+- Overall on lego, vden trails gsplat by 2.5 dB on train (36.96 against 39.5). Its train-to-test gap is 4.08
+  against gsplat's 3.8. So lego's shortfall is mostly fitting, with about 0.3 dB extra lost to generalisation.
+- On ficus and drums, gsplat's train PSNR isn't measured, so the split is open there. The clean measurement is
+  errsplit on gsplat's own train and test renders for the three scenes: render-only work, if eval still has the
+  gsplat models.
+- From train to test, vden loses 2.9 dB on lego's edges, 3.7 on ficus and 3.4 on drums. Gsplat's overall gap on
+  lego (3.8) means losing about that much is normal. It isn't evidence that our edges generalise worse.
+
+**2. The motion follow-ups.**
+- **Motion confined to the silhouette band: dropped.** The error isn't rim-specific, and drums' worst edges are
+  interior.
+- **The displacement penalty and motion with per-vertex colour: still the only motion screens with a case.** On
+  lego the edge gap is mostly fitting, which motion does do: the ball's train gain was +1.18. The ball's held-out
+  barely moved (+0.06), but test gained +0.47 ± 0.19, so the ball doesn't say motion can't generalise. It says the
+  gain is mostly on fitted views.
+- **My recommendation: keep motion parked until the vcol arm reports.** Per-vertex colour raised the ball's edges
+  and generalised, and it is now on the card. If vcol-drums at 40k still leaves lego-like train edges 3 dB or more
+  under the gsplat bound, the one motion screen worth a ball run is motion with a Laplacian penalty on the
+  displacement, on top of vcol. That folds follow-ups 1 and 3 into one, judged on held-out and test. Nothing on a
+  card before it passes the ball.
+
+**3. Ficus's inside overfits, but it is a small part of the error.** Inside falls 10.1 dB from train to test
+(33.21 to 23.08), and held-out already loses 6.8. But inside is 2.2% of ficus's test pixels and 9.7% of its error:
+removing all of it would gain at most 0.44 dB (lego 0.48, drums 0.67). Edges are 90%.
+- **A cheap check of view dependence.** Score the vden ficus model with its SH linear terms scaled to 0 (degree 0)
+  and to 0.5, on test, held-out and train, with errsplit. The model's SH is degree 1, so these are the only
+  truncations. That is three score runs on the model as fitted, with no fit; it needs a small tool to write the
+  scaled copy.
+  - If test's inside rises at degree 0, view-dependent colour is memorising.
+  - If edges fall, it is needed there.
+- This is the same question as the sh1-penalty lever (MEMO-edges, "an sh1 penalty, for ficus"), asked without a fit.
+
+**Two side findings.**
+- **Lego's held-out views see haze.** Outside is 41.8 dB with 7.5% of held-out error, against 53.7 dB and 0.4% on
+  test. outside_darker_share is 1.0, so the renders are darker than the white background: floaters visible from
+  near-train cameras, not from test's orbit. It is small next to the edges.
+- **Re-meshing isn't bit-reproducible** (stop_at's tests, d05c2ee). Two identical refining fits on the CPU ball give
+  different meshes, so refinement is part of the run-to-run spread that the lego +0.15 refit fell inside.
