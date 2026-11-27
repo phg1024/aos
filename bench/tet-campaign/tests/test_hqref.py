@@ -3538,3 +3538,27 @@ class UnitSumTest(unittest.TestCase):
                                             torch.tensor([2.0, 1.0], dtype=torch.float64))
         torch.testing.assert_close(ceff, c, atol=1e-7, rtol=0)
         torch.testing.assert_close(trainer.unit_sum(lam).sum(1), torch.ones(2), atol=1e-7, rtol=0)
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch; CPU only")
+class ColourTermTest(unittest.TestCase):
+    """lindens' cheap colour terms for per-vertex colour (Book, 2026-11-26): "const" is the exact term where the
+    density is flat, "mid" puts the colour at the segment's midpoint, and both differ from it where it is not."""
+
+    def test_the_terms(self):
+        import torch
+        import tetref
+        import lindens
+        mesh, vlog, vsh, cam, _ = VertexColourTest.case(1)
+        prepared = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                                  dtype=torch.float64)
+        s = torch.as_tensor(vsh)
+
+        def img(field, term):
+            return lindens.render(prepared, "vertex", torch.as_tensor(field), s, cam, color="vertex", colour_term=term)
+        flat = np.full_like(vlog, 0.7)
+        torch.testing.assert_close(img(flat, "const"), img(flat, "exact"), atol=1e-12, rtol=0)
+        self.assertGreater(float((img(vlog * 3, "const") - img(vlog * 3, "exact")).abs().max()), 1e-6)
+        self.assertGreater(float((img(flat, "mid") - img(flat, "exact")).abs().max()), 1e-6)
+        with self.assertRaises(ValueError):
+            img(flat, "simpson")

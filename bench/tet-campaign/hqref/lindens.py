@@ -50,6 +50,10 @@ import tetloop  # noqa: E402
 
 LAYOUTS = ("tet", "vertex", "corner", "p2")
 COLORS = ("tet", "vertex")
+# The linear-colour term B of per-vertex colour (Book, 2026-11-26, lever 1's cheap routes): "exact", segment_b's
+# (the slope of the log density in the segment counted, through e1s); "const", spec's linear_segment B of the
+# segment's own optical depth, exact when the density is flat in it; "mid", B = A / 2, the colour at the midpoint.
+COLOUR_TERMS = ("exact", "const", "mid")
 LOG_MAX = 30.0
 PHI_SERIES = 1e-4  # |x| under this: phi's series
 E1_ASYMPTOTIC = 50.0  # |z| at or over this: e1s_numpy's asymptotic series (13 terms, error under 1e-11)
@@ -274,7 +278,7 @@ def end_logs(prepared: dict, layout: str, logd, tet, lam_in, lam_out):
 
 
 def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, background: float = 1.0,
-           color: str = "tet", distortion: bool = False):
+           color: str = "tet", distortion: bool = False, colour_term: str = "exact"):
     """[H, W, 3]: differentiable in logd and sh (the hits chosen without gradient); sh [T, 4, 3] for colour "tet",
     [V, 4, 3] for "vertex". With distortion, ([H, W, 3], [H, W] float64 ray_distortion, t in world units)."""
     import torch
@@ -292,6 +296,8 @@ def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, bac
         raise ValueError(f"color is one of {COLORS}")
     if layout == "p2" and color != "tet":
         raise ValueError("p2 takes the tet colour layout")
+    if colour_term not in COLOUR_TERMS:
+        raise ValueError(f"colour_term is one of {COLOUR_TERMS}")
     rgb = (tv.colors(prepared, sh, origin) if color == "tet" else
            tv.corner_colors(prepared, {"vertex_sh": sh}, "vertex", origin))  # [T, 3] or [T, 4, 3]
     out, dist = [], []
@@ -315,7 +321,11 @@ def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, bac
             if color == "tet":
                 tau = segment_tau(length, l_in, l_out)
             else:
-                tau, B = segment_b(length, l_in, l_out)
+                if colour_term == "exact":
+                    tau, B = segment_b(length, l_in, l_out)
+                else:
+                    tau = segment_tau(length, l_in, l_out)
+                    B = tv.linear_segment(tau)[1] if colour_term == "const" else -torch.expm1(-tau) / 2
         local, excl, total = trainer._scan(tau, starts, n_pixels)
         if color == "tet":
             w = (torch.exp(-excl) * -torch.expm1(-tau)).to(dtype)
@@ -362,7 +372,7 @@ def initial(layout: str, n_tets: int, n_vertices: int, sigma0: float, n_edges: i
 def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, holdout=(), seed: int = 0,
                lr_density: float = 0.05, lr_sh0: float = 0.01, lr_sh1: float = 0.0005, lr_final: float = 0.1,
                sigma0: float = 0.05, ssim_lambda: float = 0.2, jitter: bool = True, log_every: int = 0,
-               color: str = "tet", distortion: float = 0.0) -> dict:
+               color: str = "tet", distortion: float = 0.0, colour_term: str = "exact") -> dict:
     """{"logd", "sh", "losses", "distortion"}: the layout trained from sigma0 and grey on the fixed mesh; sh per tet
     or per vertex (color), at the same rates; with distortion > 0 the loss adds that weight times the mean
     ray_distortion over the view's pixels ("distortion" holds that mean per step, unweighted)."""
@@ -404,7 +414,7 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
         cam = tetloop.camera(train, i)
         jit = (torch.rand((train.height, train.width, 2), generator=jgen, dtype=torch.float64) - 0.5) if jitter else None
         out = render(prepared, layout, logd, torch.cat([sh0, sh1], 1), cam, jit, color=color,
-                     distortion=distortion > 0)
+                     distortion=distortion > 0, colour_term=colour_term)
         img, dist = out if distortion > 0 else (out, None)
         gt = images[i]
         loss = (1 - ssim_lambda) * (img - gt).abs().mean() + ssim_lambda * (1 - tetloop.ssim_torch(img, gt))
@@ -425,7 +435,8 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
 edge_parts = errsplit.edge_parts  # the edges class split into rim and interior (errsplit.py)
 
 
-def score(scene_dir: Path, prepared: dict, layout: str, logd, sh, size: int, holdout=(), color: str = "tet") -> dict:
+def score(scene_dir: Path, prepared: dict, layout: str, logd, sh, size: int, holdout=(), color: str = "tet",
+          colour_term: str = "exact") -> dict:
     """Per part (test, the fitted train views, the held-out ones): errsplit.split of the pixel-centre renders, and
     edge_parts."""
     import torch
@@ -439,7 +450,8 @@ def score(scene_dir: Path, prepared: dict, layout: str, logd, sh, size: int, hol
         if not idx:
             continue
         with torch.no_grad():
-            renders = np.stack([render(prepared, layout, logd, sh, tetloop.camera(data, i), color=color)
+            renders = np.stack([render(prepared, layout, logd, sh, tetloop.camera(data, i), color=color,
+                                       colour_term=colour_term)
                                 .clamp(0, 1).double()
                                 .numpy() for i in idx])
         photos = np.stack([data.images[i] for i in idx]).astype(np.float64) / 255.0
