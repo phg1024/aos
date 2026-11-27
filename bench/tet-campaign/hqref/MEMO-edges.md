@@ -995,3 +995,33 @@ seeds, overall / rim / interior:
 - The best rim gain is +0.20 on test and +0.24 on held-out, under the +0.5 bar. **The distortion loss is parked.**
   It can come back as a small add-on to whatever rim lever wins, at about 0.1. It costs a day of trainer support.
 - The rim goes to P2 (screen running).
+
+### Rim candidate 1, P2, on the edge ball: fails (2026-11-26)
+
+lindens' P2 layout (410eed1), with per-tet colour, from scratch on the three b60 meshes. eval ran it on the node
+CPU, at about 885 s a fit (1.7× the control). The control is vden, ball-vcolor/vc-tet. The rows are in
+reports/.../ball-p2/. Change against the control, mean ± s.e. over 3 seeds:
+
+| part | overall | edges | rim | interior | inside |
+|---|---|---|---|---|---|
+| test | −1.63 ± 0.29 | −1.47 | **−1.34 ± 0.43** | −2.34 | −3.07 |
+| held-out | −0.70 ± 0.17 | −0.65 | −0.60 | −1.20 | −2.22 |
+| train | +0.06 ± 0.34 | +0.09 | +0.17 ± 0.40 | −0.66 | −0.52 |
+
+- **The mechanism is used everywhere.** Of the active tets, 100% are strongly curved and 96% have an interior peak.
+  The median edge-node departure from the linear field is 9.6 in log units (seed 0; seeds 1 and 2 match).
+- **It buys nothing on the views it fits.** Train is flat overall and on the rim (+0.17 ± 0.40), and it falls inside.
+  So P2's extra freedom doesn't represent the ball's silhouettes better. It spends that freedom on peaks.
+- **It generalises worse.** Test loses 1.6 and the inside 3.1. The outside class rises from 0.8% to 12% of test error
+  (35.5 dB against 49.5), with none on held-out. Peaked density off the surface shows only from the test cameras.
+  This is per-corner density's failure again: a sub-tet degree of freedom without the regularisation to match.
+- **Verdict: P2 fails.** It is far from the +0.5 rim bar and negative on every part of test. A curvature penalty on
+  the edge departures would at best pull it back towards vden: train shows no rim gain to keep. So I don't propose
+  one. The ruling question doesn't arise.
+- **Where the rim stands.** Every rim lever has now failed or come up short on the ball at fixed vertices:
+  - error placement: +0.06 to +0.14 on the real scenes;
+  - distortion: +0.20;
+  - P2: −1.34.
+  vden itself gave the rim +0.56 to +1.41 on the real scenes. That is still the only lever that moved it.
+  Candidate 3, silhouette-consistent placement, is the last one listed. Its evidence on ficus, the rim scene, is
+  against it: placement was flat there, and the leaf rims fall outside the hull.
