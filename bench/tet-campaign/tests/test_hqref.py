@@ -816,6 +816,45 @@ class FitTest(unittest.TestCase):
                          device="cpu", holdout=[1, 5])
         self.assertTrue(math.isfinite(sc["test"]["psnr"]))
 
+    def test_a_cheap_colour_term_fit(self):
+        """colour_term const (Book, 2026-11-26): the fit trains and cross-checks under it, the snapshot's recipe carries
+        it, and score.py renders the model under it; check() refuses a cheap term outside per-vertex colour over the
+        vertex field, and an unknown one."""
+        import torch
+        import score
+        import tetloop
+        import vdensity
+        recipe = self.fitmod.merged({
+            "size": SIZE, "iterations": 40, "points": 400, "snapshots": [], "renderer": "torch", "jitter": True,
+            "density_param": "log", "density_layout": "vertex", "color": "vertex", "holdout": [1, 5],
+            "crosscheck_every": 20, "colour_term": "const",
+            "refine": {"every": 20, "until": 20, "growth": 1.5, "score_views": 6, "place": "error"}})
+        out = self.root / "vertex-colour-const"
+        self.fitmod.run(self.scene, out, recipe, "cpu")
+        log = json.loads((out / "fit.json").read_text())
+        self.assertTrue(log["complete"])
+        self.assertGreater(log["crosscheck_min"]["psnr"], 100.0)
+        last = log["snapshots"][-1]
+        arrays, meta = tetloop.load_model(out / last["model"])
+        self.assertEqual(vdensity.colour_term(meta), "const")
+        sc = score.score(self.scene, out / last["mesh"], out / last["model"], self.root / "vc-const.npz",
+                         train_views=None, device="cpu", holdout=[1, 5])
+        self.assertEqual(sc["colour_term"], "const")
+        mesh = tetmesh.load(out / last["mesh"])
+        import tetref
+        import visuals
+        prep = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+        params = {k: torch.as_tensor(v) for k, v in arrays.items()}
+        data = blender.load_split(self.scene, "test", SIZE)
+        with torch.no_grad():
+            img = vdensity.render(prep, params, tetloop.camera(data, 0), colour_term="const").clamp(0, 1)
+        kept = np.load(self.root / "vc-const.npz")["images"][0]
+        np.testing.assert_array_equal(kept, visuals.to_uint8(img.double().numpy()))
+        for bad in ({"colour_term": "const"}, {"colour_term": "linear"},
+                    {"colour_term": "mid", "density_layout": "vertex", "density_param": "log", "renderer": "torch"}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self.fitmod.check(self.fitmod.merged(dict({"size": SIZE, "iterations": 40, "snapshots": []}, **bad)))
+
     def test_a_vertex_density_fit_on_a_given_mesh(self):
         """density_layout vertex, from scratch on a snapshot's mesh (init mesh only): the fit learns, its cross-checks
         agree with vdensity, its snapshot is a per-vertex model score.py scores; from a per-tet snapshot it starts on
@@ -948,18 +987,28 @@ class FitTest(unittest.TestCase):
         out = self.root / "calib-vcolour.json"
         code = calib_vcolour.main(["--scene-dir", str(self.scene), "--mesh", str(vden / last["mesh"]), "--model",
                                    str(vden / last["model"]), "--out", str(out), "--views", "2", "--grad-size", "12",
-                                   "--grad-views", "1", "--iterations", "3", "--device", "cpu", "--backend", "torch"])
+                                   "--grad-views", "1", "--iterations", "3", "--device", "cpu", "--backend", "torch",
+                                   "--colour-terms", "exact,const,mid"])
         rep = json.loads(out.read_text())
         self.assertEqual(code, 0, rep.get("error"))
-        self.assertGreater(rep["forward"]["vertex_colour"]["psnr_min"], 100.0)
-        self.assertLessEqual(rep["forward"]["constant"]["max_abs"], calib_vcolour.CONSTANT_ABS)
-        self.assertGreater(rep["forward"]["vdensity_ms_ratio"], 0.0)
-        self.assertIn("trainer_ms", rep["forward"]["vertex_colour"]["views"][0])
-        self.assertTrue(all(rep["gradients"]["passed"].values()))
+        self.assertEqual(rep["colour_terms"], ["exact", "const", "mid"])
+        for t in ("exact", "const", "mid"):
+            f = rep["forward"]["terms"][t]
+            self.assertGreater(f["vertex_colour"]["psnr_min"], 100.0, t)
+            self.assertLessEqual(f["constant"]["max_abs"], calib_vcolour.CONSTANT_ABS, t)
+            self.assertGreater(f["vdensity_ms_ratio"], 0.0)
+            self.assertGreater(f["trainer_ms_ratio"], 0.0)
+            self.assertIn("trainer_ms", f["vertex_colour"]["views"][0])
+            self.assertTrue(all(rep["gradients"]["passed"][t].values()), t)
+            self.assertIn(t, rep["gradients"]["cases"][0]["terms"])
+            self.assertGreater(rep["speed"]["terms"][t]["seconds_per_iteration"], 0.0)
+            self.assertGreater(rep["speed"]["terms"][t]["vertex_colour_over_vden"]["seconds"], 0.0)
+        self.assertTrue(rep["forward"]["passed"])
         self.assertTrue(all(rep["gradients"]["vden_passed"].values()))
         self.assertIn("vden", rep["gradients"]["cases"][0])
-        for k in ("vden", "vertex_colour"):
-            self.assertGreater(rep["speed"][k]["seconds_per_iteration"], 0.0)
+        self.assertGreater(rep["speed"]["vden"]["seconds_per_iteration"], 0.0)
+        self.assertEqual(calib_vcolour.main(["--scene-dir", str(self.scene), "--mesh", "m", "--model", "m", "--out",
+                                             str(out), "--backend", "torch", "--colour-terms", "exact,linear"]), 2)
         arrays, _ = tetloop.load_model(vden / last["model"])
         mesh = tetmesh.load(vden / last["mesh"])
         vsh = calib_vcolour.vertex_colours(mesh, arrays["sh"])
@@ -3627,3 +3676,102 @@ class MovingVdenTest(unittest.TestCase):
             self.assertGreaterEqual(r["moves"]["min_volume_ratio"], 0.1 - 1e-9)
             s = lindens.score(scene, r["prepared"], "vertex", r["logd"], r["sh"], SIZE, holdout=[1])
             self.assertTrue(math.isfinite(s["test"]["psnr"]))
+
+
+class CheapColourTermTrainerTest(unittest.TestCase):
+    """Per-vertex colour's cheap colour terms in the trainer and the scoring render (Book, 2026-11-26, after the edge
+    ball's screen): "const" (B of a constant density of the segment's depth) and "mid" (B = A / 2), each the same
+    image and gradients in trainer.render_vertex as in vdensity.render, which defines them."""
+
+    def setUp(self):
+        import torch
+        import tetref
+        mesh, vlog, sh, cam = VDensityTest.case(11, points=14, size=9)
+        self.mesh, self.cam, self.vlog, self.sh = mesh, cam, vlog, sh
+        self.vsh = np.random.default_rng(5).normal(0.0, 0.3, (len(mesh.vertices), 4, 3))
+        self.vsh[:, 0] += 0.2
+        self.prep = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                                   dtype=torch.float64)
+
+    def test_each_term_is_vdensitys_image_and_gradients(self):
+        import torch
+        import trainer
+        import vdensity
+        G = torch.as_tensor(np.random.default_rng(12).normal(0, 1, (9, 9, 3)))
+        images = {}
+        for term in ("const", "mid"):
+            grads = []
+            for f in (lambda q: trainer.render_vertex(self.prep, q, self.cam, backend="torch", colour_term=term),
+                      lambda q: vdensity.render(self.prep, q, self.cam, colour_term=term)):
+                v = torch.tensor(self.vlog, requires_grad=True)
+                s = torch.tensor(self.vsh, requires_grad=True)
+                img = f({vdensity.KEY: v, "vertex_sh": s})
+                (img * G).sum().backward()
+                grads.append((img.detach(), v.grad.clone(), s.grad.clone()))
+            (gi, gv, gs), (wi, wv, ws) = grads
+            torch.testing.assert_close(gi, wi, atol=1e-12, rtol=0)
+            self.assertGreater(float(wv.abs().max()), 1e-3, term)
+            torch.testing.assert_close(gv, wv, atol=1e-12, rtol=1e-9)
+            torch.testing.assert_close(gs, ws, atol=1e-12, rtol=1e-9)
+            images[term] = wi
+        with torch.no_grad():
+            exact = vdensity.render(self.prep, {vdensity.KEY: torch.as_tensor(self.vlog),
+                                                "vertex_sh": torch.as_tensor(self.vsh)}, self.cam)
+        for term in ("const", "mid"):  # a different image, but not far: the terms are approximations of exact
+            gap = float((images[term] - exact).abs().max())
+            self.assertGreater(gap, 1e-9, term)
+            self.assertLess(gap, 0.2, term)
+
+    def test_const_is_exact_where_the_density_is_constant(self):
+        """With l_in = l_out the exact B is the constant-density one, which "const" takes for every segment."""
+        import torch
+        import vdensity
+        length = torch.tensor([0.01, 0.2, 1.0, 3.0, 0.5], dtype=torch.float64)
+        l = torch.tensor([-3.0, 0.0, 1.0, 0.5, 2.0], dtype=torch.float64)
+        X0, B0 = vdensity.segment_b(length, l, l)
+        X1, B1 = vdensity.segment_colour_b(length, l, l, "const")
+        torch.testing.assert_close(X1, X0, atol=1e-14, rtol=1e-12)
+        torch.testing.assert_close(B1, B0, atol=1e-12, rtol=1e-9)
+        X2, B2 = vdensity.segment_colour_b(length, l, l + 1.0, "mid")
+        torch.testing.assert_close(B2, -torch.expm1(-X2) / 2, atol=0, rtol=0)
+        self.assertTrue(torch.allclose(X2, vdensity.segment_tau(length, l, l + 1.0)))
+
+    def test_a_constant_colour_per_tet_is_the_tet_path_under_each_term(self):
+        import torch
+        import trainer
+        from tetref import vectorized as tv
+        origin, dirs, w2c, K = tv.camera_rays(self.cam, torch.float64, "cpu")
+        rgb = tv.colors(self.prep, torch.as_tensor(self.sh), origin)
+        args = (self.prep["normals"].contiguous(), self.prep["offsets"].contiguous(),
+                self.prep["heights"].contiguous(), self.prep["tets"], origin.contiguous(), dirs.contiguous(),
+                tv.screen_boxes(self.prep, w2c, K, 9, 9), 9, 9, 1.0, "torch")
+        v = torch.as_tensor(self.vlog)
+        with torch.no_grad():
+            per_tet = trainer.VertexComposite.apply(v, rgb.contiguous(), *args)
+            for term in ("const", "mid"):
+                corners = trainer.VertexComposite.apply(v, rgb[:, None, :].expand(-1, 4, -1).contiguous(), *args,
+                                                        term)
+                torch.testing.assert_close(corners, per_tet, atol=1e-14, rtol=0)
+
+    def test_a_cheap_term_is_per_vertex_colours_only(self):
+        import torch
+        import trainer
+        import vdensity
+        tet_colour = {vdensity.KEY: torch.as_tensor(self.vlog), "sh": torch.as_tensor(self.sh)}
+        vertex_colour = {vdensity.KEY: torch.as_tensor(self.vlog), "vertex_sh": torch.as_tensor(self.vsh)}
+        for f in (lambda q, t: trainer.render_vertex(self.prep, q, self.cam, backend="torch", colour_term=t),
+                  lambda q, t: vdensity.render(self.prep, q, self.cam, colour_term=t)):
+            with self.assertRaises(ValueError):
+                f(tet_colour, "const")
+            with self.assertRaises(ValueError):
+                f(vertex_colour, "linear")
+        with self.assertRaises(ValueError):
+            vdensity.segment_colour_b(torch.ones(1), torch.zeros(1), torch.zeros(1), "linear")
+
+    def test_a_models_term_is_in_its_recipe(self):
+        import vdensity
+        self.assertEqual(vdensity.colour_term({}), "exact")
+        self.assertEqual(vdensity.colour_term({"recipe": {"size": 100}}), "exact")
+        self.assertEqual(vdensity.colour_term({"recipe": {"colour_term": "const"}}), "const")
+        with self.assertRaises(ValueError):
+            vdensity.colour_term({"recipe": {"colour_term": "linear"}})

@@ -269,6 +269,31 @@ def segment_b(length, l_in, l_out):
     return X, torch.where(small, mean_t, mean_e) - torch.exp(-X)
 
 
+COLOUR_TERMS = ("exact", "const", "mid")  # per-vertex colour's B: exact (segment_b), or a cheap one (lindens' screen)
+
+
+def colour_term(meta: dict) -> str:
+    """A model's colour term from its meta (fit.py's recipe["colour_term"]); a model without one is "exact"."""
+    term = (meta.get("recipe") or {}).get("colour_term", "exact")
+    if term not in COLOUR_TERMS:
+        raise ValueError(f"colour_term is one of {COLOUR_TERMS}, not {term!r}")
+    return term
+
+
+def segment_colour_b(length, l_in, l_out, term: str = "exact"):
+    """(X, B) in float64 under a colour term: "exact" is segment_b; "const" takes B as for a constant density of the
+    segment's depth X (tetref's linear_segment, the corner-colour layout's B over per-tet density); "mid" weighs the
+    two ends equally, B = A / 2. The edge ball (2026-11-26): both cheap terms within 0.06 dB of exact."""
+    from tetref import vectorized as tv
+    if term == "exact":
+        return segment_b(length, l_in, l_out)
+    if term not in COLOUR_TERMS:
+        raise ValueError(f"colour_term is one of {COLOUR_TERMS}, not {term!r}")
+    X = segment_tau(length, l_in, l_out)
+    A, B = tv.linear_segment(X)
+    return X, B if term == "const" else A / 2
+
+
 def colour_ratio(X, B):
     """B / A in [0, 1] (A = 1 - exp(-X)): the weight of c_out in the segment's effective colour c_in + (c_out - c_in)
     B / A; 1/2 where A underflows (the segment adds nothing then)."""
@@ -285,12 +310,17 @@ def end_logs(mesh: dict, vertex_log, tet, lam_in, lam_out):
 
 
 def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACKGROUND, chunk_rows: int | None = None,
-           sort: str | None = None):
-    """[H, W, 3] of a model in either density layout; mesh is tetref.prepare's."""
+           sort: str | None = None, colour_term: str = "exact"):
+    """[H, W, 3] of a model in either density layout; mesh is tetref.prepare's. colour_term (COLOUR_TERMS; the
+    model's, colour_term(meta)) is per-vertex colour's B, and must be "exact" for any other colour layout."""
     import torch
     from tetref import vectorized as tv
     chunk_rows = tv.CHUNK_ROWS if chunk_rows is None else chunk_rows
     sort = tv.SORT if sort is None else sort
+    if colour_term not in COLOUR_TERMS:
+        raise ValueError(f"colour_term is one of {COLOUR_TERMS}, not {colour_term!r}")
+    if colour_term != "exact" and (layout(params) != "vertex" or spec.color_kind(params) != "vertex"):
+        raise ValueError("a cheap colour term is per-vertex colour's, over the vertex field")
     if layout(params) == "tet":
         return tv.render(mesh, params, camera, background, chunk_rows, sort)
     kind = spec.color_kind(params)
@@ -319,7 +349,7 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
         if kind == "tet":
             tau = segment_tau(length, l_in, l_out)
         else:
-            tau, B = segment_b(length, l_in, l_out)
+            tau, B = segment_colour_b(length, l_in, l_out, colour_term)
         log_t, total = tv.log_transmittance_float64(tau, first, run)
         if kind == "tet":
             weight = (torch.exp(log_t) * -torch.expm1(-tau)).to(dtype)

@@ -125,6 +125,10 @@ RECIPE = {
     # colour, its SH) at its point, the density demand is each tet's mean over its corners, and the probe, the
     # opacity and the placement read the field (Fit.density_params, Fit.sigma).
     "density_layout": "tet",
+    # Per-vertex colour's B over the vertex field (vdensity.COLOUR_TERMS): "exact" (segment_b), or the cheap "const"
+    # or "mid" (Book, 2026-11-26, after the edge ball: within 0.06 dB of exact). A snapshot's recipe carries it, and
+    # score.py renders the model under it (vdensity.colour_term).
+    "colour_term": "exact",
 }
 MASK_STOP = 50
 PROFILE_EVERY = 50  # every this many steps, one synchronized: its render, backward, Adam and vertex step timed
@@ -245,6 +249,12 @@ def check(recipe: dict) -> None:
             or recipe["vertices"] is not None or recipe["tv"] is not None or c is not None):
         raise ValueError("density_layout vertex: density_param log, the trainer (cuda or torch), and no vertices, tv "
                          "or corner_at (colour tet, or vertex: decision 23)")
+    import vdensity
+    if recipe["colour_term"] not in vdensity.COLOUR_TERMS:
+        raise ValueError(f"colour_term is one of {vdensity.COLOUR_TERMS}")
+    if recipe["colour_term"] != "exact" and (recipe["density_layout"] != "vertex" or recipe["color"] != "vertex"):
+        raise ValueError("a cheap colour_term is per-vertex colour's over the vertex field (density_layout vertex, "
+                         "color vertex)")
 
 
 def refine_at(recipe: dict) -> list:
@@ -445,7 +455,8 @@ class Fit:
         import vdensity
         if vdensity.layout(params) == "vertex":
             import trainer
-            return trainer.render_vertex(self.prepared, params, camera, background, backend=self.recipe["renderer"])
+            return trainer.render_vertex(self.prepared, params, camera, background, backend=self.recipe["renderer"],
+                                         colour_term=self.colour_term(params))
         if self.moving() and not fixed:
             return self.motion.render(camera, params, background)
         if self.recipe["renderer"] == "tetref":
@@ -456,6 +467,11 @@ class Fit:
         import trainer
         return trainer.render(self.prepared, params, camera, background, backend=self.recipe["renderer"])
 
+    def colour_term(self, params: dict) -> str:
+        """The recipe's colour term for a per-vertex-colour render; "exact" (no term) for any other, such as the
+        refinement probe's per-tet colours."""
+        return self.recipe.get("colour_term", "exact") if spec.color_kind(params) == "vertex" else "exact"
+
     def crosscheck(self, camera: dict) -> float:
         """PSNR between the training renderer's image and tetref's (vdensity.render: tetref.render itself for a per-tet
         model), of the current model at camera."""
@@ -464,7 +480,8 @@ class Fit:
         with self.torch.no_grad():
             params = self.render_params()
             a = self.render(camera, params).clamp(0, 1).double().cpu().numpy()
-            b = vdensity.render(self.prepared, params, camera).clamp(0, 1).double().cpu().numpy()
+            b = vdensity.render(self.prepared, params, camera, colour_term=self.colour_term(params)
+                                ).clamp(0, 1).double().cpu().numpy()
         return quality.psnr(a, b)
 
     def remap(self, index: np.ndarray, expand_corners: bool = False, footprint: np.ndarray | None = None,

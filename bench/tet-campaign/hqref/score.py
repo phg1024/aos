@@ -56,8 +56,9 @@ def score(scene_dir: Path, mesh_path: Path, model_path: Path, renders: Path, tes
     prepared = tetref.prepare(torch.as_tensor(mesh.vertices, device=device),
                               torch.as_tensor(mesh.tets, dtype=torch.long, device=device), device=device)
     params = {k: torch.as_tensor(v, device=device) for k, v in arrays.items()}
+    term = vdensity.colour_term(meta)  # per-vertex colour's B, as the model was fitted
     out = {"model": model_path.name, "tets": int(len(mesh.tets)), "vertices": int(len(mesh.vertices)),
-           "color": meta.get("color"), "iteration": meta.get("iterations")}
+           "color": meta.get("color"), "iteration": meta.get("iterations"), "colour_term": term}
 
     def run(split: str, n: int | None, keep, only=None) -> dict:
         """keep: None, or the path the renders go to."""
@@ -67,7 +68,8 @@ def score(scene_dir: Path, mesh_path: Path, model_path: Path, renders: Path, tes
         psnrs, ssims, imgs = [], [], []
         with torch.no_grad():
             for i in index[:count]:
-                img = vdensity.render(prepared, params, tetloop.camera(data, i)).clamp(0.0, 1.0).double().cpu().numpy()
+                img = vdensity.render(prepared, params, tetloop.camera(data, i),
+                                      colour_term=term).clamp(0.0, 1.0).double().cpu().numpy()
                 gt = data.images[i].astype(np.float64) / 255.0
                 psnrs.append(quality.psnr(img, gt))
                 ssims.append(quality.ssim(img, gt))
@@ -101,14 +103,14 @@ def score(scene_dir: Path, mesh_path: Path, model_path: Path, renders: Path, tes
         n = min(timing_views, len(data.names))
         with torch.no_grad():
             for i in range(TIMING_WARMUP):
-                vdensity.render(prepared, params, tetloop.camera(data, i % n))
+                vdensity.render(prepared, params, tetloop.camera(data, i % n), colour_term=term)
             if cuda:
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
             times = []
             for i in range(n):
                 t = time.perf_counter()
-                vdensity.render(prepared, params, tetloop.camera(data, i))
+                vdensity.render(prepared, params, tetloop.camera(data, i), colour_term=term)
                 if cuda:
                     torch.cuda.synchronize()
                 times.append(time.perf_counter() - t)
