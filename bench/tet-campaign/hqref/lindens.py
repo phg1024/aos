@@ -283,6 +283,7 @@ def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, bac
     [V, 4, 3] for "vertex". With distortion, ([H, W, 3], [H, W] float64 ray_distortion, t in world units)."""
     import torch
     import trainer
+    import vdensity
     from tetref import vectorized as tv
     W, H = int(camera["width"]), int(camera["height"])
     dtype = sh.dtype
@@ -336,8 +337,8 @@ def render(prepared: dict, layout: str, logd, sh, camera: dict, jitter=None, bac
         else:  # T [c_in (A - B) + c_out B]
             trans = torch.exp(-excl)
             corners = rgb[tet]
-            c_in = ((lam_in / lam_in.sum(1, keepdim=True)).to(dtype)[:, :, None] * corners).sum(1)
-            c_out = ((lam_out / lam_out.sum(1, keepdim=True)).to(dtype)[:, :, None] * corners).sum(1)
+            c_in = (vdensity.colour_weights(lam_in).to(dtype)[:, :, None] * corners).sum(1)  # guarded: slivers
+            c_out = (vdensity.colour_weights(lam_out).to(dtype)[:, :, None] * corners).sum(1)
             A = -torch.expm1(-tau)
             seg = (trans * (A - B)).to(dtype)[:, None] * c_in + (trans * B).to(dtype)[:, None] * c_out
         img = torch.zeros(n_pixels, 3, dtype=dtype, device=sh.device).index_add(0, local, seg)
@@ -376,13 +377,16 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
                lr_density: float = 0.05, lr_sh0: float = 0.01, lr_sh1: float = 0.0005, lr_final: float = 0.1,
                sigma0: float = 0.05, ssim_lambda: float = 0.2, jitter: bool = True, log_every: int = 0,
                color: str = "tet", distortion: float = 0.0, colour_term: str = "exact",
-               move_lr: float = 0.0) -> dict:
+               move_lr: float = 0.0, lap_weight: float = 0.0) -> dict:
     """{"logd", "sh", "losses", "distortion"}: the layout trained from sigma0 and grey on the fixed mesh; sh per tet
     or per vertex (color), at the same rates; with distortion > 0 the loss adds that weight times the mean
     ray_distortion over the view's pixels ("distortion" holds that mean per step, unweighted). With move_lr > 0 the
     vertex positions train too (Book, 2026-11-26: moving vertices on the coupled field), at move_lr times the mesh's
     mean edge length, decaying as the other rates, the cube's corners (refine.CORNERS) fixed, the topology kept, and
-    move_guard after each step; "prepared" is then the final mesh's and "moves" the guard's record."""
+    move_guard after each step; "prepared" is then the final mesh's and "moves" the guard's record. With lap_weight
+    > 0 (item 5, Book 2026-11-27) the loss adds that weight times laplacian_energy of the displacement from the
+    start, so neighbours move together. Per-vertex colour's fits count the rows vdensity.colour_weights guards in
+    their training renders ("colour_rows_guarded")."""
     import torch
     import trainer  # noqa: F401 - jittered_rays
     from tetref import vectorized as tv
@@ -412,6 +416,11 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
     if distortion < 0:
         raise ValueError("distortion is a weight, at least 0")
     moving = move_lr > 0
+    if lap_weight < 0 or (lap_weight > 0 and not moving):
+        raise ValueError("lap_weight is a weight, at least 0, on moving vertices (move_lr > 0)")
+    import vdensity
+    guard_rows = torch.zeros((), dtype=torch.int64) if color == "vertex" else None
+    laps = []
     if moving:
         import refine
         tets_t = torch.as_tensor(mesh.tets, dtype=torch.long)
@@ -422,7 +431,9 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
         fixed = torch.zeros(V, dtype=torch.bool)
         fixed[:refine.CORNERS] = True
         vol0 = tetmesh_volumes(mesh.vertices, mesh.tets)
-        moves = {"move_lr": move_lr, "mean_edge": edge, "reverted": 0, "guard_passes": 0}
+        moves = {"move_lr": move_lr, "mean_edge": edge, "reverted": 0, "guard_passes": 0, "lap_weight": lap_weight}
+        lap_edges = torch.as_tensor(mesh_edges(mesh.tets))
+        height_rel_start = height_rel_min(tv.prepare(start, tets_t))
     order, losses, dists = None, [], []
     for it in range(iterations):
         if it % len(fitted) == 0:
@@ -438,11 +449,19 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
             prepared = tv.prepare(pos, tets_t)
             if edges_kept is not None:
                 prepared["p2_edges"] = edges_kept
-        out = render(prepared, layout, logd, torch.cat([sh0, sh1], 1), cam, jit, color=color,
-                     distortion=distortion > 0, colour_term=colour_term, geometry_grad=moving)
+        vdensity.GUARD_COUNT = guard_rows
+        try:
+            out = render(prepared, layout, logd, torch.cat([sh0, sh1], 1), cam, jit, color=color,
+                         distortion=distortion > 0, colour_term=colour_term, geometry_grad=moving)
+        finally:
+            vdensity.GUARD_COUNT = None
         img, dist = out if distortion > 0 else (out, None)
         gt = images[i]
         loss = (1 - ssim_lambda) * (img - gt).abs().mean() + ssim_lambda * (1 - tetloop.ssim_torch(img, gt))
+        if lap_weight > 0:
+            lap = laplacian_energy(pos, start, lap_edges, edge)
+            loss = loss + lap_weight * lap.to(loss.dtype)
+            laps.append(lap.item())
         if dist is not None:
             d_mean = dist.mean()
             loss = loss + distortion * d_mean.to(loss.dtype)
@@ -464,6 +483,8 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
             print(f"lindens {layout}/{color} {it + 1} loss {np.mean(losses[-log_every:]):.4f}", flush=True)
     out = {"logd": logd.detach(), "sh": torch.cat([sh0, sh1], 1).detach(), "losses": losses, "prepared": prepared,
            "distortion": dists}
+    if guard_rows is not None:
+        out["colour_rows_guarded"] = int(guard_rows)
     if moving:
         final = pos.detach()
         edges_kept = prepared.get("p2_edges")
@@ -471,11 +492,38 @@ def fit_frozen(scene_dir: Path, mesh, layout: str, size: int, iterations: int, h
         if edges_kept is not None:
             out["prepared"]["p2_edges"] = edges_kept
         disp = (final - start).norm(dim=1) / edge
+        ratio = tetmesh_volumes(final.numpy(), mesh.tets) / vol0
         moves.update(displacement_median=float(disp.median()), displacement_p99=float(disp.quantile(0.99)),
-                     displacement_max=float(disp.max()), min_volume_ratio=float(
-                         (tetmesh_volumes(final.numpy(), mesh.tets) / vol0).min()))
+                     displacement_max=float(disp.max()), min_volume_ratio=float(ratio.min()),
+                     inverted_tets=int((ratio <= 0).sum()), tets_under_floor=int((ratio < 0.1).sum()),
+                     height_rel_min_start=height_rel_start, height_rel_min=height_rel_min(out["prepared"]),
+                     lap_energy_end=float(laplacian_energy(final, start, lap_edges, edge)))
+        if laps:
+            moves.update(lap_energy_first_100=float(np.mean(laps[:100])),
+                         lap_energy_last_100=float(np.mean(laps[-100:])))
         out["moves"] = moves
     return out
+
+
+def mesh_edges(tets) -> np.ndarray:
+    """[E, 2] int64: the mesh's unique edges, each (low, high)."""
+    tets = np.asarray(tets, np.int64)
+    return np.unique(np.concatenate([np.sort(tets[:, [i, j]], axis=1) for i, j in P2_EDGES]), axis=0)
+
+
+def laplacian_energy(pos, start, edges, edge: float):
+    """The graph Laplacian's Dirichlet energy of the displacement d = pos - start, over the mesh's unique edges:
+    mean of |d_i - d_j|^2 over mean_edge^2. Zero for any common translation; it penalises neighbours moving
+    differently, not the mesh's own shape."""
+    d = pos - start
+    diff = d[edges[:, 0]] - d[edges[:, 1]]
+    return (diff * diff).sum(1).mean() / (edge * edge)
+
+
+def height_rel_min(prepared: dict) -> float:
+    """The smallest tet height over the median of the tets' smallest heights (vcol_nonfinite's height_rel)."""
+    h = prepared["heights"].abs().min(1).values.double()
+    return float(h.min() / h.median())
 
 
 def mean_edge(vertices, tets) -> float:

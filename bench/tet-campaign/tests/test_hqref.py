@@ -4306,6 +4306,129 @@ class MovingVdenTest(unittest.TestCase):
             self.assertTrue(math.isfinite(s["test"]["psnr"]))
 
 
+    def test_the_laplacian_energy_and_its_gradient(self):
+        """laplacian_energy (item 5, Book 2026-11-27): 0 at the start and for any common translation, positive when
+        one vertex moves alone, and its position gradient is the central differences'."""
+        import torch
+        import lindens
+        mesh = tetmesh.build(10, seed=0, extent=1.0)
+        edges = torch.as_tensor(lindens.mesh_edges(mesh.tets))
+        self.assertEqual(len(edges), len({tuple(sorted((int(t[i]), int(t[j])))) for t in mesh.tets
+                                          for i, j in lindens.P2_EDGES}))
+        edge = lindens.mean_edge(mesh.vertices, mesh.tets)
+        start = torch.tensor(np.asarray(mesh.vertices, np.float64))
+        self.assertEqual(float(lindens.laplacian_energy(start, start, edges, edge)), 0.0)
+        self.assertAlmostEqual(float(lindens.laplacian_energy(start + torch.tensor([0.3, -0.2, 0.1]), start, edges,
+                                                              edge)), 0.0, places=12)
+        one = start.clone()
+        one[9, 0] += 0.1 * edge
+        self.assertGreater(float(lindens.laplacian_energy(one, start, edges, edge)), 0.0)
+        rng = np.random.default_rng(4)
+        pos = (start + torch.as_tensor(rng.normal(0, 0.05 * edge, start.shape))).requires_grad_(True)
+        lindens.laplacian_energy(pos, start, edges, edge).backward()
+        for v, axis in ((3, 0), (9, 1), (12, 2)):
+            e = torch.zeros_like(start)
+            e[v, axis] = 1e-6
+            with torch.no_grad():
+                fd = (lindens.laplacian_energy(pos + e, start, edges, edge)
+                      - lindens.laplacian_energy(pos - e, start, edges, edge)) / 2e-6
+            self.assertAlmostEqual(float(fd), float(pos.grad[v, axis]), delta=1e-6 * max(1.0, abs(float(fd))))
+
+    def test_vertex_colour_through_the_guard_is_bit_identical(self):
+        """lindens' per-vertex colour now takes vdensity.colour_weights: on a normal mesh the image and the gradients
+        in the field and the colours are lam / sum(lam)'s, bit for bit, under every colour term."""
+        import torch
+        import lindens
+        import vdensity
+        from tetref import vectorized as tv
+        mesh, vlog, vsh, cam, rng = VertexColourTest.case(1)
+        prep = tv.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+        G = torch.as_tensor(rng.normal(0, 1, (7, 7, 3)), dtype=torch.float32)
+        guarded = vdensity.colour_weights
+        for term in ("exact", "const", "mid"):
+            got = []
+            for fn in (lambda lam: lam / lam.sum(1, keepdim=True), guarded):
+                vdensity.colour_weights = fn
+                try:
+                    logd = torch.tensor(vlog, requires_grad=True)
+                    sh = torch.tensor(vsh, dtype=torch.float32, requires_grad=True)
+                    img = lindens.render(prep, "vertex", logd, sh, cam, color="vertex", colour_term=term)
+                    (img * G).sum().backward()
+                finally:
+                    vdensity.colour_weights = guarded
+                got.append((img.detach(), logd.grad, sh.grad))
+            self.assertGreater(float(got[0][1].abs().max()), 0.0, term)
+            for x, y in zip(*got):
+                self.assertTrue(torch.equal(x, y), term)
+
+    def test_a_zero_sum_row_under_motion_keeps_the_positions_finite(self):
+        """Under geometry_grad the barycentrics carry the positions' gradient: a zero-sum entry row (a squeezed
+        sliver's, ficus vcol-10k's on the card) gives NaN position gradients through lam / sum(lam), and finite
+        ones through the guarded weights, which count the row."""
+        import torch
+        import lindens
+        import vdensity
+        from tetref import vectorized as tv
+        mesh, vlog, vsh, cam, rng = VertexColourTest.case(0, size=6)
+        tets = torch.as_tensor(mesh.tets, dtype=torch.long)
+        G = torch.as_tensor(rng.normal(0.0, 1.0, (6, 6, 3)))
+        real = tv.plane_barycentrics
+
+        def zero_first(*args):
+            lam_in, lam_out = real(*args)
+            if len(lam_in):
+                keep = torch.ones_like(lam_in)
+                keep[0] = 0.0
+                lam_in = lam_in * keep  # still in the positions' graph
+            return lam_in, lam_out
+        guarded = vdensity.colour_weights
+        grads = {}
+        tv.plane_barycentrics = zero_first
+        try:
+            for name, fn in (("plain", lambda lam: lam / lam.sum(1, keepdim=True)), ("guarded", guarded)):
+                vdensity.colour_weights = fn
+                vdensity.GUARD_COUNT = torch.zeros((), dtype=torch.int64)
+                try:
+                    pos = torch.tensor(np.asarray(mesh.vertices, np.float64), requires_grad=True)
+                    prep = tv.prepare(pos, tets, dtype=torch.float64)
+                    img = lindens.render(prep, "vertex", torch.as_tensor(vlog), torch.as_tensor(vsh), cam,
+                                         color="vertex", colour_term="const", geometry_grad=True)
+                    (img * G).sum().backward()
+                    grads[name] = (pos.grad, int(vdensity.GUARD_COUNT))
+                finally:
+                    vdensity.colour_weights = guarded
+                    vdensity.GUARD_COUNT = None
+        finally:
+            tv.plane_barycentrics = real
+        self.assertFalse(torch.isfinite(grads["plain"][0]).all())
+        self.assertTrue(torch.isfinite(grads["guarded"][0]).all())
+        self.assertGreaterEqual(grads["guarded"][1], 1)
+
+    def test_a_stiff_laplacian_holds_the_motion(self):
+        """A short moving fit with per-vertex colour (const) and lap_weight: the row's new measures, nothing inverted,
+        no guarded rows on a normal mesh, and a stiff Laplacian moves the vertices less than none; lap_weight needs
+        moving vertices."""
+        import lindens
+        with tempfile.TemporaryDirectory() as d:
+            scene = write_ball_scene(Path(d))
+            mesh = tetmesh.build(60, seed=1)
+            runs = {lap: lindens.fit_frozen(scene, mesh, "vertex", SIZE, 20, holdout=[1], move_lr=0.01, color="vertex",
+                                            colour_term="const", lap_weight=lap) for lap in (0.0, 1e4)}
+            for lap, r in runs.items():
+                m = r["moves"]
+                self.assertEqual((m["inverted_tets"], m["tets_under_floor"], r["colour_rows_guarded"]), (0, 0, 0), lap)
+                self.assertEqual(m["lap_weight"], lap)
+                self.assertGreater(m["height_rel_min"], 0.0)
+                self.assertGreater(m["height_rel_min_start"], 0.0)
+                self.assertGreater(m["lap_energy_end"], 0.0)
+            self.assertNotIn("lap_energy_first_100", runs[0.0]["moves"])
+            self.assertGreater(runs[1e4]["moves"]["lap_energy_first_100"], 0.0)
+            self.assertLess(runs[1e4]["moves"]["displacement_median"], runs[0.0]["moves"]["displacement_median"])
+            self.assertLess(runs[1e4]["moves"]["lap_energy_end"], runs[0.0]["moves"]["lap_energy_end"])
+            with self.assertRaises(ValueError):
+                lindens.fit_frozen(scene, mesh, "vertex", SIZE, 2, holdout=[1], color="vertex", lap_weight=1.0)
+
+
 class CheapColourTermTrainerTest(unittest.TestCase):
     """Per-vertex colour's cheap colour terms in the trainer and the scoring render (Book, 2026-11-26, after the edge
     ball's screen): "const" (B of a constant density of the segment's depth) and "mid" (B = A / 2), each the same
