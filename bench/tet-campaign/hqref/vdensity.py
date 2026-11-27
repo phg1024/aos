@@ -313,11 +313,14 @@ def colour_weights(lam):
     meshes, calib_vcolour's check, 2026-11-26). On a row that is not a barycentric (a value outside [-LAM_SLACK,
     1 + LAM_SLACK], a sum more than LAM_SLACK from 1, or a non-finite quotient: a sliver's float32 planes, where
     the sum can come out 0 and 0 / 0 is NaN; ficus vcol-10k, 2026-11-27) the row clamped to [0, 1] and scaled to
-    sum 1 (a quarter each where nothing is left). Bit for bit lam / sum(lam) on every other row."""
+    sum 1 (a quarter each where nothing is left). Bit for bit lam / sum(lam) on every other row. The plain branch
+    divides by the sum only where the sum is within LAM_SLACK of 1: autograd differentiates the branch torch.where
+    drops, so a zero sum would give NaN gradients once lam carries one (vertex motion)."""
     import torch
     s = lam.sum(1, keepdim=True)
-    plain = lam / s
-    ok = ((lam >= -LAM_SLACK) & (lam <= 1 + LAM_SLACK)).all(1, keepdim=True) & ((s - 1).abs() <= LAM_SLACK)
+    ok_s = (s - 1).abs() <= LAM_SLACK
+    plain = lam / torch.where(ok_s, s, torch.ones_like(s))
+    ok = ((lam >= -LAM_SLACK) & (lam <= 1 + LAM_SLACK)).all(1, keepdim=True) & ok_s
     ok = ok & torch.isfinite(plain).all(1, keepdim=True)
     if GUARD_COUNT is not None:  # on the device: no sync
         GUARD_COUNT.add_((~ok).sum().to(GUARD_COUNT.device))

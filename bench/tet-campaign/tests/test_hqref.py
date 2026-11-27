@@ -3988,31 +3988,33 @@ class UnitSumTest(unittest.TestCase):
         torch.testing.assert_close(w, torch.tensor([[1.0, 0.0, 0.0, 0.0]]), atol=0, rtol=0)  # clamped, scaled
 
     def test_ficus_vcol_10ks_sliver_hit(self):
-        """The real hit (vcol_nonfinite.py on ficus vcol-10k's nonfinite.npz, 2026-11-27, node CPU): the mesh's thinnest
-        tet (486291, smallest height 6.76e-7, 1e-4 of the median) at pixel [217, 196], where the 18,172 non-finite
+        """The real hit (vcol_nonfinite.py on ficus vcol-10k's nonfinite.npz, 2026-11-27): the mesh's thinnest tet
+        (486291, smallest height 6.76e-7, 1e-4 of the median) at pixel [217, 196], where the 18,172 non-finite
         gradient vertices centre (217.3, 197.3). The ray crosses it in one float32 ulp of t (t_in 4.42, length
-        4.77e-7), and over that ulp a barycentric swings by up to 0.71, so float32 rounding alone puts the sum's error
-        on the order of the sum (0.881 here, on the CPU). The row as found passes the guard bit for bit; the same row
-        with its first coordinate rounded the other way, by under two of its ulp swings, to a sum of exactly 0 (the
-        card's 0 / 0, which the CPU's last bits missed) is NaN unguarded and finite guarded."""
+        4.77e-7), and each barycentric moves by its swing, up to 0.71, per ulp. The node CPU's rows pass the guard bit
+        for bit. The 2080 Ti's rows at that pixel (--device cuda, confirmed on the card) are the CPU's moved one ulp
+        step on: the card's all-zero entry row, and an exit row that sums to 0 on the card (1.5e-8 in torch's CPU
+        order; the CPU's own rows are the card's at [218, 196]). Those are NaN unguarded (3 image values, the run's 3) and finite guarded."""
         import torch
         import trainer
         import vdensity
-        lam_in = torch.tensor([[0.5852135419845581, 0.295818030834198, 0.0, 0.0]], dtype=torch.float32)
-        lam_out = torch.tensor([[0.0, 0.0, 0.7057739496231079, 0.1752576380968094]], dtype=torch.float32)
+        cpu_in = torch.tensor([[0.5852135419845581, 0.295818030834198, 0.0, 0.0]], dtype=torch.float32)
+        cpu_out = torch.tensor([[0.0, 0.0, 0.7057739496231079, 0.1752576380968094]], dtype=torch.float32)
+        card_in = torch.zeros(1, 4)
+        card_out = torch.tensor([[-0.5852135419845581, -0.295818030834198, 0.7057739496231079, 0.1752576380968094]],
+                                dtype=torch.float32)
         length = torch.tensor([4.76837158203125e-07], dtype=torch.float32)
         t_in = torch.tensor([4.419266223907471], dtype=torch.float32)
-        a = torch.tensor([-0.22845134697163022], dtype=torch.float64)
-        b = torch.tensor([0.5836189762832058], dtype=torch.float64)
         self.assertEqual(float(length[0]), float(torch.nextafter(t_in, torch.tensor(9.0))[0] - t_in[0]))  # one ulp
-        self.assertAlmostEqual(float(lam_in.sum()), 0.8810315728187561, places=6)
-        self.assertGreater(float((lam_out - lam_in).abs().max()), vdensity.LAM_SLACK)
-        for lam in (lam_in, lam_out):
+        self.assertAlmostEqual(float(cpu_in.sum()), 0.8810315728187561, places=6)
+        self.assertGreater(float((cpu_out - cpu_in).abs().max()), vdensity.LAM_SLACK)
+        for lam in (cpu_in, cpu_out):
             self.assertTrue(torch.equal(vdensity.colour_weights(lam), lam / lam.sum(1, keepdim=True)))
-        zero = lam_in.clone()
-        zero[0, 0] = -zero[0, 1]
-        self.assertEqual(float(zero.sum()), 0.0)
-        self.assertLess(float(lam_in[0, 0] - zero[0, 0]), 2 * float((lam_out - lam_in)[0, 0].abs()))
+        self.assertTrue(torch.equal(card_in, cpu_in - cpu_in) and torch.equal(card_out, cpu_out - cpu_in))  # one step on
+        self.assertEqual(float(card_in.sum()), 0.0)
+        self.assertLess(abs(float(card_out.sum())), 2e-8)  # 0 in the card's summation order
+        a = torch.tensor([0.0], dtype=torch.float64)  # the card's end logs
+        b = torch.tensor([0.8120703232548361], dtype=torch.float64)
         corners = torch.rand(1, 4, 3, generator=torch.Generator().manual_seed(1))
         starts = torch.tensor([0, 1])
         images = {}
@@ -4020,13 +4022,57 @@ class UnitSumTest(unittest.TestCase):
             old = trainer.unit_sum
             trainer.unit_sum = fn
             try:
-                X, c = trainer._effective_colour(corners, torch.arange(1), zero, lam_out, length, a, b, "const")
+                X, c = trainer._effective_colour(corners, torch.arange(1), card_in, card_out, length, a, b, "const")
                 images[name] = trainer._vertex_forward("torch", {}, None, None, 0, 1, starts, t_in, X.float(),
                                                        c.contiguous(), 1.0)
             finally:
                 trainer.unit_sum = old
         self.assertEqual(int((~torch.isfinite(images["plain"])).sum()), 3)
         self.assertTrue(torch.isfinite(images["guarded"]).all())
+
+    def test_the_guards_gradient_is_finite_on_a_zero_sum_row(self):
+        """colour_weights' plain branch divides by the sum only where the sum is within LAM_SLACK of 1 (Book,
+        2026-11-27, before item 5's vertex motion gives lam a gradient). torch.where drops the plain branch on a
+        zero-sum row in the forward, but autograd still differentiates it, and lam / 0 there gave NaN gradients. Now
+        every row's gradient is finite, the forward is bit for bit 36d1a89's, and so is every barycentric row's
+        gradient."""
+        import torch
+        import vdensity
+        S = vdensity.LAM_SLACK
+
+        def before(lam):  # 36d1a89's colour_weights: the same forward, with lam / s on every row
+            s = lam.sum(1, keepdim=True)
+            plain = lam / s
+            ok = ((lam >= -S) & (lam <= 1 + S)).all(1, keepdim=True) & ((s - 1).abs() <= S)
+            ok = ok & torch.isfinite(plain).all(1, keepdim=True)
+            c = torch.nan_to_num(lam, nan=0.0).clamp(0.0, 1.0)
+            cs = c.sum(1, keepdim=True)
+            fallback = torch.where(cs > 0, c / torch.where(cs > 0, cs, torch.ones_like(cs)), torch.full_like(c, 0.25))
+            return torch.where(ok, plain, fallback)
+        rng = np.random.default_rng(3)
+        for dtype in (torch.float32, torch.float64):
+            good = torch.as_tensor(rng.dirichlet(np.ones(4), 200), dtype=dtype)
+            good = good + torch.as_tensor(rng.normal(0, 1e-4, good.shape), dtype=dtype)
+            good[:20, 0] -= 0.2  # still within the slack
+            bad = torch.tensor([[0.0, 0.0, 0.0, 0.0],  # the card's entry row
+                                [-0.5852135419845581, -0.295818030834198, 0.7057739496231079, 0.1752576380968094],
+                                [0.5, -0.5, 0.0, 0.0],
+                                [1.3, -0.3, 0.0, 0.0],
+                                [0.5, 0.5, 0.5, 0.5],
+                                [-0.1, -0.1, -0.1, -0.1]], dtype=dtype)
+            lam0 = torch.cat([good, bad])
+            G = torch.as_tensor(rng.normal(0, 1, lam0.shape), dtype=dtype)
+            got = {}
+            for name, fn in (("before", before), ("now", vdensity.colour_weights)):
+                lam = lam0.clone().requires_grad_(True)
+                w = fn(lam)
+                (w * G).sum().backward()
+                got[name] = (w.detach(), lam.grad)
+            self.assertTrue(torch.equal(got["before"][0], got["now"][0]), dtype)
+            self.assertFalse(torch.isfinite(got["before"][1][200:203]).all(), dtype)
+            self.assertTrue(torch.isfinite(got["now"][1]).all(), dtype)
+            self.assertTrue(torch.equal(got["before"][1][:200], got["now"][1][:200]), dtype)
+            self.assertGreater(float(got["now"][1][:200].abs().max()), 0.1)
 
     def test_the_guard_only_touches_rows_that_are_not_barycentrics(self):
         import torch

@@ -1636,9 +1636,9 @@ at the cause all the same:
   the evidence for it is the tet, the pixel and the scale.
 - **rows_guarded is 0** on this view: on the real 1.34M mesh, the guard changes no row the CPU computes.
   On the card, it would change that one sliver row and any like it.
-- The fixture test (UnitSumTest.test_ficus_vcol_10ks_sliver_hit) holds the real row. As found, it passes the guard
-  bit for bit. With its first coordinate rounded the other way to a sum of exactly 0 (under two of its ulp swings),
-  it gives 3 non-finite values unguarded and none guarded.
+- The fixture test (UnitSumTest.test_ficus_vcol_10ks_sliver_hit) holds the real rows. The CPU's pass the guard bit
+  for bit. The card's (an all-zero entry row and an exit row summing to 0, the CPU's moved one ulp step on; below)
+  give 3 non-finite values unguarded and none guarded.
 - The card-side confirmation is the same script with the CUDA hits (--device cuda, bc6a5e5). Its result follows.
 
 **The card confirms it (vcol_nonfinite.py --device cuda on the 2080 Ti, bc6a5e5, 2026-11-27 03:54, under a minute;
@@ -1648,8 +1648,8 @@ once with the plain weights and once with the guarded ones:
   3 image values are the run's 3. The guarded weights leave no non-finite colour, pixel or gradient
   (vertex_log_density 0 of 200,008; vertex_sh 0 of 2,400,096).
 - **On the card that hit's entry row is all zeros** (sum exactly 0). Its exit row [-0.585, -0.296, 0.706, 0.175]
-  also sums to 0. The CPU's row at that pixel, [0.585, 0.296, 0, 0], is the card's row at the next pixel,
-  [218, 196]. Every coordinate in the card's four rows for this tet is a small whole multiple of its one-ulp swing
+  also sums to 0 there (1.5e-8 in torch's CPU summation order). The CPU's row at that pixel, [0.585, 0.296, 0, 0],
+  is the card's row at the next pixel, [218, 196]. Every coordinate in the card's four rows for this tet is a small whole multiple of its one-ulp swing
   (0.585, 0.296, 0.706, 0.175). float32 resolves the position across the sliver only to whole ulps of t, and
   the last bits of t decide which pixel gets the zero row.
 - **The cause is confirmed:** a zero barycentric sum in the 2080 Ti's float32 hits on the mesh's thinnest tet.
@@ -1673,6 +1673,9 @@ dropped, which is NaN at s = 0. Today nothing breaks, because lam carries no gra
 only the vertex logs and corner colours require one). With vertex motion (item 5), lam carries one. Before item 5
 runs, the plain branch becomes lam / torch.where(ok_s, s, 1), as the fallback's is, with a test that uses
 lam.requires_grad on a zero-sum row (Book, 2026-11-27).
+Done (2026-11-27): the plain branch divides by the sum only where it is within 0.25 of 1. The forward is bit for
+bit 36d1a89's, and so are the barycentric rows' gradients; every row's gradient is finite
+(UnitSumTest.test_the_guards_gradient_is_finite_on_a_zero_sum_row).
 
 **Proposal: resume a fit from its last snapshot (for Book's decision; not built).** fit.py can't resume. A snapshot
 holds the model and its mesh, and recipe "init" restarts from a model only with fresh Adam, no refine and tet colour.
