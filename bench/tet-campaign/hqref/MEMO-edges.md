@@ -1610,3 +1610,40 @@ it as a CPU job on the node, and its rows are in reports/tet-campaign/hqref/insi
   edges are the real lever: 90% of the error, and 2.9 dB behind gsplat, a gap that is the same in every third
   (+2.91, +3.00, +2.90). So the edge gap does not depend on camera gap either.
 
+
+## The ficus vcol-10k NaN, and resuming a fit (2026-11-27, 36d1a89)
+
+**What stopped it.** ficus vcol-10k (d05c2ee, 2080 Ti) stopped at iteration 881, in stage 0, on a non-finite loss.
+Three of the image's 480,000 values were non-finite, every param was finite, and 18k of the 200k vertex density
+gradients were non-finite. The lead, from the code: per-vertex colour is the only path that divides by the plane
+barycentrics' sum (trainer.unit_sum, and vdensity.render's c_in and c_out). On a sliver the float32 barycentrics
+can sum to exactly 0: room's cancellation error is about 2e-7, near this mesh's 6.8e-7 smallest height. lam / 0 is
+inf and NaN, so the hit's colour poisons all three channels of its pixel, and the SSIM window spreads the gradient.
+vden's tet colour doesn't divide, which is why it ran clean on the same stage-0 mesh. vcol_nonfinite.py checks this
+from the dump on the node CPU. The finding goes here when it reports, with the failing row as a fixture test.
+
+**The fix (36d1a89, accepted).** vdensity.colour_weights is lam / sum(lam) bit for bit on any barycentric row. On
+any other row (a value outside [-0.25, 1.25], a sum more than 0.25 from 1, or a non-finite quotient) it clamps the
+row to [0, 1] and rescales. The tau path is unchanged. On a normal render the guard is bit-identical: images and
+both gradients, float32 and float64, every colour term. The 09:10 lego and drums 40k runs and the ficus rerun go
+on 36d1a89 (Book). nonfinite stays "stop" on all three.
+
+**Item 5 needs the plain branch's denominator made safe.** The guard's forward is safe under torch.where, but its
+plain branch lam / s has no safe denominator. Autograd would backpropagate 0 / s through the branch torch.where
+dropped, which is NaN at s = 0. Today nothing breaks, because lam carries no gradient (in _vertex_colour_backward
+only the vertex logs and corner colours require one). With vertex motion (item 5), lam carries one. Before item 5
+runs, the plain branch becomes lam / torch.where(ok_s, s, 1), as the fallback's is, with a test that uses
+lam.requires_grad on a zero-sum row (Book, 2026-11-27).
+
+**Proposal: resume a fit from its last snapshot (for Book's decision; not built).** fit.py can't resume. A snapshot
+holds the model and its mesh, and recipe "init" restarts from a model only with fresh Adam, no refine and tet colour.
+A NaN late in a 14 h 40k run therefore costs the whole run.
+- **What a snapshot would also save:** Adam's moments and step count; the RNG states (view order, jitter,
+  background); the log so far (stages, re-mesh rows, snapshots); the re-mesh state (the guard's q and overhead, the
+  memory windows, the growth history that growth_credit reads); and the LR schedule's position.
+- **The resume path:** `fit.py --resume OUT` reloads all of that from the last snapshot and continues at its
+  iteration, on the same code sha (it refuses another sha).
+- **The test:** a CPU fit stopped at a snapshot and resumed is bit-identical to the same fit run straight through
+  (params, Adam state, log), across a re-mesh and the colour switch.
+- **Cost:** 4 to 6 hours of work, plus one CPU test fit. Snapshots grow by Adam's moments, about 2x the model.
+- **When:** Book decides when a long run actually dies, or at the freeze.
