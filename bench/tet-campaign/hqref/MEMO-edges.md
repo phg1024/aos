@@ -351,7 +351,7 @@ reports/tet-campaign/hqref/sanity-{tet,vertex}-lego/.
 - **Refit on the final mesh: a candidate for the freeze, not an arm.** sanity-tet's 31.825 is +0.19 over
   logd-lego's refined fit (31.638), trained on the same mesh. Held-out gains only +0.05 (31.896 against 31.847), so
   part of the +0.19 may be run-to-run noise. Before the recipe takes a refit pass, the gain needs a second scene or
-  a second seed on lego.
+  a second seed on lego. (Closed 2026-11-26: see "Refit on the final mesh: closed".)
 - **Against the bar.** Lego's bar is 34.70, so the sanity vertex fit is 1.77 short. The lego arm (refine-js-logd-vden)
   refines with the vertex field on place-sum's recipe, so its mesh grows under per-vertex density rather than
   being inherited from per-tet.
@@ -1138,3 +1138,23 @@ both exact and const in one run.
 **If the calib passes, the arm (for Book before eval queues it):** refine-js-logd-vden with color vertex and
 colour_term const, at 40k, with the budget from the card's cap, on drums first and then lego. Its fit_seconds,
 expect_tets and scoring factor come from the calib's step ratio and vdensity_ms_ratio.
+
+## Refit on the final mesh: closed (Book, 2026-11-26)
+
+The test: sanity-vertex (per-vertex density, 40k iterations, no refinement) from each scene's final vden mesh,
+against the vden fit that grew that mesh.
+
+| scene | card, seed | refit test | vden test | test | held-out | train | at 10k |
+|---|---|---|---|---|---|---|---|
+| drums | 2080 Ti, 0 (vden's) | 25.124 | 25.450 | −0.33 | −0.29 | −0.25 | −0.40 |
+| lego | 3080, 1 (vden: 2080 Ti, 0) | 33.029 | 32.878 | +0.15 | +0.07 | +0.31 | +0.13 |
+
+- **Drums is the clean pair:** same card, seed and mesh (5,567,238 tets). The refit trails at every snapshot.
+- **The loss is spread.** By errsplit on the 200 test views, edges fall 18.91 to 18.58 and insides 22.73 to 22.38.
+  Outside falls 54.1 to 44.1, but it is under 1% of the error.
+- **Lego's +0.15 is not evidence.** It changes card and seed together, and run-to-run spread at lego's scale is
+  unmeasured. Held-out is only +0.07.
+- **Book's ruling:** refit-on-final-mesh is closed as a freeze candidate. The earlier +0.19 on lego (sanity-tet
+  against logd) doesn't repeat under vden.
+
+Rows: reports/tet-campaign/hqref/sanity-vertex-drums/ and sanity-vertex-lego-3080-s1/.
