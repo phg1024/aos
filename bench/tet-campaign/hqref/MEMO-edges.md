@@ -1081,3 +1081,9 @@ generalisation, and the next ball screen would be one of these (proposed, not ru
 
 If the fitted rim is already good on the real scenes, their rim gap is generalisation, and motion is the wrong
 lever. Then this stops here.
+
+**Book's ruling (2026-11-26): moving vertices is parked.** Don't port it and don't run it on a card. Held-out barely
+moves, and the test gain is too small for the rim lever's bar. The three follow-ups above stay proposals only.
+Book also cited the cost (about 2×). The fits ran on the node CPU (about 1,200 s) and the control on the Mac (about
+790 s), so the ratio isn't a like-for-like measurement. The parking doesn't rest on it. The rimcheck still reports;
+it now informs the bar question, not motion.
