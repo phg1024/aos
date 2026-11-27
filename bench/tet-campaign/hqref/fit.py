@@ -1035,6 +1035,10 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         memory.sample()
     watch = PeakWatch(memory.used_mib).start() if memory is not None and memory.nvml is not None else None
     ratio = None  # the largest re-mesh peak reserved over its stage's (remesh_ratio)
+    # Per-vertex colour: the barycentric rows vdensity.colour_weights guarded in the training renders' forwards (entry
+    # and exit rows each; not the backward's recomputation), summed on the device and read at each stage's end.
+    counting = fit.density_layout == "vertex" and fit.color == "vertex"
+    guard_rows = torch.zeros((), dtype=torch.int64, device=device) if counting else None
     t_loop = time.perf_counter()
     paused = 0.0  # re-mesh and snapshot time, outside the loop's seconds
 
@@ -1051,6 +1055,9 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         if watch is not None:  # the guard's view of this stage (PeakWatch), and what it says of the overhead
             entry["nvml_peak_mib"] = watch.take()
             memory.window(entry["nvml_peak_mib"], entry["torch_peak_reserved_mib"])
+        if guard_rows is not None:
+            entry["colour_rows_guarded"] = int(guard_rows)
+            guard_rows.zero_()
         if hits["n"]:  # the trainer's hits a training render (trainer.STATS): mean, max, and the max's MiB kept
             entry.update(hits_mean=hits["sum"] / hits["n"], hits_max=hits["max"],
                          hits_max_mib=hits["max"] * trainer.HIT_BYTES / 2 ** 20)
@@ -1148,13 +1155,17 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
         cam = tetloop.camera(train, i)
         if recipe["jitter"]:
             cam["jitter"] = torch.rand((train.height, train.width, 2), generator=jitter_gen, dtype=torch.float64) - 0.5
-        if recipe["background"] == "random":
-            b = float(torch.rand((), generator=background_gen, dtype=torch.float64))
-            img = fit.render(cam, background=b)
-            gt = colour[i] + b * (1.0 - alpha[i])
-        else:
-            img = fit.render(cam)
-            gt = images[i]
+        vdensity.GUARD_COUNT = guard_rows
+        try:
+            if recipe["background"] == "random":
+                b = float(torch.rand((), generator=background_gen, dtype=torch.float64))
+                img = fit.render(cam, background=b)
+                gt = colour[i] + b * (1.0 - alpha[i])
+            else:
+                img = fit.render(cam)
+                gt = images[i]
+        finally:
+            vdensity.GUARD_COUNT = None
         if recipe["renderer"] != "tetref":
             h = trainer.STATS["hits"]
             hits.update(n=hits["n"] + 1, sum=hits["sum"] + h, max=max(hits["max"], h))

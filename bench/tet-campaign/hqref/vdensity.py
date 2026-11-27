@@ -304,6 +304,7 @@ def colour_ratio(X, B):
 
 
 LAM_SLACK = 0.25  # colour_weights: barycentrics within [-LAM_SLACK, 1 + LAM_SLACK], their sum within LAM_SLACK of 1
+GUARD_COUNT = None  # while fit.py counts (its training forwards): a 0-d int64 tensor colour_weights adds its rows to
 
 
 def colour_weights(lam):
@@ -318,6 +319,8 @@ def colour_weights(lam):
     plain = lam / s
     ok = ((lam >= -LAM_SLACK) & (lam <= 1 + LAM_SLACK)).all(1, keepdim=True) & ((s - 1).abs() <= LAM_SLACK)
     ok = ok & torch.isfinite(plain).all(1, keepdim=True)
+    if GUARD_COUNT is not None:  # on the device: no sync
+        GUARD_COUNT.add_((~ok).sum().to(GUARD_COUNT.device))
     c = torch.nan_to_num(lam, nan=0.0).clamp(0.0, 1.0)
     cs = c.sum(1, keepdim=True)
     fallback = torch.where(cs > 0, c / torch.where(cs > 0, cs, torch.ones_like(cs)), torch.full_like(c, 0.25))

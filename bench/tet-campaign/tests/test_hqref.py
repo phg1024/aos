@@ -905,6 +905,51 @@ class FitTest(unittest.TestCase):
         rows = json.loads((out / "fit.json").read_text())["remesh"]
         self.assertEqual([r["growth_credit"] for r in rows], [1.0] * len(rows))  # off the card no peak holds growth
 
+    def test_a_vcol_fit_counts_the_rows_the_colour_guard_takes(self):
+        """fit.json's per-stage colour_rows_guarded (Book, 2026-11-27): 0 on a clean mesh; with a zero-sum entry row
+        forced into every band of every render, the fit runs finite (the guard takes the row: no nonfinite stop) and
+        the stages' counts sum to the rows forced in the training forwards (not the backward's recomputation, not
+        the cross-check's); no count for a per-tet-colour fit."""
+        import torch
+        import trainer
+        import vdensity
+        base = {"size": SIZE, "iterations": 20, "points": 400, "snapshots": [], "renderer": "torch", "jitter": True,
+                "density_param": "log", "density_layout": "vertex", "color": "vertex", "colour_term": "const",
+                "holdout": [1, 5], "crosscheck_every": 10, "refine": {"every": 10, "until": 10, "growth": 1.5,
+                                                                      "score_views": 6, "place": "error"}}
+        out = self.root / "guard-count-clean"
+        self.fitmod.run(self.scene, out, self.fitmod.merged(base), "cpu")
+        log = json.loads((out / "fit.json").read_text())
+        self.assertEqual([s["colour_rows_guarded"] for s in log["stages"]], [0, 0])
+        self.assertIsNone(vdensity.GUARD_COUNT)
+        band = trainer._vertex_band
+        forced = {"forward": 0}
+
+        def zero_first(*args):
+            lam_in, lam_out, corners, a, b, tau = band(*args)
+            if len(tau):
+                lam_in = lam_in.clone()
+                lam_in[0] = torch.tensor([0.5, -0.5, 0.0, 0.0], dtype=lam_in.dtype)
+                if vdensity.GUARD_COUNT is not None:
+                    forced["forward"] += 1
+            return lam_in, lam_out, corners, a, b, tau
+        trainer._vertex_band = zero_first
+        try:
+            out = self.root / "guard-count-forced"
+            self.fitmod.run(self.scene, out, self.fitmod.merged(base), "cpu")
+        finally:
+            trainer._vertex_band = band
+        log = json.loads((out / "fit.json").read_text())
+        self.assertTrue(log["complete"])
+        self.assertNotIn("nonfinite", log)
+        self.assertGreaterEqual(forced["forward"], 20)  # at least one band with hits a training render
+        self.assertEqual(sum(s["colour_rows_guarded"] for s in log["stages"]), forced["forward"])
+        self.assertTrue(all(s["colour_rows_guarded"] > 0 for s in log["stages"]))
+        self.assertIsNone(vdensity.GUARD_COUNT)
+        out = self.root / "guard-count-tet"
+        self.fitmod.run(self.scene, out, self.fitmod.merged(dict(base, color="tet", colour_term="exact")), "cpu")
+        self.assertTrue(all("colour_rows_guarded" not in s for s in json.loads((out / "fit.json").read_text())["stages"]))
+
     def test_stop_at_is_the_full_runs_prefix(self):
         """stop_at (Book, 2026-11-26: the vcol arm's first 10k): the run stops there under the full run's schedule, so
         its last snapshot is the full run's snapshot at that iteration on a fixed mesh, to float32's last place, not
@@ -4050,9 +4095,11 @@ class UnitSumTest(unittest.TestCase):
                     self.assertTrue(torch.equal(x, y), (dtype, term))
 
     def test_vcol_nonfinite_finds_the_zero_sum_hit(self):
-        """vcol_nonfinite.py on a dump: no non-finite pixel on a normal mesh either way; with one hit's entry
-        barycentrics forced to a zero-sum row, the plain weights' non-finite pixel at that hit's pixel and none
-        guarded."""
+        """vcol_nonfinite.py on a dump, through trainer.render_vertex itself (the path --device cuda takes on the card,
+        here its torch backend): no non-finite pixel or gradient on a normal mesh either way; a watched tet's hits as
+        the render computed them are the CPU's plane test's; with one hit's entry barycentrics forced to a zero-sum
+        row in every render, the plain weights' non-finite pixel at that hit's pixel and non-finite gradients, and
+        nothing non-finite guarded."""
         import torch
         import trainer
         import vcol_nonfinite
@@ -4072,42 +4119,57 @@ class UnitSumTest(unittest.TestCase):
                      param_density=vlog.astype(np.float32), param_sh0=vsh[:, :1], param_sh1=vsh[:, 1:],
                      grad_density=grad)
             (out / "fit.json").write_text(json.dumps({"recipe": {"colour_term": "const"}}))
-            r = vcol_nonfinite.analyse(out / "nonfinite.npz", rows=4, backward=True)
-            self.assertEqual(r["colour_term"], "const")
+            r = vcol_nonfinite.analyse(out / "nonfinite.npz", backward=True)
+            self.assertEqual((r["colour_term"], r["device"]), ("const", "cpu"))
             self.assertGreater(r["counts"]["hits"], 0)
-            self.assertEqual((r["ways"]["plain"]["nonfinite_pixels"], r["ways"]["guarded"]["nonfinite_pixels"]),
-                             ([], []))
+            for way in ("plain", "guarded"):
+                w = r["ways"][way]
+                self.assertEqual((w["nonfinite_pixels"], w["nonfinite_colour_hits"]), ([], 0), way)
+                self.assertEqual(w["backward"]["image_nonfinite"], 0, way)
+                self.assertEqual(w["backward"][vdensity.KEY]["nonfinite"], 0, way)
+                self.assertEqual(w["backward"]["vertex_sh"]["nonfinite"], 0, way)
             self.assertEqual((r["counts"]["rows_guarded"], r["pixels_differing"], r["image_diff_max_on_finite"]),
                              (0, 0, 0.0))
             self.assertEqual(r["nonfinite_grad_vertices"]["vertices"], 2)
-            self.assertEqual(r["backward_guarded"]["image_nonfinite"], 0)
-            self.assertEqual(r["backward_guarded"][vdensity.KEY]["nonfinite"], 0)
+            t = r["smallest_sums"][0]["tet"]
+            r2 = vcol_nonfinite.analyse(out / "nonfinite.npz", tets=[t])
+            w = r2["watched"][str(t)]
+            self.assertGreater(len(w["render"]), 0)
+            key = sorted  # rows as dicts: compare in pixel order
+
+            def order(rows):
+                return key(rows, key=lambda x: x["pixel"])
+            self.assertEqual(order(w["render"]), order(w["cpu"]))
             band = trainer._vertex_band
             hit = {}
 
             def zero_first(*args):
                 lam_in, lam_out, corners, a, b, tau = band(*args)
-                if len(tau) and not hit:
-                    hit["pixel"] = int(args[7][0])
+                if len(tau) and ("pixel" not in hit or int(args[7][0]) == hit["pixel"]):
+                    hit.setdefault("pixel", int(args[7][0]))
                     lam_in = lam_in.clone()
                     lam_in[0] = torch.tensor([0.5, -0.5, 0.0, 0.0], dtype=lam_in.dtype)
                 return lam_in, lam_out, corners, a, b, tau
             trainer._vertex_band = zero_first
             try:
-                r = vcol_nonfinite.analyse(out / "nonfinite.npz", rows=4)
+                r = vcol_nonfinite.analyse(out / "nonfinite.npz", backward=True)
             finally:
                 trainer._vertex_band = band
             p = hit["pixel"]
             self.assertEqual(r["ways"]["plain"]["nonfinite_pixels"], [[p // 9, p % 9]])
-            self.assertEqual(r["ways"]["guarded"]["nonfinite_pixels"], [])
-            self.assertEqual(r["counts"]["sum_zero"], 1)
-            self.assertEqual(r["counts"]["rows_guarded"], 1)
-            self.assertEqual(r["abs_sum_min"], 0.0)
+            self.assertEqual(r["ways"]["plain"]["nonfinite_colour_hits"], 1)
+            self.assertGreater(r["ways"]["plain"]["backward"]["vertex_sh"]["nonfinite"], 0)
+            g = r["ways"]["guarded"]
+            self.assertEqual((g["nonfinite_pixels"], g["nonfinite_colour_hits"], g["backward"]["image_nonfinite"],
+                              g["backward"][vdensity.KEY]["nonfinite"], g["backward"]["vertex_sh"]["nonfinite"]),
+                             ([], 0, 0, 0, 0))
+            self.assertEqual((r["counts"]["sum_zero"], r["counts"]["rows_guarded"], r["abs_sum_min"]), (1, 1, 0.0))
             self.assertEqual(r["smallest_sums"][0]["pixel"], [p // 9, p % 9])
             self.assertEqual(r["nonfinite_plain_hits"][0]["sum_in"], 0.0)
             self.assertEqual(vcol_nonfinite.main(["--dump", str(out / "none.npz")]), 1)
-            self.assertEqual(vcol_nonfinite.main(["--dump", str(out / "nonfinite.npz"), "--rows", "0"]), 2)
-
+            self.assertEqual(vcol_nonfinite.main(["--dump", str(out / "nonfinite.npz"), "--device", "cuda"]), 2)
+            with self.assertRaises(SystemExit):  # argparse's usage error (status 2)
+                vcol_nonfinite.main(["--dump", str(out / "nonfinite.npz"), "--device", "gpu"])
 
 @unittest.skipUnless(HAVE_TORCH, "needs torch; CPU only")
 class ColourTermTest(unittest.TestCase):
