@@ -1388,6 +1388,11 @@ peak that remains.
   phase counts as soon as it is measured, before the plan, so the first re-mesh is covered too. The last stage has
   no re-mesh after it, so it keeps the full budget. The rows record remesh_ratio_used, remesh_follows and
   score_peak_reserved_mib.
+  - This part does change results (Book, on 79fd61a). A stage that a re-mesh follows gets a smaller budget, so
+    its tets, and possibly the final mesh's, can come out below an uncapped run's. A vcol-against-vden comparison
+    on 79fd61a or later reports tets per stage next to vden's.
+- **PeakWatch's cost.** It polls NVML every 0.05 s on a thread. Its s/it cost comes from the first run's profile
+  rows against d05c2ee's. If it costs more than about 1%, the interval goes up.
 - **Tests (CPU).**
   - guarded_budget and remesh_ratio, including r3's numbers.
   - The window overhead.
