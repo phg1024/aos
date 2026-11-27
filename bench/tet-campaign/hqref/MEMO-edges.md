@@ -1058,8 +1058,9 @@ By seed, test at 0.001 is +0.20, +0.84 and +0.37, and held-out +0.19, +0.16 and 
   about 0. This is the opposite of per-vertex colour's signature (train +0.08, held-out and test +0.43), which
   generalised.
 - **Test and held-out disagree.** Both sit on the same three rings (16 test views at other azimuths, 6 held-out
-  train views), so neither is further from the fitted cameras by construction. Held-out has 6 views against 16, so
-  it is the noisier one. Even so, held-out rim is +0.08 ± 0.16 at 0.001, well under the +0.5 rim bar, and test rim
+  train views). Held-out has 6 views against 16, so it is the noisier one. (Corrected 2026-11-27: held-out is
+  further from the fitted cameras by construction. It is 18.5° from the nearest one against test's median 10.1°;
+  see item 5's camera gap below.) Even so, held-out rim is +0.08 ± 0.16 at 0.001, well under the +0.5 rim bar, and test rim
   (+0.52 ± 0.23) only touches the bar with the error spanning zero to +1. So this doesn't clear the bar.
 - **More motion is more fitting.** 0.003 moves the vertices further (median 0.18 mean edges against 0.11; p99 0.80
   against 0.37). It adds +0.24 on train, −0.07 on test and −0.07 on held-out, and the test interior falls (−0.20).
@@ -1829,8 +1830,9 @@ The outside class's dB swings, for example −2.3 on M0's test or +4 to +8 on he
 - **L0.1 is the best arm on test** (+0.55, every seed ≥ +0.37) **and fails on two counts**: held-out rim +0.18,
   and test inside −0.13. Its test interior falls by 0.19. L1 keeps the inside (+0.06) and holds held-out rim above 0
   on every seed, the steadiest arm (s.e. 0.02), but its +0.18 is about a third of the bar.
-- **Test and held-out still disagree**, as in the vden screen. The test gain at λ ≤ 1 is about 3× held-out's, on
-  the same three rings. Held-out has 6 views against test's 16, but L1's held-out s.e. is 0.02, so this isn't noise.
+- **Test and held-out still disagree**, as in the vden screen. The test gain at λ ≤ 1 is about 3× held-out's.
+  Held-out has 6 views against test's 16, but L1's held-out s.e. is 0.02, so this isn't noise. The camera gap
+  below is the likely reason.
 
 **Geometry and steering** (reported, not gated):
 - inverted_tets is 0 in every row.
@@ -1875,3 +1877,40 @@ The outside class's dB swings, for example −2.3 on M0's test or +4 to +8 on he
 **Parked, with the numbers above.** Item 5 stops here (Book's ruling 2: no λ passes, no card run). What the ball
 says: at fixed connectivity, vertex motion's rim gain is fitting the views it trains on. A Laplacian at any strength
 trades that gain away without moving held-out rim. Per-vertex colour underneath doesn't change this.
+
+### Why test rim gains about 0.5 and held-out about 0.15: the ball's camera gap (2026-11-27, desk work)
+
+This comes from edgeball.cameras and HOLD, measuring each view's angle to the nearest fitted (non-held-out) train
+camera, as seen from the ball's centre. There are no renders and no fits.
+
+- **The held-out views are all on the lowest ring, and they are the furthest views from the fitted cameras.**
+  - HOLD is 3, 9, …, 33: every sixth train view from the fourth. Train view k sits on ring k mod 3, and those are
+    all 0 mod 3, so all six held-out views are on the 0.15 rad ring.
+  - Holding them out leaves that ring with 6 fitted views 60° apart, against 12 on each of the other two rings.
+  - Each held-out view sits midway between two fitted views, 18.5° from the nearest. All six are the same.
+- **Test views are mostly close to fitted cameras.** Ten of the 16 are on the 0.45 and 0.8 rings, which keep all 12
+  fitted views, and those ten are 2.6° to 10.5° from the nearest. The six on the low ring are 10.4° to 20.4° away
+  (mean 15.9°). Over all 16, the median is 10.1° and the mean 10.1°.
+- **So the split that is further from the fitted cameras gains less**, which is what a lever that fits the trained
+  views would do. Most of the test gain could come from views within about 10° of a fitted camera.
+- **What's on disk can't settle it.** The rows hold only each split's totals, with no per-view or per-ring numbers.
+  On the ball, the camera gap is also tied to elevation: every held-out view is a low, near-horizontal view, so a
+  low-ring effect would look the same. A per-view errsplit of an existing fit would separate the two, but it would
+  need a rerun to save the renders. Nothing is queued: with item 5 parked, it doesn't change a decision.
+- **This doesn't say how motion would do on the real scenes.** Their test-to-train camera gap isn't measured here.
+  The ball's 30 fitted views are also sparser than lego's 90.
+
+### The edge list after item 5
+
+**With item 5 parked, no candidate is left on the edge list.** insidegap named item 5 as the remaining candidate,
+and it has now failed. Every other lever is settled:
+- per-vertex colour (lever 1) is in, evidence-gated for the freeze (decision 23);
+- the distortion loss and P2 (rim candidates 2 and 1) are parked;
+- motion is parked twice: per-tet colour on vden, and now with a Laplacian on vcol;
+- refit on the final mesh is closed (Book);
+- a colour field (lever 2) can't reach the rim, which is geometry (lego's interior-share check);
+- the later SH start, the sh1 penalty and SH degree 2 or 3 targeted view dependence. insidegap found that ficus's
+  inside gap doesn't depend on camera gap, and degree 2 or 3 is "not now" (MEMO-capacity).
+
+Nothing else on the list is waiting to be screened. **The bar question goes to the user** with the vcol 40k
+numbers: lego is running, and drums reruns on the 2080 Ti from 09:10 on 11-28, after the 3080 fault.
