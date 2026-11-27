@@ -1025,3 +1025,59 @@ reports/.../ball-p2/. Change against the control, mean ± s.e. over 3 seeds:
   vden itself gave the rim +0.56 to +1.41 on the real scenes. That is still the only lever that moved it.
   Candidate 3, silhouette-consistent placement, is the last one listed. Its evidence on ficus, the rim scene, is
   against it: placement was flat there, and the leaf rims fall outside the hull.
+
+### Moving vertices under vden on the edge ball (2026-11-26)
+
+lindens' moving-vertex path (84ab6f8): vden with per-tet colour, from scratch on the three b60 meshes (9,512 vertices,
+60,298 tets), 6000 iterations as the control. The vertices are a leaf with their own Adam at move_lr × mean edge,
+decaying as the rest. The 8 corners are fixed and the connectivity never changes (no Delaunay rebuild). After each
+step, move_guard reverts the vertices of any tet under 10% of its starting volume (up to 3 passes). eval ran both
+rates on the node CPU, 1196–1217 s a fit. The control's 767–806 s were on the Mac, so the cost ratio isn't measured.
+The control is vden, ball-vcolor/vc-tet, on the same meshes. The rows are in reports/.../ball-move/. Change against
+the control, mean ± s.e. over 3 seeds (dB):
+
+| move_lr | part | overall | edges | rim | interior | inside |
+|---|---|---|---|---|---|---|
+| 0.001 | test | +0.47 ± 0.19 | +0.46 | **+0.52 ± 0.23** | −0.02 | +0.27 |
+| 0.001 | held-out | +0.06 ± 0.11 | +0.10 | **+0.08 ± 0.16** | +0.29 | +0.21 |
+| 0.001 | train | +1.18 ± 0.17 | +1.18 | **+1.27 ± 0.20** | +0.39 | +0.62 |
+| 0.003 | test | +0.40 ± 0.23 | +0.39 | +0.47 ± 0.27 | −0.20 | +0.23 |
+| 0.003 | held-out | −0.00 ± 0.14 | +0.04 | +0.02 ± 0.19 | +0.28 | −0.21 |
+| 0.003 | train | +1.42 ± 0.23 | +1.42 | +1.53 ± 0.28 | +0.52 | +0.53 |
+
+By seed, test at 0.001 is +0.20, +0.84 and +0.37, and held-out +0.19, +0.16 and −0.16. The test outside class takes
+1.3% of test error at 0.001 and 1.5% at 0.003, against 0.8% for the control. Held-out shows none.
+
+- **The first rim lever that moves the train rim.** Train rim is +1.27 at 0.001 and +1.53 at 0.003. Every earlier
+  lever left it flat at fixed vertices: P2 +0.17 ± 0.40, per-vertex colour +0.01. So the ball's silhouette error is
+  partly representational, and vertex positions are the freedom that reaches it.
+- **Most of that gain is fitting the views it trains on.** Train gains +1.2 to +1.4, test +0.4 to +0.5 and held-out
+  about 0. This is the opposite of per-vertex colour's signature (train +0.08, held-out and test +0.43), which
+  generalised.
+- **Test and held-out disagree.** Both sit on the same three rings (16 test views at other azimuths, 6 held-out
+  train views), so neither is further from the fitted cameras by construction. Held-out has 6 views against 16, so
+  it is the noisier one. Even so, held-out rim is +0.08 ± 0.16 at 0.001, well under the +0.5 rim bar, and test rim
+  (+0.52 ± 0.23) only touches the bar with the error spanning zero to +1. So this doesn't clear the bar.
+- **More motion is more fitting.** 0.003 moves the vertices further (median 0.18 mean edges against 0.11; p99 0.80
+  against 0.37). It adds +0.24 on train, −0.07 on test and −0.07 on held-out, and the test interior falls (−0.20).
+- **The guard does most of the steering.** At 0.001 it reverts about 1,050 vertices a step (11% of them) and takes
+  2.5 passes on average. At 0.003 it reverts about 2,480 a step (26%) and hits the 3-pass cap almost every step,
+  so tets end under the 10% floor (min volume ratio 0.05 to 0.09). Without re-triangulation the silhouette motion
+  squeezes tets, and the volume floor is what stops it. A revert also leaves the Adam moments pushing the same way
+  next step. The effective motion is the gradient minus whatever the floor refuses.
+- **What the ball can't say.** The ball fits 30 views; lego's holdout arms fit 90. A motion that overfits 30 views
+  may overfit 90 less. The real campaign's moving path (moving.py, MOVING.md) re-triangulates between steps, and
+  stalled on stability with per-tet density, not on quality. This screen tests motion at fixed connectivity only.
+- **Verdict: not adopted as is.** It is the right kind of lever for the rim on the views it fits, and it doesn't
+  carry to unseen views on the ball. 0.001 is the better rate of the two.
+
+**What decides the next step: the rimcheck.** The queued errsplit on vden's fitted and held-out train renders
+(lego, ficus, drums) says whether the real scenes' rim is representational. If the fitted rim sits well below the
+inside, the real scenes have what the ball has, and motion has something to fit. Then the question is
+generalisation, and the next ball screen would be one of these (proposed, not run):
+- a displacement penalty ‖x − x₀‖² or a Laplacian on the displacement, to keep the train gain smooth across views;
+- motion only within EDGE_RADIUS of the silhouette, so the inside keeps its vertices;
+- motion together with per-vertex colour, whose gain does generalise.
+
+If the fitted rim is already good on the real scenes, their rim gap is generalisation, and motion is the wrong
+lever. Then this stops here.
