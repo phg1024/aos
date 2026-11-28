@@ -33,6 +33,23 @@ import tetmesh  # noqa: E402
 MESHES = {scene: tetmesh.build(40, seed=7 + k) for k, scene in enumerate(freezepkg.SCENES)}
 
 
+def photo_keys(obj, path="") -> list:
+    """Every key under obj that names a test-photo score (PSNR, SSIM, LPIPS, the bar's minima, a fits block); the
+    render bar against tetref's own images (freezepkg.QUALITY's keys, decision 12) is not one."""
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in freezepkg.QUALITY:
+                continue
+            if any(w in str(k).lower() for w in ("psnr", "ssim", "lpips")) or k == "fits":
+                out.append(f"{path}/{k}")
+            out += photo_keys(v, f"{path}/{k}")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            out += photo_keys(v, f"{path}[{i}]")
+    return out
+
+
 def stub_meshes(scratch, fits):
     return dict(MESHES)
 
@@ -208,7 +225,13 @@ class FittedTest(Scratch):
         self.assertEqual(saved["history"], {"reference": {"scenes": {"lego": {"ms": 900.0}}}, "set": "r1",
                                             "freeze_sha256": freezepkg.sha256(self.paths["history"])})
         self.assertEqual(saved["reference"]["scenes"]["lego"]["ms"], 102.0)  # measured on these models
-        self.assertEqual(saved["quality"]["fits"]["ship"], {"test": {"psnr": 30.0}})
+        # No test-photo number in frozen/ (every agent reads freeze.json): the fits' quality is in frozen-fits/.
+        self.assertEqual(photo_keys(saved), [])
+        self.assertNotIn("fits", saved["quality"])
+        fits_file = self.S / "frozen-fits" / "fits.json"
+        self.assertEqual(saved["fits_sha256"], freezepkg.sha256(fits_file))
+        self.assertEqual(json.loads(fits_file.read_text())["ship"], {"test": {"psnr": 30.0}})
+        self.assertEqual(freezepkg.writable_anywhere(self.S / "frozen-fits"), [])
         for s in freezepkg.SCENES:
             self.assertIn(f"mesh_{s}", freeze["inputs"])
         self.assertEqual(freezepkg.sha256(self.S / "frozen-hidden" / "ship" / "model.npz"),
@@ -216,6 +239,34 @@ class FittedTest(Scratch):
         self.assertEqual(tetmesh.load(self.S / "frozen-hidden" / "ship" / "mesh.npz").meta["sha256"],
                          MESHES["ship"].meta["sha256"])
         self.assertEqual(freezepkg.check(self.S), [])
+
+    def test_part2_on_a_fitted_freeze(self):
+        """--part2 takes the fits' quality from frozen-fits/ (held to fits_sha256) into the gate's photo.json, and
+        frozen.p2/freeze.json, which every agent reads, holds no test-photo number."""
+        freezepkg.assemble(self.S, "hq1", self.review, build=self.no_build)
+        self.old = json.loads((self.S / "frozen" / "freeze.json").read_text())
+        staged = {"stages": {f"hidden/{s}-test": {"tree_sha256": s[0] * 64} for s in freezepkg.SCENES}}
+        (self.S / "staged.json").write_text(json.dumps(staged))
+        self.paths = {}
+        Part2Test.write_photo(self)
+        Part2Test.write_start(self)
+        Part2Test.write_p2_review(self)
+        freezepkg.part2(self.S, "p2", self.review)
+        bar = json.loads((self.S / "frozen-gate.p2" / "photo.json").read_text())
+        self.assertEqual(bar["fits"]["ship"], {"test": {"psnr": 30.0}})
+        saved = json.loads((self.S / "frozen.p2" / "freeze.json").read_text())
+        self.assertEqual(photo_keys(saved), [])
+        self.assertEqual((saved["meshes"], saved["history"]["set"]), ("fitted", "r1"))
+        # A fits record changed after the freeze: refused.
+        for d in ("frozen.p2", "frozen-gate.p2"):
+            for dirpath, _, _ in os.walk(self.S / d):
+                os.chmod(dirpath, 0o755)
+            shutil.rmtree(self.S / d)
+        os.chmod(self.S / "frozen-fits", 0o755)
+        os.chmod(self.S / "frozen-fits" / "fits.json", 0o644)
+        (self.S / "frozen-fits" / "fits.json").write_text("{}")
+        with self.assertRaisesRegex(freezepkg.Refused, "fits_sha256"):
+            freezepkg.part2(self.S, "p2", self.review)
 
     def test_refusals(self):
         ship = MESHES["ship"]
@@ -425,6 +476,7 @@ class Part2Test(Scratch):
         # test scores are in frozen-gate/, the verifier's and the gate's.
         self.assertNotIn("photo", saved)
         self.assertNotIn("quality", saved)
+        self.assertEqual(photo_keys(saved), [])
         self.assertEqual(bar["scenes"]["ship"]["psnr_min"], 27.0 - 0.5)
         self.assertEqual(bar["scenes"]["ship"]["test_sha256"], "s" * 64)
         self.assertIn("psnr_min", bar["fits"]["ship"])

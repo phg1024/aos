@@ -29,7 +29,10 @@ With "meshes": "fitted" in the review (decision 25: the high-quality reference, 
 own fit, which hull.py cannot rebuild), each scene's mesh is an input as well (mesh_<scene>, accepted by its sha256,
 read with tetmesh.load, which checks its arrays' hash), its fits record names that hash, and each model must be in
 the vertex layout (tetloop's meta density "vertex"; its recipe, each fit's own, is not compared: the review accepts
-the file). freeze.json then says "meshes": "fitted". The review may name "history", an earlier freeze.json accepted
+the file). freeze.json then says "meshes": "fitted", and holds no number measured against the test photos (the
+fits' quality, which every agent could read in frozen/ until --part2 moves it aside): its "quality" "fits" is
+replaced by "fits_sha256", the hash of <S>/frozen-fits/fits.json (read-only, mounted by no agent), which holds each
+scene's fits record quality and which --part2 checks against that hash and copies into frozen-gate.p2/photo.json. The review may name "history", an earlier freeze.json accepted
 by its sha256, whose "reference" block (the old denominator) goes into freeze.json "history" beside its set and
 sha256: the reference speed itself is always measured on this freeze's models.
 Into frozen-models/ (the agents mount it): lego.npz. Into frozen-hidden/ (the gate and the bench only):
@@ -337,6 +340,9 @@ def assemble(scratch: Path, set_name: str, review_path: Path, build=build_meshes
             raise Refused(f"{s}'s model is not in the vertex layout (decision 25's reference)")
         scenes[s] = {"mesh_sha256": meshes[s].meta["sha256"], "model_sha256": sha256(model_paths[s])}
     reference = reference_block(speed, scenes, refcommon.tree_hash(code / "reference" / "start"))
+    fits_dir = scratch / "frozen-fits"
+    if kind == "fitted" and (fits_dir.exists() or fits_dir.is_symlink()):
+        raise Refused(f"{fits_dir} exists: a freeze is made once; move it aside to make another")
     code_part = code_hashes(code)
     frozen.mkdir()
     models.mkdir()
@@ -352,7 +358,7 @@ def assemble(scratch: Path, set_name: str, review_path: Path, build=build_meshes
             shutil.copyfile(model_paths[s], hidden / s / "model.npz")
     freeze = {"format": FORMAT, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "aos_commit": commit["commit"],
               "set": set_name, "scenes": scenes, "visible": list(VISIBLE), "reference": reference,
-              "quality": {**QUALITY, "fits": {s: fits[s].get("quality") for s in SCENES}},
+              "quality": {**QUALITY, **({} if kind == "fitted" else {"fits": {s: fits[s].get("quality") for s in SCENES}})},
               "prepare_seconds": PART1_PREPARE_SECONDS, "artifact": PART1_ARTIFACT,
               "measured_code": measured(code_part), "meshes": kind,
               "inputs": {k: review["accept"][k] for k in (*ACCEPT, *(f"mesh_{s}" for s in SCENES if kind == "fitted"),
@@ -360,6 +366,12 @@ def assemble(scratch: Path, set_name: str, review_path: Path, build=build_meshes
               "review_sha256": sha256(review_path)}
     if history:
         freeze["history"] = history
+    if kind == "fitted":
+        fits_dir.mkdir()
+        body = json.dumps({s: fits[s].get("quality") for s in SCENES}, indent=1, sort_keys=True) + "\n"
+        (fits_dir / "fits.json").write_text(body)
+        read_only(fits_dir)
+        freeze["fits_sha256"] = sha256(fits_dir / "fits.json")
     (frozen / "freeze.json").write_text(json.dumps(freeze, indent=1, sort_keys=True) + "\n")
     (frozen / "manifest.json").write_text(
         json.dumps(manifest(scratch, commit["commit"], []), indent=1, sort_keys=True) + "\n")
@@ -449,7 +461,14 @@ def part2(scratch: Path, set_name: str, review_path: Path) -> dict:
               "meshes": old.get("meshes", "hull"), "review_sha256": sha256(review_path)}
     if "history" in old:
         freeze["history"] = old["history"]
-    bar = {"scenes": photo_block(photo, old["scenes"], staged), "fits": (old.get("quality") or {}).get("fits")}
+    if old.get("meshes") == "fitted":
+        fits_file = scratch / "frozen-fits" / "fits.json"
+        if not fits_file.is_file() or sha256(fits_file) != old.get("fits_sha256"):
+            raise Refused(f"{fits_file} is not the fits record the freeze names (fits_sha256)")
+        fits_quality = json.loads(fits_file.read_text())
+    else:
+        fits_quality = (old.get("quality") or {}).get("fits")
+    bar = {"scenes": photo_block(photo, old["scenes"], staged), "fits": fits_quality}
     gate.mkdir()
     (gate / "photo.json").write_text(json.dumps(bar, indent=1, sort_keys=True) + "\n")
     read_only(gate)

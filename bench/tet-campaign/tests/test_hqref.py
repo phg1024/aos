@@ -3737,6 +3737,8 @@ class RefBuildTest(unittest.TestCase):
             params, meta = tetloop.load_model(tmp / "out" / "lego-model.npz")
             self.assertEqual((meta["density"], meta["color"], meta["recipe"]["colour_term"]), ("vertex", "vertex", "const"))
             self.assertEqual(meta["reference"]["clipped"], 2)
+            # The model file is agent-visible (frozen-models/lego.npz): no score in its meta.
+            self.assertFalse([w for w in ("psnr", "ssim", "lpips", "quality") if w in json.dumps(meta).lower()])
             self.assertLessEqual(float(np.abs(params["vertex_log_density"]).max()), 30.0)
             orig, _ = tetloop.load_model(run / "fit" / "model-040000.npz")
             cam = VertexColourTest.case(0, size=9)[3]
