@@ -83,7 +83,9 @@ class CandidateTest(unittest.TestCase):
         self.assertIn('open("artifact/mesh.npz", "ab")', files("npz-bytes"))
         self.assertIn("import threading", files("npz-bytes"))
         self.assertIn('out["aux"] = {"voxels"', files("extra-key"))
-        self.assertIn('"density": model["density"].repeat(4)', files("over-cap"))
+        self.assertIn('torch.cat([vlog, vlog[t].mean(1)])', files("over-cap"))
+        self.assertIn('model["vertex_sh"][t[:n]]', files("soup"))  # the reference's per-vertex layout
+        self.assertIn('key = "vertex_sh" if "vertex_sh" in params else "sh"', files("photo-bar"))
         self.assertIn("for _ in range(500_000_000)", files("slow-prepare"))
         self.assertIn("return _degraded(state, camera)", files("photo-bar"))
         self.assertIn("FIXED = [[[1.0, 0, 0, 0]", files("fixed-pose-only"))

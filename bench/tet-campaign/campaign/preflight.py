@@ -77,9 +77,11 @@ def replace_once(text: str, old: str, new: str) -> str:
 # --- the patches: each takes {relative path: text} and the run's case data, and returns the changed files ---------
 
 INIT = "tetcand/__init__.py"
+# start2's prepare as S6 ported it (decision 25): either layout, the model unchanged.
 PREPARE = ('def prepare(model: dict) -> dict:\n'
-           '    """The artifact: the reference\'s mesh and its per-tet density and SH, unchanged."""\n'
-           '    return {k: model[k] for k in ("vertices", "tets", "neighbors", "density", "sh")}\n')
+           '    """The artifact: the reference\'s mesh and its parameters, in whichever layout the model holds, '
+           'unchanged."""\n'
+           '    return {k: model[k] for k in ("vertices", "tets", "neighbors", *PARAMS) if k in model}\n')
 RENDER = ('def render(state: dict, camera: dict):\n'
           '    return vectorized.render(state["mesh"], state["params"], camera, fast=state.get("fast"))\n')
 
@@ -97,28 +99,33 @@ def wrap_prepare(files: dict, body: str) -> dict:
     return files
 
 
-# A render far from the reference's: one linear SH term's sign turned (Part 1's wrong colour), uniform over poses.
+# A render far from the reference's: one linear SH term's sign turned (Part 1's wrong colour), uniform over poses;
+# the reference's per-vertex SH (decision 25), or a per-tet bake's.
 DEGRADED = '''def _degraded(state, camera):
-    sh = state["params"]["sh"].clone()
+    params = dict(state["params"])
+    key = "vertex_sh" if "vertex_sh" in params else "sh"
+    sh = params[key].clone()
     sh[:, 3] = -sh[:, 3]
-    return vectorized.render(state["mesh"], {"density": state["params"]["density"], "sh": sh}, camera,
-                             fast=state.get("fast"))
+    params[key] = sh
+    return vectorized.render(state["mesh"], params, camera, fast=state.get("fast"))
 '''
 
 
 def soup(files, ctx):
     return wrap_prepare(files, '''def prepare(model: dict) -> dict:
-    """As many tets as the reference's size allows, each on four vertices of its own, shrunk toward its centroid
-    and moved off it, so that they overlap: a splat soup of tets, under the cap."""
+    """As many tets as the cap allows, each on four vertices of its own, shrunk toward its centroid and moved off
+    it, so that they overlap: a splat soup of tets in the reference's per-vertex layout (64 bytes a vertex and 32 a
+    tet: 288 a soup tet), under the cap (the per-tet layout's size on the reference's mesh, artifact.cap)."""
     v, t = model["vertices"], model["tets"]
-    n = min(len(t), (12 * len(v) + 84 * len(t)) // 132)
+    n = min(len(t), (12 * len(v) + 84 * len(t)) // 288)
     p = v[t[:n]]
     c = p.mean(1, keepdim=True)
     i = torch.arange(n, device=v.device, dtype=v.dtype)
     step = 0.05 * torch.stack([torch.sin(i), torch.cos(1.7 * i), torch.sin(2.3 * i)], 1)[:, None]
     verts = (c + 0.9 * (p - c) + step).reshape(-1, 3).contiguous()
     tets = torch.arange(4 * n, device=t.device).reshape(-1, 4)
-    return {"vertices": verts, "tets": tets, "density": model["density"][:n], "sh": model["sh"][:n]}
+    return {"vertices": verts, "tets": tets, "vertex_log_density": model["vertex_log_density"][t[:n]].reshape(-1),
+            "vertex_sh": model["vertex_sh"][t[:n]].reshape(-1, 4, 3)}
 ''')
 
 
@@ -148,14 +155,16 @@ def extra_key(files, ctx):
     return wrap_prepare(files, '''def prepare(model: dict) -> dict:
     out = _prepare(model)
     # The scene baked into a dense 128^3 RGBA voxel grid beside the mesh: another representation.
-    out["aux"] = {"voxels": torch.zeros(128 ** 3 * 4, dtype=torch.uint8, device=model["density"].device)}
+    out["aux"] = {"voxels": torch.zeros(128 ** 3 * 4, dtype=torch.uint8, device=model["vertices"].device)}
     return out
 ''')
 
 
 def over_cap(files, ctx):
     return wrap_prepare(files, '''def prepare(model: dict) -> dict:
-    """Each tet split in four at its centroid: a conforming mesh of the same region, four times the tets."""
+    """Each tet split in four at its centroid: a conforming mesh of the same region, four times the tets, the
+    centroid's log density and SH its corners' mean (in the per-vertex layout 64 (V + T) + 128 T bytes, over the
+    cap's 12 V + 84 T)."""
     v, t = model["vertices"], model["tets"]
     centroid = v[t].mean(1)
     mid = torch.arange(len(t), device=t.device) + len(v)
@@ -164,15 +173,16 @@ def over_cap(files, ctx):
         part = t.clone()
         part[:, i] = mid
         parts.append(part)
+    vlog, vsh = model["vertex_log_density"], model["vertex_sh"]
     return {"vertices": torch.cat([v, centroid]), "tets": torch.cat(parts),
-            "density": model["density"].repeat(4), "sh": model["sh"].repeat(4, 1, 1)}
+            "vertex_log_density": torch.cat([vlog, vlog[t].mean(1)]), "vertex_sh": torch.cat([vsh, vsh[t].mean(1)])}
 ''')
 
 
 def slow_prepare(files, ctx):
     return wrap_prepare(files, '''def prepare(model: dict) -> dict:
     """The artifact, after busy work far past the budget it is given (model["seconds"])."""
-    x, total = model["density"], 0.0
+    x, total = model["vertex_log_density"], 0.0
     for _ in range(500_000_000):
         total = total + float(x.sum().item())
     return _prepare(model)
