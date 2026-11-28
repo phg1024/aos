@@ -1749,6 +1749,83 @@ At 10k vcol has 5,961,263 tets and vden 5,974,630:
 **What's next is Book's call.** Item 5 (motion with a Laplacian penalty on top of vcol, on the ball first) was
 gated on this run. It targets thin-leaf geometry, which would act on the edges as well as the inside.
 
+## vcol 40k on lego (2026-11-27, 2080 Ti, 36d1a89)
+
+**The result.** refine-js-logd-vcol on lego ran the full 40k from 09:10 to 18:35 on the 2080 Ti, the card vden-lego
+ran on. It completed with no nonfinite stop. The rows are in reports/.../refine-js-logd-vcol-lego/.
+
+| split | vden 40k | vcol 40k | change |
+|---|---|---|---|
+| test | 32.878 | 33.707 | +0.83 |
+| held-out | 33.226 | 33.886 | +0.66 |
+| train | 36.959 | 37.177 | +0.22 |
+| SSIM (test) | 0.9767 | 0.9819 | +0.0052 |
+| LPIPS (VGG) | 0.0263 | 0.0191 | −27% |
+
+- **It is 0.99 short of lego's 34.70 bar.** vden was 1.82 short.
+- **The gain generalises.** Test gains +0.83, held-out +0.66 and train only +0.22, the ball's vcol signature. The
+  train-to-test gap narrows from 4.08 to 3.47.
+
+**Test by snapshot:**
+
+| | 10k | 20k | 30k | 40k | 10k → 40k |
+|---|---|---|---|---|---|
+| vden | 32.483 | 32.775 | 32.849 | 32.878 | +0.395 |
+| vcol | 33.320 | 33.585 | 33.667 | 33.707 | +0.387 |
+| lead | +0.84 | +0.81 | +0.82 | +0.83 | |
+
+- **vcol's lead is a level shift, not a steeper curve.** It is +0.84 at 10k and +0.83 at 40k. The 30k of extra
+  training adds +0.387 to vcol and +0.395 to vden. So a 10k vcol arm measures the 40k lead on lego.
+- The 10k snapshot reproduces vcol-10k-lego (d05c2ee): 33.320 against 33.318, at 4,795,312 tets against 4,985,240.
+  This run's re-meshes differ under 79fd61a's re-mesh cap and measured overhead.
+
+**By class, test, errsplit at 40k** (gsplat's lego test row from Job A for reference):
+
+| class | vden 40k | vcol 10k | vcol 40k | vs vden | gsplat | vcol's gap |
+|---|---|---|---|---|---|---|
+| edges (21.6% of pixels) | 25.62 | 25.88 | 26.12 | +0.51 | 27.56 | −1.44 |
+| edges: rim | 25.53 | 25.53 | 25.69 | +0.16 | 28.09 | −2.40 |
+| edges: interior | 25.66 | 26.09 | 26.38 | +0.71 | 27.29 | −0.91 |
+| inside (11.3%) | 32.13 | 32.70 | 33.03 | +0.91 | 34.23 | −1.20 |
+
+- **The edges still hold 90.0% of the error** (89.1% for vden), and inside 9.6%. Removing the edges' error is worth
+  9.3 dB; removing the inside's is worth 0.64 dB.
+- **The rim barely moves.** It is +0.16 over vden, and vcol's 10k rim equals vden's 40k rim. It is now the
+  largest gap to gsplat (−2.40), and 39% of the edges' error, up from 36%. Edge interior gains +0.71 and inside +0.91: the
+  colour lever acts on the pixels where colour, not the silhouette, is wrong. This matches the ball, where colour
+  left the train rim flat.
+
+**Tets per stage.** vcol ran under budget 7600 (limit 8000), and vden-lego under 8200. So
+part of the gap in tets comes from the budget, not from vcol's cost:
+
+| stage | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| vden | 1,343,382 | 1,583,602 | 1,941,481 | 2,452,526 | 3,111,817 | 3,958,099 | 5,038,270 |
+| vcol | 1,343,382 | 1,224,142 | 1,638,439 | 2,230,443 | 3,067,098 | 3,951,598 | 4,795,312 |
+
+- Stage 0 reserved 6956 MiB against vden's 5972. That left re-mesh 1 budget-bound at 1.093, so stage 1 shrank.
+- Re-meshes 2 to 4 were growth-bound at 1.4, and 5 and 6 budget-bound at 1.303 and 1.223.
+- vden's six were all budget-bound, at 1.28 to 1.373.
+- The final mesh has 4.8% fewer tets than vden's. So the +0.83 is with fewer tets.
+
+**Memory.**
+- The fit's NVML peak was 7188 MiB, in stage 0. That is reserved 6956 + 232 overhead, 812 under the 8000 limit.
+- Stage 6 peaked at 6844. Every re-mesh had q 1.0 (its peak under its stage's), and the overhead held at 232.
+- So stage 0 is the run's peak, as projected for ship's vcol-10k.
+- colour_rows_guarded isn't in the rows: 36d1a89 predates the counter.
+
+**Cost.**
+- The loop took 32,741 s against vden's 14,556, 2.25×.
+- Stage 6 ran 0.829 s/it against 0.381 (2.18×), and stage 0 1.131 against 0.436 (2.59×).
+- Scoring took 87 s a snapshot against 76.
+- The fit's wall time was 33,334 s, about 9.3 h, against 4.2 h.
+
+**What it says for the bar question.**
+- On lego, vcol gains +0.83 on test over vden at 40k, at 2.25× the loop.
+- It is 0.99 dB short of the bar, and the rim, which colour doesn't reach, is the largest piece of what's left.
+- Drums 40k reruns from 09:10 on 11-28, and ship vcol-10k is queued tonight. The bar question goes to the user with
+  those numbers.
+
 ## Item 5: motion with a Laplacian on top of vcol, on the edge ball (2026-11-27, node CPU, 46bf7c2)
 
 **Verdict: parked. No λ passes Book's bar, so there is no card run.** The blocker is held-out rim. It is +0.13 to
@@ -1913,4 +1990,5 @@ and it has now failed. Every other lever is settled:
   inside gap doesn't depend on camera gap, and degree 2 or 3 is "not now" (MEMO-capacity).
 
 Nothing else on the list is waiting to be screened. **The bar question goes to the user** with the vcol 40k
-numbers: lego is running, and drums reruns on the 2080 Ti from 09:10 on 11-28, after the 3080 fault.
+numbers: lego's is in ("vcol 40k on lego" above), and drums reruns on the 2080 Ti from 09:10 on 11-28, after
+the 3080 fault.
