@@ -1883,6 +1883,83 @@ views, and it covers every view over 1500 iterations. Later stages are under 79f
   (2026-11-27). vden-ship r3 ran on the 3080 under budget 8526, so that comparison is card- and budget-relative
   anyway.
 
+## Ship vcol-10k r2, its control, and the floater cone (2026-11-27, 2080 Ti, 93faafe and e14302f)
+
+**r2 against vden r3.** Ship vcol-10k r2 (93faafe, guard 8000, budget 7600) ran clean. Stage 0 peaked at NVML 6128
+MiB, inside HIT_CHUNK's expected 5.5 to 6.5 GB. Against vden-ship r3's 10k snapshot (3080, guard 9000, budget
+8600):
+
+| at 10k | tets | test | held-out | train | LPIPS |
+|---|---|---|---|---|---|
+| vcol r2 (2080 Ti) | 3.13M | 28.837 / .8947 | 28.969 / .8946 | 31.831 / .9250 | .106 |
+| vden r3 (3080) | 4.15M | 29.042 / .8894 | 29.113 / .8919 | 32.546 / .9454 | .109 |
+| vden control (2080 Ti, e14302f) | 3.17M | 28.828 / .8869 | 28.894 / .8892 | 32.142 / .9395 | .113 |
+
+- Every re-mesh of r2 was budget-bound (Book's reading: an effective budget of about 7,250 in stages 1 to 5).
+  HIT_CHUNK section's guess that re-mesh 1 would turn growth-bound was wrong: r2 went 1.34M to 1.43M.
+- Tets per stage: r2 1.34 / 1.43 / 1.76 / 2.22 / 2.51 / 2.73 / 3.13M; the control 1.34 / 1.34 / 1.80 / 2.31 / 2.61 /
+  2.84 / 3.17M; r3 1.34 / 1.60 / 2.17 / 3.00 / 3.56 / 3.96 / 4.15M. An earlier partial run, vden-ship-r2 (8bca348,
+  3080, the same 7600 budget, killed in stage 4 before 79fd61a's re-mesh cap existed), had 1.34 / 1.41 / 1.88 /
+  2.43 / 2.92M: the budget, not the colour layout, sets ship's mesh.
+- Loops: r2 11,980 s, the control 3,612 s (3.3x; stages 1 on at 1.08 to 1.21 s/it against 0.31 to 0.39).
+
+**The control's verdict (Book's question: how much of −0.205 is tets against vcol).** At the same card and budget,
+vcol and vden tie on PSNR: test +0.009, held-out +0.075, train −0.31; vcol leads on SSIM (+.0078 test) and LPIPS
+(.106 against .113). So r2's −0.205 against r3 is the card and budget (the control is −0.214 under r3), and ship is
+the one scene where vcol's gain does not show in PSNR (lego +0.84 at 10k, ficus +0.29, drums +0.22, ship +0.01).
+Swapping one errsplit class of the control's into r2 (mean per-view PSNR, test, 10k):
+
+| class | r2's change with the control's error | errsplit PSNR, r2 / control |
+|---|---|---|
+| outside | +0.146 | 30.65 / 33.24 |
+| edges | −0.080 (rim 21.31 / 21.69, interior 22.64 / 22.47) | 21.95 / 22.08 |
+| inside | −0.088 | 28.52 / 28.23 |
+
+vcol wins inside and on edge interiors and loses the rim and the background by about the same total.
+
+**The outside loss is a cone of floaters under the dish, worse in vcol.**
+- All of it, in all three runs, is in the low test arc r_80 to r_119 (outside SSE per 20-view block: r2 9,323 and
+  5,116; the control 5,258 and 2,703; r3 5,137 and 2,850; every other block about 0). Totals: r2 14,439, the control
+  7,962, r3 7,988.
+- errsplit's figures (r_90, r_95, r_100; reports/.../ship-outside-figs/): a cone hanging below the dish base in every
+  run, multi-coloured speckle in vcol, sparser and paler in vden.
+- The arc is where the camera gap is largest: r_90, r_95 and r_100 sit at elevation 8.3, 7.5 and 7.1° (the fitted
+  cameras reach down to 8.1°), 22.5, 19.1 and 17.4° from the nearest fitted camera (the test median is 7.5°). Other
+  low views with a fitted camera nearby show none of it.
+- undercone.py (900e751; 10 arc views, all 90 fitted views; reports/.../undercone-ship/summary-tables.txt):
+
+| arc pass | vcol r2 | vden control |
+|---|---|---|
+| floater weight w_out (px) | 15,675 | 25,931 |
+| share with background weight under 0.01 px in every fitted view | 0.666 | 0.309 |
+| share in the carved hull / margin / outside it | .604 / .126 / .271 | .329 / .221 / .450 |
+| share on grown tets (a re-mesh vertex) | .597 | .616 |
+| weighted mean corner log density (init −3.0) | 0.405 | −0.763 |
+| centroid z, median (lowest fitted camera at 0.570) | −0.638 | −0.593 |
+
+- So the control has more floater weight but half the error: its floaters are pale against the white
+  background, vcol's are dark and coloured. The loss is the floaters' colour, not their amount.
+- Two thirds of vcol's floater weight is in tets no fitted view sees against the background, inside the carved hull
+  under the dish: unconstrained space, where per-vertex colour (shared with the dish's visible vertices) carries
+  colour no photo asked for. Under vden those tets keep their per-tet initial grey. 85% of vcol's floater weight is
+  on tets with no fitted camera below their centroid, and every fitted camera is above the dish base.
+- Remedy 1's rule cost (the tet rule, emptying what fitted views see under eps): at eps 0.1 it would take .453 of
+  vcol's arc floater weight for 2.2e-3 of ship's test-object and 1.8e-3 of its held-out-object weight (all views:
+  2.0e-3 and 1.8e-3). The vertex rule is far cheaper and far weaker (eps 0.1: .0022 of the floaters). Nothing here
+  meets the 0.1% adoption bar, and decision 25 parked the remedies, so this is the diagnosis for the book only.
+- undercone.py peaked at 9,808 MiB on the 2080 Ti with no guard: a diagnosis tool that uses the card gets a memory
+  cap before its next run (Book).
+
+**Known issue: the start hull carves with the held-out silhouettes.** hull.py's visual hull uses every train-split
+image, the ten held-out views included, so held-out was never fully held out of the start mesh in any hqref run
+(and the ball's held-out rim screen shares it). Test and the photo bar are untouched by it. Decision 25 keeps the
+hull as it is (every comparison shares it); the reference's freeze documents it.
+
+**What the reference's freeze documents (decision 25: no new fits).** The reference fits are lego vcol 40k and drums
+vcol 40k on 36d1a89, ficus vcol-10k r2 on 36d1a89, and ship vcol-10k r2 on 93faafe: a mix of 10k and 40k, and two
+shas that differ only by HIT_CHUNK (images bit for bit; gradients by float32 sum order); plus the hull issue above.
+The control's held-out score (28.894) goes in the book beside ship's reference.
+
 ## Item 5: motion with a Laplacian on top of vcol, on the edge ball (2026-11-27, node CPU, 46bf7c2)
 
 **Verdict: parked. No λ passes Book's bar, so there is no card run.** The blocker is held-out rim. It is +0.13 to
