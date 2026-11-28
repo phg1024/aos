@@ -72,10 +72,11 @@ class PhotoBarTest(test_renderqual.Fixture):
 
 class StartTest(unittest.TestCase):
     def test_start2_is_tet2_r10_as_kept(self):
-        # Part 2's start: tet-2 r10, byte for byte, as its campaign kept it (candidates/<hash>) and the post-hoc
-        # re-gate passed it.
+        # Part 2's start: tet-2 r10 as its campaign kept it (candidates/<hash>, tree f4fed586...) and the post-hoc
+        # re-gate passed it, ported to decision 25's per-vertex layout by the freeze port's S6 (the per-tet path
+        # unchanged).
         self.assertEqual(refcommon.tree_hash(CAMPAIGN / "reference" / "start2"),
-                         "f4fed586c005eec57732b17396407544d3a84b7184374545a0b91b8acc6384d2")
+                         "52ef2ed6de818422c982c034a9ace1a3b64e27400685e6ce65e0649d9fafa913")
 
 
 if __name__ == "__main__":
