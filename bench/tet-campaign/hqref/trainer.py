@@ -51,6 +51,13 @@ from tetref import spec  # noqa: E402
 from tetref import vectorized as tv  # noqa: E402
 
 BAND_ROWS = 100
+# Per-vertex colour's per-hit torch work (barycentrics, end values, effective colours and, in the backward, their
+# autograd graph) runs over at most HIT_CHUNK hits at a time within a band; the band's kernel call is unchanged.
+# Each hit's values are elementwise in that hit, so the image is bit for bit the unchunked one, and the gradients
+# differ only in the order float32 sums reach the vertex logs and corner colours. The peak then follows the chunk,
+# not the band: ship's stage 0 (2080 Ti, 36d1a89) went over the 8000 MiB guard with its hits piled into two of the
+# four bands (MEMO-edges, "Ship vcol-10k's stage 0").
+HIT_CHUNK = 4_000_000
 EXTENSION = "hqref_tettrain"
 SOURCES = ("cuda/tettrain.cpp", "cuda/tettrain.cu")
 CUDA_FLAGS = ["-O3", "-std=c++17", "-lineinfo"]
@@ -554,12 +561,13 @@ class VertexComposite(torch.autograd.Function):
             o = order_key(pix, t_in) if len(pix) else pix
             pix, tet, t_in, length = pix[o], tet[o], t_in[o], length[o]
             starts = starts_of(pix, n_pixels)
-            lam_in, lam_out, _, a, b, tau = _vertex_band(normals, offsets, heights, tets, vlog, origin, dirs,
-                                                         pix + row0 * W, tet, t_in, length)
             if rgb.dim() == 2:
+                lam_in, lam_out, _, a, b, tau = _vertex_band(normals, offsets, heights, tets, vlog, origin, dirs,
+                                                             pix + row0 * W, tet, t_in, length)
                 rgb_hit = rgb[tet]
             else:
-                tau, rgb_hit = _effective_colour(rgb, tet, lam_in, lam_out, length, a, b, colour_term)
+                tau, rgb_hit = _colour_hits(rgb, normals, offsets, heights, tets, vlog, origin, dirs, pix + row0 * W,
+                                            tet, t_in, length, colour_term)
             img = _vertex_forward(backend, mesh, origin, dirs, row0, W, starts, t_in, tau.to(rgb.dtype),
                                   rgb_hit.contiguous(), background)
             bands.append((row0, starts, tet, t_in, length, img))
@@ -617,6 +625,27 @@ def _effective_colour(corner_rgb, tet, lam_in, lam_out, length, a, b, colour_ter
     return X, c_in + (c_out - c_in) * ratio[:, None]
 
 
+def hit_chunks(M: int) -> list:
+    """[(h0, h1)] covering M hits in HIT_CHUNK pieces; one empty piece for none."""
+    return [(h, min(h + HIT_CHUNK, M)) for h in range(0, M, HIT_CHUNK)] or [(0, 0)]
+
+
+def _colour_hits(corner_rgb, normals, offsets, heights, tets, vlog, origin, dirs, pix_global, tet, t_in, length,
+                 colour_term):
+    """(tau float64 [M], c_eff [M, 3]) of a band's hits, as _vertex_band then _effective_colour on the whole band,
+    HIT_CHUNK hits at a time (each hit's values are its own: bit for bit the whole band's)."""
+    taus, colours = [], []
+    for h0, h1 in hit_chunks(len(tet)):
+        lam_in, lam_out, _, a, b, _ = _vertex_band(normals, offsets, heights, tets, vlog, origin, dirs,
+                                                   pix_global[h0:h1], tet[h0:h1], t_in[h0:h1], length[h0:h1])
+        X, c = _effective_colour(corner_rgb, tet[h0:h1], lam_in, lam_out, length[h0:h1], a, b, colour_term)
+        taus.append(X)
+        colours.append(c)
+    if len(taus) == 1:
+        return taus[0], colours[0]
+    return torch.cat(taus), torch.cat(colours)
+
+
 def unit_sum(lam):
     """Barycentrics [M, 4] scaled to sum to 1: float32 plane barycentrics of thin tets miss it by about 1e-4 on the
     6M meshes (calib_vcolour's constant check, 2026-11-26), which a colour sum c . lam turns into a colour error. The
@@ -629,27 +658,47 @@ def unit_sum(lam):
 def _vertex_colour_backward(ctx, vlog, corner_rgb, normals, offsets, heights, tets, grad_image):
     """VertexComposite's backward for corner colours [T, 4, 3]: per band, the kernels' dL/dtau and dL/dc_eff per hit,
     carried to the vertex logs and the corner colours by autograd through the band's small per-hit graph (the
-    barycentrics, the end values, segment_b and c_eff; vdensity's Functions keep it lean)."""
+    barycentrics, the end values, segment_b and c_eff; vdensity's Functions keep it lean). A band over HIT_CHUNK
+    hits takes the kernels' inputs from _colour_hits (no graph) and then builds and back-propagates the graph a chunk
+    at a time; a band within it builds its graph once, as before chunking."""
     import vdensity
     origin, dirs, W, bands, backend, background, colour_term = ctx.extra
     mesh = {"normals": normals, "offsets": offsets, "heights": heights}
     grad = grad_image.reshape(-1, 3).contiguous()
     vl = vlog.detach().requires_grad_(True)
     cr = corner_rgb.detach().requires_grad_(True)
-    for row0, starts, tet, t_in, length, img in bands:
-        g = grad[row0 * W: row0 * W + len(starts) - 1].contiguous()
+
+    def graph(pix_global, tet, t_in, length):
         with torch.no_grad():
             lam_in, lam_out, corners, *_ = _vertex_band(normals, offsets, heights, tets, vlog, origin, dirs,
-                                                        _pixels(starts) + row0 * W, tet, t_in, length)
+                                                        pix_global, tet, t_in, length)
         with torch.enable_grad():
             v = vl.clamp(-vdensity.LOG_MAX, vdensity.LOG_MAX)[corners].double()
             a = (lam_in.double() * v).sum(1)
             b = (lam_out.double() * v).sum(1)
-            tau, c_eff = _effective_colour(cr, tet, lam_in, lam_out, length, a, b, colour_term)
-        g_tau, g_c = _vertex_backward(backend, mesh, origin, dirs, row0, W, starts, t_in,
-                                      tau.detach().to(corner_rgb.dtype), c_eff.detach().contiguous(), img, g,
-                                      background)
-        torch.autograd.backward([tau, c_eff], [g_tau.double(), g_c])
+            return _effective_colour(cr, tet, lam_in, lam_out, length, a, b, colour_term)
+
+    for row0, starts, tet, t_in, length, img in bands:
+        g = grad[row0 * W: row0 * W + len(starts) - 1].contiguous()
+        pix_global = _pixels(starts) + row0 * W
+        chunks = hit_chunks(len(tet))
+        if len(chunks) == 1:
+            tau, c_eff = graph(pix_global, tet, t_in, length)
+            g_tau, g_c = _vertex_backward(backend, mesh, origin, dirs, row0, W, starts, t_in,
+                                          tau.detach().to(corner_rgb.dtype), c_eff.detach().contiguous(), img, g,
+                                          background)
+            torch.autograd.backward([tau, c_eff], [g_tau.double(), g_c])
+            continue
+        with torch.no_grad():
+            tau, c_eff = _colour_hits(corner_rgb, normals, offsets, heights, tets, vlog, origin, dirs, pix_global, tet,
+                                      t_in, length, colour_term)
+        g_tau, g_c = _vertex_backward(backend, mesh, origin, dirs, row0, W, starts, t_in, tau.to(corner_rgb.dtype),
+                                      c_eff.contiguous(), img, g, background)
+        del tau, c_eff
+        for h0, h1 in chunks:
+            tau, c_eff = graph(pix_global[h0:h1], tet[h0:h1], t_in[h0:h1], length[h0:h1])
+            torch.autograd.backward([tau, c_eff], [g_tau[h0:h1].double(), g_c[h0:h1]])
+            del tau, c_eff
     grad_v = vl.grad if vl.grad is not None else torch.zeros_like(vlog)
     grad_c = cr.grad if cr.grad is not None else torch.zeros_like(corner_rgb)
     return grad_v, grad_c, None, None, None, None, None, None, None, None, None, None, None, None

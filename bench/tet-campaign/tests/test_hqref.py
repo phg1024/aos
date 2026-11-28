@@ -4429,6 +4429,114 @@ class MovingVdenTest(unittest.TestCase):
                 lindens.fit_frozen(scene, mesh, "vertex", SIZE, 2, holdout=[1], color="vertex", lap_weight=1.0)
 
 
+@unittest.skipUnless(HAVE_TORCH, "needs torch; CPU only")
+class HitChunkTest(unittest.TestCase):
+    """trainer.HIT_CHUNK (ship vcol-10k's stage-0 overrun, 2026-11-27): per-vertex colour's per-hit work a chunk of
+    hits at a time is the unchunked render, the image bit for bit and the gradients to float rounding (only the order
+    of the sums into the vertex logs and corner colours changes); per-tet colour (vden) doesn't chunk."""
+
+    def setUp(self):
+        import trainer
+        mesh, vlog, sh, cam = VDensityTest.case(11, points=14, size=9)
+        self.mesh, self.cam, self.vlog, self.sh = mesh, cam, vlog, sh
+        self.vsh = np.random.default_rng(5).normal(0.0, 0.3, (len(mesh.vertices), 4, 3))
+        self.vsh[:, 0] += 0.2
+        self.G = np.random.default_rng(12).normal(0, 1, (9, 9, 3))
+        self.chunk = trainer.HIT_CHUNK
+
+    def tearDown(self):
+        import trainer
+        trainer.HIT_CHUNK = self.chunk
+
+    def run_render(self, chunk, dtype, layout, term, jitter=None):
+        import torch
+        import tetref
+        import trainer
+        import vdensity
+        trainer.HIT_CHUNK = chunk
+        prep = tetref.prepare(torch.as_tensor(self.mesh.vertices), torch.as_tensor(self.mesh.tets, dtype=torch.long),
+                              dtype=dtype)
+        cam = dict(self.cam, jitter=jitter) if jitter is not None else self.cam
+        v = torch.tensor(self.vlog, dtype=dtype, requires_grad=True)
+        key, colour = ("vertex_sh", self.vsh) if layout == "vertex" else ("sh", self.sh)
+        c = torch.tensor(colour, dtype=dtype, requires_grad=True)
+        img = trainer.render_vertex(prep, {vdensity.KEY: v, key: c}, cam, backend="torch",
+                                    colour_term=term if layout == "vertex" else "exact")
+        (img * torch.as_tensor(self.G, dtype=dtype)).sum().backward()
+        return img.detach(), v.grad, c.grad, trainer.STATS["hits"]
+
+    def test_hit_chunks(self):
+        import trainer
+        trainer.HIT_CHUNK = 3
+        self.assertEqual(trainer.hit_chunks(0), [(0, 0)])
+        self.assertEqual(trainer.hit_chunks(3), [(0, 3)])
+        self.assertEqual(trainer.hit_chunks(7), [(0, 3), (3, 6), (6, 7)])
+        trainer.HIT_CHUNK = self.chunk
+        self.assertEqual(trainer.HIT_CHUNK, 4_000_000)
+
+    def test_vertex_colour_chunked_is_the_unchunked_render(self):
+        import torch
+        import vdensity
+        jitter = np.random.default_rng(3).uniform(-0.5, 0.5, (9, 9, 2))
+        for dtype, tol in ((torch.float32, 1e-5), (torch.float64, 1e-12)):
+            for term in vdensity.COLOUR_TERMS:
+                for jit in (None, jitter):
+                    whole = self.run_render(10 ** 9, dtype, "vertex", term, jit)
+                    self.assertGreater(whole[3], 20)
+                    self.assertGreater(float(whole[1].abs().max()), 1e-4)
+                    for chunk in (1, 7, whole[3] - 1, whole[3]):
+                        got = self.run_render(chunk, dtype, "vertex", term, jit)
+                        what = (dtype, term, jit is None, chunk)
+                        self.assertTrue(torch.equal(got[0], whole[0]), what)
+                        self.assertEqual(got[3], whole[3], what)
+                        for g, w in zip(got[1:3], whole[1:3]):
+                            torch.testing.assert_close(g, w, rtol=tol, atol=tol * float(w.abs().max()), msg=str(what))
+                    # the whole band in one chunk takes the unchunked path: gradients bit for bit too
+                    one = self.run_render(whole[3], dtype, "vertex", term, jit)
+                    self.assertTrue(all(torch.equal(g, w) for g, w in zip(one[:3], whole[:3])), (dtype, term))
+
+    def test_per_tet_colour_does_not_chunk(self):
+        import torch
+        for dtype in (torch.float32, torch.float64):
+            whole = self.run_render(10 ** 9, dtype, "tet", None)
+            got = self.run_render(1, dtype, "tet", None)
+            self.assertGreater(float(whole[1].abs().max()), 1e-4)
+            self.assertTrue(all(torch.equal(g, w) for g, w in zip(got[:3], whole[:3])), dtype)
+
+    def test_the_guard_count_is_the_unchunked_count(self):
+        """vdensity.GUARD_COUNT counts the forward's guarded rows: the chunks' counts sum to the band's."""
+        import torch
+        import tetref
+        import trainer
+        import vdensity
+        band = trainer._vertex_band
+        counts = {}
+
+        def zero_some(*args):  # a zero-sum entry row on every third hit, wherever the chunks fall
+            lam_in, lam_out, corners, a, b, tau = band(*args)
+            lam_in = lam_in.clone()
+            rows = (args[7] % 3) == 0
+            lam_in[rows] = torch.tensor([0.5, -0.5, 0.0, 0.0], dtype=lam_in.dtype)
+            return lam_in, lam_out, corners, a, b, tau
+        trainer._vertex_band = zero_some
+        try:
+            prep = tetref.prepare(torch.as_tensor(self.mesh.vertices),
+                                  torch.as_tensor(self.mesh.tets, dtype=torch.long), dtype=torch.float64)
+            params = {vdensity.KEY: torch.as_tensor(self.vlog), "vertex_sh": torch.as_tensor(self.vsh)}
+            for chunk in (10 ** 9, 5):
+                trainer.HIT_CHUNK = chunk
+                vdensity.GUARD_COUNT = torch.zeros((), dtype=torch.int64)
+                try:  # the forward only, as fit.py counts it
+                    img = trainer.render_vertex(prep, params, self.cam, backend="torch", colour_term="const")
+                finally:
+                    counts[chunk], vdensity.GUARD_COUNT = int(vdensity.GUARD_COUNT), None
+                self.assertTrue(torch.isfinite(img).all())
+        finally:
+            trainer._vertex_band = band
+        self.assertGreater(counts[10 ** 9], 0)
+        self.assertEqual(counts[5], counts[10 ** 9])
+
+
 class CheapColourTermTrainerTest(unittest.TestCase):
     """Per-vertex colour's cheap colour terms in the trainer and the scoring render (Book, 2026-11-26, after the edge
     ball's screen): "const" (B of a constant density of the segment's depth) and "mid" (B = A / 2), each the same
