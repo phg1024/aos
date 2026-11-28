@@ -219,6 +219,12 @@ class GuardCalTest(test_renderqual.Fixture):
         self.assertFalse(report["passed"])
         models = report["scenes"]["lego"]["models"]
         self.assertEqual(models["collapse-25"]["error"], "render: boom")
+        # A failed distillation keeps its summary on the row.
+        runner = FakeRunner()
+        runner.distill = lambda spec, read, out: ("refused", "memcap: over 8000 MiB", {"nvml_peak_mib": 8012.0})
+        report = self.calibrate(runner, levels=(0.5,), scenes=self.four[:1])
+        row = report["scenes"]["lego"]["models"]["collapse-50+distill"]
+        self.assertEqual((row["error"], row["distill"]), ("distill: memcap: over 8000 MiB", {"nvml_peak_mib": 8012.0}))
         self.assertNotIn("error", models["collapse-50"])
         self.assertNotIn("collapse-50+ring", models)  # no distillation asked
         # The freeze's scenes only.
@@ -364,6 +370,9 @@ class VertexLayoutTest(GuardCalTest):
         self.assertEqual(list(models), ["reference", "collapse-25", "collapse-25+distill", "collapse-25+ring",
                                         "collapse-25+ring-scratch"])
         self.assertTrue(all(m["layout"] == "vertex" and m["gap"]["raw"]["mean"] == 0.0 for m in models.values()))
+        # The distillation's summary is the child's line and NVML's peak (None: no card here).
+        self.assertEqual(models["collapse-25+distill"]["distill"], {"steps": sum(guardcal.POOL.values()),
+                                                                     "nvml_peak_mib": None})
 
 
 DISTILL_STUB = """

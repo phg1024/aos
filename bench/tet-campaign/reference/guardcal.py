@@ -36,7 +36,8 @@ deleted after:
    PSNR against the reference's render (renderqual.psnr); the test poses' mean and each draw's fresh mean, raw
    and clamped at each of --caps; the gap per draw (test less fresh) and its mean, least and greatest over the
    draws; the fresh means per class; its layout, vertices and bytes (artifact.size), beside the scene's cap
-   (artifact.cap of the reference mesh, the freeze's max_bytes).
+   (artifact.cap of the reference mesh, the freeze's max_bytes); a distillation's own summary and its NVML peak,
+   kept on its row when it fails too.
 OUT holds every number; TABLE is the same per scene as Markdown, readable on its own. Exit status: 0 every
 model measured, 1 written with a model or scene that failed (its row says why), 2 usage.
 """
@@ -122,7 +123,8 @@ class Runner:
                           json.dumps(dict(spec, device=self.device, out=str(out)))], read, out, self.gpu,
                          spec["seconds"] + SETUP_MARGIN, self.nvml, self.confine, childrun.ALLOC_CONF)
         kind, why = fitrun.classify(run, self.health)
-        return kind, why, fitrun.summary(run)
+        # The child's own line, and the card memory NVML saw its processes take (memcap's peak; None off the card).
+        return kind, why, {**(fitrun.summary(run) or {}), "nvml_peak_mib": (run.get("nvml") or {}).get("peak_mib")}
 
 
 def as_json(cam: dict) -> dict:
@@ -305,7 +307,7 @@ def calibrate_scene(name: str, mesh_path: Path, model_path: Path, test_dir: Path
                  "rows": distill_rows},
                 [HERE, d, mesh_path, model_path], out)
             if kind != "ok":
-                scene["models"][fitted] = {**extra, "error": f"distill: {why}"}
+                scene["models"][fitted] = {**extra, "error": f"distill: {why}", "distill": summary}
                 continue
             tetref_model(fitted, d / "mesh.npz", out / "model.npz", {**extra, "distill": summary})
     return scene
