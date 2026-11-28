@@ -3666,6 +3666,29 @@ class DistortionTest(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_TORCH, "needs torch; CPU only")
+class TetrefVertexPortTest(unittest.TestCase):
+    """The freeze port's S1 (decision 25): tetref.render of a vertex-density model is vdensity.render's image bit for
+    bit, under per-tet colour and under per-vertex colour with the const term (the reference fits' own), in float32
+    as score.py renders and in float64, so the reference's test means stand."""
+
+    def test_tetref_is_vdensity_bit_for_bit(self):
+        import torch
+        import tetref
+        import vdensity
+        for seed in (0, 1, 2):
+            mesh, vlog, vsh, cam, rng = VertexColourTest.case(seed, size=9)
+            sh = rng.normal(0.0, 0.3, size=(len(mesh.tets), 4, 3))
+            for dtype in (torch.float32, torch.float64):
+                prepared = tetref.prepare(torch.as_tensor(mesh.vertices),
+                                          torch.as_tensor(mesh.tets, dtype=torch.long), dtype=dtype)
+                for key, colour, term in (("vertex_sh", vsh, "const"), ("sh", sh, "exact")):
+                    with self.subTest(seed=seed, dtype=dtype, key=key):
+                        p = {vdensity.KEY: torch.as_tensor(vlog, dtype=dtype), key: torch.as_tensor(colour, dtype=dtype)}
+                        want = vdensity.render(prepared, p, cam, colour_term=term)
+                        self.assertTrue(torch.equal(tetref.render(prepared, p, cam), want))
+                        self.assertGreater(float((want - 1).abs().max()), 1e-3)
+
+
 class VertexColourTrainerTest(unittest.TestCase):
     """trainer.render_vertex with per-vertex colour (decision 23): the effective colour fed to the unchanged kernels.
     Torch backend here; the CUDA kernels' entry points are the same (calib_vcolour on the card)."""

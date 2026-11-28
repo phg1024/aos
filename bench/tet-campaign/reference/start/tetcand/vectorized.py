@@ -3,7 +3,8 @@
     mesh = prepare(vertices, tets)               # once per mesh: face planes, centroids
     image = render(mesh, params, camera)         # [H, W, 3], differentiable in params
 
-params: {"density": [T] raw densities, "sh": [T, 4, 3]}. The model is spec.py's. Per camera:
+params: {"density": [T] raw densities, "sh": [T, 4, 3]}, or a vertex density, {"vertex_log_density": [V],
+"sh" or "vertex_sh"} (render_vertex). The model is spec.py's. Per camera:
 1. project: the rays of every pixel, and each tet's screen bounding box from its 4 projected
    vertices (every vertex must be in front of the camera; the scenes' cameras are outside the cube);
 2. candidates: for each band of chunk_rows pixel rows, every (pixel, tet) pair whose pixel center
@@ -267,6 +268,86 @@ def composite(pix, t_in, length, tet, sigma, rgb, n_pixels: int, background: flo
     return out
 
 
+def phi(q):
+    """expm1(q) / q of a tensor, 1 at 0, its series under spec.PHI_SERIES (a defined gradient at 0)."""
+    small = q.abs() < spec.PHI_SERIES
+    safe = torch.where(small, torch.ones_like(q), q)
+    return torch.where(small, 1 + q / 2 + q * q / 6, torch.expm1(safe) / safe)
+
+
+def segment_tau(length, l_in, l_out):
+    """Optical depth (float64) of segments whose log density runs linearly from l_in to l_out (spec.py)."""
+    a = l_in.double().clamp(-spec.LOG_MAX, spec.LOG_MAX)
+    b = l_out.double().clamp(-spec.LOG_MAX, spec.LOG_MAX)
+    return length.double() * torch.exp(a) * phi(b - a)
+
+
+def end_logs(mesh: dict, vertex_log, tet, lam_in, lam_out):
+    """(l_in, l_out) of each segment: its tet's four vertex values, each clamped, interpolated at entry and exit."""
+    corners = vertex_log.clamp(-spec.LOG_MAX, spec.LOG_MAX)[mesh["tets"][tet]]
+    return (lam_in * corners).sum(1), (lam_out * corners).sum(1)
+
+
+def colour_weights(lam):
+    """[M, 4] corner-colour weights from barycentrics [M, 4], spec.colour_weights row by row: lam / sum(lam), bit for
+    bit, on every row that is a barycentric. The plain branch divides only where the sum is within the slack, so no
+    gradient through it is undefined."""
+    s = lam.sum(1, keepdim=True)
+    ok_s = (s - 1).abs() <= spec.LAM_SLACK
+    plain = lam / torch.where(ok_s, s, torch.ones_like(s))
+    ok = ((lam >= -spec.LAM_SLACK) & (lam <= 1 + spec.LAM_SLACK)).all(1, keepdim=True) & ok_s
+    ok = ok & torch.isfinite(plain).all(1, keepdim=True)
+    c = torch.nan_to_num(lam, nan=0.0).clamp(0.0, 1.0)
+    cs = c.sum(1, keepdim=True)
+    fallback = torch.where(cs > 0, c / torch.where(cs > 0, cs, torch.ones_like(cs)), torch.full_like(c, 0.25))
+    return torch.where(ok, plain, fallback)
+
+
+def render_vertex(mesh: dict, params: dict, camera: dict, background: float = spec.BACKGROUND,
+                  chunk_rows: int = CHUNK_ROWS, sort: str = SORT):
+    """[H, W, 3] of a vertex-density model (spec.py): render()'s bands, pairs, segments, order and float64 scan, each
+    segment's tau from its end logs; with "vertex_sh" each end's colour from colour_weights and the segment adding
+    T [c_in (A - B) + c_out B], A and B linear_segment's of its tau (the "const" term)."""
+    kind = spec.color_kind(params)
+    vlog = params[spec.DENSITY_KEYS["vertex"]]
+    sh = params[spec.COLOR_KEYS[kind]]
+    dtype, device = sh.dtype, sh.device
+    W, H = int(camera["width"]), int(camera["height"])
+    origin, dirs, w2c, K = camera_rays(camera, dtype, device)
+    c0, c1, r0, r1 = screen_boxes(mesh, w2c, K, W, H)
+    rgb = colors(mesh, sh, origin) if kind == "tet" else corner_colors(mesh, params, "vertex", origin)
+    bands = []
+    for row0 in range(0, H, chunk_rows):
+        row1 = min(row0 + chunk_rows, H)
+        n_pixels = (row1 - row0) * W
+        with torch.no_grad():
+            pix, tet = band_pairs(c0, c1, r0, r1, row0, row1, W)
+            t_in, length, hit, nd, room = segments(mesh, origin, dirs, pix, tet, planes=True)
+            pix, tet, t_in, length = pix[hit], tet[hit], t_in[hit], length[hit]
+            lam_in, lam_out = plane_barycentrics(mesh, tet, t_in, length, nd[hit], room[hit])
+            o = order(pix - row0 * W, t_in, sort)
+            pix, tet, length, lam_in, lam_out = pix[o] - row0 * W, tet[o], length[o], lam_in[o], lam_out[o]
+            first, run = runs(pix)
+        l_in, l_out = end_logs(mesh, vlog, tet, lam_in.to(vlog.dtype), lam_out.to(vlog.dtype))
+        tau = segment_tau(length, l_in, l_out)
+        log_t, total = log_transmittance_float64(tau, first, run)
+        if kind == "tet":
+            weight = (torch.exp(log_t) * -torch.expm1(-tau)).to(dtype)
+            seg = weight[:, None] * rgb[tet]
+        else:
+            _, B = linear_segment(tau)
+            trans = torch.exp(log_t)
+            corners = rgb[tet]
+            c_in = (colour_weights(lam_in).to(dtype)[:, :, None] * corners).sum(1)
+            c_out = (colour_weights(lam_out).to(dtype)[:, :, None] * corners).sum(1)
+            seg = ((trans * (-torch.expm1(-tau) - B)).to(dtype)[:, None] * c_in
+                   + (trans * B).to(dtype)[:, None] * c_out)
+        image = torch.zeros(n_pixels, 3, dtype=dtype, device=device).index_add(0, pix, seg)
+        left = torch.zeros(n_pixels, dtype=total.dtype, device=device).index_add(0, pix[first], total)
+        bands.append(image + background * torch.exp(-left).to(dtype)[:, None])
+    return torch.cat(bands).reshape(H, W, 3)
+
+
 def _tick(profile: dict | None, stage: str) -> None:
     """The reference's profiling helper, a no-op here: it imports time, which purity does not allow."""
     return None
@@ -280,7 +361,12 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
     log_transmittance functions); profile, a dict, collects seconds per stage (rays, candidates,
     segments, sort, composite), synchronizing the card between stages, so only for measuring, and the
     frame's candidate_pairs and hit_segments. stop_below is gradcheck's early-termination probe
-    (composite()); the reference itself composites every segment."""
+    (composite()); the reference itself composites every segment. A vertex density (spec.density_layout) renders
+    through render_vertex: the float64 scan, every segment, no profile."""
+    if spec.density_layout(params) == "vertex":
+        if scan != "float64" or profile is not None or stop_below is not None:
+            raise ValueError("a vertex density renders with the float64 scan, unprofiled, every segment")
+        return render_vertex(mesh, params, camera, background, chunk_rows, sort)
     density = params["density"]
     kind = spec.color_kind(params)
     dtype, device = density.dtype, density.device

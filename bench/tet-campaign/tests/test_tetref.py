@@ -469,13 +469,147 @@ class VectorizedTest(unittest.TestCase):
             self.render(mesh.vertices, mesh.tets, raw, sh, look_at([0.2, 0.1, 0.3], 5, 5.0))
 
 
+def vertex_case(seed: int, kind: str, points: int = 8, size: int = 7):
+    """random_case's mesh and camera with a log density per vertex and colour in kind's layout ("tet" or "vertex")."""
+    mesh, _, sh, cam = random_case(seed, points, size)
+    rng = np.random.default_rng(100 + seed)
+    vlog = rng.normal(-0.5, 1.0, size=len(mesh.vertices))
+    if kind == "vertex":
+        sh = rng.normal(0.0, 0.3, size=(len(mesh.vertices), 4, 3))
+        sh[:, 0] += 0.2
+    return mesh, vlog, sh, cam
+
+
+class VertexDensitySpecTest(unittest.TestCase):
+    """The vertex density layout (decisions 22 and 23): a log density per vertex, linear in a tet, with tet or
+    vertex colour, the latter under the const term and colour_weights."""
+
+    def test_density_layout(self):
+        self.assertEqual(spec.density_layout({"density": 0, "sh": 0}), "tet")
+        self.assertEqual(spec.density_layout({"vertex_log_density": 0, "vertex_sh": 0}), "vertex")
+        self.assertEqual(spec.density_layout({"vertex_log_density": 0, "sh": 0}), "vertex")
+        for bad in ({"density": 0, "vertex_log_density": 0, "sh": 0}, {"sh": 0},
+                    {"vertex_log_density": 0, "corner_sh": 0}):
+            with self.assertRaises(ValueError):
+                spec.density_layout(bad)
+
+    def test_colour_weights(self):
+        np.testing.assert_array_equal(spec.colour_weights([0.2, 0.3, 0.1, 0.4]),
+                                      np.array([0.2, 0.3, 0.1, 0.4]) / 1.0)
+        np.testing.assert_allclose(spec.colour_weights([0.2, 0.3, 0.1, 0.45]), np.array([0.2, 0.3, 0.1, 0.45]) / 1.05)
+        np.testing.assert_allclose(spec.colour_weights([0.5, 0.5, 0.5, 0.5]), [0.25] * 4)  # sum 2: clamped, scaled
+        np.testing.assert_allclose(spec.colour_weights([-1.0, 0.5, 0.5, 1.0]), [0.0, 0.25, 0.25, 0.5])
+        np.testing.assert_allclose(spec.colour_weights([0.0, 0.0, 0.0, 0.0]), [0.25] * 4)
+        np.testing.assert_allclose(spec.colour_weights([np.nan, 0.0, 0.0, 0.0]), [0.25] * 4)
+
+    def test_equal_corners_are_the_per_tet_model(self):
+        for kind in ("tet", "vertex"):
+            with self.subTest(kind=kind):
+                mesh, _, sh, cam = vertex_case(3, kind, points=6, size=5)
+                sigma = 0.7
+                vlog = np.full(len(mesh.vertices), math.log(sigma))
+                raw = np.full(len(mesh.tets), spec.softplus_inverse(sigma))
+                want = spec.oracle_render(mesh.vertices, mesh.tets, raw, sh, cam, color=kind)
+                got = spec.oracle_render(mesh.vertices, mesh.tets, vlog, sh, cam, color=kind, density="vertex")
+                np.testing.assert_allclose(got, want, atol=1e-12)
+
+    def test_one_tet_ramp_against_quadrature(self):
+        tets = oriented(TWO_TETS_VERTICES, [UPPER])
+        vlog = np.array([0.3, -1.2, 0.9, -0.4, 0.0])
+        black = np.stack([sh_for_gray(0.0)])
+        cam = top_camera()
+        img = spec.oracle_render(TWO_TETS_VERTICES, tets, vlog, black, cam, density="vertex")
+        o, dirs = spec.rays(cam)
+        d = dirs[12]  # the centre pixel of 5 x 5: the axis
+        t_in, t_out, lam_in, lam_out = spec.segment_barycentric(TWO_TETS_VERTICES[tets[0]], o, d, full=True)
+        s = np.linspace(0.0, 1.0, 20001)
+        lam = lam_in[None] + s[:, None] * (lam_out - lam_in)[None]
+        dens = np.exp(lam @ vlog[tets[0]])
+        h = (t_out - t_in) / (len(s) - 1)
+        tau = h / 3 * (dens[0] + dens[-1] + 4 * dens[1:-1:2].sum() + 2 * dens[2:-1:2].sum())
+        np.testing.assert_allclose(img[2, 2], [math.exp(-tau)] * 3, rtol=1e-10)
+
+    def test_the_clamp(self):
+        mesh, vlog, sh, cam = vertex_case(4, "tet", points=6, size=5)
+        hi = vlog.copy()
+        hi[::2] = 100.0
+        at = vlog.copy()
+        at[::2] = spec.LOG_MAX
+        np.testing.assert_array_equal(
+            spec.oracle_render(mesh.vertices, mesh.tets, hi, sh, cam, density="vertex"),
+            spec.oracle_render(mesh.vertices, mesh.tets, at, sh, cam, density="vertex"))
+        with self.assertRaises(ValueError):
+            spec.oracle_render(mesh.vertices, mesh.tets, vlog, sh, cam, color="corner", density="vertex")
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+class VertexDensityVectorizedTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        import tetref
+        cls.torch, cls.tetref = torch, tetref
+
+    def params(self, vlog, sh, kind, dtype):
+        torch = self.torch
+        return {"vertex_log_density": torch.as_tensor(vlog, dtype=dtype),
+                spec.COLOR_KEYS[kind]: torch.as_tensor(sh, dtype=dtype)}
+
+    def test_matches_the_oracle(self):
+        torch = self.torch
+        for kind in ("tet", "vertex"):
+            for seed in range(4):
+                with self.subTest(kind=kind, seed=seed):
+                    mesh, vlog, sh, cam = vertex_case(seed, kind)
+                    want = spec.oracle_render(mesh.vertices, mesh.tets, vlog, sh, cam, color=kind, density="vertex")
+                    self.assertGreater(np.abs(want - 1.0).max(), 1e-3)
+                    for dtype, atol in ((torch.float64, 1e-9), (torch.float32, 3e-5)):
+                        prepared = self.tetref.prepare(mesh.vertices, mesh.tets, dtype=dtype)
+                        got = self.tetref.render(prepared, self.params(vlog, sh, kind, dtype), cam).numpy()
+                        np.testing.assert_allclose(got, want, atol=atol)
+
+    def test_chunk_size_changes_nothing(self):
+        torch = self.torch
+        mesh, vlog, sh, cam = vertex_case(7, "vertex", points=30, size=9)
+        prepared = self.tetref.prepare(mesh.vertices, mesh.tets, dtype=torch.float64)
+        p = self.params(vlog, sh, "vertex", torch.float64)
+        a = self.tetref.render(prepared, p, cam, chunk_rows=2).numpy()
+        b = self.tetref.render(prepared, p, cam, chunk_rows=64).numpy()
+        np.testing.assert_allclose(a, b, atol=1e-13)
+
+    def test_gradients_against_finite_differences(self):
+        torch = self.torch
+        for kind in ("tet", "vertex"):
+            with self.subTest(kind=kind):
+                mesh, vlog, sh, cam = vertex_case(5, kind, points=5, size=5)
+                prepared = self.tetref.prepare(mesh.vertices, mesh.tets, dtype=torch.float64)
+                weights = torch.as_tensor(np.random.default_rng(2).normal(size=(5, 5, 3)))
+                key = spec.COLOR_KEYS[kind]
+
+                def loss(v, c):
+                    return (self.tetref.render(prepared, {"vertex_log_density": v, key: c}, cam) * weights).sum()
+
+                v = torch.as_tensor(vlog, dtype=torch.float64).requires_grad_()
+                c = torch.as_tensor(sh, dtype=torch.float64).requires_grad_()
+                self.assertTrue(torch.autograd.gradcheck(loss, (v, c), eps=1e-6, atol=1e-6, rtol=1e-4))
+
+    def test_refusals(self):
+        torch = self.torch
+        mesh, vlog, sh, cam = vertex_case(1, "vertex", points=5, size=5)
+        prepared = self.tetref.prepare(mesh.vertices, mesh.tets, dtype=torch.float64)
+        p = self.params(vlog, sh, "vertex", torch.float64)
+        for kw in ({"scan": "float32"}, {"profile": {}}, {"stop_below": 1e-4}):
+            with self.assertRaises(ValueError):
+                self.tetref.render(prepared, p, cam, **kw)
+
+
 class NoTetLoopTest(unittest.TestCase):
     def test_the_only_loops_are_over_faces_and_bands(self):
         tree = ast.parse((CAMPAIGN / "reference" / "tetref" / "vectorized.py").read_text())
         loops = [n for n in ast.walk(tree) if isinstance(n, (ast.For, ast.While, ast.comprehension))]
-        # prepare's loop and generator over a tet's 4 faces, and render's loop over the bands.
+        # prepare's loop and generator over a tet's 4 faces, and render's and render_vertex's loops over the bands.
         iters = sorted(ast.unparse(n.iter) for n in loops)
-        self.assertEqual(iters, ["range(0, H, chunk_rows)", "range(4)", "range(4)"])
+        self.assertEqual(iters, ["range(0, H, chunk_rows)", "range(0, H, chunk_rows)", "range(4)", "range(4)"])
 
 
 if __name__ == "__main__":
