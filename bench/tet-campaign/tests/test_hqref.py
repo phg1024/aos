@@ -617,6 +617,73 @@ class FitTest(unittest.TestCase):
                            1.0, "torch")[..., 0].double().numpy()
         np.testing.assert_allclose(im["H"] + im["hull"] + im["margin"] + T, 1.0, atol=1e-4)
 
+    def test_the_undercone_weights_on_the_ball(self):
+        """undercone (Book, 2026-11-27, ship's cone): a tet's weight is its share of the image at colour 1, so the
+        weights over all pixels sum to the view's opacity and over a mask to the masked opacity; the shares are
+        whole; a snapshot after two re-meshes has start tets and grown ones, and the start mesh is all start."""
+        import torch
+        import trainer
+        import undercone
+        import vdensity
+        import tetloop
+        import placement
+        from tetref import vectorized as tv
+        snap = [s for s in self.log["snapshots"] if s["iteration"] == 40][0]
+        arrays, meta = tetloop.load_model(self.out / snap["model"])
+        mesh = tetmesh.load(self.out / snap["mesh"])
+        v = np.full(len(mesh.vertices), np.log(5.0), np.float32)
+        v[::7] = np.log(40.0)
+        model = self.root / "undercone.npz"
+        vdensity.save_model(model, {vdensity.KEY: v, "sh": arrays["sh"]}, meta)
+        tm = trainer.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+        test = blender.load_split(self.scene, "test", SIZE, with_images=False)
+        cam = tetloop.camera(test, 0)
+        vlog = torch.as_tensor(v)
+        origin, dirs, w2c, K = tv.camera_rays(cam, vlog.dtype, vlog.device)
+        boxes = tv.screen_boxes(tm, w2c, K, SIZE, SIZE)
+        with torch.no_grad():
+            img = trainer.VertexComposite.apply(vlog, torch.ones(len(mesh.tets), 3), tm["normals"], tm["offsets"],
+                                                tm["heights"], tm["tets"], origin, dirs, boxes, SIZE, SIZE, 0.0,
+                                                "torch")[..., 0].double().numpy()
+        mask = np.zeros((SIZE, SIZE), bool)
+        mask[: SIZE // 2] = True
+        both = undercone.tet_weights(tm, vlog, cam, [None, mask], "torch")
+        w = both[:, 0]
+        self.assertTrue((w >= 0).all())
+        self.assertAlmostEqual(w.sum(), img.sum(), delta=1e-4 * img.sum())
+        wm = undercone.tet_weights(tm, vlog, cam, [mask], "torch")[:, 0]
+        self.assertAlmostEqual(wm.sum(), img[mask].sum(), delta=1e-4 * img.sum())
+        self.assertTrue((wm <= w + 1e-6).all())
+        np.testing.assert_allclose(both[:, 1], wm, rtol=1e-6, atol=1e-9)  # one mask per channel, one backward
+        with self.assertRaisesRegex(ValueError, "one to three"):
+            undercone.tet_weights(tm, vlog, cam, [], "torch")
+
+        views = [Path(n).stem for n in test.names[:2]]
+        r = undercone.analyse(self.scene, self.out / snap["mesh"], model, views, fitted_step=2)
+        n_train = len(blender.load_split(self.scene, "train", SIZE, with_images=False).names)
+        self.assertEqual(r["fitted_views"], len(range(0, n_train, 2)))
+        self.assertGreater(r["outside_weight_px"], 0.0)
+        for key in ("by_fitted_background_weight", "by_fitted_weight", "by_region", "by_views_from_below"):
+            self.assertAlmostEqual(sum(r[key].values()), 1.0, places=9, msg=key)
+        self.assertAlmostEqual(sum(r["fitted_scale"]["by_region"].values()), 1.0, places=9)
+        self.assertEqual(r["start_mesh_tets"], self.log["stages"][0]["tets"])
+        self.assertTrue(0 < r["start_tets"] < r["tets"])
+        self.assertTrue(0.0 <= r["start_share"] <= 1.0)
+        self.assertEqual(len(r["centroid_z_quantiles"]), len(undercone.QUANTILES))
+        self.assertEqual(sorted(r["centroid_z_quantiles"]), r["centroid_z_quantiles"])
+        self.assertAlmostEqual(r["init_log_density"], math.log(self.recipe["init_density"]))
+        start = placement.build(self.scene, self.scene.name, self.recipe["points"], self.recipe["placement"])
+        self.assertTrue(undercone.start_tets(start.vertices, start.tets, start.vertices).all())
+        with self.assertRaisesRegex(ValueError, "no test view"):
+            undercone.analyse(self.scene, self.out / snap["mesh"], model, ["r_999"])
+
+    def test_the_undercone_bins_and_quantiles(self):
+        import undercone
+        self.assertEqual(undercone.bin_of(np.array([0.0, 0.005, 0.01, 0.5, 1.0, 7.0])).tolist(), [0, 1, 2, 2, 3, 3])
+        self.assertEqual(undercone.wquantiles(np.array([3.0, 1.0, 2.0]), np.array([1.0, 1.0, 2.0]), (0.2, 0.5, 0.9)),
+                         [1.0, 2.0, 3.0])
+        self.assertEqual(undercone.wquantiles(np.array([1.0]), np.array([0.0])), [])
+
     def test_the_band_check_on_the_ball(self):
         """The band's tets darkened by 0.1 move the band's bias by 0.02 to 0.1 in every view that sees it (band pixels
         at weight 0.2 or more: the short ball fit is soft), and leave the rest of the object as it was; the fitted
