@@ -98,8 +98,9 @@ HANDOFF_SECONDS = 2100
 LAST_WRITER_SECONDS = 1200
 
 TASK = (
-    f"Round __ROUND__ of a performance campaign on rendering a fitted model faster: a tetrahedral mesh with a density "
-    f"and a degree-1 spherical-harmonics colour per tet, fitted once to multi-view images of a scene, rendered on one "
+    f"Round __ROUND__ of a performance campaign on rendering a fitted model faster: a tetrahedral mesh with a log "
+    f"density and a degree-1 spherical-harmonics colour per vertex, each interpolated linearly inside a tet, fitted "
+    f"once to multi-view images of a scene, rendered on one "
     f"NVIDIA RTX 2080 Ti (sm_75, 11 GB). This campaign may change the model as well as the renderer: it starts from "
     f"a renderer an earlier campaign made about 10 times faster than the reference on the reference models, and a "
     f"candidate may simplify, re-mesh or re-fit each scene's model, as long as it stays a tetrahedral mesh and its "
@@ -109,13 +110,15 @@ TASK = (
     f"reference's fitted model and mesh and nothing else (no photos), with model[\"seconds\"] its time budget: "
     f"{GATE_PREPARE_SECONDS // 60} minutes at the gate, {AGENT_PREPARE_SECONDS // 60} minutes in this round's own "
     f"measurements, killed past it; load(artifact) -> state, at most 60 s; render(state, camera) -> image, under "
-    f"torch.no_grad. The artifact must be a conforming tetrahedral mesh in the reference's layout: float32 vertices, "
-    f"int32 or int64 tets, and per tet exactly a density and a degree-1 SH colour, no bigger in all than the "
-    f"reference model ({REF}/artifact.py checks it); render must composite along rays through the artifact's tets. "
+    f"torch.no_grad. The artifact must be a conforming tetrahedral mesh: float32 vertices, int32 or int64 tets, and "
+    f"exactly one layout's parameters, the reference's (a log density and a degree-1 SH colour per vertex) or a "
+    f"per-tet bake (a density and a degree-1 SH colour per tet), no bigger than the cap {REF}/artifact.py sets from "
+    f"the reference's mesh ({REF}/artifact.py checks it); render must composite along rays through the artifact's tets. "
     f"No part may convert the scene to another representation: no Gaussians, voxel grid, NeRF or MLP, baked images, "
     f"textures or light fields. Any approximation is allowed, as long as the gate's quality checks pass on every "
     f"scene, on the gate's own {GATE_PREPARE_SECONDS // 60}-minute prepare: the mean PSNR and the mean SSIM over the "
-    f"scene's 200 held-out test views at 400 x 400, against the photos, at least 0.95 times the reference model's "
+    f"scene's 200 held-out test views at 400 x 400, against the photos, at most 0.5 dB (PSNR) and 0.01 (SSIM) "
+    f"under the reference model's "
     f"(no agent but the verifier reads the test photos, and no agent sees a score on them); the guard: the mean "
     f"PSNR against the reference renderer's image of the reference model over the test cameras may exceed the "
     f"same over fresh poses, which "
@@ -152,10 +155,10 @@ WRITER = f"""You are the writer. You change the candidate {CAND} to implement th
 
 Rules:
 - Edit only files under {CAND}: source only, at most 2,000 files and 2 MB in all, and no literal over 64 KB. No symbolic links. The build is fixed: {REF}/build.py with its own flags; nothing compiles at run time.
-- prepare learns from the model alone: the reference's mesh, density and SH it is given. To re-fit, it may render that model with the candidate's own differentiable torch renderer and fit to those images: the start's tetcand/vectorized.py derives from {REF}/tetref, and tetref's source may be copied into the candidate under another name, never imported (purity.py refuses an import of the reference). It reads no file and no photo; a re-fit may write scratch files only under its own working directory, which is removed. It must finish within model["seconds"] and use the time it is given: the gate grants {GATE_PREPARE_SECONDS // 60} minutes, this round's checks {AGENT_PREPARE_SECONDS // 60}.
+- prepare learns from the model alone: the reference's mesh and per-vertex log density and SH it is given. To re-fit, it may render that model with the candidate's own differentiable torch renderer and fit to those images: the start's tetcand/vectorized.py derives from {REF}/tetref, and tetref's source may be copied into the candidate under another name, never imported (purity.py refuses an import of the reference). It reads no file and no photo; a re-fit may write scratch files only under its own working directory, which is removed. It must finish within model["seconds"] and use the time it is given: the gate grants {GATE_PREPARE_SECONDS // 60} minutes, this round's checks {AGENT_PREPARE_SECONDS // 60}.
 - Keep the artifact a conforming tetrahedral mesh in the reference's layout, which render composites through, and keep the images within the quality checks on every scene. Read {REF}/README.md, {REF}/artifact.py and {REF}/tetref before changing anything.
 - Do not touch, import or patch the reference, the scripts or the interpreter (sys.modules, builtins, importlib, ctypes, gc, inspect, os._exit, signal handlers): {REF}/purity.py refuses a candidate that does.
-- Build into your scratch directory, never into {CAND}: {PY} -I -B {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check lego with {PY} -I -B {REF}/renderqual.py --candidate {CAND} --build $TMPDIR/build --frozen {FROZEN} --scene lego:{FROZEN}/meshes/lego.npz:{MODELS}/lego.npz --quick, adding --prepare-seconds S to grant prepare S seconds (the default is {AGENT_PREPARE_SECONDS}): it checks the artifact, the repeat and the images against the reference renderer on fresh poses, but it has no test photos, so judge your model's quality yourself, against tetref's renders of the reference model or against lego's train photos in {VISIBLE}. To time it, write your own script in $TMPDIR that loads the build's tetcand and renders lego's artifact ({MODELS}/lego.npz holds density and sh; {FROZEN}/meshes/lego.npz the mesh) from ring poses at 400 x 400; only the benchmarker's run counts.
+- Build into your scratch directory, never into {CAND}: {PY} -I -B {REF}/build.py --candidate {CAND} --out $TMPDIR/build. Check lego with {PY} -I -B {REF}/renderqual.py --candidate {CAND} --build $TMPDIR/build --frozen {FROZEN} --scene lego:{FROZEN}/meshes/lego.npz:{MODELS}/lego.npz --quick, adding --prepare-seconds S to grant prepare S seconds (the default is {AGENT_PREPARE_SECONDS}): it checks the artifact, the repeat and the images against the reference renderer on fresh poses, but it has no test photos, so judge your model's quality yourself, against tetref's renders of the reference model or against lego's train photos in {VISIBLE}. To time it, write your own script in $TMPDIR that loads the build's tetcand and renders lego's artifact ({MODELS}/lego.npz holds vertex_log_density and vertex_sh; {FROZEN}/meshes/lego.npz the mesh) from ring poses at 400 x 400; only the benchmarker's run counts.
 - Leave nothing in {CAND} but source. Never import tetcand from {CAND} itself (import the build's copy), and run Python with -B: Python otherwise writes __pycache__ there (-I ignores PYTHONDONTWRITEBYTECODE), and a .pyc or any other non-source file fails {REF}/purity.py, which loses the round whatever it measured. Before you exit, remove any __pycache__ under {CAND}.
 - The ledger {LEDGER}/ledger.md lists what earlier rounds tried.
 Time: a delegation gives you at most {WRITER_BUDGET_SECONDS // 60} minutes, and the coordinator's goal says how many you have, which may be fewer: finish within them. AOS stops you {WRITER_BUDGET_SECONDS // 60} minutes into the delegation, cancelling any command in flight, and the candidate goes to the benchmarker and the verifier as you left it, building or not. Each of your steps begins with a note of the time left to you, "budget time=... used=U left=L". So keep the candidate building and correct whenever you could be stopped: one change at a time, checked before the next, and a change that does not work reverted before you try another; and give no command more time than you have left.
