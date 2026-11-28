@@ -1945,8 +1945,9 @@ vcol wins inside and on edge interiors and loses the rim and the background by a
   on tets with no fitted camera below their centroid, and every fitted camera is above the dish base.
 - Remedy 1's rule cost (the tet rule, emptying what fitted views see under eps): at eps 0.1 it would take .453 of
   vcol's arc floater weight for 2.2e-3 of ship's test-object and 1.8e-3 of its held-out-object weight (all views:
-  2.0e-3 and 1.8e-3). The vertex rule is far cheaper and far weaker (eps 0.1: .0022 of the floaters). Nothing here
-  meets the 0.1% adoption bar, and decision 25 parked the remedies, so this is the diagnosis for the book only.
+  2.0e-3 and 1.8e-3). The vertex rule is far cheaper and far weaker (eps 0.1: .0022 of the floaters). A finding
+  for later, parked by decision 25: the tet rule at eps 0.1 removes 45% of ship's arc floater weight for 0.2% of its
+  test-object weight, over the 0.1% bar and unchecked on lego, ficus and drums (their rule-cost runs were dropped).
 - undercone.py peaked at 9,808 MiB on the 2080 Ti with no guard: a diagnosis tool that uses the card gets a memory
   cap before its next run (Book).
 
