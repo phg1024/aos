@@ -171,6 +171,75 @@ class AssembleTest(Scratch):
             self.assemble()
 
 
+class FittedTest(Scratch):
+    """Decision 25: the reference is each scene's own fit on a refined mesh, which hull.py cannot rebuild. The
+    meshes are inputs accepted by sha256, the models must be in the vertex layout, and an earlier freeze's
+    reference block can be kept as history."""
+
+    def setUp(self):
+        super().setUp()
+        S = self.S
+        fset = S / "phase2" / "reference"
+        fset.mkdir(parents=True)
+        for scene, mesh in MESHES.items():
+            tetmesh.save(mesh, fset / f"{scene}-mesh.npz")
+            V = len(mesh.vertices)
+            tetloop.save_model(fset / f"{scene}-model.npz",
+                               {"vertex_log_density": np.zeros(V), "vertex_sh": np.zeros((V, 4, 3))},
+                               {"recipe": {"own": scene}, "iterations": 40000, "mesh_sha256": mesh.meta["sha256"]})
+            (fset / f"{scene}.json").write_text(json.dumps({"scene": scene, "mesh_sha256": mesh.meta["sha256"],
+                                                            "quality": {"test": {"psnr": 30.0}}}))
+            self.paths[f"mesh_{scene}"] = fset / f"{scene}-mesh.npz"
+            self.paths[f"model_{scene}"] = fset / f"{scene}-model.npz"
+            self.paths[f"fits_{scene}"] = fset / f"{scene}.json"
+        old = {"format": freezepkg.FORMAT, "set": "r1", "reference": {"scenes": {"lego": {"ms": 900.0}}}}
+        (fset / "old-freeze.json").write_text(json.dumps(old))
+        self.paths["history"] = fset / "old-freeze.json"
+        self.write_speed()
+        self.write_review(meshes="fitted")
+
+    def no_build(self, scratch, fits):
+        raise AssertionError("fitted meshes are not rebuilt")
+
+    def test_a_fitted_freeze(self):
+        freeze = freezepkg.assemble(self.S, "hq1", self.review, build=self.no_build)
+        saved = json.loads((self.S / "frozen" / "freeze.json").read_text())
+        self.assertEqual(saved["meshes"], "fitted")
+        self.assertEqual(saved["history"], {"reference": {"scenes": {"lego": {"ms": 900.0}}}, "set": "r1",
+                                            "freeze_sha256": freezepkg.sha256(self.paths["history"])})
+        self.assertEqual(saved["reference"]["scenes"]["lego"]["ms"], 102.0)  # measured on these models
+        self.assertEqual(saved["quality"]["fits"]["ship"], {"test": {"psnr": 30.0}})
+        for s in freezepkg.SCENES:
+            self.assertIn(f"mesh_{s}", freeze["inputs"])
+        self.assertEqual(freezepkg.sha256(self.S / "frozen-hidden" / "ship" / "model.npz"),
+                         freezepkg.sha256(self.paths["model_ship"]))
+        self.assertEqual(tetmesh.load(self.S / "frozen-hidden" / "ship" / "mesh.npz").meta["sha256"],
+                         MESHES["ship"].meta["sha256"])
+        self.assertEqual(freezepkg.check(self.S), [])
+
+    def test_refusals(self):
+        ship = MESHES["ship"]
+        T = len(ship.tets)
+        cases = {
+            "not its fits record's": lambda: (self.paths["fits_ship"].write_text(json.dumps(
+                {"scene": "ship", "mesh_sha256": "0" * 64})), None),
+            "not in the vertex layout": lambda: (tetloop.save_model(self.paths["model_ship"], {
+                "density": np.zeros(T), "sh": np.zeros((T, 4, 3))}, {"mesh_sha256": ship.meta["sha256"]}), None),
+            "hull or fitted": lambda: (None, {"meshes": "voxels"}),
+            "not a freeze.json": lambda: (self.paths["history"].write_text("{}"), None),
+        }
+        for want, make in cases.items():
+            with self.subTest(want=want):
+                self.setUp()
+                _, over = make()
+                self.write_speed()  # the inputs' hashes as they now are
+                self.write_review(**{"meshes": "fitted", **(over or {})})
+                with self.assertRaises(freezepkg.Refused) as e:
+                    freezepkg.assemble(self.S, "hq1", self.review, build=self.no_build)
+                self.assertIn(want, str(e.exception))
+                self.assertFalse((self.S / "frozen").exists())
+
+
 class CheckTest(Scratch):
     def setUp(self):
         super().setUp()
@@ -315,9 +384,9 @@ class Part2Test(Scratch):
         self.write_p2_review()
 
     def write_photo(self, **over):
-        rows = {s: {"psnr": 25.0 + k, "ssim": 0.9, "views": 200, "psnr_min": 0.95 * (25.0 + k), "ssim_min": 0.855,
+        rows = {s: {"psnr": 25.0 + k, "ssim": 0.9, "views": 200, "psnr_min": 25.0 + k - 0.5, "ssim_min": 0.9 - 0.01,
                     "test_sha256": s[0] * 64, **self.old["scenes"][s]} for k, s in enumerate(freezepkg.SCENES)}
-        photo = {"tool": "photobar.py", "bar": 0.95, "scenes": rows, "passed": True}
+        photo = {"tool": "photobar.py", "bar": {"psnr_db": 0.5, "ssim": 0.01}, "scenes": rows, "passed": True}
         photo.update(over)
         path = self.S / "phase2" / "photobar.json"
         path.write_text(json.dumps(photo))
@@ -356,7 +425,7 @@ class Part2Test(Scratch):
         # test scores are in frozen-gate/, the verifier's and the gate's.
         self.assertNotIn("photo", saved)
         self.assertNotIn("quality", saved)
-        self.assertEqual(bar["scenes"]["ship"]["psnr_min"], 0.95 * 27.0)
+        self.assertEqual(bar["scenes"]["ship"]["psnr_min"], 27.0 - 0.5)
         self.assertEqual(bar["scenes"]["ship"]["test_sha256"], "s" * 64)
         self.assertIn("psnr_min", bar["fits"]["ship"])
         self.assertEqual(freezepkg.writable_anywhere(gate), [])
@@ -370,7 +439,7 @@ class Part2Test(Scratch):
         self.assertEqual((saved["prepare_seconds"], saved["agent_prepare_seconds"]), (3600.0, 180.0))
         import artifact
         lego = MESHES["lego"]
-        self.assertEqual(saved["artifact"]["max_bytes"]["lego"], artifact.size(len(lego.vertices), len(lego.tets)))
+        self.assertEqual(saved["artifact"]["max_bytes"]["lego"], artifact.cap(len(lego.vertices), len(lego.tets)))
         for f in ("reference/prepare.py", "reference/quality.py", "reference/start2/tetcand/__init__.py",
                   "reference/artifact.py"):
             self.assertIn(f, saved["measured_code"])
@@ -408,6 +477,10 @@ class Part2Test(Scratch):
                                                         "test_sha256": "x"}}),
                       self.write_p2_review()), "staged test split"),
             (lambda: (self.write_start(start_sha256="x"), self.write_p2_review()), "another package"),
+            (lambda: (self.write_photo(scenes={**json.loads(self.paths["photo_bar"].read_text())["scenes"],
+                                               "ship": {**json.loads(self.paths["photo_bar"].read_text())["scenes"]["ship"],
+                                                        "psnr_min": 0.95 * 27.0}}),
+                      self.write_p2_review()), "not decision 24's"),
             (lambda: (self.write_start(runs=2), self.write_p2_review()), "5 measured runs"),
             (lambda: self.paths["photo_bar"].write_text("{}"), "does the review accept"),
         ]

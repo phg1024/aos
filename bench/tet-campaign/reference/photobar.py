@@ -6,7 +6,8 @@ hand on the node (eval), one card, nothing else on it.
 
 Per scene: the mesh and model must be the freeze's (freeze.json "scenes"); gatefit.score runs scorechild.py on a
 copy of the model, confined, with the card (tetloop.evaluate with tetref in float32: the mean PSNR and SSIM of
-quality.py over the split's views, each image clamped to [0, 1]); the bar is BAR x each mean. OUT: {"tool", "bar",
+quality.py over the split's views, each image clamped to [0, 1]; the model is the freeze's file, so its recipe is
+not compared: frozen_file); the bar (decision 24) is each mean less PSNR_DROP_DB and SSIM_DROP. OUT: {"tool", "bar",
 "scenes": {name: {"psnr", "ssim", "views", "psnr_min", "ssim_min", "mesh_sha256", "model_sha256",
 "test_sha256"}}, "passed"}; test_sha256 is the split's tree hash (unpack.tree_hash, staged.json's). freezepkg
 --part2 accepts OUT by its sha256 and copies "scenes" into freeze.json "photo". Exit status: 0 every scene
@@ -28,7 +29,11 @@ import landlock  # noqa: E402
 import refcommon  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-BAR = 0.95  # decision 13: test-photo quality may drop at most 5%
+# Decision 24 (the user, 2026-11-26): test-photo quality may drop at most 0.5 dB in mean PSNR and 0.01 in mean SSIM
+# from the reference model's own (it replaced decision 13's 5%).
+PSNR_DROP_DB = 0.5
+SSIM_DROP = 0.01
+BAR = {"psnr_db": PSNR_DROP_DB, "ssim": SSIM_DROP}
 
 
 def test_hash(test_dir: Path) -> str:
@@ -61,15 +66,15 @@ def measure(scenes: list, frozen: Path, device: str = "cuda", python: str = sys.
             work = Path(tempfile.mkdtemp(prefix=f"photobar-{name}-", dir=workdir))
             try:
                 got = score(python, Path(model), Path(mesh), Path(test), "test", None, work, device, gpu, nvml, confine,
-                            health)
+                            health, frozen_file=True)
             finally:
                 import shutil
                 shutil.rmtree(work, ignore_errors=True)
             if got["kind"] != "ok":
                 raise ValueError(f"the score child: {got['reason']}")
             s = got["scores"]
-            row.update(psnr=s["psnr"], ssim=s["ssim"], views=s["views"], psnr_min=BAR * s["psnr"],
-                       ssim_min=BAR * s["ssim"])
+            row.update(psnr=s["psnr"], ssim=s["ssim"], views=s["views"], psnr_min=s["psnr"] - PSNR_DROP_DB,
+                       ssim_min=s["ssim"] - SSIM_DROP)
         except (OSError, KeyError, ValueError) as e:
             row["error"] = f"{type(e).__name__}: {e}"
             out["passed"] = False

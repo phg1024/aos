@@ -96,8 +96,8 @@ tile lists). It must not change those tensors.
 Any approximation is allowed, of the renderer or of the model, as long as the gate's quality checks pass
 on every scene, on the gate's own one-hour prepare (`renderqual.py`):
 - the photo bar: over the scene's 200 held-out test views at 400 x 400, the mean PSNR and the mean SSIM
-  against the photos (`quality.py`) at least 0.95 x the reference model's own (measured at the freeze; no
-  agent but the verifier can read those numbers);
+  against the photos (`quality.py`) at least the reference model's own less 0.5 dB and less 0.01
+  (decision 24; measured at the freeze; no agent but the verifier can read those numbers);
 - the guard: the mean PSNR against `tetref`'s image of the reference model over the test cameras, less the
   same over fresh poses (near cameras, non-square frames, an off-centre principal point and other angles of
   view), each view's PSNR first clamped at "guard.cap", at most "guard.db" (`freeze.json` "guard"): a model

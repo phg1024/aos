@@ -25,6 +25,13 @@ Into frozen/:
   and the code's commit;
 - manifest.json (manifest()): the sha256 of every code file in CODE, every file in frozen/ but itself, in
   frozen-models/ and in frozen-hidden/; the commit, and the code updates since the freeze.
+With "meshes": "fitted" in the review (decision 25: the high-quality reference, a refined mesh per scene from its
+own fit, which hull.py cannot rebuild), each scene's mesh is an input as well (mesh_<scene>, accepted by its sha256,
+read with tetmesh.load, which checks its arrays' hash), its fits record names that hash, and each model must be in
+the vertex layout (tetloop's meta density "vertex"; its recipe, each fit's own, is not compared: the review accepts
+the file). freeze.json then says "meshes": "fitted". The review may name "history", an earlier freeze.json accepted
+by its sha256, whose "reference" block (the old denominator) goes into freeze.json "history" beside its set and
+sha256: the reference speed itself is always measured on this freeze's models.
 Into frozen-models/ (the agents mount it): lego.npz. Into frozen-hidden/ (the gate and the bench only):
 <scene>/mesh.npz and <scene>/model.npz for ficus, ship and drums. Each model is checked as scorechild checks a
 model. Every file is then 0444 and every directory 0555.
@@ -39,9 +46,10 @@ denominator, unchanged), and Part 2's "guard", "start" (start2's tree hash, its 
 scene and their geometric mean, the campaigns' first best), "prepare_seconds" and "agent_prepare_seconds"
 (childrun's), "artifact" ("max_bytes" per scene: the reference model's size in artifact.size's terms),
 "measured_code" for the code as it is now, and "part1" (Part 1's freeze.json sha256 and set); and a manifest.
+"max_bytes" is artifact.cap of each scene's mesh (the larger layout's size there, so a per-tet bake fits).
 No number measured against the test photos goes in it: <S>/frozen-gate.p2/photo.json, which only the verifier and
 the gate mount, holds the photo bar ("scenes": per scene the reference model's test PSNR and SSIM, the bar,
-0.95 x each, and the test split's hash) and Part 1's fits' test scores ("fits"). frozen-models/ and frozen-hidden/
+decision 24's each less photobar.PSNR_DROP_DB and photobar.SSIM_DROP, refused otherwise, and the test split's hash) and Part 1's fits' test scores ("fits"). frozen-models/ and frozen-hidden/
 are unchanged. The operator moves frozen/ aside (frozen-part1/), frozen.p2/ into its place and frozen-gate.p2/ to
 frozen-gate/.
 
@@ -272,6 +280,19 @@ def build_meshes(scratch: Path, fits: dict) -> dict:
     return out
 
 
+def fitted_meshes(scratch: Path, review: dict, fits: dict) -> dict:
+    """{scene: TetMesh} from the review's mesh_<scene> inputs (decision 25's refined meshes), each held to its fits
+    record's hash."""
+    import tetmesh
+    out = {}
+    for scene in SCENES:
+        mesh = tetmesh.load(input_path(scratch, review, f"mesh_{scene}"))
+        if mesh.meta["sha256"] != fits[scene].get("mesh_sha256"):
+            raise Refused(f"{scene}'s mesh is {mesh.meta['sha256'][:12]}: not its fits record's")
+        out[scene] = mesh
+    return out
+
+
 def input_path(scratch: Path, review: dict, key: str) -> Path:
     rel = (review.get("paths") or {}).get(key)
     if not rel or os.path.isabs(rel) or ".." in Path(rel).parts:
@@ -289,18 +310,31 @@ def assemble(scratch: Path, set_name: str, review_path: Path, build=build_meshes
     if commit.get("dirty"):
         raise Refused("the synced code is from a dirty tree: a freeze must name a commit")
     review = load_review(review_path)
+    kind = review.get("meshes", "hull")
+    if kind not in ("hull", "fitted"):
+        raise Refused(f"the review's meshes are {kind!r}: hull or fitted")
     fits = {s: json.loads(input_path(scratch, review, f"fits_{s}").read_text()) for s in SCENES}
     model_paths = {s: input_path(scratch, review, f"model_{s}") for s in SCENES}
     speed = json.loads(input_path(scratch, review, "reference_speed").read_text())
-    meshes = build(scratch, fits)
+    meshes = fitted_meshes(scratch, review, fits) if kind == "fitted" else build(scratch, fits)
+    history = None
+    if "history" in (review.get("paths") or {}):
+        old = json.loads(input_path(scratch, review, "history").read_text())
+        if old.get("format") not in (FORMAT, FORMAT_P2) or "reference" not in old:
+            raise Refused("the history is not a freeze.json with a reference block")
+        history = {"reference": old["reference"], "set": old.get("set"), "freeze_sha256": review["accept"]["history"]}
     import refcommon
     import scorechild
     import tetloop
     import tetmesh
     scenes = {}
     for s in SCENES:
-        scorechild.check_model(model_paths[s], meshes[s], {"recipe": tetloop.RECIPE, "mesh_sha256": meshes[s].meta["sha256"],
-                                                           "max_bytes": 52 * len(meshes[s].tets) + (1 << 20)})
+        scorechild.check_model(model_paths[s], meshes[s],
+                               {"recipe": None if kind == "fitted" else tetloop.RECIPE,
+                                "mesh_sha256": meshes[s].meta["sha256"],
+                                "max_bytes": 52 * len(meshes[s].tets) + (1 << 20)})
+        if kind == "fitted" and tetloop.load_model(model_paths[s])[1].get("density") != "vertex":
+            raise Refused(f"{s}'s model is not in the vertex layout (decision 25's reference)")
         scenes[s] = {"mesh_sha256": meshes[s].meta["sha256"], "model_sha256": sha256(model_paths[s])}
     reference = reference_block(speed, scenes, refcommon.tree_hash(code / "reference" / "start"))
     code_part = code_hashes(code)
@@ -320,8 +354,12 @@ def assemble(scratch: Path, set_name: str, review_path: Path, build=build_meshes
               "set": set_name, "scenes": scenes, "visible": list(VISIBLE), "reference": reference,
               "quality": {**QUALITY, "fits": {s: fits[s].get("quality") for s in SCENES}},
               "prepare_seconds": PART1_PREPARE_SECONDS, "artifact": PART1_ARTIFACT,
-              "measured_code": measured(code_part), "inputs": {k: review["accept"][k] for k in ACCEPT},
+              "measured_code": measured(code_part), "meshes": kind,
+              "inputs": {k: review["accept"][k] for k in (*ACCEPT, *(f"mesh_{s}" for s in SCENES if kind == "fitted"),
+                                                          *(["history"] if history else []))},
               "review_sha256": sha256(review_path)}
+    if history:
+        freeze["history"] = history
     (frozen / "freeze.json").write_text(json.dumps(freeze, indent=1, sort_keys=True) + "\n")
     (frozen / "manifest.json").write_text(
         json.dumps(manifest(scratch, commit["commit"], []), indent=1, sort_keys=True) + "\n")
@@ -343,6 +381,11 @@ def photo_block(photo: dict, scenes: dict, staged: dict) -> dict:
             raise Refused(f"the photo bar of {s} was not measured on the staged test split")
         if not (0 < row["psnr_min"] < row["psnr"] and 0 < row["ssim_min"] < row["ssim"] <= 1):
             raise Refused(f"the photo bar of {s} is not a bar under its scores")
+        import photobar
+        if abs(row["psnr"] - row["psnr_min"] - photobar.PSNR_DROP_DB) > 1e-9 \
+                or abs(row["ssim"] - row["ssim_min"] - photobar.SSIM_DROP) > 1e-9:
+            raise Refused(f"the photo bar of {s} is not decision 24's (the means less {photobar.PSNR_DROP_DB} dB "
+                          f"and {photobar.SSIM_DROP})")
         out[s] = {k: row[k] for k in ("psnr", "ssim", "views", "psnr_min", "ssim_min", "test_sha256")}
     return out
 
@@ -399,11 +442,13 @@ def part2(scratch: Path, set_name: str, review_path: Path) -> dict:
               "guard": {"db": float(guard["db"]), "cap": float(guard["cap"])},
               "start": start_block(speed, old["scenes"], old["reference"], refcommon.tree_hash(code / "reference" / "start2")),
               "prepare_seconds": childrun.GATE_PREPARE_SECONDS, "agent_prepare_seconds": childrun.AGENT_PREPARE_SECONDS,
-              "artifact": {"max_bytes": {s: artifact.size(len(m.vertices), len(m.tets)) for s, m in meshes.items()}},
+              "artifact": {"max_bytes": {s: artifact.cap(len(m.vertices), len(m.tets)) for s, m in meshes.items()}},
               "measured_code": measured(code_hashes(code)),
               "inputs": {**old.get("inputs", {}), **{k: review["accept"][k] for k in ACCEPT_P2}},
               "part1": {"freeze_sha256": sha256(frozen / "freeze.json"), "set": old.get("set")},
-              "review_sha256": sha256(review_path)}
+              "meshes": old.get("meshes", "hull"), "review_sha256": sha256(review_path)}
+    if "history" in old:
+        freeze["history"] = old["history"]
     bar = {"scenes": photo_block(photo, old["scenes"], staged), "fits": (old.get("quality") or {}).get("fits")}
     gate.mkdir()
     (gate / "photo.json").write_text(json.dumps(bar, indent=1, sort_keys=True) + "\n")

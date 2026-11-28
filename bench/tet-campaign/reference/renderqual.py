@@ -31,8 +31,8 @@ the gate's form), and per scene, in a new directory deleted whatever happens:
    test cameras specially, falls apart off it. The clamp keeps an exact renderer, whose PSNR against the
    reference is noise far above any visible error, from failing on that noise;
 8. the bar: the mean PSNR and mean SSIM over the test views against the photos (quality.py, as tetloop.evaluate
-   scores the reference) at least --photo-bar's psnr_min and ssim_min for the scene (frozen-gate/photo.json, 0.95 x
-   the reference model's own; outside freeze.json, which every agent reads), each --photos split held to the
+   scores the reference) at least --photo-bar's psnr_min and ssim_min for the scene (frozen-gate/photo.json, the
+   reference model's own less 0.5 dB and 0.01, decision 24; outside freeze.json, which every agent reads), each --photos split held to the
    hash the bar was measured on. It is judged with --prepared only, and there it fails closed: every scene needs
    its --photos and the bar, and --quick is refused. In an agent's run (no --prepared) the bar only says whether
    lego would pass, with no number; test-photo numbers reach no agent (lego's test split is held out too).
@@ -302,7 +302,7 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, values: dict, buil
                                    f"clamped at {g['cap']:g}); at most {g['db']:g} dB")
         if judge_bar and not meets:
             return failed("photo bar", "the test views' mean PSNR or SSIM against the photos is under the bar "
-                                       "(0.95 x the reference model's)")
+                                       "(the reference model's less 0.5 dB and 0.01)")
     return {**row, "passed": True}
 
 

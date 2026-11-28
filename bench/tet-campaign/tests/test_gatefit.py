@@ -257,6 +257,26 @@ class ScoreChildTest(Tmp):
             scorechild.check_model(pickled, self.mesh, self.spec)
 
 
+    def test_score_passes_the_recipe_or_none_for_a_frozen_file(self):
+        """gatefit.score hands the child the frozen recipe, the caller's, or with frozen_file (photobar) none."""
+        tetmesh.save(self.mesh, self.base / "mesh.npz")
+        model = self.model()
+        specs = []
+
+        def run(cmd, read, out, *a, **kw):
+            specs.append(json.loads(cmd[-1]))
+            (Path(out) / "scores.json").write_text(json.dumps({"psnr": 30.0}))
+            return {"status": 0}
+        with mock.patch.object(gatefit.fitrun, "run", run), \
+                mock.patch.object(gatefit.fitrun, "classify", return_value=("ok", "")):
+            for k, kw in enumerate(({}, {"recipe": {"x": 1}}, {"frozen_file": True})):
+                work = self.base / f"w{k}"
+                work.mkdir()
+                got = gatefit.score(sys.executable, model, self.base / "mesh.npz", self.base, "test", None, work,
+                                    "cpu", None, None, None, None, **kw)
+                self.assertEqual(got["kind"], "ok")
+        self.assertEqual([sp["recipe"] for sp in specs], [tetloop.RECIPE, {"x": 1}, None])
+
     def test_the_vertex_layout(self):
         """Decision 25's reference model: vertex_log_density [V] and vertex_sh [V, 4, 3], meta density and color
         "vertex"; with recipe null (photobar's: the freeze accepted the file by its sha256) the recipe is not

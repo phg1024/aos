@@ -113,16 +113,19 @@ def fit(argv: list, read: list, out: Path, gpu, nvml, confine, health, limit: fl
 
 
 def score(python: str, model: Path, mesh: Path, scene_dir: Path, split: str, views, work: Path, device: str,
-          gpu, nvml, confine, health, recipe: dict | None = None) -> dict:
+          gpu, nvml, confine, health, recipe: dict | None = None, frozen_file: bool = False) -> dict:
     """{"kind", "reason", "scores", "run"} of the score child on a copy of model the caller hashed. The child
-    refuses a model whose recipe is not recipe (the frozen one, tetloop.RECIPE, unless the caller ran another)."""
+    refuses a model whose recipe is not recipe (the frozen one, tetloop.RECIPE, unless the caller ran another);
+    with frozen_file (photobar: a file the freeze accepted by its sha256, decision 25's reference fits, each from
+    its own run) the recipe is not compared."""
     tets = len(tetmesh.load(mesh).tets)
     inp, out = work / "score-in", work / "score"
     inp.mkdir()
     out.mkdir()
     shutil.copyfile(model, inp / "model.npz")
     spec = {"model": str(inp / "model.npz"), "mesh": str(mesh), "scene_dir": str(scene_dir), "split": split,
-            "views": views, "device": device, "out": str(out), "recipe": tetloop.RECIPE if recipe is None else recipe,
+            "views": views, "device": device, "out": str(out),
+            "recipe": None if frozen_file else (tetloop.RECIPE if recipe is None else recipe),
             "mesh_sha256": tetmesh.load(mesh).meta["sha256"], "max_bytes": model_bytes(tets)}
     run = fitrun.run([python, "-I", str(HERE / "scorechild.py"), json.dumps(spec)],
                      [HERE, inp, scene_dir.resolve(), mesh.resolve()], out, gpu, SCORE_LIMIT, nvml, confine,

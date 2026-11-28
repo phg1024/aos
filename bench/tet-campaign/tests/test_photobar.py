@@ -32,22 +32,24 @@ class PhotoBarTest(test_renderqual.Fixture):
     def test_the_bar(self):
         calls = []
 
-        def score(python, model, mesh, test, split, views, work, device, gpu, nvml, confine, health):
+        def score(python, model, mesh, test, split, views, work, device, gpu, nvml, confine, health, **kw):
             calls.append((model, mesh, test, split, views))
+            self.assertEqual(kw, {"frozen_file": True})  # the freeze's own file: no recipe comparison
             return {"kind": "ok", "reason": "", "scores": {"psnr": 26.0, "ssim": 0.9, "views": 200}}
         out = photobar.measure(self.scenes4(), self.frozen, "cpu", score=score, workdir=self.work)
         self.assertTrue(out["passed"])
         lego = out["scenes"]["lego"]
         self.assertEqual((lego["psnr"], lego["ssim"], lego["views"]), (26.0, 0.9, 200))
-        self.assertAlmostEqual(lego["psnr_min"], 0.95 * 26.0)
-        self.assertAlmostEqual(lego["ssim_min"], 0.95 * 0.9)
+        self.assertAlmostEqual(lego["psnr_min"], 26.0 - 0.5)  # decision 24's offsets
+        self.assertAlmostEqual(lego["ssim_min"], 0.9 - 0.01)
+        self.assertEqual(out["bar"], {"psnr_db": 0.5, "ssim": 0.01})
         self.assertEqual(lego["test_sha256"], unpack.tree_hash(self.photos["lego"])[0])
         self.assertEqual(lego["model_sha256"], refcommon.file_sha256(self.scenes[0][2]))
         self.assertEqual([c[3:] for c in calls], [("test", None), ("test", None)])  # every view of the test split
         self.assertEqual(list(self.work.iterdir()), [])
 
     def test_failures_are_rows(self):
-        def score(*a):
+        def score(*a, **kw):
             return {"kind": "refused", "reason": "the model: not the frozen recipe", "scores": None}
         out = photobar.measure(self.scenes4(), self.frozen, "cpu", score=score, workdir=self.work)
         self.assertFalse(out["passed"])
