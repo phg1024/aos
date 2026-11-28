@@ -59,7 +59,11 @@ CAMPAIGN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CAMPAIGN / "reference"))
 
 CAP_MIB = 7600  # under the card's 8000 MiB guard
-CONTEXT_MIB = 400  # the CUDA context and the extension, outside torch's pool (study.CONTEXT_MIB's order)
+# Kept outside torch's pool for the CUDA context, the extension and cuBLAS (232 MiB on the 2080 Ti, fit.py's
+# OVERHEAD_FALLBACK_MIB) and margin under the NVML watch. The caching allocator lets its reserved pool grow to the
+# fraction before it frees cached blocks (it frees them and retries rather than fail), so on a mesh of millions of
+# tets reserved sits near the fraction at the peaks, and the watch must not see that plus the context as over.
+CONTEXT_MIB = 1000
 REPEAT_ATOL = 1e-6
 VERTEX_CULLS = (1e-3, 1e-4, 1e-5, 0.0)  # --vertex-culls: start2's CULL_TAU for each vertex row (1e-3 ships)
 DEVICE = "cuda"  # the card (test_start2's smoke test runs the flow on the CPU with the card calls stubbed)
@@ -75,7 +79,7 @@ def tet_bake(tets: np.ndarray, vertex_log_density: np.ndarray, vertex_sh: np.nda
     sigma = np.exp(logs)
     # softplus_inverse(y) = y + log(-expm1(-y)), vectorised; exact enough in float64 for y in [e^-30, e^30].
     raw = sigma + np.log(-np.expm1(-sigma))
-    sh = np.asarray(vertex_sh, np.float64)[tets].mean(1)
+    sh = np.asarray(vertex_sh, np.float32)[tets].mean(1, dtype=np.float64)  # [T, 4, 4, 3] float32 at most
     return {"density": raw.astype(np.float32), "sh": sh.astype(np.float32)}
 
 
