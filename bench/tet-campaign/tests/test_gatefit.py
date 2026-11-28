@@ -257,6 +257,44 @@ class ScoreChildTest(Tmp):
             scorechild.check_model(pickled, self.mesh, self.spec)
 
 
+    def test_the_vertex_layout(self):
+        """Decision 25's reference model: vertex_log_density [V] and vertex_sh [V, 4, 3], meta density and color
+        "vertex"; with recipe null (photobar's: the freeze accepted the file by its sha256) the recipe is not
+        compared, the mesh still is."""
+        V = len(self.mesh.vertices)
+        vertex = {"density": None, "sh": None, "vertex_log_density": np.zeros(V, np.float32),
+                  "vertex_sh": np.zeros((V, 4, 3), np.float32)}
+
+        made = []
+
+        def model(arrays=None, meta=None):
+            made.append(1)
+            path = self.base / f"v{len(made)}.npz"
+            m = {"format": tetloop.MODEL_FORMAT, "color": "vertex", "density": "vertex", "recipe": {"any": 1},
+                 "mesh_sha256": self.mesh.meta["sha256"]}
+            m.update(meta or {})
+            a = {k: v for k, v in dict(vertex, **(arrays or {})).items() if v is not None}
+            np.savez(path, meta=np.array(json.dumps(m)), **a)
+            return path
+
+        spec = dict(self.spec, recipe=None)
+        scorechild.check_model(model(), self.mesh, spec)
+        cases = {
+            "frozen recipe": (model(), self.spec),
+            "leaves [-30, 30]": (model(arrays={"vertex_log_density": np.full(V, 31.0, np.float32)}), spec),
+            "vertex_log_density float32 (": (model(arrays={"vertex_log_density": np.zeros(V + 1, np.float32)}), spec),
+            "vertex_sh float64": (model(arrays={"vertex_sh": np.zeros((V, 4, 3))}), spec),
+            "density 'tet'": (model(meta={"density": "tet"}), spec),
+            "color 'tet'": (model(meta={"color": "tet"}), spec),
+            "holds": (model(arrays={"density": np.zeros(self.T, np.float32)}), spec),  # a mix
+            "mesh": (model(meta={"mesh_sha256": "0" * 64}), spec),
+        }
+        for want, (path, sp) in cases.items():
+            with self.subTest(want=want):
+                with self.assertRaisesRegex(scorechild.Refused, want.split(" (")[0].replace("[", r"\[")):
+                    scorechild.check_model(path, self.mesh, sp)
+
+
 class CheckTest(Tmp):
     def setUp(self):
         super().setUp()

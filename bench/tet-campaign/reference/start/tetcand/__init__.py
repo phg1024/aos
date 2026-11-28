@@ -12,16 +12,19 @@ from . import vectorized
 
 __all__ = ["prepare", "load", "render"]
 
+# The parameters of either layout (reference/artifact.py LAYOUTS): the reference's per vertex, or per tet.
+PARAMS = ("vertex_log_density", "vertex_sh", "density", "sh")
+
 
 def prepare(model: dict) -> dict:
-    """The artifact: the reference's mesh and its per-tet density and SH, unchanged."""
-    return {k: model[k] for k in ("vertices", "tets", "neighbors", "density", "sh")}
+    """The artifact: the reference's mesh and its parameters, unchanged."""
+    return {k: model[k] for k in ("vertices", "tets", "neighbors", *PARAMS) if k in model}
 
 
 def load(artifact: dict) -> dict:
     mesh = vectorized.prepare(artifact["vertices"], artifact["tets"], dtype=torch.float32,
                               device=artifact["vertices"].device)
-    return {"mesh": mesh, "params": {"density": artifact["density"].float(), "sh": artifact["sh"].float()}}
+    return {"mesh": mesh, "params": {k: artifact[k].float() for k in PARAMS if k in artifact}}
 
 
 def render(state: dict, camera: dict):

@@ -6,8 +6,8 @@ and the gate's quality check (renderqual.py). The trusted parents run it confine
 SPEC is JSON: {"device", "out", "poses": null or [camera, ...]} and the renderer:
 - a candidate: "build" (build.py's --out) and "artifact" (its prepare's, as preparechild saved it): setup
   loads the artifact onto the device (artifact.load) and calls load(artifact) (candidate.py);
-- the reference: "renderer": "tetref", "mesh", "params" (.npz: density, sh) and "dtype": tetref.prepare and
-  tetref.render on the original model.
+- the reference: "renderer": "tetref", "mesh", "params" (a model .npz: one layout's parameters, artifact.LAYOUTS)
+  and "dtype": tetref.prepare and tetref.render on the original model.
 
 With poses (batch), it renders each, saves <out>/pose-<k>.npy and writes <out>/results.json, {"inputs_unchanged":
 the artifact's tensors and every camera's arrays as they were before}, and exits. Without (the pipe), after
@@ -50,9 +50,11 @@ def main(argv: list) -> int:
         prepared = tetref.prepare(torch.as_tensor(mesh.vertices, device=device),
                                   torch.as_tensor(mesh.tets, dtype=torch.long, device=device), dtype=dtype,
                                   device=device)
+        import artifact
         with np.load(spec["params"], allow_pickle=False) as z:
-            params = {"density": torch.as_tensor(z["density"], dtype=dtype, device=device),
-                      "sh": torch.as_tensor(z["sh"], dtype=dtype, device=device)}
+            params = {k: torch.as_tensor(z[k], dtype=dtype, device=device) for k in z.files
+                      if k in artifact.PARAM_KEYS}
+        artifact.layout_of(params)
 
         def draw(cam):
             return tetref.render(prepared, params, cam)

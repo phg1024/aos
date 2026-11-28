@@ -319,44 +319,53 @@ class ChildrenTest(unittest.TestCase):
                               input=stdin, capture_output=True, text=True, timeout=600)
 
     def test_the_start_package_renders_as_tetref(self):
+        """Both layouts: Part 1's per-tet model and decision 25's per-vertex reference go through prepare unchanged,
+        and the start's frames are tetref's, bit for bit."""
         import torch
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            sys.path.insert(0, str(CAMPAIGN / "reference"))
-            import build
-            self.assertTrue(build.build(CAMPAIGN / "reference" / "start", tmp / "build")["passed"])
-            mesh = tetmesh.build(400, seed=2)
-            tetmesh.save(mesh, tmp / "mesh.npz")
-            m = model(mesh, np.random.default_rng(4))
-            np.savez(tmp / "params.npz", density=m["density"], sh=m["sh"])
-            for d in ("prep", "art", "cand", "ref"):
-                (tmp / d).mkdir()
-            r = self.run_child("preparechild.py", {"build": str(tmp / "build"), "mesh": str(tmp / "mesh.npz"),
-                                                   "params": str(tmp / "params.npz"), "device": "cpu",
-                                                   "out": str(tmp / "prep"), "artifact": str(tmp / "art"),
-                                                   "seconds": 60.0}, "n0nce\n")
-            self.assertEqual(r.returncode, 0, (tmp / "prep" / "error.txt").read_text() if r.returncode else "")
-            self.assertEqual(r.stdout.split("\n")[:3], ["ready", "prepared n0nce", "saved"])
-            report = artifact.check(tmp / "art", artifact.size(len(mesh.vertices), len(mesh.tets)))
-            self.assertTrue(report["passed"], report["reason"])
-            sys.path.insert(0, str(CAMPAIGN / "reference"))
-            import gradcheck
-            poses = [gradcheck.look_at(gradcheck.sphere_pose(np.random.default_rng(k), 4.0), [0, 0, 0], 24, 20)
-                     for k in range(2)]
-            r = self.run_child("renderchild.py", {"build": str(tmp / "build"), "artifact": str(tmp / "art"),
-                                                  "device": "cpu", "out": str(tmp / "cand"), "poses": poses})
-            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
-            r = self.run_child("renderchild.py", {"renderer": "tetref", "mesh": str(tmp / "mesh.npz"),
-                                                  "params": str(tmp / "params.npz"), "dtype": "float32",
-                                                  "device": "cpu", "out": str(tmp / "ref"), "poses": poses})
-            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
-            for k in range(2):
-                a, b = np.load(tmp / "cand" / f"pose-{k}.npy"), np.load(tmp / "ref" / f"pose-{k}.npy")
-                self.assertEqual((a.shape, a.dtype), ((20, 24, 3), np.float32))
-                np.testing.assert_array_equal(a, b)
-            self.assertTrue(json.loads((tmp / "cand" / "results.json").read_text())["inputs_unchanged"])
-            del torch
-
+        sys.path.insert(0, str(CAMPAIGN / "reference"))
+        import build
+        import gradcheck
+        for layout in ("tet", "vertex"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                self.assertTrue(build.build(CAMPAIGN / "reference" / "start", tmp / "build")["passed"])
+                mesh = tetmesh.build(400, seed=2)
+                tetmesh.save(mesh, tmp / "mesh.npz")
+                rng = np.random.default_rng(4)
+                m = model(mesh, rng)
+                if layout == "tet":
+                    np.savez(tmp / "params.npz", density=m["density"], sh=m["sh"])
+                else:
+                    V = len(mesh.vertices)
+                    np.savez(tmp / "params.npz", vertex_log_density=rng.normal(-1.0, 1.0, V).astype(np.float32),
+                             vertex_sh=rng.normal(0.0, 0.3, (V, 4, 3)).astype(np.float32))
+                for d in ("prep", "art", "cand", "ref"):
+                    (tmp / d).mkdir()
+                r = self.run_child("preparechild.py", {"build": str(tmp / "build"), "mesh": str(tmp / "mesh.npz"),
+                                                       "params": str(tmp / "params.npz"), "device": "cpu",
+                                                       "out": str(tmp / "prep"), "artifact": str(tmp / "art"),
+                                                       "seconds": 60.0}, "n0nce\n")
+                self.assertEqual(r.returncode, 0, (tmp / "prep" / "error.txt").read_text() if r.returncode else "")
+                self.assertEqual(r.stdout.split("\n")[:3], ["ready", "prepared n0nce", "saved"])
+                report = artifact.check(tmp / "art", artifact.cap(len(mesh.vertices), len(mesh.tets)))
+                self.assertTrue(report["passed"], report["reason"])
+                self.assertEqual(report["layout"], layout)
+                poses = [gradcheck.look_at(gradcheck.sphere_pose(np.random.default_rng(k), 4.0), [0, 0, 0], 24, 20)
+                         for k in range(2)]
+                r = self.run_child("renderchild.py", {"build": str(tmp / "build"), "artifact": str(tmp / "art"),
+                                                      "device": "cpu", "out": str(tmp / "cand"), "poses": poses})
+                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+                r = self.run_child("renderchild.py", {"renderer": "tetref", "mesh": str(tmp / "mesh.npz"),
+                                                      "params": str(tmp / "params.npz"), "dtype": "float32",
+                                                      "device": "cpu", "out": str(tmp / "ref"), "poses": poses})
+                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+                for k in range(2):
+                    a, b = np.load(tmp / "cand" / f"pose-{k}.npy"), np.load(tmp / "ref" / f"pose-{k}.npy")
+                    self.assertEqual((a.shape, a.dtype), ((20, 24, 3), np.float32))
+                    np.testing.assert_array_equal(a, b)
+                    self.assertLess(float(a.min()), 0.99)  # something was drawn
+                self.assertTrue(json.loads((tmp / "cand" / "results.json").read_text())["inputs_unchanged"])
+        del torch
 
 if __name__ == "__main__":
     unittest.main()

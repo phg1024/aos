@@ -3,7 +3,8 @@ trusted parents (bench.py, renderqual.py) run it confined, with the card; it is 
 
     python3 -I preparechild.py SPEC
 
-SPEC is JSON: {"build" (build.py's --out), "mesh" (tetmesh .npz), "params" (.npz: density, sh), "device",
+SPEC is JSON: {"build" (build.py's --out), "mesh" (tetmesh .npz), "params" (a model .npz: one layout's
+parameters, artifact.LAYOUTS, and its meta), "device",
 "out" (this child's own directory), "artifact" (an empty directory for the artifact), "seconds" (the budget the
 parent grants prepare)}.
 
@@ -48,12 +49,12 @@ def main(argv: list) -> int:
         device = spec["device"]
         mesh = tetmesh.load(Path(spec["mesh"]))
         with np.load(spec["params"], allow_pickle=False) as z:
-            density, sh = z["density"], z["sh"]
+            params = {k: z[k] for k in z.files if k in artifact.PARAM_KEYS}
+        artifact.layout_of(params)
         model = {"vertices": torch.as_tensor(mesh.vertices, dtype=torch.float32, device=device),
                  "tets": torch.as_tensor(mesh.tets, dtype=torch.long, device=device),
                  "neighbors": torch.as_tensor(mesh.neighbors, dtype=torch.long, device=device),
-                 "density": torch.as_tensor(density, dtype=torch.float32, device=device),
-                 "sh": torch.as_tensor(sh, dtype=torch.float32, device=device),
+                 **{k: torch.as_tensor(v, dtype=torch.float32, device=device) for k, v in params.items()},
                  "seconds": float(spec["seconds"])}
         answer.write("ready\n")
         nonce = sys.stdin.readline().strip()
