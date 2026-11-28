@@ -3689,6 +3689,79 @@ class TetrefVertexPortTest(unittest.TestCase):
                         self.assertGreater(float((want - 1).abs().max()), 1e-3)
 
 
+class RefBuildTest(unittest.TestCase):
+    """refbuild (the freeze port's S4): a fit's snapshot made into the reference's freeze inputs: the mesh as it was,
+    the model in tetloop's vertex layout with its log densities clipped to the render's clamp (the image unchanged
+    bit for bit), and the fits record freezepkg reads."""
+
+    def run_dir(self, root: Path, colour: str = "vertex", term: str = "const") -> Path:
+        import vdensity
+        mesh = tetmesh.build(12, seed=3, extent=1.0)
+        rng = np.random.default_rng(5)
+        V, T = len(mesh.vertices), len(mesh.tets)
+        vlog = rng.normal(0.0, 1.0, V).astype(np.float32)
+        vlog[:3] = [33.0, -41.0, 30.0]
+        colour_arr = rng.normal(0.0, 0.3, (V if colour == "vertex" else T, 4, 3)).astype(np.float32)
+        run = root / "refine-js-logd-vcol-lego"
+        (run / "fit").mkdir(parents=True)
+        tetmesh.save(mesh, run / "fit" / "mesh-x.npz")
+        vdensity.save_model(run / "fit" / "model-040000.npz",
+                            {vdensity.KEY: vlog, ("vertex_sh" if colour == "vertex" else "sh"): colour_arr},
+                            {"recipe": {"colour_term": term, "size": 400}, "iterations": 40000,
+                             "mesh_sha256": mesh.meta["sha256"]})
+        score = {s: {"psnr": 30.0 + k, "ssim": 0.95, "views": 200 if s == "test" else 10, "psnr_per_view": [1.0]}
+                 for k, s in enumerate(("test", "heldout", "train"))}
+        snaps = [{"iteration": 10000, "model": "model-040000.npz", "mesh": "mesh-x.npz", "score": None},
+                 {"iteration": 40000, "model": "model-040000.npz", "mesh": "mesh-x.npz", "score": score,
+                  "lpips": {"views": 200, "lpips_vgg": 0.02}}]
+        (run / "study.json").write_text(json.dumps({"scene": "lego", "arm": "refine-js-logd-vcol", "snapshots": snaps}))
+        return run
+
+    def test_a_reference_fit(self):
+        import torch
+        import tetref
+        import tetloop
+        import refbuild
+        import scorechild
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            run = self.run_dir(tmp)
+            rec = refbuild.build(run, "lego", tmp / "out")
+            self.assertEqual(rec["clipped"], {"vertices": 2, "max_abs_before": 41.0})
+            self.assertEqual(rec["quality"]["test"], {"psnr": 30.0, "ssim": 0.95, "views": 200})
+            self.assertEqual(rec["quality"]["lpips"]["lpips_vgg"], 0.02)
+            self.assertEqual(rec["source"]["iteration"], 40000)
+            self.assertEqual(json.loads((tmp / "out" / "lego.json").read_text()), rec)
+            mesh = tetmesh.load(tmp / "out" / "lego-mesh.npz")
+            self.assertEqual(mesh.meta["sha256"], rec["mesh_sha256"])
+            params, meta = tetloop.load_model(tmp / "out" / "lego-model.npz")
+            self.assertEqual((meta["density"], meta["color"], meta["recipe"]["colour_term"]), ("vertex", "vertex", "const"))
+            self.assertEqual(meta["reference"]["clipped"], 2)
+            self.assertLessEqual(float(np.abs(params["vertex_log_density"]).max()), 30.0)
+            orig, _ = tetloop.load_model(run / "fit" / "model-040000.npz")
+            cam = VertexColourTest.case(0, size=9)[3]
+            prepared = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long))
+            a = tetref.render(prepared, {k: torch.as_tensor(v) for k, v in orig.items()}, cam)
+            b = tetref.render(prepared, {k: torch.as_tensor(v) for k, v in params.items()}, cam)
+            self.assertTrue(torch.equal(a, b))  # the clip is the render's own clamp
+            scorechild.check_model(tmp / "out" / "lego-model.npz", mesh,
+                                   {"recipe": None, "mesh_sha256": mesh.meta["sha256"], "max_bytes": 1 << 30})
+            with self.assertRaisesRegex(ValueError, "already holds"):
+                refbuild.build(run, "lego", tmp / "out")
+            with self.assertRaisesRegex(ValueError, "study, not"):
+                refbuild.build(run, "ship", tmp / "out2")
+            with self.assertRaisesRegex(ValueError, "no scored snapshot at 10000"):
+                refbuild.build(run, "lego", tmp / "out3", iteration=10000)
+
+    def test_only_decision_25s_layout(self):
+        import refbuild
+        for colour, term in (("tet", "exact"), ("vertex", "exact")):
+            with self.subTest(colour=colour, term=term), tempfile.TemporaryDirectory() as tmp:
+                run = self.run_dir(Path(tmp), colour, term)
+                with self.assertRaisesRegex(ValueError, "not decision 25's layout"):
+                    refbuild.build(run, "lego", Path(tmp) / "out")
+
+
 class VertexColourTrainerTest(unittest.TestCase):
     """trainer.render_vertex with per-vertex colour (decision 23): the effective colour fed to the unchanged kernels.
     Torch backend here; the CUDA kernels' entry points are the same (calib_vcolour on the card)."""
