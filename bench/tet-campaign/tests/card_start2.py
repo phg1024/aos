@@ -3,7 +3,8 @@ frames against tetref's on reference-sized meshes, under an NVML memory cap, wit
 2080 Ti; never on the Mac (test_start2.py is the CPU side).
 
     python3 -I card_start2.py --build BUILD --scene NAME:MESH.npz:MODEL.npz [--scene ...] --out REPORT.json
-        [--cap-mib 7600] [--seed 0] [--ring 4] [--near 4] [--frame 2] [--timed 12] [--ref-timed 2]
+        [--cap-mib 7600] [--vertex-culls 1e-3,1e-4,1e-5,0] [--seed 0] [--ring 4] [--near 4] [--frame 2]
+        [--timed 12] [--ref-timed 2] [--ref-chunk-rows 64] [--ref-pair-budget 10000000]
 
 BUILD is build.py's --out for reference/start2 (its tetcand and the tetcand_fast module). MODEL is a tetloop
 model file in the vertex layout (vertex_log_density [V], vertex_sh [V, 4, 3]); the per-tet layout is a bake of it
@@ -16,21 +17,26 @@ CUDA_VISIBLE_DEVICES names (a UUID, as on the node; the parent refuses to run wi
 also caps torch's caching allocator at the same figure less CONTEXT_MIB. A foreign compute process on the card
 during the run is reported as "card busy" (not measured on an idle card).
 
-Per scene and layout the child loads start2 (prepare, load) on the card, records how many tets the cull kept and
-whether the card's kernels were made (LAYOUTS: the vertex layout with and without its cull, and the per-tet
-bake), renders the poses (poses.draw: ring, near, frame) through start2 twice
-(the repeat), then frees start2 and renders them through tetref in float32 under no_grad (the reference renderer,
-on the uncompacted model, at --ref-chunk-rows). start2's fuse_bands is wrapped to count the bands the card served,
-the bands it flagged to the PyTorch path, and any frame it failed: a frame the card did not run passes nothing.
+Per scene, for each group (the vertex layout, then the per-tet bake), the child first renders the poses
+(poses.draw: ring, near, frame) through tetref in float32 under no_grad on the uncompacted model, once: each pose
+at the largest chunk_rows (--ref-chunk-rows, halved) whose bands hold at most --ref-pair-budget candidate pairs
+(ref_chunk_rows), so the reference's own frame stays inside the cap on a mesh of millions of tets. Then the rows:
+start2 loaded (prepare, load) with its CULL_TAU set to each --vertex-culls value in turn ("vertex@<cull>"; start2
+ships 1e-3), and once on the bake at its own ("tet"). Each row records the tets the cull kept and whether the
+card's kernels for the layout were made, renders every pose twice (the repeat), and is judged against the group's
+tetref frames. start2's fuse_bands is wrapped to count the bands the card served, the bands it flagged to the
+PyTorch path, and any frame it failed: a frame the card did not run passes nothing.
 
 Per frame (renderdiff.compare_frame, both clamped to [0, 1]): psnr, max_abs and bad_fraction against tetref's
 frame, held to renderdiff's own render-equality floor and ceilings (PSNR_FLOOR_MIN, CEILINGS); float32, finite,
 the shape; the repeat must match to REPEAT_ATOL. The timing line: the median ms of --timed ring frames through
-start2 (each synchronised), and of --ref-timed through tetref, per layout, and their ratio.
+start2 (each synchronised) per row, and of --ref-timed through tetref per group, and their ratio.
 
-The report (--out, JSON): per scene and layout the cull, the card's band counts, per pose the metrics, the worst
-of each class, the timing, and "passed"; the run's memcap result; and "passed" overall. Exit status: 0 pass,
-1 fail, 2 refused (bad arguments, no cap).
+The report (--out, JSON): per scene the reference's chunk rows, ms and peak memory per group; per row the cull,
+the card's band counts, per pose the metrics, the worst of each class, the timing, the peak reserved memory,
+"problems" and "passed"; the rows that passed; the run's memcap result. A scene passes when start2's shipped
+row (vertex@1e-3) and the tet row pass; the other cull rows are the sweep that picks the vertex layout's
+threshold, judged the same way. Exit status: 0 pass, 1 fail, 2 refused (bad arguments, no cap).
 """
 
 from __future__ import annotations
@@ -55,10 +61,9 @@ sys.path.insert(0, str(CAMPAIGN / "reference"))
 CAP_MIB = 7600  # under the card's 8000 MiB guard
 CONTEXT_MIB = 400  # the CUDA context and the extension, outside torch's pool (study.CONTEXT_MIB's order)
 REPEAT_ATOL = 1e-6
-# The rows: start2 on the vertex layout as it ships, the same with its cull off (start2's CULL_TAU 0 for the load:
-# a control, so an error from the cull's bound on the vertex fits is told apart from one in the kernels), and on
-# the per-tet bake.
-LAYOUTS = ("vertex", "vertex-nocull", "tet")
+VERTEX_CULLS = (1e-3, 1e-4, 1e-5, 0.0)  # --vertex-culls: start2's CULL_TAU for each vertex row (1e-3 ships)
+DEVICE = "cuda"  # the card (test_start2's smoke test runs the flow on the CPU with the card calls stubbed)
+REF_PAIR_BUDGET = 10_000_000  # tetref's candidate pairs per band at most (ref_chunk_rows), a few GB of its tensors
 
 
 def tet_bake(tets: np.ndarray, vertex_log_density: np.ndarray, vertex_sh: np.ndarray) -> dict:
@@ -106,6 +111,16 @@ def worst(rows: list) -> dict:
     return out
 
 
+def parse_culls(text: str) -> tuple:
+    try:
+        culls = tuple(float(x) for x in text.split(","))
+    except ValueError:
+        culls = ()
+    if not culls or not all(c >= 0 and math.isfinite(c) for c in culls) or len(set(culls)) != len(culls):
+        raise argparse.ArgumentTypeError(f"--vertex-culls is distinct thresholds >= 0, comma separated, not {text!r}")
+    return culls
+
+
 def parse_scene(text: str) -> tuple:
     parts = text.split(":")
     if len(parts) != 3 or not all(parts):
@@ -150,9 +165,124 @@ def synced_ms(fn, torch) -> float:
     return (time.perf_counter() - t) * 1e3
 
 
+def ref_chunk_rows(vertices: np.ndarray, tets: np.ndarray, camera: dict, budget: int, most: int) -> int:
+    """The largest chunk_rows (most, halved down to 1) whose every band of the frame holds at most budget candidate
+    pairs, from the pairs per row (each tet's box width over its rows, as poses.candidate_pairs counts them), so
+    tetref's own frame stays well inside the cap on a mesh of millions of tets. 1 when even one row is over."""
+    import poses as poses_mod
+    H = int(camera["height"])
+    _, (c0, c1, r0, r1) = poses_mod.screen_boxes(vertices, tets, camera)
+    width = np.clip(c1 - c0 + 1, 0, None)
+    ok = (width > 0) & (r1 >= r0)
+    per_row = np.zeros(H + 1, np.float64)
+    np.add.at(per_row, r0[ok].astype(np.int64), width[ok])
+    np.add.at(per_row, r1[ok].astype(np.int64) + 1, -width[ok])
+    per_row = np.cumsum(per_row)[:H]
+    rows = max(1, int(most))
+    while rows > 1:
+        bands = [per_row[i:i + rows].sum() for i in range(0, H, rows)]
+        if max(bands) <= budget:
+            break
+        rows //= 2
+    return rows
+
+
+def ref_frames(tetref, model, keys, drawn, timed, args, torch, mesh) -> dict:
+    """tetref's frames (float32, no_grad, on the uncompacted model) for the drawn poses, each at ref_chunk_rows, its
+    median ms on the timed ring poses, and its peak allocated memory."""
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    out = {"images": [], "chunk_rows": []}
+    with torch.no_grad():
+        dev = model["vertices"].device
+        ref_mesh = tetref.prepare(model["vertices"], model["tets"], dtype=torch.float32, device=dev)
+        params = {k: model[k] for k in keys}
+        for _, cam, _ in drawn["poses"]:
+            rows = ref_chunk_rows(mesh.vertices, mesh.tets, cam, args.ref_pair_budget, args.ref_chunk_rows)
+            out["chunk_rows"].append(rows)
+            out["images"].append(tetref.render(ref_mesh, params, cam, chunk_rows=rows).cpu().numpy())
+        out["ms"] = []
+        for cam in timed[:args.ref_timed]:
+            rows = ref_chunk_rows(mesh.vertices, mesh.tets, cam, args.ref_pair_budget, args.ref_chunk_rows)
+            ms = synced_ms(lambda: tetref.render(ref_mesh, params, cam, chunk_rows=rows), torch)
+            out["ms"].append(round(ms, 1))
+        del ref_mesh, params
+    out["peak_allocated_mib"] = round(torch.cuda.max_memory_allocated() / 2 ** 20, 1)
+    torch.cuda.empty_cache()
+    return out
+
+
+def start2_row(tetcand, model, cull, drawn, timed, args, torch, counter, vertex: bool) -> tuple:
+    """(record, images [(image, repeat max diff, dtype)]) of start2 on model with its CULL_TAU set to cull for the
+    load: the cull's kept tets, whether the card's kernels for the layout were made, each pose rendered twice, the
+    bands the card served, its median ms on the timed ring poses and its peak reserved memory."""
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    rec = {"cull_tau": cull}
+    with torch.no_grad():
+        t = time.perf_counter()
+        shipped = tetcand.CULL_TAU
+        tetcand.CULL_TAU = cull
+        try:
+            state = tetcand.load(tetcand.prepare(model))
+        finally:
+            tetcand.CULL_TAU = shipped
+        torch.cuda.synchronize()
+        rec["load_seconds"] = round(time.perf_counter() - t, 3)
+        fast = state.get("fast")
+        rec["kept_tets"] = int(state["mesh"]["tets"].shape[0])
+        rec["card_kernels"] = fast is not None and bool(fast.get("vertex")) == vertex
+        tetcand.fast.fuse_bands = counter
+        try:
+            images = []
+            for _, cam, _ in drawn["poses"]:
+                a = tetcand.render(state, cam)
+                b = tetcand.render(state, cam)
+                torch.cuda.synchronize()
+                images.append((a.cpu().numpy(), float((a.float() - b.float()).abs().max()),
+                               str(a.dtype).replace("torch.", "")))
+            rec["bands"] = counter.take()
+            rec["start2_ms"] = [round(synced_ms(lambda: tetcand.render(state, cam), torch), 2)
+                                for cam in timed[:args.timed]]
+            counter.take()
+        finally:
+            tetcand.fast.fuse_bands = counter.original
+        del state
+    rec["peak_reserved_mib"] = round(torch.cuda.max_memory_reserved() / 2 ** 20, 1)
+    torch.cuda.empty_cache()
+    return rec, images
+
+
+def judge_row(rec: dict, images: list, ref: dict, drawn: dict) -> dict:
+    """The row's per-pose metrics against tetref's frames, its worst per class, its timing and its problems."""
+    import renderdiff
+    rec["poses"] = []
+    for (cls, cam, pairs), (img, rep, dtype), want, rows in zip(drawn["poses"], images, ref["images"],
+                                                               ref["chunk_rows"]):
+        m = renderdiff.compare_frame(img, want)
+        m["dtype"] = dtype
+        rec["poses"].append({"class": cls, "pairs": int(pairs), "size": [int(cam["width"]), int(cam["height"])],
+                             "ref_chunk_rows": rows, "metrics": m, "repeat_max_abs": rep,
+                             "failures": judge_frame(m, rep)})
+    rec["worst"] = worst(rec["poses"])
+    s_med = statistics.median(rec["start2_ms"]) if rec["start2_ms"] else None
+    r_med = statistics.median(ref["ms"]) if ref["ms"] else None
+    rec["timing"] = {"start2_median_ms": s_med, "tetref_median_ms": r_med,
+                     "speedup": round(r_med / s_med, 2) if s_med and r_med else None}
+    problems = [f"{p['class']} pose {i}: {r}" for i, p in enumerate(rec["poses"]) for r in p["failures"]]
+    if not rec["card_kernels"]:
+        problems.append("the card's kernels were not made for this layout")
+    if rec["bands"]["errors"]:
+        problems.append(f"the card's frame failed: {rec['bands']['errors'][0]}")
+    if rec["bands"]["frames"] != 2 * len(drawn["poses"]) or rec["bands"]["served"] == 0:
+        problems.append(f"the card ran {rec['bands']['frames']} frames and served {rec['bands']['served']} bands")
+    rec["problems"] = problems
+    rec["passed"] = not problems
+    return rec
+
+
 def child_scene(name, mesh_path, model_path, tetcand, args, torch) -> dict:
     import poses as poses_mod
-    import renderdiff
     import tetloop
     import tetmesh
     import tetref
@@ -163,90 +293,43 @@ def child_scene(name, mesh_path, model_path, tetcand, args, torch) -> dict:
     if spec.density_layout(params) != "vertex" or spec.color_kind(params) != "vertex":
         raise ValueError(f"{model_path}: not the vertex layout (density {spec.density_layout(params)!r}, "
                          f"colour {spec.color_kind(params)!r})")
-    vertex = {"vertex_log_density": params["vertex_log_density"], "vertex_sh": params["vertex_sh"]}
-    layouts = {"vertex": vertex, "vertex-nocull": vertex,
-               "tet": tet_bake(mesh.tets, params["vertex_log_density"], params["vertex_sh"])}
+    groups = {"vertex": {"vertex_log_density": params["vertex_log_density"], "vertex_sh": params["vertex_sh"]},
+              "tet": tet_bake(mesh.tets, params["vertex_log_density"], params["vertex_sh"])}
     rng = np.random.default_rng(args.seed)
     drawn = poses_mod.draw(rng, mesh.vertices, mesh.tets, {"ring": args.ring, "near": args.near, "frame": args.frame})
     timed = [poses_mod.ring_pose(rng) for _ in range(max(args.timed, args.ref_timed))]
-    dev = torch.device("cuda")
+    dev = torch.device(DEVICE)
     base = {"vertices": torch.as_tensor(mesh.vertices, dtype=torch.float32, device=dev),
             "tets": torch.as_tensor(mesh.tets, dtype=torch.long, device=dev),
             "neighbors": torch.as_tensor(mesh.neighbors, dtype=torch.long, device=dev)}
     counter = BandCounter(tetcand.fast)
     out = {"mesh_sha256": mesh.meta.get("sha256"), "vertices": int(len(mesh.vertices)), "tets": int(len(mesh.tets)),
-           "pose_cap": drawn["cap"], "redraws": drawn["redraws"], "layouts": {}}
-    for layout in LAYOUTS:
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        model = dict(base, **{k: torch.as_tensor(v, dtype=torch.float32, device=dev)
-                              for k, v in layouts[layout].items()}, seconds=60.0)
-        rec = {"poses": []}
-        with torch.no_grad():
-            t = time.perf_counter()
-            cull = tetcand.CULL_TAU
-            tetcand.CULL_TAU = 0.0 if layout == "vertex-nocull" else cull
-            try:
-                state = tetcand.load(tetcand.prepare(model))
-            finally:
-                tetcand.CULL_TAU = cull
-            torch.cuda.synchronize()
-            rec["load_seconds"] = round(time.perf_counter() - t, 3)
-            fast = state.get("fast")
-            rec["kept_tets"] = int(state["mesh"]["tets"].shape[0])
-            rec["card_kernels"] = fast is not None and bool(fast.get("vertex")) == layout.startswith("vertex")
-            tetcand.fast.fuse_bands = counter
-            try:
-                images = []
-                for cls, cam, pairs in drawn["poses"]:
-                    a = tetcand.render(state, cam)
-                    b = tetcand.render(state, cam)
-                    torch.cuda.synchronize()
-                    images.append((a.cpu().numpy(), float((a.float() - b.float()).abs().max()),
-                                   str(a.dtype).replace("torch.", "")))
-                rec["bands"] = counter.take()
-                rec["start2_ms"] = [round(synced_ms(lambda: tetcand.render(state, cam), torch), 2)
-                                    for cam in timed[:args.timed]]
-                counter.take()
-            finally:
-                tetcand.fast.fuse_bands = counter.original
-            rec["start2_peak_reserved_mib"] = round(torch.cuda.max_memory_reserved() / 2 ** 20, 1)
-            del state
-            torch.cuda.empty_cache()
-            ref_mesh = tetref.prepare(model["vertices"], model["tets"], dtype=torch.float32, device=dev)
-            ref_params = {k: model[k] for k in layouts[layout]}
-            for (cls, cam, pairs), (img, rep, dtype) in zip(drawn["poses"], images):
-                want = tetref.render(ref_mesh, ref_params, cam, chunk_rows=args.ref_chunk_rows).cpu().numpy()
-                m = renderdiff.compare_frame(img, want)
-                m["dtype"] = dtype
-                reasons = judge_frame(m, rep)
-                rec["poses"].append({"class": cls, "pairs": int(pairs), "size": [int(cam["width"]), int(cam["height"])],
-                                     "metrics": m, "repeat_max_abs": rep, "failures": reasons})
-            rec["tetref_ms"] = [round(synced_ms(lambda: tetref.render(ref_mesh, ref_params, cam,
-                                                                      chunk_rows=args.ref_chunk_rows), torch), 1)
-                                for cam in timed[:args.ref_timed]]
-            del ref_mesh, model
-        rec["worst"] = worst(rec["poses"])
-        s_med = statistics.median(rec["start2_ms"]) if rec["start2_ms"] else None
-        r_med = statistics.median(rec["tetref_ms"]) if rec["tetref_ms"] else None
-        rec["timing"] = {"start2_median_ms": s_med, "tetref_median_ms": r_med,
-                         "speedup": round(r_med / s_med, 2) if s_med and r_med else None}
-        rec["peak_reserved_mib"] = round(torch.cuda.max_memory_reserved() / 2 ** 20, 1)
-        problems = [f"{p['class']} pose {i}: {r}" for i, p in enumerate(rec["poses"]) for r in p["failures"]]
-        if not rec["card_kernels"]:
-            problems.append("the card's kernels were not made for this layout")
-        if rec["bands"]["errors"]:
-            problems.append(f"the card's frame failed: {rec['bands']['errors'][0]}")
-        if rec["bands"]["frames"] != 2 * len(drawn["poses"]) or rec["bands"]["served"] == 0:
-            problems.append(f"the card ran {rec['bands']['frames']} frames and served {rec['bands']['served']} bands")
-        rec["problems"] = problems
-        rec["passed"] = not problems
-        out["layouts"][layout] = rec
-        print(f"{name} {layout}: kept {rec['kept_tets']}/{out['tets']} tets, bands served {rec['bands']['served']} "
-              f"flagged {rec['bands']['flagged']}, worst {json.dumps(rec['worst'])}, start2 {s_med} ms, "
-              f"tetref {r_med} ms, peak reserved {rec['peak_reserved_mib']} MiB, "
-              f"{'pass' if rec['passed'] else 'FAIL: ' + '; '.join(problems[:3])}", flush=True)
-    out["passed"] = all(r["passed"] for r in out["layouts"].values())
+           "pose_cap": drawn["cap"], "redraws": drawn["redraws"], "reference": {}, "layouts": {}}
+    for group, arrays in groups.items():
+        model = dict(base, **{k: torch.as_tensor(v, dtype=torch.float32, device=dev) for k, v in arrays.items()},
+                     seconds=60.0)
+        # tetref's frames once per group: every cull row of the vertex layout is judged against the same ones.
+        ref = ref_frames(tetref, model, list(arrays), drawn, timed, args, torch, mesh)
+        out["reference"][group] = {"chunk_rows": ref["chunk_rows"], "ms": ref["ms"],
+                                   "peak_allocated_mib": ref["peak_allocated_mib"]}
+        culls = args.vertex_culls if group == "vertex" else (tetcand.CULL_TAU,)
+        for cull in culls:
+            row = f"vertex@{cull:g}" if group == "vertex" else "tet"
+            rec, images = start2_row(tetcand, model, cull, drawn, timed, args, torch, counter, group == "vertex")
+            rec = judge_row(rec, images, ref, drawn)
+            out["layouts"][row] = rec
+            print(f"{name} {row}: kept {rec['kept_tets']}/{out['tets']} tets, bands served {rec['bands']['served']} "
+                  f"flagged {rec['bands']['flagged']}, worst {json.dumps(rec['worst'])}, start2 "
+                  f"{rec['timing']['start2_median_ms']} ms, tetref {rec['timing']['tetref_median_ms']} ms, peak "
+                  f"reserved {rec['peak_reserved_mib']} MiB (tetref {ref['peak_allocated_mib']} allocated), "
+                  f"{'pass' if rec['passed'] else 'FAIL: ' + '; '.join(rec['problems'][:3])}", flush=True)
+        del model, ref
+    # The scene passes on the shipped cull (start2's own CULL_TAU) and the per-tet bake; the other cull rows are the
+    # sweep, reported for the choice of the vertex layout's threshold and judged the same way.
+    shipped = f"vertex@{tetcand.CULL_TAU:g}"
+    out["passed_rows"] = sorted(r for r, rec in out["layouts"].items() if rec["passed"])
+    out["passed"] = all(out["layouts"][r]["passed"] for r in (shipped, "tet") if r in out["layouts"]) and \
+        shipped in out["layouts"]
     return out
 
 
@@ -331,7 +414,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--frame", type=int, default=2)
     ap.add_argument("--timed", type=int, default=12)
     ap.add_argument("--ref-timed", type=int, default=2)
-    ap.add_argument("--ref-chunk-rows", type=int, default=16)
+    ap.add_argument("--ref-chunk-rows", type=int, default=64)
+    ap.add_argument("--ref-pair-budget", type=int, default=REF_PAIR_BUDGET)
+    ap.add_argument("--vertex-culls", type=parse_culls, default=VERTEX_CULLS)
     ap.add_argument("--child-out", type=Path, help=argparse.SUPPRESS)
     return ap
 

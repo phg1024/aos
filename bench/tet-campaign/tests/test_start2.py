@@ -382,6 +382,72 @@ class CardScriptTest(unittest.TestCase):
                 {"class": "near", "metrics": {"error": "x"}}]
         self.assertEqual(self.card.worst(rows), {"ring": {"psnr": 70.0, "max_abs": 1e-3, "bad_fraction": 0.0}})
 
+    def test_ref_chunk_rows_holds_the_budget(self):
+        mesh, _, _, cam = random_case(2, points=30, size=40) if HAVE_TORCH else (None, None, None, None)
+        if mesh is None:
+            self.skipTest("needs the tet env's fixtures")
+        import poses
+        total = poses.candidate_pairs(mesh.vertices, mesh.tets, cam)
+        self.assertEqual(self.card.ref_chunk_rows(mesh.vertices, mesh.tets, cam, total, 64), 64)
+        _, (c0, c1, r0, r1) = poses.screen_boxes(mesh.vertices, mesh.tets, cam)
+        for budget in (total // 3, total // 10, 1):
+            rows = self.card.ref_chunk_rows(mesh.vertices, mesh.tets, cam, budget, 64)
+            self.assertIn(rows, (1, 2, 4, 8, 16, 32))
+            for row0 in range(0, 40, rows):  # every band within the budget, counted pair by pair
+                lo, hi = np.maximum(r0, row0), np.minimum(r1, row0 + rows - 1)
+                band = (np.clip(c1 - c0 + 1, 0, None) * np.clip(hi - lo + 1, 0, None)).sum()
+                if rows > 1:
+                    self.assertLessEqual(band, budget)
+
+    @unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+    def test_child_scene_flow_on_the_cpu(self):
+        # The child's whole flow on a small vertex model, on the CPU with the card's calls stubbed: tetref's frames
+        # once per group, every cull row and the bake judged against them. With no card start2 has no kernels, so
+        # every row is refused for that, and its frames (start2's PyTorch path) still match tetref's.
+        import tempfile
+        import torch
+        import tetloop
+        import tetmesh
+        mesh = tetmesh.build(60, seed=3, extent=1.0)
+        rng = np.random.default_rng(0)
+        vlog = rng.normal(1.0, 1.0, len(mesh.vertices)).astype(np.float32)
+        vlog[: len(vlog) // 2] = -12.0  # faint corners, so the cull rows differ
+        sh = rng.normal(0, 0.3, (len(mesh.vertices), 4, 3)).astype(np.float32)
+        args = self.card.build_parser().parse_args(
+            ["--build", "b", "--scene", "x:m:o", "--out", "o", "--ring", "1", "--near", "1", "--frame", "1",
+             "--timed", "1", "--ref-timed", "1", "--ref-pair-budget", "2000", "--vertex-culls", "1e-3,0"])
+        stubs = {n: (lambda *a, **k: 0) for n in ("synchronize", "empty_cache", "reset_peak_memory_stats",
+                                                   "max_memory_reserved", "max_memory_allocated")}
+        small = lambda rng: self.card_pose(rng)  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(self.card, "DEVICE", "cpu"), \
+                mock.patch.multiple(torch.cuda, **stubs), mock.patch("poses.ring_pose", small), \
+                mock.patch("poses.frame_pose", lambda rng, k: self.card_pose(rng)), \
+                mock.patch("poses.near_pose", lambda rng, v, grazing, closer=False: self.card_pose(rng)):
+            tetmesh.save(mesh, Path(tmp) / "m.npz")
+            tetloop.save_model(Path(tmp) / "o.npz", {"vertex_log_density": vlog, "vertex_sh": sh}, {})
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()):
+                out = self.card.child_scene("x", Path(tmp) / "m.npz", Path(tmp) / "o.npz", load_start2(), args, torch)
+        self.assertEqual(sorted(out["layouts"]), ["tet", "vertex@0", "vertex@0.001"])
+        self.assertFalse(out["passed"])
+        nocull, culled = out["layouts"]["vertex@0"], out["layouts"]["vertex@0.001"]
+        self.assertEqual(nocull["kept_tets"], out["tets"])
+        self.assertLess(culled["kept_tets"], out["tets"])
+        for row in out["layouts"].values():
+            self.assertIn("the card's kernels were not made for this layout", row["problems"])
+            self.assertEqual(len(row["poses"]), 3)
+        self.assertEqual(max(p["metrics"]["max_abs"] for p in nocull["poses"]), 0.0)  # tetref's path, bit for bit
+        self.assertLessEqual(max(p["metrics"]["max_abs"] for p in culled["poses"]), 4e-3)
+        self.assertTrue(all(r < 64 for r in out["reference"]["vertex"]["chunk_rows"]))  # the budget bit
+
+    @staticmethod
+    def card_pose(rng):
+        import test_tetref
+        elev, azim = rng.uniform(0.2, 1.0), rng.uniform(0, 2 * math.pi)
+        pos = 4.0 * np.array([math.cos(elev) * math.cos(azim), math.cos(elev) * math.sin(azim), math.sin(elev)])
+        return test_tetref.look_at(pos, 24, focal=40.0)
+
     def test_arguments_and_refusals(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -390,11 +456,16 @@ class CardScriptTest(unittest.TestCase):
             args = self.card.build_parser().parse_args(base)
             self.assertEqual(args.scene, [("lego", Path("/m.npz"), Path("/o.npz"))])
             self.assertEqual(args.cap_mib, 7600)
+            self.assertEqual(args.vertex_culls, (1e-3, 1e-4, 1e-5, 0.0))
+            self.assertEqual(self.card.build_parser().parse_args(base + ["--vertex-culls", "0,1e-3"]).vertex_culls,
+                             (0.0, 1e-3))
             import contextlib
             import io
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(self.card.main(base[:3] + ["lego:/m.npz", "--out", str(out)]), 2)
                 self.assertEqual(self.card.main(base + ["--cap-mib", "9000"]), 2)
+                for bad in ("", "1e-3,x", "-1e-3", "1e-3,1e-3", "nan"):
+                    self.assertEqual(self.card.main(base + ["--vertex-culls", bad]), 2, bad)
                 import memcap
                 with mock.patch.object(memcap, "Nvml", side_effect=memcap.NvmlError("no NVML")), \
                         mock.patch.object(self.card.subprocess, "Popen") as popen:
