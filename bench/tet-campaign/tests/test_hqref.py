@@ -4656,6 +4656,22 @@ class VcolArmTest(unittest.TestCase):
         self.assertEqual((study.ARMS["refine-js-logd-vcol"]["fit_seconds"],
                           study.ARMS["refine-js-logd-vcol-10k"]["fit_seconds"]), (53000, 11000))
 
+    def test_the_vden_control_is_vden_stopped_at_10k(self):
+        """refine-js-logd-vden-10k (Book, 2026-11-27, ship vcol-10k r2's control): vden's recipe with stop_at 10000,
+        the budget from the card's guard as vcol-10k's, so the pair differs only in colour."""
+        import study
+        vden = study.arm_plan("refine-js-logd-vden")["merged"]
+        arm = study.arm_plan("refine-js-logd-vden-10k")
+        r = arm["merged"]
+        self.assertEqual({k for k in r if r[k] != vden[k]}, {"stop_at"})
+        self.assertEqual(r["stop_at"], 10000)
+        vcol = study.arm_plan("refine-js-logd-vcol-10k")["merged"]
+        self.assertEqual({k for k in r if r[k] != vcol[k]}, {"color", "colour_term"})
+        for limit in (8000, 9000):
+            self.assertEqual(study.arm_plan("refine-js-logd-vden-10k", limit_mib=limit)["merged"]["refine"],
+                             study.arm_plan("refine-js-logd-vcol-10k", limit_mib=limit)["merged"]["refine"])
+        self.assertEqual((arm["fit_seconds"], arm["expect_tets"]), (6000, 6_000_000))
+
     @unittest.skipUnless(HAVE_TORCH, "score.py's renders count needs the tet env")
     def test_the_stopped_arm_plans_one_snapshot(self):
         import study

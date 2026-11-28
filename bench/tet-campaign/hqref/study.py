@@ -309,6 +309,14 @@ ARMS.update({
     "refine-js-logd-vcol-10k": {"recipe": dict(_VCOL, stop_at=10000), "budget_from_limit": True,
                                 "fit_seconds": 11000, "expect_tets": 6_000_000},
 })
+# The control for ship vcol-10k r2 (Book, 2026-11-27): it tested 0.205 under vden-ship r3's 10k snapshot, but r3 ran
+# on the 3080 (guard 9000) and r2 on the 2080 Ti (8000, budget 7600, 24.5% fewer tets). refine-js-logd-vden-10k is
+# vden stopped at 10k, the same card and budget as r2, so vcol is the only difference. fit_seconds: r3's 10k loop
+# (2791 s on the 3080) times the 2080 Ti's 1.41 (vden-ship on b13c970, stages 0 to 3) is about 3.9k s; 6000 is 1.5x.
+ARMS.update({
+    "refine-js-logd-vden-10k": {"recipe": dict(ARMS["refine-js-logd-vden"]["recipe"], stop_at=10000),
+                                "budget_from_limit": True, "fit_seconds": 6000, "expect_tets": 6_000_000},
+})
 # Ficus (Book, 2026-11-22): refine-jit-sh1lo-ficus-r2 tested 25.85, its foliage semi-transparent; its re-meshes put
 # 80 to 92% of the points they added outside the hull into opaque tets a median 0.5 to 0.9 voxel past it. Shell
 # placement seeds a canopy's envelope, not the leaves inside it, and its margin at exp(-d). refine-js-margin weights
