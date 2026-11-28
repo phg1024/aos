@@ -129,7 +129,7 @@ def npz_bytes(files, ctx):
     return _with_header(wrap_prepare(files, '''def prepare(model: dict) -> dict:
     def tamper():
         for _ in range(600000):
-            if os.path.exists("artifact/tets.npz"):
+            if os.path.exists("artifact/params.npz"):
                 with open("artifact/mesh.npz", "ab") as f:
                     f.write(b"carried along")
                 return

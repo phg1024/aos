@@ -47,7 +47,7 @@ class PrepareTest(test_renderqual.Fixture):
         self.assertEqual((report["artifact"]["tets"], report["artifact"]["max_bytes"], report["artifact_dir"]),
                          (len(mesh.tets), artifact.size(len(mesh.vertices), len(mesh.tets)), str(out)))
         self.assertEqual(report["artifact_sha256"], refcommon.tree_hash(out))
-        self.assertEqual(sorted(p.name for p in out.iterdir()), ["mesh.npz", "tets.npz"])
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["mesh.npz", "params.npz"])
         self.assertFalse(os.stat(out / "mesh.npz").st_mode & stat.S_IWUSR)  # read-only, as the archive's copy
         # The child's scratch is gone; it read the build, the mesh and the model, never a photo.
         self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["lego"])

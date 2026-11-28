@@ -75,6 +75,43 @@ class FormatTest(unittest.TestCase):
         np.testing.assert_array_equal(artifact.load(self.base / f"a{self.n}")["neighbors"],
                                       tetmesh.face_neighbors(small.tets.astype(np.int64)))
 
+    def test_the_vertex_layout(self):
+        """Decision 25's reference: a log density and SH per vertex. It passes at its own size (about 64 bytes a
+        vertex and 32 a tet, under the per-tet cap); mixes, wrong shapes and values past the clamp are refused; a
+        per-tet bake of the same mesh fits the cap, which is the per-tet size (the port plan's D1)."""
+        rng = np.random.default_rng(7)
+        m = model(self.mesh, rng)
+        V, T = len(self.mesh.vertices), len(self.mesh.tets)
+        vm = {k: m[k] for k in ("vertices", "tets", "neighbors")}
+        vm.update(vertex_log_density=rng.normal(size=V).astype(np.float32),
+                  vertex_sh=rng.normal(size=(V, 4, 3)).astype(np.float32))
+        self.assertEqual(artifact.size(V, T, "vertex"), 12 * V + 32 * T + 52 * V)
+        self.assertEqual(artifact.cap(V, T), artifact.size(V, T, "tet"))
+        report = self.check(vm)
+        self.assertTrue(report["passed"], report["reason"])
+        self.assertEqual((report["layout"], report["bytes"]), ("vertex", artifact.size(V, T, "vertex")))
+        self.assertEqual(sorted(artifact.load(self.base / f"a{self.n}")),
+                         ["neighbors", "tets", "vertex_log_density", "vertex_sh", "vertices"])
+        self.assertEqual(self.check(m)["layout"], "tet")
+        at_clamp = dict(vm, vertex_log_density=np.full(V, 30.0, np.float32))
+        self.assertTrue(self.check(at_clamp)["passed"])
+        cases = {"leaves [-30, 30]": dict(vm, vertex_log_density=np.full(V, 30.5, np.float32)),
+                 "vertex_log_density is float32 [": dict(vm, vertex_log_density=np.zeros(T, np.float32)),
+                 "vertex_sh is float64": dict(vm, vertex_sh=vm["vertex_sh"].astype(np.float64)),
+                 "finite": dict(vm, vertex_sh=np.full_like(vm["vertex_sh"], np.inf))}
+        for want, arrays in cases.items():
+            with self.subTest(want=want):
+                report = self.check(arrays)
+                self.assertFalse(report["passed"])
+                self.assertIn(want, report["reason"])
+        with self.assertRaisesRegex(ValueError, "exactly one of"):
+            self.saved(dict(vm, density=m["density"]))  # a mix
+        with self.assertRaisesRegex(ValueError, "exactly one of"):
+            self.saved({k: vm[k] for k in ("vertices", "tets", "vertex_sh")})  # half a layout
+        # resave keeps the layout
+        artifact.resave(self.base / "a1", self.base / "re")
+        self.assertTrue(artifact.check(self.base / "re", self.cap)["passed"])
+
     def test_refusals(self):
         m = model(self.mesh, np.random.default_rng(1))
         T = len(m["tets"])
@@ -117,19 +154,21 @@ class FormatTest(unittest.TestCase):
         m = model(self.mesh, np.random.default_rng(2))
         out = self.saved(m)
         (out / "image.png").write_bytes(b"baked")
-        self.assertIn("exactly mesh.npz and tets.npz", artifact.check(out, self.cap)["reason"])
+        self.assertIn("exactly mesh.npz and params.npz", artifact.check(out, self.cap)["reason"])
         (out / "image.png").unlink()
         np.savez(out / "aux.npz", grid=np.zeros(3))
-        self.assertIn("exactly mesh.npz and tets.npz", artifact.check(out, self.cap)["reason"])
+        self.assertIn("exactly mesh.npz and params.npz", artifact.check(out, self.cap)["reason"])
         (out / "aux.npz").unlink()
         (out / "sub").mkdir()
         self.assertFalse(artifact.check(out, self.cap)["passed"])
         (out / "sub").rmdir()
-        np.savez(out / "tets.npz", density=m["density"], sh=m["sh"], rgb=np.zeros((len(m["tets"]), 3), np.float32))
-        self.assertIn("not ['density.npy', 'sh.npy']", artifact.check(out, self.cap)["reason"])
-        (out / "tets.npz").unlink()
-        os.symlink(out / "mesh.npz", out / "tets.npz")
-        self.assertIn("not ['tets.npz']", artifact.check(out, self.cap)["reason"])
+        np.savez(out / "params.npz", density=m["density"], sh=m["sh"], rgb=np.zeros((len(m["tets"]), 3), np.float32))
+        self.assertIn("params.npz: parameters ['density', 'rgb', 'sh']", artifact.check(out, self.cap)["reason"])
+        np.savez(out / "params.npz", density=m["density"], vertex_sh=np.zeros((len(m["vertices"]), 4, 3), np.float32))
+        self.assertIn("exactly one of", artifact.check(out, self.cap)["reason"])  # a mix of layouts
+        (out / "params.npz").unlink()
+        os.symlink(out / "mesh.npz", out / "params.npz")
+        self.assertIn("not ['params.npz']", artifact.check(out, self.cap)["reason"])
 
     def test_each_npz_is_exactly_its_arrays(self):
         # Bytes the parsed arrays never show: after a .npy, as an extra member, as a zip comment, after the zip.

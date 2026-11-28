@@ -64,6 +64,41 @@ class ModelFormatTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tetloop.load_model(Path(d) / "other.npz")
 
+    def test_the_vertex_density_layout(self):
+        """Decision 25's reference files: vertex_log_density [V] and vertex_sh [V, 4, 3], meta density "vertex";
+        load checks the arrays against the meta, and a Part 1 file (no density key in its meta) loads as tet."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            rng = np.random.default_rng(1)
+            tetloop.save_model(d / "v.npz", {"vertex_log_density": rng.normal(size=11),
+                                             "vertex_sh": rng.normal(size=(11, 4, 3))}, {"iterations": 5})
+            params, meta = tetloop.load_model(d / "v.npz")
+            self.assertEqual(sorted(params), ["vertex_log_density", "vertex_sh"])
+            self.assertEqual((meta["density"], meta["color"], params["vertex_log_density"].dtype),
+                             ("vertex", "vertex", np.float32))
+            tetloop.save_model(d / "t.npz", {"density": np.zeros(7), "sh": np.zeros((7, 4, 3))}, {})
+            self.assertEqual(tetloop.load_model(d / "t.npz")[1]["density"], "tet")
+            np.savez(d / "part1.npz", density=np.zeros(7, np.float32), sh=np.zeros((7, 4, 3), np.float32),
+                     meta=np.array(json.dumps({"format": tetloop.MODEL_FORMAT, "color": "tet"})))
+            self.assertEqual(sorted(tetloop.load_model(d / "part1.npz")[0]), ["density", "sh"])
+            bad_saves = ({"vertex_log_density": np.zeros(11), "sh": np.zeros((7, 4, 3))},  # one layout only
+                         {"vertex_log_density": np.zeros(11), "vertex_sh": np.zeros((10, 4, 3))},
+                         {"vertex_log_density": np.zeros((11, 1)), "vertex_sh": np.zeros((11, 4, 3))},
+                         {"vertex_log_density": np.zeros(11), "density": np.zeros(7), "vertex_sh": np.zeros((11, 4, 3))})
+            for bad in bad_saves:
+                with self.assertRaises(ValueError):
+                    tetloop.save_model(d / "bad.npz", bad, {})
+            fmt = tetloop.MODEL_FORMAT
+            for arrays, m in (({"vertex_log_density": np.zeros(11, np.float32),
+                                "vertex_sh": np.zeros((11, 4, 3), np.float32)}, {"format": fmt, "color": "vertex"}),
+                              ({"density": np.zeros(7, np.float32), "sh": np.zeros((7, 4, 3), np.float32)},
+                               {"format": fmt, "color": "tet", "density": "vertex"}),
+                              ({"density": np.zeros(7, np.float32), "sh": np.zeros((7, 4, 3), np.float32),
+                                "extra": np.zeros(3, np.float32)}, {"format": fmt, "color": "tet"})):
+                np.savez(d / "mismatch.npz", **arrays, meta=np.array(json.dumps(m)))
+                with self.assertRaises(ValueError):
+                    tetloop.load_model(d / "mismatch.npz")
+
     def test_initial_params(self):
         p = tetloop.initial_params(5, tetloop.RECIPE)
         np.testing.assert_allclose(spec.softplus(p["density"]), tetloop.RECIPE["init_density"], rtol=1e-6)

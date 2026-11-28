@@ -92,26 +92,38 @@ def color_shape(color: str, tets: int, vertices: int) -> tuple:
 
 
 def save_model(path: Path, params: dict, meta: dict) -> None:
-    """model.npz: density (raw, float32 [T]), one color layout's SH (float32; spec.COLOR_KEYS) and meta (JSON)."""
-    density = np.asarray(params["density"], np.float32)
+    """model.npz: a per-tet model, density (raw, float32 [T]) and one color layout's SH (float32; spec.COLOR_KEYS),
+    or a vertex-density one (spec.DENSITY_LAYOUTS: the high-quality reference's), vertex_log_density (float32 [V])
+    and vertex_sh (float32 [V, 4, 3]); and meta (JSON) with the format, the color and the density layout."""
+    density = spec.density_layout(params)
     kind = spec.color_kind(params)
+    if density == "vertex" and kind != "vertex":
+        raise ValueError("a vertex-density model file holds vertex_sh (decision 25's single layout)")
+    d = np.asarray(params[spec.DENSITY_KEYS[density]], np.float32)
     sh = np.asarray(params[spec.COLOR_KEYS[kind]], np.float32)
-    if density.ndim != 1 or sh.shape[-2:] != (4, 3) or (kind != "vertex" and sh.shape[0] != len(density)) \
-            or sh.ndim != (4 if kind == "corner" else 3):
-        raise ValueError(f"shapes {density.shape} and {sh.shape} for color {kind}")
+    # per-tet SH has the density's length; vertex SH has a vertex density's (a per-tet density's mesh is unknown here)
+    same = kind != "vertex" or density == "vertex"
+    if d.ndim != 1 or sh.shape[-2:] != (4, 3) or sh.ndim != (4 if kind == "corner" else 3) \
+            or (same and sh.shape[0] != len(d)):
+        raise ValueError(f"shapes {d.shape} and {sh.shape} for density {density}, color {kind}")
     with open(path, "wb") as f:
-        np.savez(f, density=density, **{spec.COLOR_KEYS[kind]: sh},
-                 meta=np.array(json.dumps(dict(meta, format=MODEL_FORMAT, color=kind), sort_keys=True)))
+        np.savez(f, **{spec.DENSITY_KEYS[density]: d, spec.COLOR_KEYS[kind]: sh},
+                 meta=np.array(json.dumps(dict(meta, format=MODEL_FORMAT, color=kind, density=density),
+                                          sort_keys=True)))
 
 
 def load_model(path: Path) -> tuple:
-    """(params {"density", one color layout's key: numpy}, meta)."""
+    """(params {the density layout's key, the color layout's key: numpy}, meta). The keys must be what the meta
+    says: its color, and its density ("tet" when the meta has none, as Part 1's files do)."""
     with np.load(path, allow_pickle=False) as z:
         meta = json.loads(str(z["meta"]))
         if meta.get("format") != MODEL_FORMAT:
             raise ValueError(f"{path}: format {meta.get('format')!r}, want {MODEL_FORMAT}")
         params = {k: z[k] for k in z.files if k != "meta"}
-    spec.color_kind(params)
+    density, kind = spec.density_layout(params), spec.color_kind(params)
+    if len(params) != 2 or density != meta.get("density", "tet") or kind != meta.get("color", kind):
+        raise ValueError(f"{path}: arrays {sorted(params)} are not the meta's density {meta.get('density', 'tet')!r} "
+                         f"and color {meta.get('color')!r}")
     return params, meta
 
 

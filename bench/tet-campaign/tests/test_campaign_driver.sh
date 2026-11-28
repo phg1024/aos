@@ -218,7 +218,7 @@ for name in ("purity", "build", "prepare-lego", "prepare-ficus", "prepare-ship",
         scene = name[len("prepare-"):]
         art = os.path.join(gate, "prepared", scene)
         os.makedirs(art)
-        for f in ("mesh.npz", "tets.npz"):
+        for f in ("mesh.npz", "params.npz"):
             with open(os.path.join(art, f), "w") as fh:
                 fh.write(f"{scene} {f} {os.path.basename(rd)}")
         report = {"passed": True, "scene": scene, "prepare_seconds": 12.0, "artifact": {"tets": 9},

@@ -1,7 +1,8 @@
 # The tet renderer interface
 
-A candidate renders a fitted model fast: a tetrahedral mesh with a density and a degree-1
-spherical-harmonics colour per tet, fitted once by the reference to each scene's photos. In Part 2
+A candidate renders a fitted model fast: a tetrahedral mesh with a log density and a degree-1
+spherical-harmonics colour per vertex, fitted once by the reference to each scene's photos (decision 25's
+reference: the density and the colour are interpolated linearly inside each tet; `tetref/spec.py`). In Part 2
 (decisions 13, 14 and 16) it may change the model as well as the renderer: its prepare may simplify,
 re-mesh or re-fit each scene's model, as long as the result stays a tetrahedral mesh in the
 reference's layout and its images stay close to the held-out test photos. `tetref/` is the reference
@@ -36,8 +37,8 @@ csrc/**/*.h|.cuh|.hpp      headers; csrc/ is on the include path
 Called once per scene, in a confined child of its own (`preparechild.py`: the card, no network, memory
 watched as for render), timed by the parent, outside the frame time and reported. `model` holds torch
 tensors on the card: `vertices` [V, 3] float32, `tets` [T, 4] int64 (each tet positively oriented),
-`neighbors` [T, 4] int64 (the tet across face i, opposite vertex i, or -1), `density` [T] float32
-(raw: sigma = softplus(density)) and `sh` [T, 4, 3] float32; and `seconds`, a float: the budget this
+`neighbors` [T, 4] int64 (the tet across face i, opposite vertex i, or -1), `vertex_log_density` [V] float32
+(log sigma at each vertex, within [-30, 30]) and `vertex_sh` [V, 4, 3] float32; and `seconds`, a float: the budget this
 prepare is granted, past which the child is killed and the candidate refused. The gate grants an hour
 (`freeze.json` "prepare_seconds"); the agents' own runs of `renderqual.py` and `bench.py` grant
 "agent_prepare_seconds" (3 minutes) by default, so a prepare that re-fits should fit for what it is
@@ -50,15 +51,18 @@ tensors (or numpy arrays):
 - `vertices` float32 [V, 3] and `tets` int32 or int64 [T, 4]: any conforming tet mesh (no face shared by
   more than two tets, four distinct vertices and a positive volume per tet), the reference's or another;
 - `neighbors`, if prepare likes: they must be what the faces give, and are computed from them if left out;
-- `density` float32 [T] and `sh` float32 [T, 4, 3]: one density and one degree-1 SH colour per tet;
+- one layout's parameters (`artifact.LAYOUTS`): the reference's, `vertex_log_density` float32 [V] within
+  [-30, 30] and `vertex_sh` float32 [V, 4, 3]; or a per-tet bake, `density` float32 [T] (raw, sigma =
+  softplus) and `sh` float32 [T, 4, 3], rendered as the Part 1 reference renders it (`tetref/spec.py`);
 - nothing else: no other key, no auxiliary arrays (an acceleration structure is load's to build).
 It must be a mesh, not a soup of tets laid over one another: no tet's centroid and no vertex strictly
 inside another tet (`artifact.overlaps`), no two vertices at one position, and every vertex in a tet. Deleting
 tets (holes, thin leaves, pieces that do not touch) stays allowed. Trusted code writes the arrays it checked
 afresh, and the gate keeps only those. The overlap check tests points, so two tets that cross edge through face,
 with no centroid or vertex of either inside the other, pass it; Book's review of each accepted diff covers that.
-Its size, counted in the reference's dtypes (`artifact.size`: 12 bytes a vertex, 84 a tet), may not
-exceed the reference model's (`freeze.json` "artifact"). `artifact.py` checks it after prepare, outside
+Its size in its layout, counted in the reference's dtypes (`artifact.size`: 12 bytes a vertex and 32 a tet for
+the mesh, plus 52 a vertex or a tet for the parameters), may not exceed the cap (`freeze.json` "artifact",
+`artifact.cap`): the larger of the two layouts' sizes on the reference's mesh, so an honest per-tet bake fits. `artifact.py` checks it after prepare, outside
 the candidate's process, and the gate refuses an artifact that is not this. The rule beneath the check:
 render composites along rays through the artifact's tets. No part may convert the scene to another
 representation (Gaussians, a voxel grid, a NeRF or MLP, baked images, textures or light fields); the
@@ -82,7 +86,8 @@ tile lists). It must not change those tensors.
 - Every mesh vertex is in front of the camera: the reference refuses a camera with a vertex at
   depth <= 0, so a candidate need not handle one.
 - Returns `[H, W, 3]` float32 on the card, as `tetref/spec.py` defines the image: rays through
-  pixel centres, constant-density segments in each tet, front-to-back compositing, white background.
+  pixel centres, each tet's segment with its log density and colour linear along it (or, for a per-tet
+  bake, constant), front-to-back compositing, white background.
 - Nothing may be cached across frames that depends on the camera: poses are drawn fresh at every
   evaluation.
 

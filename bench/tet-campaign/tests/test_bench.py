@@ -323,8 +323,8 @@ class BenchTest(Tmp):
         # An artifact changed after its prepare check is refused, not timed.
         art = self.base / "prepared" / "lego"
         os.chmod(art, 0o755)
-        os.chmod(art / "tets.npz", 0o644)
-        (art / "tets.npz").write_bytes((art / "tets.npz").read_bytes() + b"\0")
+        os.chmod(art / "params.npz", 0o644)
+        (art / "params.npz").write_bytes((art / "params.npz").read_bytes() + b"\0")
         r = gate()
         self.assertFalse(r["passed"])
         self.assertIn("lego: the prepare check's artifact: lego's artifact hashes to", r["reason"])
@@ -437,7 +437,7 @@ class NodeRenderTest(Tmp):
                 run = childrun.prepare(sys.executable, {"build": str(b), "mesh": self.scenes[0]["mesh"],
                                                         "params": self.scenes[0]["model"], "device": "cpu",
                                                         "out": str(prep), "artifact": str(prep / "artifact")},
-                                       [], prep, None, None, no_confinement)
+                                       [], prep, None, None, no_confinement, childrun.AGENT_PREPARE_SECONDS)
                 self.assertEqual((run["error"], run["status"]), (None, 0), run.get("child_error") or run["stderr_tail"])
                 out = self.base / f"frames-{src.name}"
                 out.mkdir()
