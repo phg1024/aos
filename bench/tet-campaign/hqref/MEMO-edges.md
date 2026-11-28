@@ -1791,8 +1791,8 @@ ran on. It completed with no nonfinite stop. The rows are in reports/.../refine-
 - **The edges still hold 90.0% of the error** (89.1% for vden), and inside 9.6%. Removing the edges' error is worth
   9.3 dB; removing the inside's is worth 0.64 dB.
 - **The rim barely moves.** It is +0.16 over vden, and vcol's 10k rim equals vden's 40k rim. It is now the
-  largest gap to gsplat (−2.40), and 39% of the edges' error, up from 36%. Edge interior gains +0.71 and inside +0.91: the
-  colour lever acts on the pixels where colour, not the silhouette, is wrong. This matches the ball, where colour
+  largest gap to gsplat (−2.40), and 39% of the edges' error, up from 36%. Edge interior gains +0.71 and inside
+  +0.91: the colour lever acts on the pixels where colour, not the silhouette, is wrong. This matches the ball, where colour
   left the train rim flat.
 
 **Tets per stage.** vcol ran under budget 7600 (limit 8000), and vden-lego under 8200. So
@@ -1811,7 +1811,8 @@ part of the gap in tets comes from the budget, not from vcol's cost:
 **Memory.**
 - The fit's NVML peak was 7188 MiB, in stage 0. That is reserved 6956 + 232 overhead, 812 under the 8000 limit.
 - Stage 6 peaked at 6844. Every re-mesh had q 1.0 (its peak under its stage's), and the overhead held at 232.
-- So stage 0 is the run's peak, as projected for ship's vcol-10k.
+- So stage 0 is the run's peak. (Corrected 2026-11-27: this doesn't carry to ship by total hits; see "Ship vcol-10k's
+  stage 0" below.)
 - colour_rows_guarded isn't in the rows: 36d1a89 predates the counter.
 
 **Cost.**
@@ -1825,6 +1826,62 @@ part of the gap in tets comes from the budget, not from vcol's cost:
 - It is 0.99 dB short of the bar, and the rim, which colour doesn't reach, is the largest piece of what's left.
 - Drums 40k reruns from 09:10 on 11-28, and ship vcol-10k is queued tonight. The bar question goes to the user with
   those numbers.
+
+## Ship vcol-10k's stage 0: over the guard, and HIT_CHUNK (2026-11-27, 93faafe)
+
+**What happened.** refine-js-logd-vcol-10k on ship (36d1a89, 2080 Ti, limit 8000, budget 7600) went over the
+8000 MiB guard 41.7 s into the fit, inside stage 0, before any stage record. NVML read 8106 MiB. Its mesh build took
+9.5 s, so it failed about 25 to 30 iterations in. I had projected 7,620 to 7,650.
+
+**Why the projection missed** (an inference: no row records hits per band).
+- The vertex-colour path renders and differentiates a view in four bands of 100 pixel rows (BAND_ROWS, at 400 px).
+  Within a band, its per-hit torch work all runs at once:
+  - the barycentrics, the float64 end values and the [M, 4, 3] corner gathers;
+  - in the backward, the autograd graph over all of these and its gradients.
+  That transient is hundreds of bytes a hit. So stage 0's peak follows the largest band's hits, not the view's
+  total.
+- The projection scaled ship's vden stage 0 by the view's total hits (28.2M against lego's 26.3M). That is the
+  wrong quantity.
+- Ship's frame is filled nearly edge to edge in rows ~200 to 380 by the water dish (figures/r_0), so its hits pile
+  into two bands, perhaps 35 to 40% of a view's in the largest. Lego's object is narrow and spans all four bands.
+- A rough fit to the four scenes' stage-0 rows (vcol less vden allocated, and lego's peak) puts the transient at
+  about 450 B a hit. On that fit, ship's largest band of about 10.5M hits gives an allocated peak of about 6.7 GB.
+  The 1.0 to 1.4 GB pool slack the other runs show puts its reserved peak at about 8.0 GB, which is the overrun.
+- The vcol 40k on lego section's memory note ("as projected for ship's vcol-10k") read lego's stage 0 as support
+  for this method. It wasn't: lego's bands are not ship's. That line is corrected.
+
+**Drums at 09:10 on 11-28 is unaffected** (36d1a89, budget 7600, as planned). Its stage 0 is measured, not
+projected: drums vcol-10k's stage 0 on the 2080 Ti reserved 6876 MiB with NVML 7116. That is the same mesh, seed and
+views, and it covers every view over 1500 iterations. Later stages are under 79fd61a's re-mesh cap. Lego 40k on
+36d1a89 peaked at 6844 in stage 6.
+
+**The fix: HIT_CHUNK (trainer.py).**
+- Per-vertex colour's per-hit torch work now runs at most HIT_CHUNK (4M) hits at a time within a band.
+  - The forward concatenates the chunks' tau and effective colours for the band's unchanged kernel call. Each hit's
+    values are its own, so the image is bit for bit the unchunked one.
+  - The backward takes the kernel's inputs from the same chunked, graph-free pass, calls the kernel, then builds
+    and back-propagates the graph chunk by chunk. Only the order of the float32 sums into the vertex logs and corner
+    colours changes.
+  - A band within one chunk takes the old path, gradients bit for bit included.
+  - Per-tet colour (vden) doesn't chunk.
+- No recipe key changes.
+- The cost is one extra graph-free per-hit pass in a chunked band's backward. That is an estimated +10 to 20% s/it
+  where bands exceed 4M hits.
+- Tests (CPU, HitChunkTest), at chunks of 1, 7, the band less one and the band:
+  - images bit-identical, for float32 and float64, every colour term, and with and without jitter;
+  - gradients within 1e-5 (float32) and 1e-12 (float64);
+  - the whole-band chunk bit for bit;
+  - vden bit for bit;
+  - the guard's forward count unchanged.
+- **The expected stage-0 peak for ship.** On the same fit, the transient is at most about 1.8 GB at 4M hits, plus
+  about 0.4 GB of band-wide per-hit arrays. That puts NVML at about 5.5 to 6.5 GB, 1.5 GB or more under the guard.
+  The first minute of the run measures it, since the overrun came within 42 s.
+- **What changes for ship's mesh.** The re-mesh budget reads measured memory. With stage 0 lower, re-mesh 1 should
+  be growth-bound at 1.4 instead of lego's budget-bound 1.093, and later stages will grow further. So ship vcol's
+  tets per stage won't follow lego, drums and ficus's pattern on 36d1a89. There is no unchunked ship run to compare
+  against: it can't run on this card. Its tets per stage go next to vden-ship's when it reports. Book accepted this
+  (2026-11-27). vden-ship r3 ran on the 3080 under budget 8526, so that comparison is card- and budget-relative
+  anyway.
 
 ## Item 5: motion with a Laplacian on top of vcol, on the edge ball (2026-11-27, node CPU, 46bf7c2)
 
