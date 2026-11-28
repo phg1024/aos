@@ -188,3 +188,53 @@ frame is not halved: the two halves of the pipeline are close in cost, so the wi
 longer of walk and composite rather than by their sum, and the readback at the end is still there. The
 next round should look at the tail of walk_kernel itself (the fat tets that outlive their block) and at
 the composite's shared-memory buckets, not at scheduling again.
+
+The per-vertex layout (the freeze port, decision 25)
+----------------------------------------------------
+
+The reference is now a log density per vertex, linear inside each tet, and degree-1 SH per vertex,
+interpolated (tetref/spec.py's "vertex" density and colour). start2 renders it on the card with two more
+entry points in the same module, `band_vertex` and `composite_vertex`, and keeps the per-tet ones,
+untouched, for a model baked per tet. `fast.for_mesh(mesh, vertex=True)` makes the workspaces for it, and
+`vectorized.render` sends a vertex density to `render_vertex`, which drives `fast.fuse_bands(...,
+vertex=(log densities, vertex colours))` and renders any band the card flags (or a whole frame it cannot
+run) with `vertex_band`. `vertex_band` is tetref's render_vertex band, line for line.
+
+What the walk does differently (candidates.cu, `tet_walk<true>`): the rows, the hull spans, the plane test
+and the slot each hit takes are the per-tet walk's. Per tet it also loads a `Corners` once: the reciprocals
+of the four faces' heights, the four corners' log densities clamped to [-30, 30], and the corners' RGB at
+this frame's view directions (`vectorized.vertex_rgb`, computed per frame from the vertex SH, [V, 4] so a
+corner is one float4). `segment<true>` also leaves the four n . d. Then per hit, `vertex_hit` finds the
+barycentrics at the entry and the exit, (room_i - t nd_i) / h_i, and from them:
+  - tau = length exp(l_in) phi(l_out - l_in), where l is the interpolated log density, clamped again
+    (segment_tau), and phi(q) = expm1(q) / q with its series under 1e-4;
+  - g = (A - B) c_in + B c_out, A = 1 - exp(-tau) and B = A / tau - exp(-tau) (series under 1e-2), with
+    c_in and c_out the corners' colours weighted by colour_weights at each end (the reference's guarded
+    weights, NaN and non-barycentric rows included).
+The hit writes the entry to o_t, tau to o_len and g to o_g (three floats per slot). It writes no tet:
+everything about a segment except its transmittance is its own, so it is computed once, by the warp
+that already holds the tet in registers. The composite never gathers mesh data.
+
+The composite (composite.cu, `composite_kernel<CAP, true>`) is the per-tet kernel with three changes. The
+sort carries each segment's position in its run in place of its tet. The scan sums o_len directly. A
+segment adds T_in g, with T_in = exp(-S_{i-1}), the same transmittance the per-tet path weights by
+(there, E_{i-1} - E_i = T_in A times a constant colour). The 1e-4 stop, the background and the buckets
+are unchanged, and so is the shared memory: g stays in global memory and is read through the sorted
+position.
+
+The arithmetic is float32. tetref does tau and the scan in float64, and start2's float32 tau is about
+1e-6 relative to that, far below the composite's own float32 scan and its stop. tests/test_start2.py has a
+float32 numpy model of exactly this pipeline (vertex_hit and the composite's scan and stop) on tetref's
+own hits, matching tetref's render_vertex to 2e-5.
+
+The cull (tetcand/__init__.py): a tet is dropped when exp(the largest clamped corner log density) x its
+longest edge is under CULL_TAU. The interpolated log density never exceeds its largest corner, so this
+bounds tau exactly as softplus(density) x longest edge does per tet. The per-vertex parameters stay whole,
+and the compacted tets still index them.
+
+Memory: each buffer gains o_g, 12 bytes a slot, and drops o_tet (a one-int placeholder on this layout), so
+a slot is 20 bytes against 12. At 400 x 400 with 64-row bands that is 1.05 GB a buffer, about 2.1 GB for the
+pair, against 1.26 GB for the per-tet layout's. tests/card_start2.py measures the peak under an NVML cap.
+
+Not yet measured on the card when this was written: the images against tetref (tests/card_start2.py), the
+cull's kept fraction on the vertex fits, and the frame times.

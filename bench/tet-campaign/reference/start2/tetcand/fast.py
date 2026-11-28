@@ -28,6 +28,15 @@ try:
 except Exception:
     _composite = None
 
+# The vertex layout's walk and composite (the reference's per-vertex log density and per-vertex colour): the
+# same module, two more entry points, so a build without them still serves the per-tet layout.
+try:
+    from tetcand_fast import band_vertex as _band_vertex
+    from tetcand_fast import composite_vertex as _composite_vertex
+except Exception:
+    _band_vertex = None
+    _composite_vertex = None
+
 # The slots one band's pixel-major workspace holds: pixels x kCompCap, kCompCap the stride each pixel's
 # part has (and the longest run the composite kernel holds, in common.cuh). A lego band of 64 rows at 400
 # columns is 25,600 pixels, 52.4 million slots, 629 MB of int32+float32+float32 - and the arrays this
@@ -48,10 +57,18 @@ STRIDE = 2048
 USE_FUSED = True
 
 
-def for_mesh(mesh: dict, wcap: int = WCAP):
+def for_mesh(mesh: dict, wcap: int = WCAP, vertex: bool = False):
     """The workspaces, sized once for this mesh, or None when there is no card or no extension. The
-    padded normals are derived from the mesh's own in load; they are never part of the artifact."""
+    padded normals are derived from the mesh's own in load; they are never part of the artifact.
+
+    vertex: the model is the reference's per-vertex layout, so the frames take band_vertex and
+    composite_vertex, and each buffer also holds o_g, three floats per slot - the segment's own colour,
+    (A - B) c_in + B c_out, which the vertex walk leaves for the composite; o_len then holds the
+    segment's optical depth instead of its length, and o_tet is unused. None when the extension has no
+    vertex entry points: the frames are then vertex_band's."""
     if _band is None or _composite is None or mesh["normals"].device.type != "cuda":
+        return None
+    if vertex and (_band_vertex is None or _composite_vertex is None):
         return None
     tets = int(mesh["normals"].shape[0])
     normals = mesh["normals"]
@@ -83,6 +100,11 @@ def for_mesh(mesh: dict, wcap: int = WCAP):
         "ev_w": None,
         "ev_c": None,
         "ev0": None,
+        # The vertex layout (vertex above): the faces' heights over their opposite vertices, for the
+        # barycentrics at a hit's two ends, and per buffer the segments' colours [slots * 3].
+        "vertex": bool(vertex),
+        "heights": mesh["heights"].float().contiguous() if vertex else None,
+        "gbuf": [None, None],
     }
     ensure(out, WCAP // STRIDE)
     return out
@@ -118,12 +140,19 @@ def ensure(state: dict, pixels: int) -> None:
         return
     slots = max(int(pixels) * STRIDE, state["wcap"])
     dev = state["covf"].device
+    vertex = bool(state.get("vertex"))
     for i in range(len(state["buffers"])):
+        # The vertex layout writes no tet per slot (its o_g carries the segment's colour instead), so its
+        # o_tet is a placeholder of one int.
         state["buffers"][i] = (torch.empty(slots // STRIDE, dtype=torch.int32, device=dev),
-                               torch.empty(slots, dtype=torch.int32, device=dev),
+                               torch.empty(1 if vertex else slots, dtype=torch.int32, device=dev),
                                torch.empty(slots, dtype=torch.float32, device=dev),
                                torch.empty(slots, dtype=torch.float32, device=dev))
     state["counts"], state["o_tet"], state["o_t"], state["o_len"] = state["buffers"][0]
+    if vertex:
+        # Freed before the new ones are taken, so a growth never holds both generations at once.
+        state["gbuf"] = [None, None]
+        state["gbuf"] = [torch.empty(slots * 3, dtype=torch.float32, device=dev) for _ in range(2)]
     state["ocap"] = slots
 
 
@@ -147,7 +176,7 @@ def project(mesh: dict, w2c: torch.Tensor, K: torch.Tensor) -> torch.Tensor:
 
 
 def fuse_bands(state: dict, dirs_all: torch.Tensor, origin: torch.Tensor, boxes, verts: torch.Tensor,
-               rows, width: int, sigma, rgb, background: float):
+               rows, width: int, sigma, rgb, background: float, vertex=None):
     """Walks every band of the frame and composites it, on the card, and returns (image, flags):
     image is the frame's [sum rows * width, 3] pixels and flags[k] says band k must still be rendered
     the PyTorch way - a pixel whose run is longer than the composite kernel holds. The frame's image
@@ -164,9 +193,16 @@ def fuse_bands(state: dict, dirs_all: torch.Tensor, origin: torch.Tensor, boxes,
     stream see the frame's inputs. Different bands write disjoint image rows and disjoint buffers, so
     nothing else crosses. Still exactly one synchronisation per frame: the readback of the overflow
     words at the end, after the current stream has waited on the last composite events. The hit set and
-    the composite arithmetic are untouched - only when the kernels run changed."""
+    the composite arithmetic are untouched - only when the kernels run changed.
+
+    vertex = (vertex_log_density [V] float32, vertex colours [V, 4] float32) renders the reference's
+    per-vertex layout (sigma and rgb are then unused): the same bands, buffers, streams and events, with
+    band_vertex and composite_vertex in place of band and composite (see for_mesh)."""
     if _band is None or _composite is None:
         raise RuntimeError("no candidate extension")
+    if vertex is not None and not (state.get("vertex") and _band_vertex is not None
+                                   and _composite_vertex is not None):
+        raise RuntimeError("the workspaces were not made for the vertex layout")
     pixels = sum(row1 - row0 for row0, row1 in rows) * width
     image = torch.full((pixels, 3), float(background), dtype=torch.float32, device=state["covf"].device)
     ensure(state, max((row1 - row0) * width for row0, row1 in rows))
@@ -180,18 +216,16 @@ def fuse_bands(state: dict, dirs_all: torch.Tensor, origin: torch.Tensor, boxes,
     if pipe is None:
         # No side stream (or it could not be made): the frame is the sequential one it was - band
         # walked, band composited, next band walked, all on the frame's stream and all out of buffer 0.
-        counts, o_tet, o_t, o_len = state["buffers"][0]
         for k, (row0, row1) in enumerate(rows):
-            _band(state["normals4"], state["offsets"], dirs_all, origin, c0, c1, r0, r1, verts, state["tets4"],
-                  row0, row1, width, counts, o_tet, o_t, o_len, covf[k:k + 1])
-            _composite(sigma, rgb, image[row0 * width:row1 * width], counts, o_tet, o_t, o_len, covf[k:k + 1], bg)
+            _walk(state, 0, dirs_all, origin, c0, c1, r0, r1, verts, row0, row1, width, covf[k:k + 1], vertex, 0)
+            _comp(state, 0, sigma, rgb, image[row0 * width:row1 * width], covf[k:k + 1], bg, vertex, 0)
         got = covf.to("cpu")
         return image, [bool(int(got[k])) for k in range(len(rows))]
 
     side, handle, ev_w, ev_c, ev0 = pipe
     try:
         _pipeline(state, side, handle, ev_w, ev_c, ev0, dirs_all, origin, c0, c1, r0, r1, verts, rows, width,
-                  sigma, rgb, image, covf, bg)
+                  sigma, rgb, image, covf, bg, vertex)
     except Exception:
         # A launch failed part way through the frame. The side stream may still hold composites that
         # write this frame's image, and the caller now renders the whole frame the PyTorch way, whose
@@ -209,8 +243,29 @@ def fuse_bands(state: dict, dirs_all: torch.Tensor, origin: torch.Tensor, boxes,
     return image, [bool(int(got[k])) for k in range(len(rows))]
 
 
+def _walk(state, i, dirs_all, origin, c0, c1, r0, r1, verts, row0, row1, width, ovf, vertex, handle):
+    """Band row0..row1's walk into buffer i: the per-tet layout's band, or with vertex band_vertex."""
+    counts, o_tet, o_t, o_len = state["buffers"][i]
+    if vertex is None:
+        _band(state["normals4"], state["offsets"], dirs_all, origin, c0, c1, r0, r1, verts, state["tets4"],
+              row0, row1, width, counts, o_tet, o_t, o_len, ovf, handle)
+    else:
+        vlog, vrgb = vertex
+        _band_vertex(state["normals4"], state["offsets"], state["heights"], dirs_all, origin, c0, c1, r0, r1, verts,
+                     state["tets4"], vlog, vrgb, row0, row1, width, counts, o_t, o_len, state["gbuf"][i], ovf, handle)
+
+
+def _comp(state, i, sigma, rgb, out, ovf, background, vertex, handle):
+    """Buffer i's composite into out: the per-tet layout's, or with vertex composite_vertex."""
+    counts, o_tet, o_t, o_len = state["buffers"][i]
+    if vertex is None:
+        _composite(sigma, rgb, out, counts, o_tet, o_t, o_len, ovf, background, handle)
+    else:
+        _composite_vertex(out, counts, o_t, o_len, state["gbuf"][i], ovf, background, handle)
+
+
 def _pipeline(state, side, handle, ev_w, ev_c, ev0, dirs_all, origin, c0, c1, r0, r1, verts, rows, width, sigma,
-              rgb, image, covf, background):
+              rgb, image, covf, background, vertex=None):
     """The pipelined frame itself: band k's composite on the side stream out of buffer k%2 while band
     k+1 is walked on the frame's stream into the other buffer (see fuse_bands)."""
     # Everything the kernels read - the rays, the boxes, the projection, sigma, rgb and the background-
@@ -221,15 +276,12 @@ def _pipeline(state, side, handle, ev_w, ev_c, ev0, dirs_all, origin, c0, c1, r0
     side.wait_event(ev0)
     for k, (row0, row1) in enumerate(rows):
         i = k % 2
-        counts, o_tet, o_t, o_len = state["buffers"][i]
         if k >= 2:
             # Buffer i holds band k-2's hits until that band's composite is done: the only dependency
             # between the two streams, since bands share neither image rows nor workspace.
             cur.wait_event(ev_c[i])
-        _band(state["normals4"], state["offsets"], dirs_all, origin, c0, c1, r0, r1, verts, state["tets4"],
-              row0, row1, width, counts, o_tet, o_t, o_len, covf[k:k + 1])
+        _walk(state, i, dirs_all, origin, c0, c1, r0, r1, verts, row0, row1, width, covf[k:k + 1], vertex, 0)
         ev_w[i].record(cur)
         side.wait_event(ev_w[i])
-        _composite(sigma, rgb, image[row0 * width:row1 * width], counts, o_tet, o_t, o_len, covf[k:k + 1],
-                   background, handle)
+        _comp(state, i, sigma, rgb, image[row0 * width:row1 * width], covf[k:k + 1], background, vertex, handle)
         ev_c[i].record(side)

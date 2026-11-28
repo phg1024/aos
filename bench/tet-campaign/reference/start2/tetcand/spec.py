@@ -11,6 +11,14 @@ harmonics (the DC term and the three linear terms, per channel) in one of three 
   and inside a tet the color is the barycentric interpolation of its four corners' colors.
 SH are evaluated as 3DGS does: C0 sh0 - C1 y sh1 + C1 z sh2 - C1 x sh3 + 0.5, clamped below at 0.
 - Density: sigma = softplus(s), per unit length along the ray, constant in a tet.
+- Or, the "vertex" density layout (DENSITY_LAYOUTS; the high-quality reference, decisions 22 and 23): a log
+  density per mesh vertex, vertex_log_density [V], each value clamped to [-LOG_MAX, LOG_MAX] and then
+  interpolated barycentrically inside a tet, so l runs linearly along a segment from l_in to l_out and
+      x = l exp(l_in) phi(l_out - l_in),  phi(q) = expm1(q) / q  (1 + q/2 + q^2/6 under PHI_SERIES).
+  Its colour is "tet" (constant, as above) or "vertex"; with "vertex" the corners' colour weights at each end
+  are colour_weights(lambda), the barycentrics scaled to sum to 1 (a row that is not a barycentric, a
+  sliver's float32 planes, clamped to [0, 1] first, a quarter each when nothing is left), and B is the one
+  above for a constant density of the segment's x (the "const" colour term the reference was fitted under).
 - A ray meets a tet over [t_in, t_out] (t is length along the unit ray direction, t >= 0), length l,
   x = sigma l. Barycentric coordinates are affine along a ray, so the color is linear in the segment,
   from c_in at the entry to c_out at the exit, and the segment contributes exactly
@@ -37,6 +45,12 @@ SH_C1 = 0.4886025119029199
 BACKGROUND = 1.0
 COLORS = ("tet", "corner", "vertex")
 COLOR_KEYS = {"tet": "sh", "corner": "corner_sh", "vertex": "vertex_sh"}
+DENSITY_LAYOUTS = ("tet", "vertex")
+DENSITY_KEYS = {"tet": "density", "vertex": "vertex_log_density"}
+VERTEX_COLORS = ("tet", "vertex")  # the colour layouts over the vertex density
+LOG_MAX = 30.0  # a vertex's log density is clamped to [-LOG_MAX, LOG_MAX] before interpolation
+PHI_SERIES = 1e-4  # phi's series under this |q|
+LAM_SLACK = 0.25  # colour_weights: a row within [-LAM_SLACK, 1 + LAM_SLACK], its sum within LAM_SLACK of 1
 SERIES_BELOW = 1e-2  # linear_segment's B: the series below this x, the closed form above
 
 
@@ -46,6 +60,36 @@ def color_kind(params: dict) -> str:
     if len(kinds) != 1:
         raise ValueError(f"params must hold exactly one of {sorted(COLOR_KEYS.values())}")
     return kinds[0]
+
+
+def density_layout(params: dict) -> str:
+    """Which density layout a params dict holds: exactly one of density, vertex_log_density; a vertex density's
+    colour is "sh" or "vertex_sh"."""
+    have = [k for k, key in DENSITY_KEYS.items() if key in params]
+    if len(have) != 1:
+        raise ValueError(f"params must hold exactly one of {sorted(DENSITY_KEYS.values())}")
+    if have[0] == "vertex" and color_kind(params) not in VERTEX_COLORS:
+        raise ValueError(f"a vertex density takes the colour layouts {VERTEX_COLORS}")
+    return have[0]
+
+
+def phi(q: float) -> float:
+    """expm1(q) / q, 1 at 0 (its series under PHI_SERIES)."""
+    return 1 + q / 2 + q * q / 6 if abs(q) < PHI_SERIES else math.expm1(q) / q
+
+
+def colour_weights(lam: np.ndarray) -> np.ndarray:
+    """A segment end's corner-colour weights [4] from its barycentrics [4]: lam / sum(lam); on a row that is not a
+    barycentric (a value outside [-LAM_SLACK, 1 + LAM_SLACK], a sum more than LAM_SLACK from 1, or a non-finite
+    quotient) the row clamped to [0, 1] and scaled to sum 1, a quarter each when nothing is left."""
+    lam = np.asarray(lam, np.float64)
+    s = lam.sum()
+    if abs(s - 1) <= LAM_SLACK and ((lam >= -LAM_SLACK) & (lam <= 1 + LAM_SLACK)).all():
+        w = lam / s
+        if np.isfinite(w).all():
+            return w
+    c = np.clip(np.nan_to_num(lam, nan=0.0), 0.0, 1.0)
+    return c / c.sum() if c.sum() > 0 else np.full(4, 0.25)
 
 
 def linear_segment(x):
@@ -111,11 +155,19 @@ def segment_barycentric(tet_vertices: np.ndarray, origin: np.ndarray, direction:
 
 
 def oracle_render(vertices, tets, density_raw, sh, camera: dict, background: float = BACKGROUND,
-                  color: str = "tet") -> np.ndarray:
-    """[H, W, 3] float64, ray by ray and tet by tet; sh in color's layout (COLORS)."""
+                  color: str = "tet", density: str = "tet") -> np.ndarray:
+    """[H, W, 3] float64, ray by ray and tet by tet; sh in color's layout (COLORS); density_raw the raw density
+    per tet, or with density "vertex" the log density per vertex (VERTEX_COLORS then)."""
     vertices = np.asarray(vertices, np.float64)
     tets = np.asarray(tets)
-    sigma = softplus(density_raw)
+    if density not in DENSITY_LAYOUTS:
+        raise ValueError(f"density is one of {DENSITY_LAYOUTS}, not {density!r}")
+    if density == "vertex" and color not in VERTEX_COLORS:
+        raise ValueError(f"a vertex density takes the colour layouts {VERTEX_COLORS}")
+    if density == "tet":
+        sigma = softplus(density_raw)
+    else:
+        vlog = np.clip(np.asarray(density_raw, np.float64), -LOG_MAX, LOG_MAX)
     origin, dirs = rays(camera)
     if color == "tet":
         view = vertices[tets].mean(axis=1) - origin
@@ -140,9 +192,15 @@ def oracle_render(vertices, tets, density_raw, sh, camera: dict, background: flo
         segments.sort(key=lambda s_: s_[0])
         acc, transmittance = np.zeros(3), 1.0
         for _, length, t, lam_in, lam_out in segments:
-            A, B = linear_segment(sigma[t] * length)
-            c_in, c_out = lam_in @ corners[t], lam_out @ corners[t]
+            if density == "tet":
+                x = sigma[t] * length
+                c_in, c_out = lam_in @ corners[t], lam_out @ corners[t]
+            else:
+                a, b = float(lam_in @ vlog[tets[t]]), float(lam_out @ vlog[tets[t]])
+                x = length * math.exp(a) * phi(b - a)
+                c_in, c_out = colour_weights(lam_in) @ corners[t], colour_weights(lam_out) @ corners[t]
+            A, B = linear_segment(x)
             acc += transmittance * (c_in * A + (c_out - c_in) * B)
-            transmittance *= math.exp(-sigma[t] * length)
+            transmittance *= math.exp(-x)
         out[p] = acc + transmittance * background
     return out.reshape(int(camera["height"]), int(camera["width"]), 3)

@@ -3,7 +3,8 @@
     mesh = prepare(vertices, tets)               # once per mesh: face planes, centroids
     image = render(mesh, params, camera)         # [H, W, 3], differentiable in params
 
-params: {"density": [T] raw densities, "sh": [T, 4, 3]}. The model is spec.py's. Per camera:
+params: {"density": [T] raw densities, "sh": [T, 4, 3]}, or a vertex density, {"vertex_log_density": [V],
+"sh" or "vertex_sh"} (render_vertex). The model is spec.py's. Per camera:
 1. project: the rays of every pixel, and each tet's screen bounding box from its 4 projected
    vertices (every vertex must be in front of the camera; the scenes' cameras are outside the cube);
 2. candidates: for each band of chunk_rows pixel rows, every (pixel, tet) pair whose pixel center
@@ -268,6 +269,134 @@ def composite(pix, t_in, length, tet, sigma, rgb, n_pixels: int, background: flo
     return out
 
 
+def phi(q):
+    """expm1(q) / q of a tensor, 1 at 0, its series under spec.PHI_SERIES (a defined gradient at 0)."""
+    small = q.abs() < spec.PHI_SERIES
+    safe = torch.where(small, torch.ones_like(q), q)
+    return torch.where(small, 1 + q / 2 + q * q / 6, torch.expm1(safe) / safe)
+
+
+def segment_tau(length, l_in, l_out):
+    """Optical depth (float64) of segments whose log density runs linearly from l_in to l_out (spec.py)."""
+    a = l_in.double().clamp(-spec.LOG_MAX, spec.LOG_MAX)
+    b = l_out.double().clamp(-spec.LOG_MAX, spec.LOG_MAX)
+    return length.double() * torch.exp(a) * phi(b - a)
+
+
+def end_logs(mesh: dict, vertex_log, tet, lam_in, lam_out):
+    """(l_in, l_out) of each segment: its tet's four vertex values, each clamped, interpolated at entry and exit."""
+    corners = vertex_log.clamp(-spec.LOG_MAX, spec.LOG_MAX)[mesh["tets"][tet]]
+    return (lam_in * corners).sum(1), (lam_out * corners).sum(1)
+
+
+def colour_weights(lam):
+    """[M, 4] corner-colour weights from barycentrics [M, 4], spec.colour_weights row by row: lam / sum(lam), bit for
+    bit, on every row that is a barycentric. The plain branch divides only where the sum is within the slack, so no
+    gradient through it is undefined."""
+    s = lam.sum(1, keepdim=True)
+    ok_s = (s - 1).abs() <= spec.LAM_SLACK
+    plain = lam / torch.where(ok_s, s, torch.ones_like(s))
+    ok = ((lam >= -spec.LAM_SLACK) & (lam <= 1 + spec.LAM_SLACK)).all(1, keepdim=True) & ok_s
+    ok = ok & torch.isfinite(plain).all(1, keepdim=True)
+    c = torch.nan_to_num(lam, nan=0.0).clamp(0.0, 1.0)
+    cs = c.sum(1, keepdim=True)
+    fallback = torch.where(cs > 0, c / torch.where(cs > 0, cs, torch.ones_like(cs)), torch.full_like(c, 0.25))
+    return torch.where(ok, plain, fallback)
+
+
+def vertex_band(mesh: dict, vlog, kind: str, rgb, origin, dirs, boxes, row0: int, row1: int, W: int,
+                background: float, sort: str = SORT):
+    """One band [(row1 - row0) * W, 3] of a vertex-density model, the reference renderer's render_vertex band
+    exactly: the band's pairs, segments, order and float64 scan, each segment's tau from its end logs; with
+    "vertex" colour each end's colour from colour_weights and the segment adding T [c_in (A - B) + c_out B]. The
+    PyTorch path of render_vertex, and the fallback for a band the card cannot serve."""
+    c0, c1, r0, r1 = boxes
+    dtype, device = rgb.dtype, rgb.device
+    n_pixels = (row1 - row0) * W
+    with torch.no_grad():
+        pix, tet = band_pairs(c0, c1, r0, r1, row0, row1, W)
+        t_in, length, hit, nd, room = segments(mesh, origin, dirs, pix, tet, planes=True)
+        pix, tet, t_in, length = pix[hit], tet[hit], t_in[hit], length[hit]
+        lam_in, lam_out = plane_barycentrics(mesh, tet, t_in, length, nd[hit], room[hit])
+        o = order(pix - row0 * W, t_in, sort)
+        pix, tet, length, lam_in, lam_out = pix[o] - row0 * W, tet[o], length[o], lam_in[o], lam_out[o]
+        first, run = runs(pix)
+    l_in, l_out = end_logs(mesh, vlog, tet, lam_in.to(vlog.dtype), lam_out.to(vlog.dtype))
+    tau = segment_tau(length, l_in, l_out)
+    log_t, total = log_transmittance_float64(tau, first, run)
+    if kind == "tet":
+        weight = (torch.exp(log_t) * -torch.expm1(-tau)).to(dtype)
+        seg = weight[:, None] * rgb[tet]
+    else:
+        _, B = linear_segment(tau)
+        trans = torch.exp(log_t)
+        corners = rgb[tet]
+        c_in = (colour_weights(lam_in).to(dtype)[:, :, None] * corners).sum(1)
+        c_out = (colour_weights(lam_out).to(dtype)[:, :, None] * corners).sum(1)
+        seg = ((trans * (-torch.expm1(-tau) - B)).to(dtype)[:, None] * c_in
+               + (trans * B).to(dtype)[:, None] * c_out)
+    image = torch.zeros(n_pixels, 3, dtype=dtype, device=device).index_add(0, pix, seg)
+    left = torch.zeros(n_pixels, dtype=total.dtype, device=device).index_add(0, pix[first], total)
+    return image + background * torch.exp(-left).to(dtype)[:, None]
+
+
+def vertex_rgb(mesh: dict, vertex_sh, origin):
+    """[V, 4] float32: each vertex's RGB at the direction from the camera to it (corner_colors' "vertex" colours
+    before the gather by tet), the fourth component unused, so the card's walk reads one float4 per corner."""
+    view = mesh["vertices"] - origin
+    view = view / view.norm(dim=-1, keepdim=True)
+    rgb = sh_rgb(vertex_sh, view)
+    return torch.cat((rgb, rgb.new_zeros(rgb.shape[0], 1)), dim=-1).float().contiguous()
+
+
+def render_vertex(mesh: dict, params: dict, camera: dict, background: float = spec.BACKGROUND,
+                  chunk_rows: int = CHUNK_ROWS, sort: str = SORT, fast: dict | None = None):
+    """[H, W, 3] of a vertex-density model (spec.py), the reference renderer's render_vertex band by band (vertex_band).
+    fast, with the vertex workspaces (fast.for_mesh(..., vertex=True)), takes every band of a "vertex_sh" model
+    off the card: the walk evaluates each hit's log-linear optical depth and its two ends' interpolated colours
+    and leaves the segment's own colour, and the composite walks the sorted run (fast.py, NOTES.md). A band the
+    card cannot serve - a pixel whose run is longer than the composite kernel holds - is rendered by vertex_band
+    into the same rows, and a frame the card cannot run at all is rendered by vertex_band throughout."""
+    kind = spec.color_kind(params)
+    vlog = params[spec.DENSITY_KEYS["vertex"]]
+    sh = params[spec.COLOR_KEYS[kind]]
+    dtype, device = sh.dtype, sh.device
+    W, H = int(camera["width"]), int(camera["height"])
+    origin, dirs, w2c, K = camera_rays(camera, dtype, device)
+    boxes = screen_boxes(mesh, w2c, K, W, H)
+    rows = [(row0, min(row0 + chunk_rows, H)) for row0 in range(0, H, chunk_rows)]
+    image, flags = None, None
+    if (fast is not None and fast.get("vertex") and kind == "vertex" and dtype == torch.float32
+            and stage.USE_FUSED):
+        try:
+            rays = stage.rays(dirs)
+            centre = origin.contiguous()
+            try:
+                verts = stage.project(mesh, w2c, K)
+            except Exception:
+                verts = torch.empty(0, dtype=torch.float32, device=device)
+            vrgb = vertex_rgb(mesh, sh, origin)
+            image, flags = stage.fuse_bands(fast, rays, centre, boxes, verts, rows, W, None, None, float(background),
+                                            vertex=(vlog.float().contiguous(), vrgb))
+        except Exception:
+            image, flags = None, None  # the card could not run: vertex_band renders every band
+    rgb = None
+    bands = []
+    for k, (row0, row1) in enumerate(rows):
+        if image is not None and not flags[k]:
+            continue  # the card composited this band into the image
+        if rgb is None:
+            rgb = colors(mesh, sh, origin) if kind == "tet" else corner_colors(mesh, params, "vertex", origin)
+        out = vertex_band(mesh, vlog, kind, rgb, origin, dirs, boxes, row0, row1, W, background, sort)
+        if image is not None:
+            image[row0 * W:row1 * W] = out
+        else:
+            bands.append(out)
+    if image is not None:
+        return image.reshape(H, W, 3)
+    return torch.cat(bands).reshape(H, W, 3)
+
+
 def _tick(profile: dict | None, stage: str) -> None:
     """The reference's profiling helper, a no-op here: it imports time, which purity does not allow."""
     return None
@@ -286,7 +415,13 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
     the plane intersection of every band off the card in one launch each, and reads back two ints per
     band once for the frame instead of synchronizing inside each band. A frame it cannot serve - no
     extension, a color layout it does not do, a band whose pairs do not fit the workspace, or any error
-    - is rendered by the PyTorch path below, which stays exactly as it was."""
+    - is rendered by the PyTorch path below, which stays exactly as it was. A vertex density
+    (spec.density_layout) renders through render_vertex: the float64 scan, every segment, no profile, and the
+    card's vertex kernels when fast has them."""
+    if spec.density_layout(params) == "vertex":
+        if scan != "float64" or profile is not None or stop_below is not None:
+            raise ValueError("a vertex density renders with the float64 scan, unprofiled, every segment")
+        return render_vertex(mesh, params, camera, background, chunk_rows, sort, fast=fast)
     density = params["density"]
     kind = spec.color_kind(params)
     dtype, device = density.dtype, density.device

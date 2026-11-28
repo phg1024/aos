@@ -8,7 +8,7 @@ package; do not edit it by hand in the repository).
 
 import torch
 
-from . import fast, vectorized
+from . import fast, spec, vectorized
 
 __all__ = ["prepare", "load", "render"]
 
@@ -30,9 +30,15 @@ _EDGES = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
 _TET_KEYS = ("tets", "normals", "offsets", "centroids", "heights")
 
 
+# The parameters of either layout (reference/artifact.py LAYOUTS): the reference's per vertex, or a per-tet bake.
+PARAMS = ("vertex_log_density", "vertex_sh", "density", "sh")
+# The parameters indexed by tet, which load() compacts with the mesh; the per-vertex ones stay whole.
+_TET_PARAMS = ("density", "sh")
+
+
 def prepare(model: dict) -> dict:
-    """The artifact: the reference's mesh and its per-tet density and SH, unchanged."""
-    return {k: model[k] for k in ("vertices", "tets", "neighbors", "density", "sh")}
+    """The artifact: the reference's mesh and its parameters, in whichever layout the model holds, unchanged."""
+    return {k: model[k] for k in ("vertices", "tets", "neighbors", *PARAMS) if k in model}
 
 
 def _max_edge(vertices: torch.Tensor, tets: torch.Tensor) -> torch.Tensor:
@@ -44,13 +50,27 @@ def _max_edge(vertices: torch.Tensor, tets: torch.Tensor) -> torch.Tensor:
     return longest
 
 
-def _keep_mask(vertices, tets, density) -> torch.Tensor:
-    """Which tets can still move a pixel: sigma * longest_edge >= CULL_TAU. Computed on the CPU in
-    float64, once, so it is exact and never depends on where the artifact's arrays sit; NaN densities
-    (sigma not finite) are kept."""
+def _keep_mask(vertices, tets, density=None, vertex_log_density=None) -> torch.Tensor:
+    """Which tets can still move a pixel: sigma_max * longest_edge >= CULL_TAU. Computed on the CPU in
+    float64, once, so it is exact and never depends on where the artifact's arrays sit; tets whose bound
+    is not finite (a NaN density) are kept.
+
+    sigma_max is the largest density anywhere in the tet. Per tet it is softplus(density). With the vertex
+    layout the log density is the barycentric interpolation of the four corners' values, each clamped to
+    [-LOG_MAX, LOG_MAX] first (spec.py), so inside the tet it never exceeds the largest clamped corner and
+    sigma_max = exp(max over the corners of clamp(l)): a segment's tau is the integral of exp(l) over a
+    length of at most the longest edge, so the same bound and the same threshold hold."""
     v = torch.as_tensor(vertices, dtype=torch.float64).cpu()
     t = torch.as_tensor(tets, dtype=torch.long).cpu()
-    sigma = torch.nn.functional.softplus(torch.as_tensor(density, dtype=torch.float64).cpu())
+    if (density is None) == (vertex_log_density is None):
+        raise ValueError("_keep_mask takes exactly one of density and vertex_log_density")
+    if density is not None:
+        sigma = torch.nn.functional.softplus(torch.as_tensor(density, dtype=torch.float64).cpu())
+    else:
+        vlog = torch.as_tensor(vertex_log_density, dtype=torch.float64).cpu()
+        corners = vlog.clamp(-spec.LOG_MAX, spec.LOG_MAX)[t]  # [T, 4]; NaN stays NaN through the clamp
+        # A NaN corner makes the bound NaN (kept), as a NaN per-tet density does; max() alone would skip it.
+        sigma = torch.exp(corners.max(1).values) + corners.sum(1) * 0
     tau = sigma * _max_edge(v, t)
     return (tau >= CULL_TAU) | ~torch.isfinite(tau)
 
@@ -58,18 +78,26 @@ def _keep_mask(vertices, tets, density) -> torch.Tensor:
 def load(artifact: dict) -> dict:
     mesh = vectorized.prepare(artifact["vertices"], artifact["tets"], dtype=torch.float32,
                               device=artifact["vertices"].device)
-    density = artifact["density"]
-    params = {"density": density.float(), "sh": artifact["sh"].float()}
+    params = {k: artifact[k].float() for k in PARAMS if k in artifact}
+    layout = spec.density_layout(params)  # exactly one density, and a colour it takes; refuses anything else
     # Cull the tets no ray can darken, once, outside the frame time: the CUDA walk, the candidate
     # builder and the compositing then all see the compacted mesh. Vertices and the interface are
-    # unchanged, and the kernel gathers each kept tet's hull vertices from the full vertex array.
-    keep = _keep_mask(artifact["vertices"], artifact["tets"], density)
+    # unchanged, the kernel gathers each kept tet's hull vertices from the full vertex array, and the
+    # per-vertex parameters stay whole (a kept tet's corners index them as before).
+    if layout == "vertex":
+        keep = _keep_mask(artifact["vertices"], artifact["tets"], vertex_log_density=params["vertex_log_density"])
+    else:
+        keep = _keep_mask(artifact["vertices"], artifact["tets"], density=params["density"])
     if not bool(keep.all()) and bool(keep.any()):
         index = torch.nonzero(keep).squeeze(1)
         mesh = {k: (torch.index_select(mesh[k], 0, index.to(mesh[k].device)).contiguous()
                     if k in _TET_KEYS else mesh[k]) for k in mesh}
-        params = {k: torch.index_select(v, 0, index.to(v.device)).contiguous() for k, v in params.items()}
-    return {"mesh": mesh, "params": params, "fast": fast.for_mesh(mesh)}
+        params = {k: (torch.index_select(v, 0, index.to(v.device)).contiguous() if k in _TET_PARAMS else v)
+                  for k, v in params.items()}
+    # The card's vertex kernels serve the reference's layout (vertex density, vertex colour); a per-tet bake
+    # takes the per-tet kernels, as it always did.
+    vertex = layout == "vertex" and "vertex_sh" in params
+    return {"mesh": mesh, "params": params, "fast": fast.for_mesh(mesh, vertex=vertex)}
 
 
 def render(state: dict, camera: dict):

@@ -89,12 +89,18 @@ __device__ __forceinline__ void sort_run(float *__restrict__ skey, float *__rest
 
 // One block per pixel of the band, for the runs of (CAP/2, CAP]; every other pixel's run belongs to
 // another bucket, and an empty pixel keeps the background the caller wrote.
-template <int CAP>
+//
+// VTX is the per-vertex layout (band_vertex's workspace): o_len holds each segment's optical depth, o_g
+// [slots * 3] its own colour g = (A - B) c_in + B c_out, and o_tet is unused - the sort carries each
+// segment's position in the run instead of its tet, and the segment adds T_in g, T_in = exp(-S_{i-1}) the
+// same transmittance the per-tet path weights by (E_{i-1} - E_i = T_in A, times its constant colour). The
+// stop at kStopTau and the background's depth are the same. VTX = false is the per-tet kernel, unchanged.
+template <int CAP, bool VTX>
 __global__ void composite_kernel(const int *__restrict__ counts, const int *__restrict__ o_tet,
                                  const float *__restrict__ o_t, const float *__restrict__ o_len,
                                  const float *__restrict__ sigma, const float *__restrict__ rgb,
                                  float *__restrict__ out, const float background,
-                                 const int *__restrict__ overflow) {
+                                 const int *__restrict__ overflow, const float *__restrict__ o_g) {
     constexpr int PREV = CAP == 64 ? 0 : CAP / 2;  // the bucket below takes the shorter runs
     constexpr int PER = CAP < kCompBlock ? 1 : CAP / kCompBlock;  // segments per thread: this bucket's own share
     __shared__ float skey[CAP];
@@ -114,7 +120,7 @@ __global__ void composite_kernel(const int *__restrict__ counts, const int *__re
     for (int i = tid; i < n; i += kCompBlock) {
         skey[i] = o_t[beg + i];
         slen[i] = o_len[beg + i];
-        stet[i] = o_tet[beg + i];
+        stet[i] = VTX ? i : o_tet[beg + i];
     }
     for (int i = n + tid; i < CAP; i += kCompBlock) {
         skey[i] = INFINITY;  // absent segments sort behind the real ones
@@ -126,7 +132,7 @@ __global__ void composite_kernel(const int *__restrict__ counts, const int *__re
     float part = 0.0f;
     for (int q = 0; q < PER; ++q) {
         const int i = tid * PER + q;
-        const float t = (i < n) ? __fmul_rn(sigma[stet[i]], slen[i]) : 0.0f;
+        const float t = (i < n) ? (VTX ? slen[i] : __fmul_rn(sigma[stet[i]], slen[i])) : 0.0f;
         tau[q] = t;
         part = __fadd_rn(part, t);
     }
@@ -169,11 +175,18 @@ __global__ void composite_kernel(const int *__restrict__ counts, const int *__re
         s = __fadd_rn(s, tau[q]);
         const float ec = expf(-s);
         if (i < n && before <= kStopTau) {
-            const float w = __fsub_rn(e, ec);
-            const float3 c = reinterpret_cast<const float3 *>(rgb)[stet[i]];
-            cr += w * c.x;
-            cg += w * c.y;
-            cb += w * c.z;
+            if (VTX) {
+                const float *g = o_g + ((size_t)beg + stet[i]) * 3;
+                cr += e * g[0];
+                cg += e * g[1];
+                cb += e * g[2];
+            } else {
+                const float w = __fsub_rn(e, ec);
+                const float3 c = reinterpret_cast<const float3 *>(rgb)[stet[i]];
+                cr += w * c.x;
+                cg += w * c.y;
+                cb += w * c.z;
+            }
             keep = s;
         }
         e = ec;
@@ -217,6 +230,23 @@ __global__ void composite_kernel(const int *__restrict__ counts, const int *__re
     o[2] = cb + left;
 }
 
+// The six buckets of run lengths, each its own launch on stream, in the order they always ran.
+template <bool VTX>
+void launch_buckets(const int pixels, cudaStream_t stream, const int *countsp, const int *otetp, const float *otp,
+                    const float *olenp, const float *sigp, const float *rgbp, float *outp, const float bg,
+                    const int *ovf, const float *ogp) {
+#define TETCAND_BUCKET(CAP)                                                                                   \
+    composite_kernel<CAP, VTX><<<pixels, kCompBlock, 0, stream>>>(countsp, otetp, otp, olenp, sigp, rgbp, outp, \
+                                                                  bg, ovf, ogp)
+    TETCAND_BUCKET(64);
+    TETCAND_BUCKET(128);
+    TETCAND_BUCKET(256);
+    TETCAND_BUCKET(512);
+    TETCAND_BUCKET(1024);
+    TETCAND_BUCKET(2048);
+#undef TETCAND_BUCKET
+}
+
 }  // namespace
 
 // Composites one band's pixel-major workspace, the one the candidate walk filled for it, into out
@@ -250,10 +280,24 @@ void composite(const torch::Tensor &sigma, const torch::Tensor &rgb, torch::Tens
     const float *rgbp = rgb.data_ptr<float>();
     const float bg = (float)background;
     const int *ovf = overflow.data_ptr<int>();
-    composite_kernel<64><<<pixels, kCompBlock, 0, stream>>>(countsp, otetp, otp, olenp, sigp, rgbp, outp, bg, ovf);
-    composite_kernel<128><<<pixels, kCompBlock, 0, stream>>>(countsp, otetp, otp, olenp, sigp, rgbp, outp, bg, ovf);
-    composite_kernel<256><<<pixels, kCompBlock, 0, stream>>>(countsp, otetp, otp, olenp, sigp, rgbp, outp, bg, ovf);
-    composite_kernel<512><<<pixels, kCompBlock, 0, stream>>>(countsp, otetp, otp, olenp, sigp, rgbp, outp, bg, ovf);
-    composite_kernel<1024><<<pixels, kCompBlock, 0, stream>>>(countsp, otetp, otp, olenp, sigp, rgbp, outp, bg, ovf);
-    composite_kernel<2048><<<pixels, kCompBlock, 0, stream>>>(countsp, otetp, otp, olenp, sigp, rgbp, outp, bg, ovf);
+    launch_buckets<false>(pixels, stream, countsp, otetp, otp, olenp, sigp, rgbp, outp, bg, ovf, nullptr);
+}
+
+// The per-vertex layout's band (band_vertex's workspace): o_len holds the optical depths and o_g [slots * 3]
+// the segments' own colours; the buckets, the overflow word and the stream are composite()'s.
+void composite_vertex(torch::Tensor out, torch::Tensor counts, torch::Tensor o_t, torch::Tensor o_len,
+                      torch::Tensor o_g, torch::Tensor overflow, double background, int64_t stream_handle) {
+    const int pixels = (int)out.size(0);
+    TORCH_CHECK(pixels > 0 && pixels < (1 << 30), "composite_vertex: bad band size");
+    TORCH_CHECK(out.is_contiguous() && out.scalar_type() == torch::kFloat32,
+                "composite_vertex: out must be float32, contiguous");
+    const long long slots = (long long)pixels * kCompCap;
+    TORCH_CHECK(counts.numel() >= pixels && o_t.numel() >= slots && o_len.numel() >= slots &&
+                    o_g.numel() >= slots * 3 && overflow.numel() >= 1,
+                "composite_vertex: workspaces too small");
+    cudaStream_t cur = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = stream_handle != 0 ? reinterpret_cast<cudaStream_t>(stream_handle) : cur;
+    launch_buckets<true>(pixels, stream, counts.data_ptr<int>(), nullptr, o_t.data_ptr<float>(),
+                         o_len.data_ptr<float>(), nullptr, nullptr, out.data_ptr<float>(), (float)background,
+                         overflow.data_ptr<int>(), o_g.data_ptr<float>());
 }
