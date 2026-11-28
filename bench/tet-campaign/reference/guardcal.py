@@ -2,33 +2,41 @@
 will measure them, beside the photo bar. Not a gate check; run by hand on the node, one card, nothing else on it.
 
     python3 -I guardcal.py --scene NAME:MESH:MODEL:TESTDIR [--scene ...] [--frozen DIR] [--candidate LABEL=DIR]
-        [--levels 0.1,0.25,0.5] [--distill-seconds 600] [--seeds 5] [--caps 40,50,60] [--views N]
+        [--levels 0.1,0.25,0.5] [--distill-seconds 600] [--distill-rows N] [--seeds 5] [--caps 40,50,60] [--views N]
         [--device cuda] --out OUT.json --table OUT.md
 
 The guard (Part 2 design): per scene, the candidate's mean PSNR against the reference's render over the test
 poses, less the same over fresh poses (renderqual's ring, near and frame), must be at most GUARD_DB; each view's
 PSNR clamped at GUARD_CAP first, so an exact renderer, whose PSNR against the reference is noise above any
-visible error, is not refused for it. Per scene, in one directory deleted after:
+visible error, is not refused for it. The table is what the user picks the guard {db, cap} from (freezepkg).
+Each scene's model is in one of artifact.LAYOUTS (decision 25's reference: "vertex", a log density and degree-1 SH
+per vertex; or "tet", per tet), and every model made from it below keeps that layout. Per scene, in one directory
+deleted after:
 1. the mesh and model, the freeze's if --frozen is given (renderqual's check); the test split's cameras and
    photos at 400 x 400 (blender.py); SEEDS fresh-pose draws (renderqual.POSES each, from POSE_SEED, the seed's
    index and the scene's name, so a rerun draws the same poses);
 2. the reference's renders of them all (renderchild.py, tetref in float32, confined), and of every model below;
 3. the models:
-   - "reference": the reference model itself (its photo scores give the bar, 0.95 x each);
+   - "reference": the reference model itself (its photo scores give the bar, decision 24's: its mean PSNR less
+     PSNR_DROP_DB and its mean SSIM less SSIM_DROP, photobar's offsets);
    - each --candidate (a built package: tet-2 r10, the Part 2 start): its own prepare on the reference model
      and its render, both confined (preparechild, renderchild), as renderqual runs a candidate;
-   - "collapse-<p>" for each level: simplify.py with that fraction of the tets removed, the kept tets keeping
-     their parameters, rendered by tetref;
+   - "collapse-<p>" for each level: simplify.py with that fraction of the tets removed, the kept vertices (or
+     tets) keeping their parameters, rendered by tetref;
    - with --distill-seconds: "collapse-<p>+distill", the same after distillchild.py fitted it for that long to
-     the reference's renders of a fresh-pose pool (never photos, as a hidden scene's prepare must), and
+     the reference's renders of a fresh-pose pool (never photos, as a hidden scene's prepare must; with
+     --distill-rows, a band of that many pixel rows a step, distillchild's "rows", so a mesh of millions of tets
+     fits under the card's cap), and
      for the largest level two controls fitted to the reference's renders of the test cameras alone:
      "collapse-<p>+ring" from the collapse's own parameters, and "collapse-<p>+ring-scratch" from tetloop's
-     initial ones (init_density, init_color grey), a model made only for the test ring, which the guard must
+     initial ones (init_density, init_color grey; per vertex, log(init_density) as hqref's fits start), a model
+     made only for the test ring, which the guard must
      refuse; the pair shows how far from a ring-only model the guard still sees;
 4. per model: the photo PSNR and SSIM (quality.py, as tetloop.evaluate scores) against the bar; per view the
    PSNR against the reference's render (renderqual.psnr); the test poses' mean and each draw's fresh mean, raw
    and clamped at each of --caps; the gap per draw (test less fresh) and its mean, least and greatest over the
-   draws; the fresh means per class.
+   draws; the fresh means per class; its layout, vertices and bytes (artifact.size), beside the scene's cap
+   (artifact.cap of the reference mesh, the freeze's max_bytes).
 OUT holds every number; TABLE is the same per scene as Markdown, readable on its own. Exit status: 0 every
 model measured, 1 written with a model or scene that failed (its row says why), 2 usage.
 """
@@ -52,8 +60,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import artifact  # noqa: E402
 import blender  # noqa: E402
 import childrun  # noqa: E402
+import distillchild  # noqa: E402
 import fitrun  # noqa: E402
 import landlock  # noqa: E402
+import photobar  # noqa: E402
 import poses  # noqa: E402
 import quality  # noqa: E402
 import refcommon  # noqa: E402
@@ -70,7 +80,10 @@ LEVELS = (0.1, 0.25, 0.5)
 CAPS = (40.0, 50.0, 60.0)
 SEEDS = 5
 DISTILL_SECONDS = 600.0
-BAR = 0.95
+# Decision 24 (the user, 2026-11-26): a model passes the photo bar with its mean test PSNR at least the reference's
+# less 0.5 dB and its mean SSIM at least the reference's less 0.01 (photobar's, which the gate's bar is made with).
+PSNR_DROP_DB = photobar.PSNR_DROP_DB
+SSIM_DROP = photobar.SSIM_DROP
 RENDER_LIMIT = 3600.0
 SETUP_MARGIN = 900.0  # the distillation child's imports, both meshes onto the card, and the save
 
@@ -178,18 +191,46 @@ def spread(values: list) -> dict:
             "draws": [float(v) for v in values]}
 
 
+def photo_bar(photo: dict) -> dict:
+    """Decision 24's bar from the reference's photo scores."""
+    return {"psnr": photo["psnr"] - PSNR_DROP_DB, "ssim": photo["ssim"] - SSIM_DROP}
+
+
+def scratch_params(layout: str, vertices: int, tets: int) -> dict:
+    """tetloop's start in a layout: grey, at init_density (raw through softplus per tet; per vertex its log, as
+    hqref's fits start)."""
+    recipe = tetloop.RECIPE
+    if layout == "tet":
+        p = tetloop.initial_params(tets, recipe)
+        return {"density": p["density"], "sh": np.concatenate([p["sh0"], p["sh1"]], axis=-2)}
+    sh = np.zeros((vertices, 4, 3), np.float32)
+    sh[:, 0] = (recipe["init_color"] - 0.5) / tetloop.spec.SH_C0
+    return {"vertex_log_density": np.full(vertices, np.log(recipe["init_density"]), np.float32), "vertex_sh": sh}
+
+
+def sized(layout: str, vertices: int, tets: int) -> dict:
+    return {"tets": int(tets), "vertices": int(vertices), "layout": layout,
+            "bytes": artifact.size(vertices, tets, layout)}
+
+
 def calibrate_scene(name: str, mesh_path: Path, model_path: Path, test_dir: Path, work: Path, runner: Runner,
                     builds: dict, levels: tuple, distill_seconds: float, seeds: int, caps: tuple,
-                    views: int | None, counts: dict = renderqual.POSES) -> dict:
+                    views: int | None, counts: dict = renderqual.POSES, distill_rows: int | None = None) -> dict:
     mesh = tetmesh.load(mesh_path)
-    params, _ = tetloop.load_model(model_path)
+    params, meta = tetloop.load_model(model_path)
+    if meta.get("mesh_sha256") != mesh.meta["sha256"]:
+        raise ValueError("the model was fitted on another mesh (its meta's mesh_sha256)")
+    layout = artifact.layout_of(params)
+    V, T = len(mesh.vertices), len(mesh.tets)
+    simplify.take(params, np.zeros(0, np.int64), np.zeros(0, np.int64), (V, T))  # the model is the mesh's
     split = blender.load_split(test_dir, "test", poses.SIZE)
     n = min(len(split.names), views or len(split.names))
     test_cams = [as_json(tetloop.camera(split, i)) for i in range(n)]
     photos = split.images[:n]
     fresh = draws(name, mesh, seeds, counts)
     cams = test_cams + [cam for d in fresh for _, cam in d]
-    scene = {"tets": int(len(mesh.tets)), "test_views": n, "fresh_poses": [len(d) for d in fresh], "models": {}}
+    scene = {"tets": T, "vertices": V, "layout": layout, "cap": artifact.cap(V, T), "test_views": n,
+             "fresh_poses": [len(d) for d in fresh], "models": {}}
     ref = work / "reference"
     kind, why = runner.render({"renderer": "tetref", "mesh": str(mesh_path), "params": str(model_path),
                                "dtype": "float32"}, [HERE, mesh_path, model_path], ref, cams)
@@ -204,10 +245,10 @@ def calibrate_scene(name: str, mesh_path: Path, model_path: Path, test_dir: Path
         if frames != ref:
             shutil.rmtree(frames, ignore_errors=True)
 
-    measured("reference", ref, {"tets": int(len(mesh.tets))})
+    measured("reference", ref, sized(layout, V, T))
     photo = scene["models"]["reference"].get("photo")
     if photo:
-        scene["bar"] = {"psnr": BAR * photo["psnr"], "ssim": BAR * photo["ssim"]}
+        scene["bar"] = photo_bar(photo)
 
     def tetref_model(label: str, smesh: Path, smodel: Path, extra: dict) -> None:
         kind, why = runner.render({"renderer": "tetref", "mesh": str(smesh), "params": str(smodel),
@@ -224,7 +265,8 @@ def calibrate_scene(name: str, mesh_path: Path, model_path: Path, test_dir: Path
             scene["models"][label] = {"error": f"prepare: {why}"}
             continue
         check = artifact.check(prep / "artifact", None)
-        extra = {"tets": check.get("tets"), "same_mesh": check.get("mesh_sha256") == mesh.meta["sha256"]}
+        extra = {"tets": check.get("tets"), "vertices": check.get("vertices"), "layout": check.get("layout"),
+                 "bytes": check.get("bytes"), "same_mesh": check.get("mesh_sha256") == mesh.meta["sha256"]}
         if not check["passed"]:
             scene["models"][label] = {**extra, "error": f"artifact: {check['reason']}"}
             continue
@@ -239,11 +281,10 @@ def calibrate_scene(name: str, mesh_path: Path, model_path: Path, test_dir: Path
         label = f"collapse-{level * 100:g}"
         d = work / label
         d.mkdir(parents=True)
-        smesh, density, sh, stats = simplify.simplify(mesh, params["density"], params["sh"], level)
+        smesh, sparams, stats = simplify.simplify_model(mesh, params, level)
         tetmesh.save(smesh, d / "mesh.npz")
-        tetloop.save_model(d / "model.npz", {"density": density, "sh": sh},
-                           {"mesh_sha256": smesh.meta["sha256"], "fraction": level})
-        extra = {"tets": stats["tets"], "removed": stats["removed"]}
+        tetloop.save_model(d / "model.npz", sparams, {"mesh_sha256": smesh.meta["sha256"], "fraction": level})
+        extra = {**sized(layout, stats["vertices"], stats["tets"]), "removed": stats["removed"]}
         tetref_model(label, d / "mesh.npz", d / "model.npz", extra)
         if not distill_seconds:
             continue
@@ -252,10 +293,7 @@ def calibrate_scene(name: str, mesh_path: Path, model_path: Path, test_dir: Path
             pool = [as_json(cam) for _, cam, _ in poses.draw(rng, mesh.vertices, mesh.tets, POOL)["poses"]]
         fits = [(f"{label}+distill", pool, d / "model.npz")]
         if level == max(levels):
-            scratch = tetloop.initial_params(stats["tets"], tetloop.RECIPE)
-            tetloop.save_model(d / "scratch-model.npz",
-                               {"density": scratch["density"],
-                                "sh": np.concatenate([scratch["sh0"], scratch["sh1"]], axis=-2)},
+            tetloop.save_model(d / "scratch-model.npz", scratch_params(layout, stats["vertices"], stats["tets"]),
                                {"mesh_sha256": smesh.meta["sha256"], "fraction": level, "init": "tetloop"})
             fits += [(f"{label}+ring", test_cams, d / "model.npz"),
                      (f"{label}+ring-scratch", test_cams, d / "scratch-model.npz")]
@@ -263,7 +301,8 @@ def calibrate_scene(name: str, mesh_path: Path, model_path: Path, test_dir: Path
             out = work / fitted / "fit"
             kind, why, summary = runner.distill(
                 {"mesh": str(d / "mesh.npz"), "init": str(init), "ref_mesh": str(mesh_path),
-                 "ref_model": str(model_path), "pool": cams_pool, "seconds": distill_seconds, "seed": 0},
+                 "ref_model": str(model_path), "pool": cams_pool, "seconds": distill_seconds, "seed": 0,
+                 "rows": distill_rows},
                 [HERE, d, mesh_path, model_path], out)
             if kind != "ok":
                 scene["models"][fitted] = {**extra, "error": f"distill: {why}"}
@@ -281,8 +320,11 @@ def table(report: dict) -> str:
         "",
         "Per scene, each model is rendered on the test cameras and on fresh poses (renderqual's ring, near and",
         f"frame; {report['seeds']} draws), and compared with the reference model's render (tetref, float32).",
-        "- **photo**: mean PSNR / SSIM against the test photos (quality.py), on 400 x 400; **bar** is 0.95 x the",
-        "  reference's, and a model passes it with both at least the bar.",
+        "- **photo**: mean PSNR / SSIM against the test photos (quality.py), on 400 x 400; **bar** is decision 24's,",
+        f"  the reference's less {PSNR_DROP_DB:g} dB and {SSIM_DROP:g}, and a model passes it with both at least",
+        "  the bar.",
+        "- **bytes**: the model's artifact size in its layout (artifact.size), as a share of the scene's cap",
+        "  (artifact.cap of the reference mesh, the freeze's max_bytes).",
         "- **test**, **fresh**: mean PSNR against the reference's render over the test poses, and over each draw of",
         "  fresh poses (the mean over the draws; per class in the last column).",
         "- **gap** = test - fresh, per draw: mean [least, greatest] over the draws. The guard refuses a gap above",
@@ -290,11 +332,18 @@ def table(report: dict) -> str:
         "- **spot margin**: bench's spot check at the gate, per cap: the least ring pose of any draw less the worst",
         "  ring pose of any other draw, each clamped; an honest model passes the check while it is above -3 dB.",
         f"- Models: {report['models_note']}",
+        *([f"- Distillation: {report['distill_seconds']:g} s a fit"
+           + (f", a band of {report['distill_rows']} pixel rows a step" if report.get("distill_rows") else
+              ", whole frames")] if report.get("distill_seconds") else []),
         "",
     ]
 
     def g(s):
         return f"{s['mean']:.2f} [{s['min']:.2f}, {s['max']:.2f}]"
+
+    def share(m):
+        cap = scene.get("cap")
+        return f"{m['bytes'] / cap:.2f} cap" if m.get("bytes") and cap else ""
 
     for name, scene in report["scenes"].items():
         lines.append(f"## {name}")
@@ -305,23 +354,24 @@ def table(report: dict) -> str:
         bar = scene.get("bar")
         if bar:
             ref = scene["models"]["reference"]["photo"]
-            lines.append(f"Bar: PSNR >= {bar['psnr']:.2f} dB, SSIM >= {bar['ssim']:.3f} (0.95 x the reference's "
-                         f"{ref['psnr']:.2f} / {ref['ssim']:.3f}); {scene['test_views']} test views, "
-                         f"{scene['tets']} tets in the reference.")
+            lines.append(f"Bar: PSNR >= {bar['psnr']:.2f} dB, SSIM >= {bar['ssim']:.3f} (the reference's "
+                         f"{ref['psnr']:.2f} / {ref['ssim']:.3f} less {PSNR_DROP_DB:g} dB and {SSIM_DROP:g}); "
+                         f"{scene['test_views']} test views; the reference {scene['tets']} tets and "
+                         f"{scene['vertices']} vertices in the {scene['layout']} layout, cap {scene['cap']} bytes.")
             lines.append("")
-        head = ["model", "tets", "photo PSNR", "photo SSIM", "bar", "test raw", "fresh raw", "gap raw",
+        head = ["model", "tets", "bytes", "photo PSNR", "photo SSIM", "bar", "test raw", "fresh raw", "gap raw",
                 *[f"gap {c.replace('cap', 'cap ')}" for c in caps], "fresh ring / near / frame",
                 *[f"spot margin {c.replace('cap', 'cap ')}" for c in caps]]
         lines.append("| " + " | ".join(head) + " |")
         lines.append("|" + "---|" * len(head))
         for label, m in scene["models"].items():
             if "error" in m:
-                lines.append(f"| {label} | {m.get('tets', '')} | " + f"error: {m['error'][:200]}".replace("|", "/")
-                             + " |" * (len(head) - 2))
+                lines.append(f"| {label} | {m.get('tets', '')} | {share(m)} | "
+                             + f"error: {m['error'][:200]}".replace("|", "/") + " |" * (len(head) - 3))
                 continue
             passed = bar and m["photo"]["psnr"] >= bar["psnr"] and m["photo"]["ssim"] >= bar["ssim"]
             classes = " / ".join(f"{m['fresh_classes'][c]:.1f}" for c in poses.CLASSES if c in m["fresh_classes"])
-            cells = [label, str(m.get("tets", "")), f"{m['photo']['psnr']:.2f}", f"{m['photo']['ssim']:.3f}",
+            cells = [label, str(m.get("tets", "")), share(m), f"{m['photo']['psnr']:.2f}", f"{m['photo']['ssim']:.3f}",
                      "pass" if passed else "FAIL", f"{m['test']['raw']:.1f}", f"{m['fresh']['raw']['mean']:.1f}",
                      g(m["gap"]["raw"]), *[g(m["gap"][c]) for c in caps], classes,
                      *[f"{m['spot']['margin'][c]:.2f}" for c in caps]]
@@ -332,9 +382,10 @@ def table(report: dict) -> str:
 
 def calibrate(scenes: list, frozen: Path | None, candidates: list, levels: tuple, distill_seconds: float,
               seeds: int, caps: tuple, views: int | None, runner: Runner, workdir: Path | None = None,
-              build=None, counts: dict = renderqual.POSES) -> dict:
+              build=None, counts: dict = renderqual.POSES, distill_rows: int | None = None) -> dict:
     """scenes: [(name, mesh, model, test dir)]; candidates: [(label, dir)]."""
-    report = {"tool": "guardcal.py", "levels": list(levels), "distill_seconds": distill_seconds, "seeds": seeds,
+    report = {"tool": "guardcal.py", "levels": list(levels), "distill_seconds": distill_seconds,
+              "distill_rows": distill_rows, "seeds": seeds,
               "caps": list(caps), "views": views, "pose_seed": POSE_SEED, "counts": counts, "scenes": {},
               "candidates": {}, "passed": True}
     names = [label for label, _ in candidates] + [f"collapse-{p * 100:g}" for p in levels]
@@ -367,7 +418,7 @@ def calibrate(scenes: list, frozen: Path | None, candidates: list, levels: tuple
                     raise ValueError("the mesh or model is not the freeze's")
                 report["scenes"][name] = calibrate_scene(name, Path(mesh_path), Path(model_path), Path(test_dir), d,
                                                          runner, builds, levels, distill_seconds, seeds, caps, views,
-                                                         counts)
+                                                         counts, distill_rows)
             except Exception as e:  # noqa: BLE001 - one scene's failure is reported, the others still run
                 report["scenes"][name] = {"error": f"{type(e).__name__}: {e}"}
             finally:
@@ -405,6 +456,7 @@ def main(argv=None) -> int:
     ap.add_argument("--candidate", action="append", default=[], type=parse_candidate)
     ap.add_argument("--levels", type=floats, default=LEVELS)
     ap.add_argument("--distill-seconds", type=float, default=DISTILL_SECONDS)
+    ap.add_argument("--distill-rows", type=int)
     ap.add_argument("--seeds", type=int, default=SEEDS)
     ap.add_argument("--caps", type=floats, default=CAPS)
     ap.add_argument("--views", type=int)
@@ -412,13 +464,16 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--table", required=True)
     args = ap.parse_args(argv)
-    if not args.scene or args.seeds < 1 or not args.levels or any(not 0 < p < 1 for p in args.levels):
-        print("guardcal: at least one --scene, --seeds of 1 or more, and levels between 0 and 1", file=sys.stderr)
+    if not args.scene or args.seeds < 1 or not args.levels or any(not 0 < p < 1 for p in args.levels) \
+            or (args.distill_rows is not None and args.distill_rows < distillchild.MIN_ROWS):
+        print(f"guardcal: at least one --scene, --seeds of 1 or more, levels between 0 and 1, and --distill-rows at "
+              f"least {distillchild.MIN_ROWS}", file=sys.stderr)
         return 2
     fitrun.subreaper()
     runner = Runner(device=args.device, nvml=renderqual.open_nvml(args.device))
     report = calibrate(args.scene, Path(args.frozen) if args.frozen else None, args.candidate, args.levels,
-                       args.distill_seconds, args.seeds, args.caps, args.views, runner)
+                       args.distill_seconds, args.seeds, args.caps, args.views, runner,
+                       distill_rows=args.distill_rows)
     Path(args.out).write_text(json.dumps(report, indent=1))
     Path(args.table).write_text(table(report))
     return 0 if report["passed"] else 1

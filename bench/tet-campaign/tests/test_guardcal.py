@@ -102,15 +102,15 @@ class FakeRunner:
         out.mkdir(parents=True)
         (out / "artifact").mkdir()
         m = tetmesh.load(mesh)
-        z = np.load(model)
-        artifact.save({"vertices": m.vertices, "tets": m.tets, "neighbors": m.neighbors, "density": z["density"],
-                       "sh": z["sh"]}, out / "artifact")
+        params, _ = tetloop.load_model(model)
+        artifact.save({"vertices": m.vertices, "tets": m.tets, "neighbors": m.neighbors, **params}, out / "artifact")
         self.log.append(("prepare", str(build)))
         return "ok", ""
 
     def distill(self, spec, read, out):
         out.mkdir(parents=True)
         self.log.append(("distill", Path(out).parent.name, len(spec["pool"]), spec["seconds"]))
+        self.rows = spec["rows"]
         p, meta = tetloop.load_model(Path(spec["init"]))
         self.inits.setdefault(Path(out).parent.name, (p, meta, spec["pool"]))  # the first scene's: lego
         tetloop.save_model(out / "model.npz", p, meta)
@@ -118,6 +118,8 @@ class FakeRunner:
 
 
 class GuardCalTest(test_renderqual.Fixture):
+    LAYOUT = "tet"
+
     def setUp(self):
         super().setUp()
         self.tests = {}
@@ -146,10 +148,16 @@ class GuardCalTest(test_renderqual.Fixture):
                                                 "collapse-50+ring-scratch"])
         self.assertEqual((lego["test_views"], lego["fresh_poses"]), (3, [4, 4]))
         ref = lego["models"]["reference"]
-        # The photos are the base images in 8 bits: the reference sits near 59 dB, and the bar is 0.95 x it.
+        # The photos are the base images in 8 bits: the reference sits near 59 dB, and the bar is decision 24's,
+        # 0.5 dB and 0.01 under it.
         self.assertGreater(ref["photo"]["psnr"], 50)
-        self.assertAlmostEqual(lego["bar"]["psnr"], 0.95 * ref["photo"]["psnr"])
-        self.assertAlmostEqual(lego["bar"]["ssim"], 0.95 * ref["photo"]["ssim"])
+        self.assertEqual((guardcal.PSNR_DROP_DB, guardcal.SSIM_DROP), (0.5, 0.01))
+        self.assertAlmostEqual(lego["bar"]["psnr"], ref["photo"]["psnr"] - 0.5)
+        self.assertAlmostEqual(lego["bar"]["ssim"], ref["photo"]["ssim"] - 0.01)
+        self.assertEqual((lego["layout"], ref["layout"]), (self.LAYOUT, self.LAYOUT))
+        if self.LAYOUT == "tet":
+            self.assertEqual(ref["bytes"], 12 * ref["vertices"] + 84 * ref["tets"])
+            self.assertEqual(lego["cap"], ref["bytes"])  # the per-tet size is the cap
         self.assertEqual((ref["test"]["raw"], ref["gap"]["raw"]["mean"]), (300.0, 0.0))
         # The exact candidate: 300 dB everywhere, no gap whatever the cap.
         cand = lego["models"]["tet-2-r10"]
@@ -180,17 +188,18 @@ class GuardCalTest(test_renderqual.Fixture):
         # cameras alone; the other ring control starts from the collapse's own.
         recipe = tetloop.RECIPE
         p, meta, pool = runner.inits["collapse-50+ring-scratch"]
-        self.assertEqual(len(p["density"]), lego["models"]["collapse-50"]["tets"])
-        np.testing.assert_allclose(np.log1p(np.exp(p["density"].astype(np.float64))), recipe["init_density"],
-                                   rtol=1e-5)
-        np.testing.assert_allclose(0.5 + tetloop.spec.SH_C0 * p["sh"][:, 0], recipe["init_color"], rtol=1e-5)
-        self.assertTrue((p["sh"][:, 1:] == 0).all())
         self.assertEqual((meta["init"], meta["fraction"]), ("tetloop", 0.5))
         test_cams = [c for c in runner.inits["collapse-50+ring"][2]]
         self.assertEqual(pool, test_cams)
         self.assertTrue(all(is_test(c) for c in pool))
         own, _, _ = runner.inits["collapse-50+ring"]
-        self.assertFalse(np.allclose(own["density"], p["density"]))
+        if self.LAYOUT == "tet":  # the vertex layout's start: VertexLayoutTest
+            self.assertEqual(len(p["density"]), lego["models"]["collapse-50"]["tets"])
+            np.testing.assert_allclose(np.log1p(np.exp(p["density"].astype(np.float64))), recipe["init_density"],
+                                       rtol=1e-5)
+            np.testing.assert_allclose(0.5 + tetloop.spec.SH_C0 * p["sh"][:, 0], recipe["init_color"], rtol=1e-5)
+            self.assertTrue((p["sh"][:, 1:] == 0).all())
+            self.assertFalse(np.allclose(own["density"], p["density"]))
         scratch = lego["models"]["collapse-50+ring-scratch"]
         # 54 dB on the test cameras (40 under the cap), 14 dB on fresh poses.
         self.assertAlmostEqual(scratch["gap"]["cap40"]["mean"], 40.0 - 20 * math.log10(1 / 0.2), places=3)
@@ -228,7 +237,10 @@ class GuardCalTest(test_renderqual.Fixture):
         self.assertIn("## lego", text)
         self.assertIn("## ficus", text)
         self.assertIn("Bar: PSNR >= ", text)
+        self.assertIn("less 0.5 dB and 0.01", text)
+        self.assertIn(f"in the {self.LAYOUT} layout, cap ", text)
         self.assertIn("| collapse-25 | ", text)
+        self.assertIn("- Distillation: 60 s a fit, whole frames", text)
         self.assertIn("gap cap 40", text)
         self.assertIn("| collapse-50+distill | ", text)
         self.assertIn("error: render: boom", text)
@@ -263,6 +275,97 @@ class GuardCalTest(test_renderqual.Fixture):
                             for r in reads))  # a distillation reads the simplified model and the reference only
 
 
+class VertexLayoutTest(GuardCalTest):
+    """Decision 25's reference: the scenes' models a log density and SH per vertex. Every model made from them stays
+    in that layout; the per-tet suite above runs again on them, and the vertex specifics here."""
+    LAYOUT = "vertex"
+
+    def setUp(self):
+        super().setUp()
+        import tetmesh
+        scenes = []
+        for k, (name, mesh_path, _) in enumerate(self.scenes):
+            mesh = tetmesh.load(mesh_path)
+            V = len(mesh.vertices)
+            rng = np.random.default_rng(10 + k)
+            model = self.base / f"{name}-vmodel.npz"
+            tetloop.save_model(model, {"vertex_log_density": rng.normal(-1, 1, V).astype(np.float32),
+                                       "vertex_sh": rng.normal(0, 0.3, (V, 4, 3)).astype(np.float32)},
+                               {"mesh_sha256": mesh.meta["sha256"]})
+            scenes.append((name, mesh_path, model))
+        self.scenes = scenes
+        test_renderqual.write_freeze(self.frozen, self.scenes)
+        self.four = [(n, m, o, self.tests[n]) for n, m, o in self.scenes]
+
+    def test_the_vertex_models(self):
+        import artifact
+        runner = FakeRunner()
+        report = self.calibrate(runner)
+        self.assertTrue(report["passed"])
+        lego = report["scenes"]["lego"]
+        ref = lego["models"]["reference"]
+        self.assertEqual((lego["layout"], lego["cap"]), ("vertex", artifact.cap(lego["vertices"], lego["tets"])))
+        for label, m in lego["models"].items():
+            with self.subTest(label=label):
+                self.assertEqual(m["layout"], "vertex")
+                self.assertEqual(m["bytes"], artifact.size(m["vertices"], m["tets"], "vertex"))
+                self.assertLessEqual(m["bytes"], lego["cap"])
+        self.assertEqual(ref["bytes"], 64 * ref["vertices"] + 32 * ref["tets"])
+        self.assertLess(lego["models"]["collapse-50"]["vertices"], lego["models"]["collapse-25"]["vertices"])
+        # The distillations start in the vertex layout: the collapse's own vertices, or tetloop's grey at
+        # log(init_density) per vertex for the scratch control.
+        own, meta, _ = runner.inits["collapse-50+ring"]
+        self.assertEqual(sorted(own), ["vertex_log_density", "vertex_sh"])
+        self.assertEqual(len(own["vertex_log_density"]), lego["models"]["collapse-50"]["vertices"])
+        p, meta, _ = runner.inits["collapse-50+ring-scratch"]
+        self.assertEqual(sorted(p), ["vertex_log_density", "vertex_sh"])
+        np.testing.assert_allclose(np.exp(p["vertex_log_density"].astype(np.float64)),
+                                   tetloop.RECIPE["init_density"], rtol=1e-6)
+        np.testing.assert_allclose(0.5 + tetloop.spec.SH_C0 * p["vertex_sh"][:, 0], tetloop.RECIPE["init_color"],
+                                   rtol=1e-5)
+        self.assertTrue((p["vertex_sh"][:, 1:] == 0).all())
+        self.assertEqual(meta["density"], "vertex")
+        # The candidate's prepare handed the vertex model on: its artifact is the vertex layout, the same mesh.
+        cand = lego["models"]["tet-2-r10"]
+        self.assertEqual((cand["layout"], cand["same_mesh"], cand["bytes"]), ("vertex", True, ref["bytes"]))
+        text = guardcal.table(report)
+        self.assertIn("in the vertex layout, cap ", text)
+        self.assertEqual(runner.rows, None)
+        runner = FakeRunner()
+        report = self.calibrate(runner, levels=(0.5,), scenes=self.four[:1], distill_rows=40)
+        self.assertEqual((runner.rows, report["distill_rows"]), (40, 40))
+        self.assertIn("- Distillation: 60 s a fit, a band of 40 pixel rows a step", guardcal.table(report))
+        row = next(line for line in text.splitlines() if line.startswith("| reference |"))
+        self.assertIn(f"| {ref['bytes'] / lego['cap']:.2f} cap |", row)
+
+    def test_a_model_not_the_mesh(self):
+        # A vertex model of another mesh (the other scene's, with as many vertices) is refused before anything is
+        # rendered.
+        runner = FakeRunner()
+        lego, ficus = self.scenes
+        report = self.calibrate(runner, frozen=None, scenes=[("lego", lego[1], ficus[2], self.tests["lego"])])
+        self.assertFalse(report["passed"])
+        self.assertIn("fitted on another mesh", report["scenes"]["lego"]["error"])
+        self.assertEqual(runner.log, [])
+
+    def test_through_the_real_runner(self):
+        # test_renderqual's stub prepare hands on a per-tet model only, so the candidate is left out here.
+        stub = self.base / "stub.py"
+        stub.write_text(f"#!{sys.executable}\n" + DISTILL_STUB.format(reference=str(CAMPAIGN / "reference"))
+                        + test_renderqual.STUB.format(reference=str(CAMPAIGN / "reference"), behaviour="",
+                                                    test_focal=test_renderqual.TEST_FOCAL))
+        stub.chmod(0o755)
+        runner = guardcal.Runner(python=str(stub), device="cpu", confine=test_renderqual.no_confinement([]),
+                                 health=lambda: True)
+        report = self.calibrate(runner, levels=(0.25,), seeds=1, scenes=self.four[:1], distill_seconds=1.0,
+                                candidates=[])
+        self.assertTrue(report["passed"], json.dumps(report)[:2000])
+        models = report["scenes"]["lego"]["models"]
+        self.assertEqual(list(models), ["reference", "collapse-25", "collapse-25+distill", "collapse-25+ring",
+                                        "collapse-25+ring-scratch"])
+        self.assertTrue(all(m["layout"] == "vertex" and m["gap"]["raw"]["mean"] == 0.0 for m in models.values()))
+
+
 DISTILL_STUB = """
 import json, sys
 from pathlib import Path
@@ -278,45 +381,121 @@ if Path(sys.argv[2]).name == "distillchild.py":
 
 
 
+class DistillRatesTest(unittest.TestCase):
+    """distillchild's start and rates, without torch."""
+
+    def test_the_start_and_the_rates(self):
+        import distillchild
+        V, T = 5, 7
+        layout, dkey, ckey, first = distillchild.start(
+            {"vertex_log_density": np.zeros(V), "vertex_sh": np.ones((V, 4, 3))}, V, T)
+        self.assertEqual((layout, dkey, ckey), ("vertex", "vertex_log_density", "vertex_sh"))
+        self.assertEqual((first["density"].shape, first["sh0"].shape, first["sh1"].shape), ((V,), (V, 1, 3), (V, 3, 3)))
+        self.assertEqual(distillchild.start({"density": np.zeros(T), "sh": np.ones((T, 4, 3))}, V, T)[:3],
+                         ("tet", "density", "sh"))
+        with self.assertRaises(ValueError):  # another mesh's
+            distillchild.start({"vertex_log_density": np.zeros(T), "vertex_sh": np.ones((T, 4, 3))}, V, T)
+        with self.assertRaises(ValueError):  # no artifact layout
+            distillchild.start({"density": np.zeros(T), "vertex_sh": np.ones((V, 4, 3))}, V, T)
+        fit = {"lr_density": 0.05, "lr_sh0": 0.01, "lr_sh1": 0.0005, "adam_eps": 1e-15}
+        self.assertEqual(distillchild.rates("vertex", "vertex", {"recipe": fit}), (fit, "reference"))
+        ours = {k: tetloop.RECIPE[k] for k in distillchild.RATES}
+        self.assertEqual(distillchild.rates("tet", "vertex", {"recipe": fit}), (ours, "tetloop"))  # a bake
+        self.assertEqual(distillchild.rates("vertex", "vertex", {"recipe": {"lr_density": 0.05}}), (ours, "tetloop"))
+        self.assertEqual(distillchild.rates("vertex", "vertex", {}), (ours, "tetloop"))
+
+
 @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "needs torch (the tet env); CPU only")
 class DistillChildTest(unittest.TestCase):
-    """distillchild.py itself, on a tiny mesh at 16 x 16 on the CPU: it fits toward the reference's renders."""
+    """distillchild.py itself, on a tiny mesh at 16 x 16 on the CPU: it fits toward the reference's renders, in
+    either layout."""
 
-    def test_it_fits_toward_the_reference(self):
-        import tempfile
+    def distil(self, base: Path, ref_layout: str, layout: str, rows: int | None = None) -> tuple:
         import distillchild
         import simplify
         import tetmesh
+        from tetref import spec as tetspec
+        mesh = tetmesh.build(60, seed=2)
+        T, V = len(mesh.tets), len(mesh.vertices)
+        rng = np.random.default_rng(2)
+        tetmesh.save(mesh, base / "ref.npz")
+        fit = {"lr_density": 0.05, "lr_sh0": 0.01, "lr_sh1": 0.0005, "adam_eps": 1e-15}
+        if ref_layout == "vertex":
+            ref = {"vertex_log_density": rng.normal(0, 0.5, V).astype(np.float32),
+                   "vertex_sh": rng.normal(0, 0.5, (V, 4, 3)).astype(np.float32)}
+        else:
+            ref = {"density": rng.normal(1, 0.5, T).astype(np.float32),
+                   "sh": rng.normal(0, 0.5, (T, 4, 3)).astype(np.float32)}
+        tetloop.save_model(base / "ref-model.npz", ref, {"mesh_sha256": mesh.meta["sha256"], "recipe": fit})
+        small, start, stats = simplify.simplify_model(mesh, ref, 0.25)
+        if layout != ref_layout:  # a per-tet bake of a vertex reference: start grey
+            init = tetloop.initial_params(stats["tets"], tetloop.RECIPE)
+            start = {"density": init["density"], "sh": np.concatenate([init["sh0"], init["sh1"]], axis=-2)}
+        tetmesh.save(small, base / "s.npz")
+        tetloop.save_model(base / "s-model.npz", start, {"mesh_sha256": small.meta["sha256"]})
+        pool = [guardcal.as_json(poses.look_at([4.0 * math.cos(a), 4.0 * math.sin(a), 1.0], [0, 0, 0], 16, 16))
+                for a in (0.0, 2.0, 4.0)]
+        (base / "out").mkdir()
+        spec = {"mesh": str(base / "s.npz"), "init": str(base / "s-model.npz"), "ref_mesh": str(base / "ref.npz"),
+                "ref_model": str(base / "ref-model.npz"), "pool": pool, "seconds": 3.0, "seed": 0,
+                "device": "cpu", "out": str(base / "out"), "rows": rows}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(distillchild.main([json.dumps(spec)]), 0)
+        summary = json.loads(out.getvalue().splitlines()[-1])
+        self.assertGreater(summary["steps"], 0)
+        self.assertLessEqual(summary["loss_last"], summary["loss_first"])
+        self.assertEqual(summary["layout"], layout)
+        fitted, meta = tetloop.load_model(base / "out" / "model.npz")
+        self.assertEqual(meta["mesh_sha256"], small.meta["sha256"])
+        self.assertEqual(sorted(fitted), sorted(start))
+        for k in start:
+            self.assertEqual(fitted[k].shape, start[k].shape)
+        dkey = "vertex_log_density" if layout == "vertex" else "density"
+        self.assertFalse(np.array_equal(fitted[dkey], start[dkey]))
+        if layout == "vertex":
+            self.assertLessEqual(float(np.abs(fitted[dkey]).max()), tetspec.LOG_MAX)
+        self.assertEqual(meta["distilled"]["rates_from"], summary["rates_from"])
+        return summary, fit
+
+    def test_a_band_is_those_rows_of_the_frame(self):
+        import distillchild
+        import tetmesh
+        import torch
+        import tetref
+        mesh = tetmesh.build(60, seed=2)
+        V = len(mesh.vertices)
+        rng = np.random.default_rng(4)
+        params = {"vertex_log_density": torch.as_tensor(rng.normal(0, 0.5, V)),
+                  "vertex_sh": torch.as_tensor(rng.normal(0, 0.5, (V, 4, 3)))}
+        state = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                               neighbors=torch.as_tensor(mesh.neighbors, dtype=torch.long), dtype=torch.float64)
+        cam = distillchild.camera(guardcal.as_json(poses.look_at([4.0, 1.0, 1.0], [0, 0, 0], 16, 24)))
+        full = tetref.render(state, params, cam)
+        part = tetref.render(state, params, distillchild.band(cam, 5, 11))
+        self.assertEqual(tuple(part.shape), (11, 16, 3))
+        torch.testing.assert_close(part, full[5:16], rtol=0, atol=1e-12)
+        joined = distillchild.banded(lambda c: tetref.render(state, params, c), cam, 11)  # bands of 11, 11 and 2
+        torch.testing.assert_close(joined, full, rtol=0, atol=1e-12)
+
+    def test_it_fits_toward_the_reference(self):
+        import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            mesh = tetmesh.build(60, seed=2)
-            T = len(mesh.tets)
-            rng = np.random.default_rng(2)
-            tetmesh.save(mesh, base / "ref.npz")
-            tetloop.save_model(base / "ref-model.npz", {"density": rng.normal(1, 0.5, T).astype(np.float32),
-                                                        "sh": rng.normal(0, 0.5, (T, 4, 3)).astype(np.float32)},
-                               {"mesh_sha256": mesh.meta["sha256"]})
-            ref, _ = tetloop.load_model(base / "ref-model.npz")
-            small, density, sh, _ = simplify.simplify(mesh, ref["density"], ref["sh"], 0.25)
-            tetmesh.save(small, base / "s.npz")
-            tetloop.save_model(base / "s-model.npz", {"density": density, "sh": sh},
-                               {"mesh_sha256": small.meta["sha256"]})
-            pool = [guardcal.as_json(poses.look_at([4.0 * math.cos(a), 4.0 * math.sin(a), 1.0], [0, 0, 0], 16, 16))
-                    for a in (0.0, 2.0, 4.0)]
-            (base / "out").mkdir()
-            spec = {"mesh": str(base / "s.npz"), "init": str(base / "s-model.npz"), "ref_mesh": str(base / "ref.npz"),
-                    "ref_model": str(base / "ref-model.npz"), "pool": pool, "seconds": 3.0, "seed": 0,
-                    "device": "cpu", "out": str(base / "out")}
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                self.assertEqual(distillchild.main([json.dumps(spec)]), 0)
-            summary = json.loads(out.getvalue().splitlines()[-1])
-            self.assertGreater(summary["steps"], 0)
-            self.assertLessEqual(summary["loss_last"], summary["loss_first"])
-            fitted, meta = tetloop.load_model(base / "out" / "model.npz")
-            self.assertEqual(meta["mesh_sha256"], small.meta["sha256"])
-            self.assertEqual(fitted["sh"].shape, sh.shape)
-            self.assertFalse(np.array_equal(fitted["density"], density))
+            summary, _ = self.distil(Path(tmp), "tet", "tet")
+            self.assertEqual(summary["rates_from"], "reference")
+
+    def test_the_vertex_layout(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            summary, fit = self.distil(Path(tmp), "vertex", "vertex")
+            self.assertEqual((summary["rates_from"], summary["rates"]), ("reference", fit))
+        with tempfile.TemporaryDirectory() as tmp:  # a per-tet bake of the vertex reference, at tetloop's rates
+            summary, _ = self.distil(Path(tmp), "vertex", "tet")
+            self.assertEqual(summary["rates_from"], "tetloop")
+        with tempfile.TemporaryDirectory() as tmp:  # a band of rows a step
+            summary, _ = self.distil(Path(tmp), "vertex", "vertex", rows=11)
+            self.assertEqual(summary["rows"], 11)
+
 
 class CliTest(unittest.TestCase):
     def test_the_cli(self):
@@ -335,9 +514,12 @@ class CliTest(unittest.TestCase):
         self.assertEqual((scenes, frozen, candidates), ([("lego", Path("m"), Path("o"), Path("t"))], None,
                                                         [("tet-2-r10", Path("/c"))]))
         self.assertEqual((levels, distill, seeds, caps, views, runner.device), ((0.1, 0.3), 0.0, 3, (45.0,), 10, "cpu"))
+        self.assertEqual(cal.call_args.kwargs, {"distill_rows": None})
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(guardcal.main(["--out", "o", "--table", "t"]), 2)
             self.assertEqual(guardcal.main(["--scene", "a:b:c:d", "--levels", "1.0", "--out", "o", "--table", "t"]), 2)
+            self.assertEqual(guardcal.main(["--scene", "a:b:c:d", "--distill-rows", "10", "--out", "o", "--table",
+                                            "t"]), 2)  # under SSIM's window
 
 
 if __name__ == "__main__":

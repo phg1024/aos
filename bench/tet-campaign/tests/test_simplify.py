@@ -132,5 +132,89 @@ class SimplifyTest(unittest.TestCase):
                 self.assertEqual(simplify.main(argv), 2)  # outputs exist
 
 
+class VertexLayoutTest(unittest.TestCase):
+    """Decision 25's reference layout: a log density and SH per vertex, carried by the kept vertices."""
+
+    def setUp(self):
+        self.mesh = tetmesh.build(400, seed=5)
+        V = len(self.mesh.vertices)
+        rng = np.random.default_rng(5)
+        self.params = {"vertex_log_density": rng.normal(-1, 2, V).astype(np.float32),
+                       "vertex_sh": rng.normal(0, 0.3, (V, 4, 3)).astype(np.float32)}
+
+    def test_the_kept_vertices_keep_their_parameters(self):
+        for fraction in (0.0, 0.25, 0.5):
+            with self.subTest(fraction=fraction):
+                mesh, params, stats = simplify.simplify_model(self.mesh, self.params, fraction)
+                self.assertEqual(stats["layout"], "vertex")
+                self.assertEqual(sorted(params), ["vertex_log_density", "vertex_sh"])
+                used = stats["used"]
+                self.assertEqual((len(used), stats["vertices"]), (len(mesh.vertices), len(mesh.vertices)))
+                np.testing.assert_array_equal(mesh.vertices, self.mesh.vertices[used])
+                for k in params:
+                    np.testing.assert_array_equal(params[k], self.params[k][used])
+                    self.assertEqual(params[k].dtype, np.float32)
+                # A half-edge collapse removes one vertex (b) and leaves a's position and values.
+                self.assertEqual(stats["vertices_before"] - stats["vertices"], stats["collapses"])
+                # The same mesh as the per-tet form makes: the parameters never steer a collapse.
+                T = len(self.mesh.tets)
+                same, _, _, _ = simplify.simplify(self.mesh, np.zeros(T, np.float32),
+                                                  np.zeros((T, 4, 3), np.float32), fraction)
+                self.assertEqual(mesh.meta["sha256"], same.meta["sha256"])
+
+    def test_the_artifact_rule_passes_it(self):
+        mesh, params, _ = simplify.simplify_model(self.mesh, self.params, 0.25)
+        cap = artifact.cap(len(self.mesh.vertices), len(self.mesh.tets))
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact.save({"vertices": mesh.vertices, "tets": mesh.tets, **params}, Path(tmp))
+            report = artifact.check(Path(tmp), cap)
+        self.assertTrue(report["passed"], report["reason"])
+        self.assertEqual((report["layout"], report["bytes"]),
+                         ("vertex", artifact.size(len(mesh.vertices), len(mesh.tets), "vertex")))
+
+    def test_refusals(self):
+        V, T = len(self.mesh.vertices), len(self.mesh.tets)
+        with self.assertRaises(ValueError):  # a mix of layouts
+            simplify.simplify_model(self.mesh, {**self.params, "density": np.zeros(T, np.float32)}, 0.1)
+        with self.assertRaises(ValueError):  # per-tet density with per-vertex colour: no artifact layout
+            simplify.simplify_model(self.mesh, {"density": np.zeros(T, np.float32),
+                                                "vertex_sh": self.params["vertex_sh"]}, 0.1)
+        with self.assertRaises(ValueError):  # another mesh's parameters
+            simplify.simplify_model(self.mesh, {k: v[:V - 1] for k, v in self.params.items()}, 0.1)
+        with self.assertRaises(ValueError):
+            simplify.simplify_model(self.mesh, {"vertex_log_density": self.params["vertex_log_density"],
+                                                "vertex_sh": self.params["vertex_sh"][:, :1]}, 0.1)
+        with self.assertRaises(ValueError):
+            simplify.simplify_model(self.mesh, self.params, 1.0)
+
+    def test_the_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tetmesh.save(self.mesh, base / "mesh.npz")
+            tetloop.save_model(base / "model.npz", self.params, {"mesh_sha256": self.mesh.meta["sha256"]})
+            argv = ["--mesh", str(base / "mesh.npz"), "--model", str(base / "model.npz"), "--fraction", "0.25",
+                    "--out-mesh", str(base / "s.npz"), "--out-model", str(base / "s-model.npz")]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(simplify.main(argv), 0)
+            stats = json.loads(out.getvalue())
+            mesh = tetmesh.load(base / "s.npz")
+            params, meta = tetloop.load_model(base / "s-model.npz")
+            self.assertEqual((meta["density"], meta["color"], stats["layout"]), ("vertex", "vertex", "vertex"))
+            self.assertEqual((len(params["vertex_log_density"]), len(params["vertex_sh"])),
+                             (stats["vertices"], len(mesh.vertices)))
+            self.assertEqual(meta["mesh_sha256"], mesh.meta["sha256"])
+            # A model in no artifact layout (Part 1's sizing alternative): refused before anything is written.
+            T = len(self.mesh.tets)
+            tetloop.save_model(base / "mixed.npz", {"density": np.zeros(T, np.float32),
+                                                    "vertex_sh": self.params["vertex_sh"]},
+                               {"mesh_sha256": self.mesh.meta["sha256"]})
+            argv = ["--mesh", str(base / "mesh.npz"), "--model", str(base / "mixed.npz"), "--fraction", "0.25",
+                    "--out-mesh", str(base / "m.npz"), "--out-model", str(base / "m-model.npz")]
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(simplify.main(argv), 2)
+            self.assertFalse((base / "m.npz").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
