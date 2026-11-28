@@ -9,21 +9,24 @@ SPEC is JSON: {"mesh", "init" (the simplified mesh and its model, the start), "r
 and optionally "rows"}. Either model is in one of artifact.LAYOUTS (decision 25's reference: "vertex", a log density and
 degree-1 SH per vertex; or "tet", a raw density and SH per tet), and the fit keeps the start's layout: it distils into
 either, from a reference in either. The loss is tetloop's recipe (L1 and SSIM), one camera a step, drawn at random from
-the pool; the reference's render of a camera is made once and kept. With "rows" (at least MIN_ROWS), each step renders
-and fits a band of that many pixel rows of the camera's image, its first row drawn at random (the camera's principal
-point moved up by it and its height cut: the same rays as those rows of the full frame), so the graph the backward pass
-holds is about rows / height of a frame's, and the reference's renders are made band by band too: what lets a mesh of
-millions of tets fit under the card's memory cap. Adam on three tensors (the density, the SH DC terms, the linear SH
-terms) with rates from the reference model's own recipe (its meta's "recipe": lr_density, lr_sh0, lr_sh1, adam_eps;
-hqref's fit for the vertex reference, its log densities at lr_density) when the start is in the reference's layout and
-the recipe holds all four, else tetloop's. In the vertex layout each step ends with the log densities clamped to
-[-LOG_MAX, LOG_MAX], the render's clamp and the artifact rule's range. It stops at the first step past "seconds" and
-writes <out>/model.npz (tetloop's format, the start's layout) and prints one JSON line: steps, seconds, the mean loss of
-the first and the last 50 steps, the layout, the rows, the rates and where they came from.
+the pool; first, inside the time budget, every pool camera's reference image is rendered and kept on the host, and the
+reference then leaves the card (its state and parameters dropped, torch.cuda.empty_cache) before the start's mesh goes
+on, so the fit never holds both. With "rows" (at least MIN_ROWS), each step renders and fits a band of that many pixel
+rows of the camera's image, its first row drawn at random (the camera's principal point moved up by it and its height
+cut: the same rays as those rows of the full frame), so the graph the backward pass holds is about rows / height of a
+frame's, and the reference's renders are made band by band too: what lets a mesh of millions of tets fit under the
+card's memory cap. Adam on three tensors (the density, the SH DC terms, the linear SH terms) with rates from the
+reference model's own recipe (its meta's "recipe": lr_density, lr_sh0, lr_sh1, adam_eps; hqref's fit for the vertex
+reference, its log densities at lr_density) when the start is in the reference's layout and the recipe holds all four,
+else tetloop's. In the vertex layout each step ends with the log densities clamped to [-LOG_MAX, LOG_MAX], the render's
+clamp and the artifact rule's range. It stops at the first step past "seconds" and writes <out>/model.npz (tetloop's
+format, the start's layout) and prints one JSON line: steps, seconds, the mean loss of the first and the last 50 steps,
+the layout, the rows, the target pass's seconds, the rates and where they came from.
 """
 
 from __future__ import annotations
 
+import gc
 import json
 import sys
 import time
@@ -94,6 +97,16 @@ def banded(render, cam: dict, rows: int | None):
     return torch.cat([render(band(cam, r, min(int(rows), H - r))) for r in range(0, H, int(rows))])
 
 
+def reference_targets(ref_state, ref_params, pool: list, rows: int | None) -> list:
+    """Every pool camera's reference image, clamped to [0, 1], on the host: rendered band by band (banded) under
+    no_grad, so the fit never holds the reference on the card."""
+    import torch
+    import tetref
+    with torch.no_grad():
+        return [banded(lambda c: tetref.render(ref_state, ref_params, c), cam, rows).clamp(0.0, 1.0).cpu()
+                for cam in pool]
+
+
 def main(argv: list) -> int:
     import torch
     import tetref
@@ -102,22 +115,35 @@ def main(argv: list) -> int:
     device, recipe = spec["device"], tetloop.RECIPE
     began = time.monotonic()
 
-    def prepared(path):
-        mesh = tetmesh.load(Path(path))
-        return mesh, tetref.prepare(torch.as_tensor(mesh.vertices, device=device),
-                                    torch.as_tensor(mesh.tets, dtype=torch.long, device=device),
-                                    neighbors=torch.as_tensor(mesh.neighbors, dtype=torch.long, device=device),
-                                    device=device)
+    def prepared(mesh):
+        return tetref.prepare(torch.as_tensor(mesh.vertices, device=device),
+                              torch.as_tensor(mesh.tets, dtype=torch.long, device=device),
+                              neighbors=torch.as_tensor(mesh.neighbors, dtype=torch.long, device=device),
+                              device=device)
 
-    mesh, state = prepared(spec["mesh"])
-    _, ref_state = prepared(spec["ref_mesh"])
-    ref, ref_meta = tetloop.load_model(Path(spec["ref_model"]))
-    ref_params = {k: torch.as_tensor(v, device=device) for k, v in ref.items()}
+    # Everything that can refuse the spec, on the host, before the card.
+    mesh = tetmesh.load(Path(spec["mesh"]))
     init, meta = tetloop.load_model(Path(spec["init"]))
     if meta.get("mesh_sha256") != mesh.meta["sha256"]:
         raise ValueError("the start model is not the simplified mesh's")
     layout, dkey, ckey, first = start(init, len(mesh.vertices), len(mesh.tets))
+    ref_mesh = tetmesh.load(Path(spec["ref_mesh"]))
+    ref, ref_meta = tetloop.load_model(Path(spec["ref_model"]))
     rate, rates_from = rates(layout, layout_or_other(ref), ref_meta)
+    pool = [camera(c) for c in spec["pool"]]
+    rows = spec.get("rows")
+    if rows is not None and not MIN_ROWS <= int(rows):
+        raise ValueError(f"rows {rows}: at least {MIN_ROWS}")
+    # The budget runs from here: the reference's targets, then the start's mesh onto the card, then the steps.
+    t0 = time.monotonic()
+    ref_state = prepared(ref_mesh)
+    ref_params = {k: torch.as_tensor(v, device=device) for k, v in ref.items()}
+    targets = reference_targets(ref_state, ref_params, pool, rows)
+    del ref_state, ref_params
+    gc.collect()
+    torch.cuda.empty_cache()  # the reference's blocks back to the card (a no-op without CUDA)
+    target_seconds = time.monotonic() - t0
+    state = prepared(mesh)
     params = {k: torch.tensor(v, device=device, requires_grad=True) for k, v in first.items()}
     optimizer = torch.optim.Adam([{"params": [params["density"]], "lr": rate["lr_density"]},
                                   {"params": [params["sh0"]], "lr": rate["lr_sh0"]},
@@ -126,23 +152,15 @@ def main(argv: list) -> int:
     def rendered():
         return {dkey: params["density"], ckey: torch.cat([params["sh0"], params["sh1"]], -2)}
 
-    pool = [camera(c) for c in spec["pool"]]
-    rows = spec.get("rows")
-    if rows is not None and not MIN_ROWS <= int(rows):
-        raise ValueError(f"rows {rows}: at least {MIN_ROWS}")
-    targets = {}
     gen = np.random.default_rng(spec["seed"])
     lam, losses = recipe["ssim_lambda"], []
-    t0 = time.monotonic()
     while time.monotonic() - t0 < spec["seconds"]:
         i = int(gen.integers(len(pool)))
-        if i not in targets:
-            with torch.no_grad():
-                targets[i] = banded(lambda c: tetref.render(ref_state, ref_params, c), pool[i], rows).clamp(0.0, 1.0)
         cam, target = pool[i], targets[i]
         if rows is not None and int(rows) < cam["height"]:
-            first = int(gen.integers(cam["height"] - int(rows) + 1))
-            cam, target = band(cam, first, int(rows)), target[first:first + int(rows)]
+            first_row = int(gen.integers(cam["height"] - int(rows) + 1))
+            cam, target = band(cam, first_row, int(rows)), target[first_row:first_row + int(rows)]
+        target = target.to(device)
         img = tetref.render(state, rendered(), cam)
         loss = (1.0 - lam) * (img - target).abs().mean() + lam * (1.0 - tetloop.ssim_torch(img, target))
         optimizer.zero_grad(set_to_none=True)
@@ -163,7 +181,8 @@ def main(argv: list) -> int:
     print(json.dumps({"steps": len(losses), "seconds": round(time.monotonic() - began, 1),
                       "loss_first": float(np.mean(losses[:50])) if losses else None,
                       "loss_last": float(np.mean(losses[-50:])) if losses else None, "layout": layout,
-                      "rows": rows, "rates": rate, "rates_from": rates_from}))
+                      "rows": rows, "target_seconds": round(target_seconds, 1), "rates": rate,
+                      "rates_from": rates_from}))
     return 0
 
 

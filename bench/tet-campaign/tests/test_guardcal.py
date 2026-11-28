@@ -487,6 +487,120 @@ class DistillChildTest(unittest.TestCase):
         joined = distillchild.banded(lambda c: tetref.render(state, params, c), cam, 11)  # bands of 11, 11 and 2
         torch.testing.assert_close(joined, full, rtol=0, atol=1e-12)
 
+    def tiny(self, base: Path) -> dict:
+        """A vertex reference on a small mesh, its 25% collapse as the start, three 16 x 16 cameras: a spec."""
+        import simplify
+        import tetmesh
+        mesh = tetmesh.build(60, seed=2)
+        V = len(mesh.vertices)
+        rng = np.random.default_rng(3)
+        ref = {"vertex_log_density": rng.normal(0, 0.5, V).astype(np.float32),
+               "vertex_sh": rng.normal(0, 0.5, (V, 4, 3)).astype(np.float32)}
+        tetmesh.save(mesh, base / "ref.npz")
+        tetloop.save_model(base / "ref-model.npz", ref, {"mesh_sha256": mesh.meta["sha256"]})
+        small, start, _ = simplify.simplify_model(mesh, ref, 0.25)
+        tetmesh.save(small, base / "s.npz")
+        tetloop.save_model(base / "s-model.npz", start, {"mesh_sha256": small.meta["sha256"]})
+        pool = [guardcal.as_json(poses.look_at([4.0 * math.cos(a), 4.0 * math.sin(a), 1.0], [0, 0, 0], 16, 16))
+                for a in (0.0, 2.0, 4.0)]
+        (base / "out").mkdir()
+        return {"mesh": str(base / "s.npz"), "init": str(base / "s-model.npz"), "ref_mesh": str(base / "ref.npz"),
+                "ref_model": str(base / "ref-model.npz"), "pool": pool, "seconds": 2.0, "seed": 0, "device": "cpu",
+                "out": str(base / "out"), "rows": 11}
+
+    def run_child(self, spec: dict) -> dict:
+        import distillchild
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(distillchild.main([json.dumps(spec)]), 0)
+        return json.loads(out.getvalue().splitlines()[-1])
+
+    def test_the_targets_are_the_in_loop_ones(self):
+        # The target pass's images are, bit for bit, what the loop used to render per camera on first use.
+        import tempfile
+        import distillchild
+        import tetmesh
+        import torch
+        import tetref
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = self.tiny(Path(tmp))
+            mesh = tetmesh.load(Path(spec["ref_mesh"]))
+            ref, _ = tetloop.load_model(Path(spec["ref_model"]))
+            state = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                                   neighbors=torch.as_tensor(mesh.neighbors, dtype=torch.long))
+            params = {k: torch.as_tensor(v) for k, v in ref.items()}
+            pool = [distillchild.camera(c) for c in spec["pool"]]
+            for rows in (None, 11):
+                got = distillchild.reference_targets(state, params, pool, rows)
+                self.assertEqual(len(got), len(pool))
+                for cam, image in zip(pool, got):
+                    with torch.no_grad():
+                        old = distillchild.banded(lambda c: tetref.render(state, params, c), cam, rows).clamp(0.0, 1.0)
+                    self.assertEqual(image.device.type, "cpu")
+                    self.assertTrue(torch.equal(image, old), rows)
+
+    def test_the_reference_leaves_before_the_first_step(self):
+        import gc
+        import tempfile
+        import weakref
+        import torch
+        import tetref
+
+        class State(dict):  # a dict that a weak reference can watch
+            pass
+
+        real_prepare, real_render = tetref.prepare, tetref.render
+        refs, seen, events = [], [], []
+
+        def prepare(vertices, tets, **kw):
+            state = State(real_prepare(vertices, tets, **kw))
+            if len(tets) == self.ref_tets:
+                refs.append(weakref.ref(state))
+            return state
+
+        def render(state, params, cam):
+            if torch.is_grad_enabled() and not seen:
+                gc.collect()
+                seen.append([r() is None for r in refs])
+                events.append("step")
+            return real_render(state, params, cam)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = self.tiny(Path(tmp))
+            import tetmesh
+            self.ref_tets = len(tetmesh.load(Path(spec["ref_mesh"])).tets)
+            with mock.patch.object(tetref, "prepare", prepare), mock.patch.object(tetref, "render", render), \
+                    mock.patch.object(torch.cuda, "empty_cache", side_effect=lambda: events.append("empty_cache")):
+                summary = self.run_child(spec)
+        self.assertGreater(summary["steps"], 0)
+        self.assertEqual(len(refs), 1)
+        self.assertEqual(seen, [[True]])  # the reference's state was collected before step 1
+        self.assertEqual(events, ["empty_cache", "step"])
+
+    def test_the_budget_counts_the_target_pass(self):
+        # Target renders (no_grad) slowed to 0.5 s each: three of them use the 1 s budget up, so no step is made.
+        import tempfile
+        import time as time_
+        import torch
+        import tetref
+        real_render = tetref.render
+
+        def render(state, params, cam):
+            if not torch.is_grad_enabled():
+                time_.sleep(0.5)
+            return real_render(state, params, cam)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = dict(self.tiny(Path(tmp)), seconds=1.0, rows=None)
+            with mock.patch.object(tetref, "render", render):
+                summary = self.run_child(spec)
+            fitted, _ = tetloop.load_model(Path(spec["out"]) / "model.npz")
+            start, _ = tetloop.load_model(Path(spec["init"]))
+        self.assertEqual((summary["steps"], summary["loss_first"]), (0, None))
+        self.assertGreaterEqual(summary["target_seconds"], 1.5)
+        for k in start:  # no step: the start comes back unchanged
+            np.testing.assert_array_equal(fitted[k], start[k])
+
     def test_it_fits_toward_the_reference(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -504,6 +618,44 @@ class DistillChildTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:  # a band of rows a step
             summary, _ = self.distil(Path(tmp), "vertex", "vertex", rows=11)
             self.assertEqual(summary["rows"], 11)
+
+
+class GuardcalMemTest(unittest.TestCase):
+    """guardcal_mem.py prints a report's distillation memory and nothing else of it."""
+
+    def test_only_the_memory_lines(self):
+        import tempfile
+        import guardcal_mem
+        photo = {"psnr": 31.2468, "ssim": 0.95731, "psnr_worst": 27.1357}
+        report = {"bar": {"psnr": 30.7468}, "scenes": {
+            "ficus": {"bar": {"psnr": 30.7468, "ssim": 0.94731}, "models": {
+                "reference": {"photo": photo, "tets": 9},
+                "collapse-10": {"photo": photo, "test": {"raw": 41.1111}},
+                "collapse-10+distill": {"photo": photo, "distill": {"steps": 40, "nvml_peak_mib": 6123.5,
+                                                                    "loss_last": 0.0123}},
+                "collapse-10+ring": {"error": "distill: memcap: over 8000 MiB",
+                                     "distill": {"nvml_peak_mib": 8004.0}},
+                "collapse-10+ring-scratch": {"error": "render: boom"}}},
+            "lego": {"error": "ValueError: x"}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "r.json"
+            path.write_text(json.dumps(report))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(guardcal_mem.main([str(path)]), 0)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(guardcal_mem.main([]), 2)
+                self.assertEqual(guardcal_mem.main([str(Path(tmp) / "missing.json")]), 2)
+        text = out.getvalue()
+        got = [json.loads(line) for line in text.splitlines()]
+        self.assertEqual(got, [
+            {"scene": "ficus", "model": "collapse-10+distill", "nvml_peak_mib": 6123.5, "steps": 40, "error": None},
+            {"scene": "ficus", "model": "collapse-10+ring", "nvml_peak_mib": 8004.0, "steps": None,
+             "error": "distill: memcap: over 8000 MiB"},
+            {"scene": "ficus", "model": "collapse-10+ring-scratch", "nvml_peak_mib": None, "steps": None,
+             "error": "render: boom"}])
+        for number in ("31.2", "0.957", "27.1", "30.7", "0.947", "41.1", "0.0123"):
+            self.assertNotIn(number, text)
 
 
 class CliTest(unittest.TestCase):
