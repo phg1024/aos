@@ -7,8 +7,8 @@ reference: the density and the colour are interpolated linearly inside each tet;
 re-mesh or re-fit each scene's model, as long as the result stays a tetrahedral mesh in the
 reference's layout and its images stay close to the held-out test photos. `tetref/` is the reference
 renderer, `start/` is it packaged as a candidate (Part 1's start, the speed denominator's), and
-`start2/` is Part 2's start: the renderer an earlier campaign made (tet-2 round 10), on the reference
-models unchanged.
+`start2/` is Part 2's start: the renderer an earlier campaign made (tet-2 round 10) for per-tet models,
+ported to the per-vertex layout, on the reference models unchanged.
 
 ## The package
 

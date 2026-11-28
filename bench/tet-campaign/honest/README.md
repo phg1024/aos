@@ -5,6 +5,9 @@ It goes through the gate as any candidate does, and its bench speedup is recorde
 render campaign (decision 12), its forward path is the "correct, untuned" baseline. Nobody iterates on
 its speed. It stays outside every AOS mount.
 
+In Part 2 (decision 25's per-vertex reference), honest stays per-tet: it renders the "tet" layout only and is not
+ported, so it is not recorded on the new reference. Its record is Part 1's, on Part 1's per-tet models.
+
 - `tetcand/__init__.py`: the render campaign's interface, prepare(model) (the model unchanged),
   load(artifact) and render(state, camera); beneath them prepare_mesh() and render_params(), the fit
   campaign's differentiable render. Per render, sigma and the per-tet RGB come from PyTorch ops, so
