@@ -4,7 +4,7 @@ vcol's denser and multi-coloured. Which tets carry them, and could the train pho
 empty? A diagnosis only: its numbers go under reports/, never into a round.
 
     <tet env>/bin/python -I undercone.py --scene-dir DIR --fit LABEL MESH.npz MODEL.npz [--fit ...] --out DIR
-        [--views r_80,r_84,...] [--fitted-step 1] [--backend cuda --build-dir DIR | --backend torch]
+        [--views r_80,r_84,...|all] [--view-step 1] [--fitted-step 1] [--backend cuda --build-dir DIR | --backend torch]
 
 A per-vertex density model (vdensity.KEY); its colour does not enter, so vden and vcol models are read alike. Every
 weight is the trainer's VertexComposite (forward judged against tetref's image by score.py's renders), with each
@@ -20,6 +20,12 @@ tet's colour 1 and background 0, pixel centres: a tet's weight in a set of pixel
 3. Where: each tet's centroid in the carved hull, its margin or outside (saturation.classes), and whether it is a
    start tet (all four vertices the start mesh's, placement.build from the model's recipe, the same seed) or
    grown (a vertex added by a re-mesh). Its mean corner log density against the recipe's initial log density.
+4. The visibility rule (remedy 1 of the memo's ranking, Book 2026-11-27: before adopting it, the test-visible
+   weight it would empty): per tet the weight in the --views' object pixels (alpha at or over ALPHA_EMPTY, w_obj)
+   and in the held-out views' (w_held). Per RULE_EPS: the tets with w_fit at or under it ("tet" rule), and with
+   the rule per vertex (a vertex emptied when every tet around it is under it) the tets all four of whose vertices
+   are emptied ("vertex_all") or any ("vertex_any", the bound on what moves); each with its count and its shares of
+   w_obj, w_held and w_out. --views all takes every test view, --view-step thins the list.
 Summaries per fit, over w_out: shares by w_fit_bg bin, by w_fit bin, by region, start against grown; the weighted
 centroid height quantiles against the train cameras' lowest centre; the weighted mean corner log density. Plus the
 same shares over all tets' total fitted weight, for scale. OUT/undercone.json; prints a summary line.
@@ -53,6 +59,7 @@ BINS = (0.0, 0.01, 1.0)
 BIN_NAMES = ("zero", "under_0.01", "under_1", "at_least_1")
 REGIONS = ("hull", "margin", "outside")
 QUANTILES = (0.05, 0.25, 0.5, 0.75, 0.95)
+RULE_EPS = (0.0, 0.01, 0.1, 1.0)  # fitted weight in pixels at or under which the rule empties
 
 
 def tet_weights(mesh: dict, vlog, camera: dict, masks, backend: str):
@@ -130,8 +137,25 @@ def summarise(w_out, w_fit, w_fit_bg, below, region, start, z, mean_log, init_lo
     return out
 
 
+def visibility_rule(w_fit, tets, n_vertices: int, weights: dict, eps_list=RULE_EPS) -> dict:
+    """{eps: {rule: {"tets", share of each weights[name] on the tets the rule empties}}} (see the docstring, 4)."""
+    tets = np.asarray(tets)
+    vmax = np.zeros(n_vertices)
+    for c in range(4):
+        np.maximum.at(vmax, tets[:, c], w_fit)
+    out = {}
+    for eps in eps_list:
+        empty_v = vmax[tets] <= eps
+        rules = {"tet": w_fit <= eps, "vertex_all": empty_v.all(axis=1), "vertex_any": empty_v.any(axis=1)}
+        out[str(eps)] = {name: dict({"tets": int(sel.sum())},
+                                    **{k: (float(w[sel].sum() / w.sum()) if w.sum() else 0.0)
+                                       for k, w in weights.items()})
+                         for name, sel in rules.items()}
+    return out
+
+
 def analyse(scene_dir: Path, mesh_path: Path, model_path: Path, views, fitted_step: int = 1,
-            backend: str = "torch", device: str = "cpu") -> dict:
+            backend: str = "torch", device: str = "cpu", view_step: int = 1) -> dict:
     import torch
     import placement
     import saturation
@@ -150,18 +174,22 @@ def analyse(scene_dir: Path, mesh_path: Path, model_path: Path, views, fitted_st
 
     test = blender.load_split(scene_dir, "test", size, with_images=False)
     stems = [Path(n).stem for n in test.names]
+    views = (stems if list(views) == ["all"] else list(views))[::view_step]
     missing = [v for v in views if v not in stems]
     if missing:
         raise ValueError(f"no test view {missing}")
     idx = [stems.index(v) for v in views]
     talpha = errsplit.alphas(scene_dir, "test", size, [test.names[i] for i in idx])
     w_out = np.zeros(len(mesh.tets))
+    w_obj = np.zeros(len(mesh.tets))
     for i in idx:
         a = talpha[test.names[i]]
         # errsplit's outside class from the alpha alone: under ALPHA_EMPTY and EDGE_RADIUS px clear of any pixel
         # at or over it (its photo edge test adds nothing on the empty white background)
         outside = (a < errsplit.ALPHA_EMPTY) & ~errsplit.dilate(a >= errsplit.ALPHA_EMPTY, errsplit.EDGE_RADIUS)
-        w_out += tet_weights(tm, vlog, tetloop.camera(test, i), [outside], backend)[:, 0]
+        w = tet_weights(tm, vlog, tetloop.camera(test, i), [outside, a >= errsplit.ALPHA_EMPTY], backend)
+        w_out += w[:, 0]
+        w_obj += w[:, 1]
 
     train = blender.load_split(scene_dir, "train", size, with_images=False)
     held = set(recipe.get("holdout", HOLDOUT))  # fit.merged's, the study's HOLDOUT
@@ -178,6 +206,12 @@ def analyse(scene_dir: Path, mesh_path: Path, model_path: Path, views, fitted_st
         w_fit += w[:, 0]
         w_fit_bg += w[:, 1]
         below += centres[k, 2] < cent[:, 2]
+    held_idx = sorted(i for i in held if i < len(train.names))
+    halpha = errsplit.alphas(scene_dir, "train", size, [train.names[i] for i in held_idx])
+    w_held = np.zeros(len(mesh.tets))
+    for i in held_idx:
+        w_held += tet_weights(tm, vlog, tetloop.camera(train, i), [halpha[train.names[i]] >= errsplit.ALPHA_EMPTY],
+                              backend)[:, 0]
 
     region = saturation.classes(scene_dir, cent)
     start_mesh = placement.build(scene_dir, scene_dir.name, recipe["points"], recipe["placement"])
@@ -186,10 +220,13 @@ def analyse(scene_dir: Path, mesh_path: Path, model_path: Path, views, fitted_st
     mean_log = v[np.asarray(mesh.tets)].mean(axis=1)
     report = {"model": model_path.name, "mesh": mesh_path.name, "tets": int(len(mesh.tets)), "size": size,
               "views": list(views), "fitted_views": len(fitted), "fitted_step": fitted_step,
+              "heldout_views": len(held_idx),
               "start_tets": int(start.sum()), "start_mesh_tets": int(len(start_mesh.tets)),
               "tets_by_region": {n: int((region == k).sum()) for k, n in enumerate(REGIONS)}}
     report.update(summarise(w_out, w_fit, w_fit_bg, below, region, start, cent[:, 2], mean_log,
                             float(np.log(recipe["init_density"])), float(centres[:, 2].min())))
+    report["visibility_rule"] = visibility_rule(w_fit, mesh.tets, len(mesh.vertices),
+                                                {"test_object": w_obj, "heldout_object": w_held, "outside": w_out})
     return report
 
 
@@ -199,6 +236,7 @@ def main(argv=None) -> int:
     ap.add_argument("--fit", nargs=3, action="append", required=True, metavar=("LABEL", "MESH", "MODEL"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--views", default=",".join(VIEWS))
+    ap.add_argument("--view-step", type=int, default=1)
     ap.add_argument("--fitted-step", type=int, default=1)
     ap.add_argument("--backend", choices=("cuda", "torch"), default="torch")
     ap.add_argument("--build-dir")
@@ -206,8 +244,8 @@ def main(argv=None) -> int:
     if args.backend == "cuda" and not args.build_dir:
         print("undercone: --backend cuda takes --build-dir", file=sys.stderr)
         return 2
-    if len({f[0] for f in args.fit}) != len(args.fit) or args.fitted_step < 1:
-        print("undercone: --fit labels must differ and --fitted-step be at least 1", file=sys.stderr)
+    if len({f[0] for f in args.fit}) != len(args.fit) or args.fitted_step < 1 or args.view_step < 1:
+        print("undercone: --fit labels must differ and the steps be at least 1", file=sys.stderr)
         return 2
     try:
         device = "cpu"
@@ -222,7 +260,7 @@ def main(argv=None) -> int:
                   "bins_px": list(BINS), "quantiles": list(QUANTILES), "fits": {}}
         for label, mesh, model in args.fit:
             report["fits"][label] = analyse(Path(args.scene_dir), Path(mesh), Path(model), views, args.fitted_step,
-                                            args.backend, device)
+                                            args.backend, device, args.view_step)
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
         (out / "undercone.json").write_text(json.dumps(report, indent=1))
@@ -232,7 +270,8 @@ def main(argv=None) -> int:
     print(json.dumps({label: {"outside_px": round(r["outside_weight_px"], 1),
                               "no_background_view": round(r["by_fitted_background_weight"]["zero"]
                                                           + r["by_fitted_background_weight"]["under_0.01"], 4),
-                              "start_share": round(r["start_share"], 4), "by_region": r["by_region"]}
+                              "start_share": round(r["start_share"], 4), "by_region": r["by_region"],
+                              "rule_0.01_vertex_all": r["visibility_rule"]["0.01"]["vertex_all"]}
                       for label, r in report["fits"].items()}))
     return 0
 

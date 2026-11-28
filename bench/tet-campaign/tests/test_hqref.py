@@ -676,6 +676,27 @@ class FitTest(unittest.TestCase):
         self.assertTrue(undercone.start_tets(start.vertices, start.tets, start.vertices).all())
         with self.assertRaisesRegex(ValueError, "no test view"):
             undercone.analyse(self.scene, self.out / snap["mesh"], model, ["r_999"])
+        rule = r["visibility_rule"]
+        self.assertEqual(sorted(rule), sorted(str(e) for e in undercone.RULE_EPS))
+        for eps, by in rule.items():
+            self.assertLessEqual(by["vertex_all"]["tets"], by["tet"]["tets"])  # all four emptied: every tet around
+            self.assertLessEqual(by["vertex_all"]["tets"], by["vertex_any"]["tets"])
+            for name in ("tet", "vertex_all", "vertex_any"):
+                for k in ("test_object", "heldout_object", "outside"):
+                    self.assertTrue(0.0 <= by[name][k] <= 1.0)
+        n_test = len(test.names)
+        every = undercone.analyse(self.scene, self.out / snap["mesh"], model, ["all"], fitted_step=4, view_step=3)
+        self.assertEqual(every["views"], [Path(n).stem for n in test.names][::3])
+        self.assertLessEqual(len(every["views"]), n_test)
+
+    def test_the_undercone_visibility_rule(self):
+        import undercone
+        tets = np.array([[0, 1, 2, 3], [1, 2, 3, 4]])
+        r = undercone.visibility_rule(np.array([0.0, 5.0]), tets, 5, {"a": np.array([1.0, 3.0])}, (0.01, 5.0))
+        self.assertEqual({k: (v["tets"], v["a"]) for k, v in r["0.01"].items()},
+                         {"tet": (1, 0.25), "vertex_all": (0, 0.0), "vertex_any": (1, 0.25)})
+        self.assertEqual({k: (v["tets"], v["a"]) for k, v in r["5.0"].items()},
+                         {"tet": (2, 1.0), "vertex_all": (2, 1.0), "vertex_any": (2, 1.0)})
 
     def test_the_undercone_bins_and_quantiles(self):
         import undercone
