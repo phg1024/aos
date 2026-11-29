@@ -784,6 +784,22 @@ class ArgvTest(unittest.TestCase):
             # The children are counted by frames, not bands: 300 frames of 1.83 MiB, 139 a child.
             self.assertEqual(len(children), math.ceil(len(cams) / math.floor(guardcal.GROUP_MIB / frame_mib)), rows)
 
+    def test_a_failed_childs_words(self):
+        # An infrastructure verdict (the node check) keeps no tail in childrun's reason: guardcal adds the child's.
+        def frames(python, spec, read, out, posed, gpu, nvml, confine, limit, warmup=3):
+            (out / "stdout.txt").write_text("printed by the renderer")
+            return {"error": None, "status": 1, "killed_by_parent": None, "leftovers": [],
+                    "stderr_tail": "Traceback (most recent call last):\nValueError: no index"}
+
+        runner = guardcal.Runner(python=sys.executable, device="cuda", health=lambda: False)
+        cam = guardcal.as_json(poses.look_at([4.0, 1.0, 1.0], [0, 0, 0], 16, 12))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(guardcal.childrun, "frames", frames):
+            kind, why, _ = runner.render({}, [], Path(tmp) / "f", [cam])
+        self.assertEqual(kind, "infrastructure")
+        self.assertTrue(why.startswith("exit status 1 and the node check failed right after (child stderr: "), why)
+        self.assertIn("ValueError: no index", why)
+        self.assertEqual(runner.last_failure["stdout_tail"], "printed by the renderer")
+
     def test_the_distill_child(self):
         ring = self.full_cams()[:200]
         self.assertGreater(len(json.dumps(ring)), guardcal.ARGV_LIMIT)  # why the spec is a file

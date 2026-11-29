@@ -39,8 +39,14 @@ class FakeCuda:
     def get_device_properties(self, dev):
         return type("Props", (), {"total_memory": self.total})()
 
+    @staticmethod
+    def current_device():
+        return 0
+
     def set_per_process_memory_fraction(self, fraction, dev):
-        self.set.append((fraction, str(dev)))
+        if not isinstance(dev, int):  # torch's own rule: an index, not a torch.device without one
+            raise ValueError(f"Expected a torch.device with a specified index or an integer, but got:{dev}")
+        self.set.append((fraction, dev))
 
 
 class FakeTorch:
@@ -49,7 +55,9 @@ class FakeTorch:
 
     @staticmethod
     def device(d):
-        return d
+        import types
+        kind, _, index = str(d).partition(":")
+        return types.SimpleNamespace(type=kind, index=int(index) if index else None)
 
 
 class PoolTest(unittest.TestCase):
@@ -59,7 +67,10 @@ class PoolTest(unittest.TestCase):
         self.assertEqual((renderchild.POOL_MIB, renderchild.CONTEXT_MIB), (7000, 1000))
         torch = FakeTorch(11264.0)  # the 2080 Ti's 11 GiB
         self.assertAlmostEqual(renderchild.cap_pool(torch, "cuda", renderchild.POOL_MIB), 7000 / 11264)
-        self.assertEqual(torch.cuda.set, [(7000 / 11264, "cuda")])
+        self.assertEqual(torch.cuda.set, [(7000 / 11264, 0)])
+        torch = FakeTorch(11264.0)
+        renderchild.cap_pool(torch, "cuda:1", 7000)
+        self.assertEqual(torch.cuda.set, [(7000 / 11264, 1)])
         for device, pool in (("cpu", 7000), ("cuda", 0), ("cuda", None)):  # off the card, or no cap asked
             torch = FakeTorch(11264.0)
             self.assertIsNone(renderchild.cap_pool(torch, device, pool))
@@ -68,6 +79,74 @@ class PoolTest(unittest.TestCase):
         self.assertEqual(renderchild.cap_pool(torch, "cuda:0", 7000), 1.0)  # never above the whole card
         self.assertEqual(renderchild.memory(None, "cpu"), dict.fromkeys(
             ("allocated", "reserved", "peak_allocated", "peak_reserved", "used")))
+
+
+CUDA_PATCHES = """
+import sys, torch
+from unittest import mock
+props = type("Props", (), {{"total_memory": 11264 * 2 ** 20}})()
+set_fraction = mock.MagicMock()
+patches = [mock.patch.object(torch.cuda, "_lazy_init"), mock.patch.object(torch.cuda.memory, "_lazy_init"),
+           mock.patch.object(torch.cuda, "current_device", return_value=0),
+           mock.patch.object(torch.cuda, "get_device_properties", return_value=props),
+           mock.patch.object(torch._C, "_cuda_setMemoryFraction", set_fraction, create=True)]
+for p in patches:
+    p.start()
+"""
+
+
+@unittest.skipUnless(HAS_TORCH, "torch")
+class RealTorchCapTest(unittest.TestCase):
+    """cap_pool through torch's own set_per_process_memory_fraction (its device check, its range check), the card's
+    calls stubbed: the 644e442 child died here, on torch.device("cuda") without an index."""
+
+    def run_py(self, code: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=300)
+
+    def test_torchs_own_checks_pass(self):
+        r = self.run_py(CUDA_PATCHES.format() + f"""
+sys.path.insert(0, {str(CAMPAIGN / "reference")!r})
+import renderchild
+try:
+    torch.cuda.set_per_process_memory_fraction(0.5, torch.device("cuda"))
+except ValueError:
+    print("bare device refused")
+for device in ("cuda", "cuda:0"):
+    renderchild.cap_pool(torch, device, renderchild.POOL_MIB)
+print(set_fraction.call_args_list)
+""")
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertIn("bare device refused", r.stdout)  # the cause, as torch has it
+        self.assertEqual(r.stdout.count(f"call({7000 / 11264!r}, 0)"), 2, r.stdout)
+
+    def test_the_setup_with_the_cap(self):
+        # renderchild's own main, its setup's cap on the CUDA path (torch's calls stubbed), then a CPU render.
+        mesh = tetmesh.build(60, seed=2)
+        rng = np.random.default_rng(1)
+        model = {"vertex_log_density": rng.normal(0, 0.5, len(mesh.vertices)).astype(np.float32),
+                 "vertex_sh": rng.normal(0, 0.5, (len(mesh.vertices), 4, 3)).astype(np.float32)}
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            tetmesh.save(mesh, tmp / "mesh.npz")
+            tetloop.save_model(tmp / "model.npz", model, {"mesh_sha256": mesh.meta["sha256"]})
+            (tmp / "out").mkdir()
+            spec = {"renderer": "tetref", "mesh": str(tmp / "mesh.npz"), "params": str(tmp / "model.npz"),
+                    "dtype": "float32", "device": "cpu", "out": str(tmp / "out"),
+                    "poses": [guardcal.as_json(poses.look_at([4.0, 1.0, 1.0], [0, 0, 0], 16, 12))]}
+            r = self.run_py(CUDA_PATCHES.format() + f"""
+sys.path.insert(0, {str(CAMPAIGN / "reference")!r})
+import renderchild
+real = renderchild.cap_pool
+calls = []
+def on_cuda(torch_, device, pool_mib):
+    calls.append(real(torch_, "cuda", pool_mib))  # the setup's call, as on the card
+renderchild.cap_pool = on_cuda
+code = renderchild.main([{json.dumps(spec)!r}])
+sys.stderr.write(repr((code, calls, set_fraction.call_args_list)))
+""")
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            self.assertIn(f"(0, [{7000 / 11264!r}], [call({7000 / 11264!r}, 0)])", r.stderr)
+            self.assertTrue((tmp / "out" / "pose-0.npy").is_file())
 
 
 @unittest.skipUnless(HAS_TORCH, "torch")
@@ -171,6 +250,13 @@ class RendermemTest(unittest.TestCase):
         self.assertTrue(all(isinstance(r["pairs"], int) and r["pairs"] > 0 for r in rows[:3]))
         self.assertEqual(rows[-1], {"result": "refused", "why": "memcap: over 8000 MiB", "nvml_peak_mib": 8050.0,
                                     "poses": seen["cams"], "ended": 2, "pool_mib": 7000, "set": "guardcal"})
+        # A child that failed: its own words come along.
+        runner = Runner()
+        runner.last_failure = {"stderr_tail": "x" * 3000 + "ValueError: no index", "stdout_tail": "", "child_error": ""}
+        rows = rendermem.diagnose("ficus", self.base / "mesh.npz", self.base / "model.npz", self.base / "test", 3, 1,
+                                  7000, runner, workdir=self.base / "work")
+        self.assertTrue(rows[-1]["stderr_tail"].endswith("ValueError: no index"))
+        self.assertEqual(len(rows[-1]["stderr_tail"]), 2000)
 
     def test_the_cli(self):
         with contextlib.redirect_stderr(io.StringIO()):
@@ -182,6 +268,7 @@ class RendermemTest(unittest.TestCase):
             self.assertEqual(rendermem.main(["--scene", "ficus:m:o:t", "--device", "cpu"]), 0)
         self.assertEqual(diag.call_args.args[:7], ("ficus", Path("m"), Path("o"), Path("t"), 10, 1, 7000))
         self.assertEqual(diag.call_args.kwargs, {"which": "guardcal"})
+        self.assertTrue(diag.call_args.args[7].health())  # no node check
         self.assertEqual([json.loads(line) for line in out.getvalue().splitlines()], rows)
 
 

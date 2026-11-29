@@ -20,7 +20,9 @@ pose, in "allocated"). The images are deleted with the work directory; no image,
 Prints one JSON line per pose: {"pose", "class" (test, ring, near or frame), "pairs" (poses.candidate_pairs: the
 pose's (pixel, tet) candidates), "start" and "end" (renderchild.memory's MiB: torch's allocated and reserved, their
 peaks since the pose began, the card's used), "seconds"}, a pose that began but never ended (the one memcap killed)
-with "end" null, then {"result": kind, "why", "nvml_peak_mib", "poses", "ended", "pool_mib"}.
+with "end" null, then {"result": kind, "why", "nvml_peak_mib", "poses", "ended", "pool_mib", "set"}, and when the child
+failed its own "stderr_tail", "stdout_tail" (its stdout.txt) and "child_error". The node check (node/health.sh) is not
+run: a failed child is "refused" with its reason, never "infrastructure" for want of the campaign's environment.
 Exit status: 0 the batch ran through, 1 it did not, 2 usage.
 """
 
@@ -100,7 +102,8 @@ def diagnose(name: str, mesh_path: Path, model_path: Path, test_dir: Path, views
         import bench
         bench.remove(work)
     rows = lines(memlog, cams, pairs)
-    return rows + [{"result": kind, "why": why[:600], "nvml_peak_mib": peak, "poses": len(cams),
+    tails = {k: v[-2000:] for k, v in (getattr(runner, "last_failure", None) or {}).items()} if kind != "ok" else {}
+    return rows + [{"result": kind, "why": why[:1000], **tails, "nvml_peak_mib": peak, "poses": len(cams),
                     "ended": sum(r["end"] is not None for r in rows), "pool_mib": pool_mib, "set": which}]
 
 
@@ -118,7 +121,8 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
     fitrun.subreaper()
-    runner = guardcal.Runner(device=args.device, nvml=renderqual.open_nvml(args.device))
+    # No node check: health.sh needs the campaign's environment, and a failure here is read from the child's words.
+    runner = guardcal.Runner(device=args.device, nvml=renderqual.open_nvml(args.device), health=lambda: True)
     name, mesh_path, model_path, test_dir = args.scene
     rows = diagnose(name, mesh_path, model_path, test_dir, args.views, args.seeds, args.pool_mib, runner,
                     which=args.set)

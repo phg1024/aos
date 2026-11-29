@@ -125,6 +125,7 @@ class Runner:
     confine: object = landlock.confine
     nvml: object = None
     health: object = renderqual.node_healthy
+    last_failure: dict | None = None  # the failed render child's own words: its stderr, stdout.txt and error tails
 
     @property
     def gpu(self):
@@ -153,6 +154,13 @@ class Runner:
                             f.write(json.dumps({**entry, "pose": first + int(entry["pose"])}) + "\n")
             kind, why = childrun.classify(run, self.health)
             if kind != "ok":
+                stdout = part / "stdout.txt"
+                self.last_failure = {"stderr_tail": run.get("stderr_tail") or "",
+                                     "stdout_tail": stdout.read_bytes()[-2000:].decode("utf-8", "replace")
+                                     if stdout.is_file() else "", "child_error": run.get("child_error") or ""}
+                tail = (self.last_failure["child_error"] or self.last_failure["stderr_tail"]).strip()
+                if tail and tail[-200:] not in why:  # classify keeps no tail on an infrastructure verdict
+                    why = f"{why} (child stderr: {tail[-400:]})"
                 return kind, why, peak
             for i in range(len(group)):
                 if (part / f"pose-{i}.npy").is_file():

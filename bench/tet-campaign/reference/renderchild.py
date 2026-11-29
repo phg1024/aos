@@ -48,13 +48,15 @@ MIB = 2 ** 20
 
 
 def cap_pool(torch, device: str, pool_mib) -> float | None:
-    """The fraction of the card torch's allocator may hold (pool_mib of it), set; None off CUDA or with no cap."""
+    """The fraction of the card torch's allocator may hold (pool_mib of it), set; None off CUDA or with no cap. The
+    device goes to torch as an index: set_per_process_memory_fraction refuses a torch.device without one ("cuda")."""
     if not str(device).startswith("cuda") or not pool_mib:
         return None
     dev = torch.device(device)
-    total = torch.cuda.get_device_properties(dev).total_memory / MIB
-    fraction = max(0.05, min(1.0, float(pool_mib) / total))
-    torch.cuda.set_per_process_memory_fraction(fraction, dev)
+    index = dev.index if dev.index is not None else torch.cuda.current_device()
+    total = torch.cuda.get_device_properties(index).total_memory / MIB
+    fraction = float(max(0.05, min(1.0, float(pool_mib) / total)))
+    torch.cuda.set_per_process_memory_fraction(fraction, index)
     return fraction
 
 
