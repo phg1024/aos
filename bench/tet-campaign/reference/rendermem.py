@@ -5,10 +5,10 @@ that memcap refuses. Trusted code; run by hand on the node, one card, nothing el
 
 The cameras are guardcal's for the scene (calibrate_scene's): the first --views test cameras (blender.py, 400 x 400;
 their photos are not read), then --seeds fresh-pose draws (guardcal.draws: renderqual.POSES from POSE_SEED, the
-seed's index and the scene's name). One renderchild batch renders them all with tetref in float32, confined and
-under memcap at fitrun.LIMIT_MIB, as guardcal's Runner runs it, with the child's "memlog" on and its pool cap
-(renderchild.POOL_MIB; --pool-mib 0 for none: the child as it was before the cap, to see what the cap changes).
-The images are deleted with the work directory; no image, photo or score is read or printed.
+seed's index and the scene's name). renderchild renders them all with tetref in float32 over its pipe, confined and
+under memcap at fitrun.LIMIT_MIB, as guardcal's Runner runs it (guardcal.groups' children), with "memlog" on and its
+pool cap (renderchild.POOL_MIB; --pool-mib 0 for none: the child as it was before the cap, to see what the cap
+changes). The images are deleted with the work directory; no image, photo or score is read or printed.
 Prints one JSON line per pose: {"pose", "class" (test, ring, near or frame), "pairs" (poses.candidate_pairs: the
 pose's (pixel, tet) candidates), "start" and "end" (renderchild.memory's MiB: torch's allocated and reserved, their
 peaks since the pose began, the card's used), "seconds"}, a pose that began but never ended (the one memcap killed)

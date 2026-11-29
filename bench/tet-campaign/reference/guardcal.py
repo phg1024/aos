@@ -15,7 +15,8 @@ deleted after:
 1. the mesh and model, the freeze's if --frozen is given (renderqual's check); the test split's cameras and
    photos at 400 x 400 (blender.py); SEEDS fresh-pose draws (renderqual.POSES each, from POSE_SEED, the seed's
    index and the scene's name, so a rerun draws the same poses);
-2. the reference's renders of them all (renderchild.py, tetref in float32, confined), and of every model below;
+2. the reference's renders of them all (renderchild.py over its pipe, in groups of GROUP_MIB of frames a child: no
+   camera in argv; tetref in float32, confined), and of every model below;
    with --render-rows, tetref's renders are made as bands of that many pixel rows (the same rays as those rows of
    the frame) and joined, so the card holds one band's pairs at a time, not tetref's chunk of CHUNK_ROWS rows
    (decision 25's references, millions of tets, go over the card's cap on whole frames); a candidate renders
@@ -94,6 +95,26 @@ PSNR_DROP_DB = photobar.PSNR_DROP_DB
 SSIM_DROP = photobar.SSIM_DROP
 RENDER_LIMIT = 3600.0
 SETUP_MARGIN = 900.0  # the distillation child's imports, both meshes onto the card, and the save
+# The render child takes its cameras over its pipe (childrun.frames), never in argv, one of whose strings Linux caps at
+# 128 KiB (MAX_ARG_STRLEN; the full run's 300 cameras alone are about 120 KiB, their bands many times that). Pipe mode
+# keeps its frames on the card until it saves them, so one child renders at most GROUP_MIB of frames.
+GROUP_MIB = 256.0
+ARGV_LIMIT = 64 * 1024  # the most any child's argument string may hold here: half the kernel's cap
+
+
+def groups(cams: list, mib: float | None = None) -> list:
+    """cams split in order so each group's float32 frames total at most mib, GROUP_MIB by default (at least one
+    camera a group)."""
+    mib = GROUP_MIB if mib is None else mib
+    out, size = [], 0.0
+    for cam in cams:
+        frame = int(cam["width"]) * int(cam["height"]) * 3 * 4 / 2 ** 20
+        if not out or size + frame > mib:
+            out.append([])
+            size = 0.0
+        out[-1].append(cam)
+        size += frame
+    return out
 
 
 @dataclass
@@ -110,14 +131,35 @@ class Runner:
         return renderqual.gpu_of(self.device)
 
     def render(self, spec: dict, read: list, out: Path, cams: list) -> tuple:
-        """(kind, why, the card memory NVML saw the child take, in MiB, or None off the card): renderchild's batch
-        mode, as childrun.batch runs it."""
+        """(kind, why, the most card memory NVML saw a child take, in MiB, or None off the card), with out/pose-<k>.npy
+        the frames of cams in order: renderchild over its pipe (childrun.frames, bench's route: each camera a line
+        on stdin), one child per group (groups), each child's frames moved into out as it ends. A "memlog" child's
+        lines are gathered into out/memlog.jsonl, their poses counted across the groups."""
         out.mkdir(parents=True)
-        run = fitrun.run([self.python, "-I", str(HERE / "renderchild.py"),
-                          json.dumps(dict(spec, device=self.device, out=str(out), poses=cams))], read, out, self.gpu,
-                         RENDER_LIMIT, self.nvml, self.confine, childrun.ALLOC_CONF)
-        kind, why = fitrun.classify(run, self.health)
-        return kind, why, (run.get("nvml") or {}).get("peak_mib")
+        peak, first = None, 0
+        for g, group in enumerate(groups(cams)):
+            part = out / f"part-{g}"
+            part.mkdir()
+            run = childrun.frames(self.python, dict(spec, device=self.device, out=str(part)), read, part, group,
+                                  self.gpu, self.nvml, self.confine, RENDER_LIMIT, warmup=0)
+            seen = (run.get("nvml") or {}).get("peak_mib")
+            if seen is not None:
+                peak = seen if peak is None else max(peak, seen)
+            if (part / "memlog.jsonl").is_file():
+                with open(out / "memlog.jsonl", "a") as f:
+                    for line in (part / "memlog.jsonl").read_text().splitlines():
+                        if line.strip():
+                            entry = json.loads(line)
+                            f.write(json.dumps({**entry, "pose": first + int(entry["pose"])}) + "\n")
+            kind, why = childrun.classify(run, self.health)
+            if kind != "ok":
+                return kind, why, peak
+            for i in range(len(group)):
+                if (part / f"pose-{i}.npy").is_file():
+                    os.replace(part / f"pose-{i}.npy", out / f"pose-{first + i}.npy")
+            shutil.rmtree(part, ignore_errors=True)
+            first += len(group)
+        return "ok", "", peak
 
     def prepare(self, build: Path, mesh: Path, model: Path, out: Path) -> tuple:
         out.mkdir(parents=True)
@@ -130,10 +172,12 @@ class Runner:
         return childrun.classify(run, self.health)
 
     def distill(self, spec: dict, read: list, out: Path) -> tuple:
+        """The spec goes to the child as a file in out (its pool, up to the 200 test cameras, would be about 80 KiB in
+        argv)."""
         out.mkdir(parents=True)
-        run = fitrun.run([self.python, "-I", str(HERE / "distillchild.py"),
-                          json.dumps(dict(spec, device=self.device, out=str(out)))], read, out, self.gpu,
-                         spec["seconds"] + SETUP_MARGIN, self.nvml, self.confine, childrun.ALLOC_CONF)
+        (out / "spec.json").write_text(json.dumps(dict(spec, device=self.device, out=str(out))))
+        run = fitrun.run([self.python, "-I", str(HERE / "distillchild.py"), str(out / "spec.json")], read, out,
+                         self.gpu, spec["seconds"] + SETUP_MARGIN, self.nvml, self.confine, childrun.ALLOC_CONF)
         kind, why = fitrun.classify(run, self.health)
         # The child's own line, and the card memory NVML saw its processes take (memcap's peak; None off the card).
         return kind, why, {**(fitrun.summary(run) or {}), "nvml_peak_mib": (run.get("nvml") or {}).get("peak_mib")}

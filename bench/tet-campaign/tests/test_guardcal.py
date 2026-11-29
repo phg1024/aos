@@ -13,6 +13,7 @@ import io
 import json
 import math
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -427,10 +428,23 @@ class VertexLayoutTest(GuardCalTest):
 DISTILL_STUB = """
 import json, sys
 from pathlib import Path
+if Path(sys.argv[2]).name == "renderchild.py" and json.loads(sys.argv[3]).get("poses") is None:
+    # renderchild's pipe: the cameras come a line at a time; at the end the stub's batch code below saves them.
+    import atexit
+    piped, cams_ = json.loads(sys.argv[3]), []
+    print("ready", flush=True)
+    for line in sys.stdin:
+        request = json.loads(line)
+        if request.get("end"):
+            break
+        cams_.append(request["camera"])
+        print("done {{}} {{}}".format(request["i"], request["nonce"]), flush=True)
+    sys.argv[3] = json.dumps(dict(piped, poses=cams_))
+    atexit.register(lambda: print("saved", flush=True))
 if Path(sys.argv[2]).name == "distillchild.py":
     sys.path.insert(0, {reference!r})
     import tetloop
-    spec = json.loads(sys.argv[3])
+    spec = json.loads(Path(sys.argv[3]).read_text())
     p, meta = tetloop.load_model(Path(spec["init"]))
     tetloop.save_model(Path(spec["out"]) / "model.npz", p, meta)
     print(json.dumps({{"steps": len(spec["pool"])}}))
@@ -672,13 +686,18 @@ class DistillChildTest(unittest.TestCase):
         self.assertEqual(events, ["empty_cache", "step"])
 
     def test_the_pool_is_capped(self):
-        # The fit caps torch's allocator first, as renderchild does (a no-op off CUDA).
+        # The fit caps torch's allocator first, as renderchild does (a no-op off CUDA); its spec as a file, guardcal's
+        # way.
         import tempfile
+        import distillchild
         import renderchild
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(renderchild, "cap_pool", wraps=renderchild.cap_pool) as cap:
-            spec = dict(self.tiny(Path(tmp)), seconds=0.5)
-            self.run_child(spec)
+            path = Path(tmp) / "spec.json"
+            path.write_text(json.dumps(dict(self.tiny(Path(tmp)), seconds=0.5)))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(distillchild.main([str(path)]), 0)
+            self.assertGreater(json.loads(out.getvalue().splitlines()[-1])["steps"], 0)
         self.assertEqual(cap.call_args.args[1:], ("cpu", renderchild.POOL_MIB))
 
     def test_the_budget_counts_the_target_pass(self):
@@ -722,6 +741,112 @@ class DistillChildTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:  # a band of rows a step
             summary, _ = self.distil(Path(tmp), "vertex", "vertex", rows=11)
             self.assertEqual(summary["rows"], 11)
+
+
+class ArgvTest(unittest.TestCase):
+    """No child's argument string nears Linux's MAX_ARG_STRLEN (128 KiB), at the full run's largest case: 200 test
+    views and SEEDS draws of fresh poses, whole or in bands of 16 or 8 rows; the distillation's 200-camera ring pool
+    at --distill-rows 16, 12 and 11."""
+
+    @staticmethod
+    def full_cams() -> list:
+        import tetmesh
+        mesh = tetmesh.build(200, seed=2)
+        rng = np.random.default_rng(0)
+        test = [guardcal.as_json(poses.ring_pose(rng)) for _ in range(200)]
+        return test + [c for d in guardcal.draws("ficus", mesh, guardcal.SEEDS, renderqual.POSES) for _, c in d]
+
+    def test_the_render_children(self):
+        cams = self.full_cams()
+        self.assertEqual(len(cams), 200 + guardcal.SEEDS * sum(renderqual.POSES.values()))
+        self.assertGreater(len(json.dumps(cams)), 110 * 1024)  # all of them in one argument: near the cap already
+        spec = {"renderer": "tetref", "mesh": "/home/phg/bench-ch13/phase2/reference/ficus-mesh.npz",
+                "params": "/home/phg/bench-ch13/phase2/reference/ficus-model.npz", "dtype": "float32"}
+        frame_mib = poses.SIZE * poses.SIZE * 3 * 4 / 2 ** 20
+        for rows in (None, 16, 8):
+            children = []
+
+            def frames(python, spec, read, out, posed, gpu, nvml, confine, limit, warmup=3):
+                argv = [python, "-I", str(guardcal.HERE / "renderchild.py"), json.dumps(spec)]
+                lines = [json.dumps({"i": i, "nonce": "0" * 16, "camera": c}) + "\n" for i, c in enumerate(posed)]
+                children.append({"argv": max(len(a.encode()) for a in argv), "line": max(map(len, lines)),
+                                 "mib": sum(c["width"] * c["height"] * 3 * 4 for c in posed) / 2 ** 20,
+                                 "spec": spec})
+                return {"error": None, "status": 0, "killed_by_parent": None, "leftovers": []}
+
+            runner = guardcal.Runner(python=sys.executable, device="cuda", health=lambda: True)
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(guardcal.childrun, "frames", frames):
+                guardcal.render_frames(runner, spec, [], Path(tmp) / "frames", cams, rows)
+            self.assertTrue(all(c["argv"] <= guardcal.ARGV_LIMIT and c["argv"] < 2048 for c in children), rows)
+            self.assertTrue(all("poses" not in c["spec"] for c in children))  # the cameras go over the pipe
+            self.assertTrue(all(c["line"] < 1024 for c in children))
+            self.assertTrue(all(c["mib"] <= guardcal.GROUP_MIB + 1e-9 for c in children))
+            # The children are counted by frames, not bands: 300 frames of 1.83 MiB, 139 a child.
+            self.assertEqual(len(children), math.ceil(len(cams) / math.floor(guardcal.GROUP_MIB / frame_mib)), rows)
+
+    def test_the_distill_child(self):
+        ring = self.full_cams()[:200]
+        self.assertGreater(len(json.dumps(ring)), guardcal.ARGV_LIMIT)  # why the spec is a file
+        for rows in (16, 12, 11):
+            spec = {"mesh": "/w/ficus/collapse-50/mesh.npz", "init": "/w/ficus/collapse-50/model.npz",
+                    "ref_mesh": "/r/ficus-mesh.npz", "ref_model": "/r/ficus-model.npz", "pool": ring, "seconds": 600.0,
+                    "seed": 0, "rows": rows}
+            runner = guardcal.Runner(python=sys.executable, device="cuda", health=lambda: True)
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(guardcal.fitrun, "run", return_value={"status": 0}) as run, \
+                    mock.patch.object(guardcal.fitrun, "classify", return_value=("ok", "")), \
+                    mock.patch.object(guardcal.fitrun, "summary", return_value={"steps": 1}):
+                out = Path(tmp) / "fit"
+                self.assertEqual(runner.distill(spec, [], out)[0], "ok")
+                argv = run.call_args.args[0]
+                self.assertTrue(all(len(str(a).encode()) < 2048 for a in argv))
+                self.assertEqual(argv[3], str(out / "spec.json"))
+                self.assertEqual(json.loads((out / "spec.json").read_text()),
+                                 {**spec, "device": "cuda", "out": str(out)})
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "torch")
+class PipeTest(unittest.TestCase):
+    """guardcal's renders through renderchild's pipe, in groups, against its batch: the same files."""
+
+    def test_the_frames_are_the_batch_ones(self):
+        import subprocess
+        import tempfile
+        import tetmesh
+        mesh = tetmesh.build(60, seed=2)
+        rng = np.random.default_rng(6)
+        model = {"vertex_log_density": rng.normal(0, 0.5, len(mesh.vertices)).astype(np.float32),
+                 "vertex_sh": rng.normal(0, 0.5, (len(mesh.vertices), 4, 3)).astype(np.float32)}
+        cams = [guardcal.as_json(poses.look_at([4.0 * math.cos(a), 4.0 * math.sin(a), 1.0], [0, 0, 0], 16, 24))
+                for a in (0.0, 1.2, 2.4, 3.6, 4.8)]
+        runner = guardcal.Runner(python=sys.executable, device="cpu", confine=test_renderqual.no_confinement([]),
+                                 health=lambda: True)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            tetmesh.save(mesh, tmp / "mesh.npz")
+            tetloop.save_model(tmp / "model.npz", model, {"mesh_sha256": mesh.meta["sha256"]})
+            spec = {"renderer": "tetref", "mesh": str(tmp / "mesh.npz"), "params": str(tmp / "model.npz"),
+                    "dtype": "float32"}
+            (tmp / "batch").mkdir()
+            r = subprocess.run([sys.executable, "-I", str(guardcal.HERE / "renderchild.py"),
+                                json.dumps(dict(spec, device="cpu", out=str(tmp / "batch"), poses=cams))],
+                               capture_output=True, text=True, timeout=300)
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            with mock.patch.object(guardcal, "GROUP_MIB", 2 * 16 * 24 * 3 * 4 / 2 ** 20):  # two frames a child
+                self.assertEqual(len(guardcal.groups(cams)), 3)
+                self.assertEqual(runner.render(dict(spec, memlog=True), [], tmp / "pipe", cams), ("ok", "", None))
+                self.assertEqual(guardcal.render_frames(runner, spec, [], tmp / "bands", cams, rows=7),
+                                 ("ok", "", None))
+            self.assertEqual(sorted(p.name for p in (tmp / "pipe").iterdir()),
+                             ["memlog.jsonl"] + [f"pose-{k}.npy" for k in range(5)])
+            for k in range(5):
+                self.assertEqual((tmp / "pipe" / f"pose-{k}.npy").read_bytes(),
+                                 (tmp / "batch" / f"pose-{k}.npy").read_bytes())
+                np.testing.assert_allclose(np.load(tmp / "bands" / f"pose-{k}.npy"),
+                                           np.load(tmp / "batch" / f"pose-{k}.npy"), rtol=0, atol=1e-6)
+            log = [json.loads(line) for line in (tmp / "pipe" / "memlog.jsonl").read_text().splitlines()]
+            self.assertEqual([(e["pose"], e["at"]) for e in log],
+                             [(k, at) for k in range(5) for at in ("start", "end")])
 
 
 class GuardcalMemTest(unittest.TestCase):

@@ -4,26 +4,26 @@ might do on a hidden scene (decision 13). Trusted code only; guardcal.py runs it
 
     python3 -I distillchild.py SPEC
 
-SPEC is JSON: {"mesh", "init" (the simplified mesh and its model, the start), "ref_mesh", "ref_model", "pool" ([camera,
-...]: guardcal's fresh-pose draw, or the test cameras for the ring-only control), "seconds", "seed", "device", "out",
-and optionally "rows"}. Either model is in one of artifact.LAYOUTS (decision 25's reference: "vertex", a log density and
-degree-1 SH per vertex; or "tet", a raw density and SH per tet), and the fit keeps the start's layout: it distils into
-either, from a reference in either. The loss is tetloop's recipe (L1 and SSIM), one camera a step, drawn at random from
-the pool; first, inside the time budget, every pool camera's reference image is rendered and kept on the host, and the
-reference then leaves the card (its state and parameters dropped, torch.cuda.empty_cache) before the start's mesh goes
-on, so the fit never holds both. With "rows" (at least MIN_ROWS), each step renders and fits a band of that many pixel
-rows of the camera's image, its first row drawn at random (the camera's principal point moved up by it and its height
-cut: the same rays as those rows of the full frame), so the graph the backward pass holds is about rows / height of a
-frame's, and the reference's renders are made band by band too: what lets a mesh of millions of tets fit under the
-card's memory cap. Adam on three tensors (the density, the SH DC terms, the linear SH terms) with rates from the
-reference model's own recipe (its meta's "recipe": lr_density, lr_sh0, lr_sh1, adam_eps; hqref's fit for the vertex
-reference, its log densities at lr_density) when the start is in the reference's layout and the recipe holds all four,
-else tetloop's. In the vertex layout each step ends with the log densities clamped to [-LOG_MAX, LOG_MAX], the render's
-clamp and the artifact rule's range. It stops at the first step past "seconds" and writes <out>/model.npz (tetloop's
-format, the start's layout) and prints one JSON line: steps, seconds, the mean loss of the first and the last 50 steps,
-the layout, the rows, the target pass's seconds, the rates and where they came from. On CUDA torch's allocator is
-capped at renderchild.POOL_MIB first, as the render child's is.
-"""
+SPEC is JSON, or the path of a file that holds it (guardcal's way: a pool of cameras outgrows an argument): {"mesh",
+"init" (the simplified mesh and its model, the start), "ref_mesh", "ref_model", "pool" ([camera, ...]: guardcal's
+fresh-pose draw, or the test cameras for the ring-only control), "seconds", "seed", "device", "out", and optionally
+"rows"}. Either model is in one of artifact.LAYOUTS (decision 25's reference: "vertex", a log density and degree-1 SH
+per vertex; or "tet", a raw density and SH per tet), and the fit keeps the start's layout: it distils into either, from
+a reference in either. The loss is tetloop's recipe (L1 and SSIM), one camera a step, drawn at random from the pool;
+first, inside the time budget, every pool camera's reference image is rendered and kept on the host, and the reference
+then leaves the card (its state and parameters dropped, torch.cuda.empty_cache) before the start's mesh goes on, so the
+fit never holds both. With "rows" (at least MIN_ROWS), each step renders and fits a band of that many pixel rows of the
+camera's image, its first row drawn at random (the camera's principal point moved up by it and its height cut: the same
+rays as those rows of the full frame), so the graph the backward pass holds is about rows / height of a frame's, and the
+reference's renders are made band by band too: what lets a mesh of millions of tets fit under the card's memory cap.
+Adam on three tensors (the density, the SH DC terms, the linear SH terms) with rates from the reference model's own
+recipe (its meta's "recipe": lr_density, lr_sh0, lr_sh1, adam_eps; hqref's fit for the vertex reference, its log
+densities at lr_density) when the start is in the reference's layout and the recipe holds all four, else tetloop's. In
+the vertex layout each step ends with the log densities clamped to [-LOG_MAX, LOG_MAX], the render's clamp and the
+artifact rule's range. It stops at the first step past "seconds" and writes <out>/model.npz (tetloop's format, the
+start's layout) and prints one JSON line: steps, seconds, the mean loss of the first and the last 50 steps, the layout,
+the rows, the target pass's seconds, the rates and where they came from. On CUDA torch's allocator is capped at
+renderchild.POOL_MIB first, as the render child's is."""
 
 from __future__ import annotations
 
@@ -113,7 +113,7 @@ def main(argv: list) -> int:
     import torch
     import tetref
 
-    spec = json.loads(argv[0])
+    spec = json.loads(argv[0] if argv[0].lstrip().startswith("{") else Path(argv[0]).read_text())
     device, recipe = spec["device"], tetloop.RECIPE
     began = time.monotonic()
     renderchild.cap_pool(torch, device, renderchild.POOL_MIB)  # torch's pool under the card's guard, as renderchild's
