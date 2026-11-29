@@ -2,8 +2,8 @@
 will measure them, beside the photo bar. Not a gate check; run by hand on the node, one card, nothing else on it.
 
     python3 -I guardcal.py --scene NAME:MESH:MODEL:TESTDIR [--scene ...] [--frozen DIR] [--candidate LABEL=DIR]
-        [--levels 0.1,0.25,0.5] [--distill-seconds 600] [--distill-rows N] [--seeds 5] [--caps 40,50,60] [--views N]
-        [--device cuda] --out OUT.json --table OUT.md
+        [--levels 0.1,0.25,0.5] [--distill-seconds 600] [--distill-rows N] [--render-rows N] [--seeds 5]
+        [--caps 40,50,60] [--views N] [--device cuda] --out OUT.json --table OUT.md
 
 The guard (Part 2 design): per scene, the candidate's mean PSNR against the reference's render over the test
 poses, less the same over fresh poses (renderqual's ring, near and frame), must be at most GUARD_DB; each view's
@@ -16,6 +16,10 @@ deleted after:
    photos at 400 x 400 (blender.py); SEEDS fresh-pose draws (renderqual.POSES each, from POSE_SEED, the seed's
    index and the scene's name, so a rerun draws the same poses);
 2. the reference's renders of them all (renderchild.py, tetref in float32, confined), and of every model below;
+   with --render-rows, tetref's renders are made as bands of that many pixel rows (the same rays as those rows of
+   the frame) and joined, so the card holds one band's pairs at a time, not tetref's chunk of CHUNK_ROWS rows
+   (decision 25's references, millions of tets, go over the card's cap on whole frames); a candidate renders
+   whole frames with its own renderer;
 3. the models:
    - "reference": the reference model itself (its photo scores give the bar, decision 24's: its mean PSNR less
      PSNR_DROP_DB and its mean SSIM less SSIM_DROP, photobar's offsets);
@@ -37,7 +41,10 @@ deleted after:
    and clamped at each of --caps; the gap per draw (test less fresh) and its mean, least and greatest over the
    draws; the fresh means per class; its layout, vertices and bytes (artifact.size), beside the scene's cap
    (artifact.cap of the reference mesh, the freeze's max_bytes); a distillation's own summary and its NVML peak,
-   kept on its row when it fails too.
+   kept on its row when it fails too; the NVML peak of the render it was scored from (render_nvml_peak_mib; the
+   scene's for the reference's renders, kept when they fail).
+Progress goes to stderr, a line per scene and per model: how it ended (an error's reason) and its card memory,
+never a score.
 OUT holds every number; TABLE is the same per scene as Markdown, readable on its own. Exit status: 0 every
 model measured, 1 written with a model or scene that failed (its row says why), 2 usage.
 """
@@ -103,9 +110,14 @@ class Runner:
         return renderqual.gpu_of(self.device)
 
     def render(self, spec: dict, read: list, out: Path, cams: list) -> tuple:
+        """(kind, why, the card memory NVML saw the child take, in MiB, or None off the card): renderchild's batch
+        mode, as childrun.batch runs it."""
         out.mkdir(parents=True)
-        return childrun.batch(self.python, dict(spec, device=self.device, out=str(out), poses=cams), read, out,
-                              self.gpu, self.nvml, self.confine, self.health, RENDER_LIMIT)
+        run = fitrun.run([self.python, "-I", str(HERE / "renderchild.py"),
+                          json.dumps(dict(spec, device=self.device, out=str(out), poses=cams))], read, out, self.gpu,
+                         RENDER_LIMIT, self.nvml, self.confine, childrun.ALLOC_CONF)
+        kind, why = fitrun.classify(run, self.health)
+        return kind, why, (run.get("nvml") or {}).get("peak_mib")
 
     def prepare(self, build: Path, mesh: Path, model: Path, out: Path) -> tuple:
         out.mkdir(parents=True)
@@ -130,6 +142,41 @@ class Runner:
 def as_json(cam: dict) -> dict:
     return {"w2c": np.asarray(cam["w2c"], np.float64).tolist(), "K": np.asarray(cam["K"], np.float64).tolist(),
             "width": int(cam["width"]), "height": int(cam["height"])}
+
+
+def log(text: str) -> None:
+    """One progress line on stderr: what ran and how it ended, never a score (the photo scores stay in OUT)."""
+    print(f"guardcal: {text}", file=sys.stderr, flush=True)
+
+
+def render_frames(runner, spec: dict, read: list, out: Path, cams: list, rows: int | None = None) -> tuple:
+    """runner.render's (kind, why, NVML peak) with the frames of cams in out (pose-<k>.npy). With rows, each camera
+    is rendered as bands of that many pixel rows (distillchild.band: the same rays as those rows of its frame), all in
+    the one child, and the bands are joined here: the card holds one band's (pixel, tet) pairs at a time instead of
+    tetref's CHUNK_ROWS rows', what a mesh of millions of tets needs under the card's cap."""
+    if rows is None:
+        return runner.render(spec, read, out, cams)
+    out.mkdir(parents=True)
+    parts = []  # (pose, band camera)
+    for k, cam in enumerate(cams):
+        H = int(cam["height"])
+        parts += [(k, as_json(distillchild.band(cam, r, min(int(rows), H - r)))) for r in range(0, H, int(rows))]
+    bands = out / "bands"
+    kind, why, peak = runner.render(spec, read, bands, [c for _, c in parts])
+    j = 0
+    while kind == "ok" and j < len(parts):
+        k, got = parts[j][0], []
+        while j < len(parts) and parts[j][0] == k:
+            a, error = renderqual.image(bands / f"pose-{j}.npy", parts[j][1])
+            if error:
+                kind, why = "refused", f"band {j} (pose {k}): {error}"
+                break
+            got.append(a)
+            j += 1
+        else:
+            np.save(out / f"pose-{k}.npy", np.concatenate(got))
+    shutil.rmtree(bands, ignore_errors=True)
+    return kind, why, peak
 
 
 def draws(name: str, mesh, seeds: int, counts: dict) -> list:
@@ -217,7 +264,8 @@ def sized(layout: str, vertices: int, tets: int) -> dict:
 
 def calibrate_scene(name: str, mesh_path: Path, model_path: Path, test_dir: Path, work: Path, runner: Runner,
                     builds: dict, levels: tuple, distill_seconds: float, seeds: int, caps: tuple,
-                    views: int | None, counts: dict = renderqual.POSES, distill_rows: int | None = None) -> dict:
+                    views: int | None, counts: dict = renderqual.POSES, distill_rows: int | None = None,
+                    render_rows: int | None = None) -> dict:
     mesh = tetmesh.load(mesh_path)
     params, meta = tetloop.load_model(model_path)
     if meta.get("mesh_sha256") != mesh.meta["sha256"]:
@@ -234,29 +282,44 @@ def calibrate_scene(name: str, mesh_path: Path, model_path: Path, test_dir: Path
     scene = {"tets": T, "vertices": V, "layout": layout, "cap": artifact.cap(V, T), "test_views": n,
              "fresh_poses": [len(d) for d in fresh], "models": {}}
     ref = work / "reference"
-    kind, why = runner.render({"renderer": "tetref", "mesh": str(mesh_path), "params": str(model_path),
-                               "dtype": "float32"}, [HERE, mesh_path, model_path], ref, cams)
+    log(f"{name}: {T} tets, {V} vertices ({layout}); the reference's {len(cams)} renders")
+    kind, why, peak = render_frames(runner, {"renderer": "tetref", "mesh": str(mesh_path), "params": str(model_path),
+                                             "dtype": "float32"}, [HERE, mesh_path, model_path], ref, cams,
+                                    render_rows)
+    scene["render_nvml_peak_mib"] = peak
     if kind != "ok":
         return {**scene, "error": f"the reference's renders: {why}"}
 
+    def put(label: str, row: dict) -> None:
+        scene["models"][label] = row
+        fit, notes = row.get("distill") or {}, []
+        if fit:
+            notes.append(f"distill peak {fit.get('nvml_peak_mib')} MiB, {fit.get('steps')} steps")
+        if "render_nvml_peak_mib" in row:
+            notes.append(f"render peak {row['render_nvml_peak_mib']} MiB")
+        log(f"{name} {label}: " + (f"error: {row['error'][:300]}" if "error" in row else "measured")
+            + (f" ({'; '.join(notes)})" if notes else ""))
+
     def measured(label: str, frames: Path, extra: dict) -> None:
         try:
-            scene["models"][label] = {**extra, **score(frames, ref, photos, test_cams, fresh, caps)}
+            put(label, {**extra, **score(frames, ref, photos, test_cams, fresh, caps)})
         except (OSError, ValueError) as e:
-            scene["models"][label] = {**extra, "error": str(e)}
+            put(label, {**extra, "error": str(e)})
         if frames != ref:
             shutil.rmtree(frames, ignore_errors=True)
 
-    measured("reference", ref, sized(layout, V, T))
+    measured("reference", ref, {**sized(layout, V, T), "render_nvml_peak_mib": peak})
     photo = scene["models"]["reference"].get("photo")
     if photo:
         scene["bar"] = photo_bar(photo)
 
     def tetref_model(label: str, smesh: Path, smodel: Path, extra: dict) -> None:
-        kind, why = runner.render({"renderer": "tetref", "mesh": str(smesh), "params": str(smodel),
-                                   "dtype": "float32"}, [HERE, smesh, smodel], work / label / "frames", cams)
+        kind, why, peak = render_frames(runner, {"renderer": "tetref", "mesh": str(smesh), "params": str(smodel),
+                                                 "dtype": "float32"}, [HERE, smesh, smodel], work / label / "frames",
+                                        cams, render_rows)
+        extra = {**extra, "render_nvml_peak_mib": peak}
         if kind != "ok":
-            scene["models"][label] = {**extra, "error": f"render: {why}"}
+            put(label, {**extra, "error": f"render: {why}"})
             return
         measured(label, work / label / "frames", extra)
 
@@ -264,18 +327,20 @@ def calibrate_scene(name: str, mesh_path: Path, model_path: Path, test_dir: Path
         prep = work / label / "prepare"
         kind, why = runner.prepare(build, mesh_path, model_path, prep)
         if kind != "ok":
-            scene["models"][label] = {"error": f"prepare: {why}"}
+            put(label, {"error": f"prepare: {why}"})
             continue
         check = artifact.check(prep / "artifact", None)
         extra = {"tets": check.get("tets"), "vertices": check.get("vertices"), "layout": check.get("layout"),
                  "bytes": check.get("bytes"), "same_mesh": check.get("mesh_sha256") == mesh.meta["sha256"]}
         if not check["passed"]:
-            scene["models"][label] = {**extra, "error": f"artifact: {check['reason']}"}
+            put(label, {**extra, "error": f"artifact: {check['reason']}"})
             continue
-        kind, why = runner.render({"build": str(build), "artifact": str(prep / "artifact")},
-                                  [HERE, build, prep / "artifact"], work / label / "frames", cams)
+        # The candidate's own renderer, whole frames: its memory is its own (start2's allocator cap, S6).
+        kind, why, peak = runner.render({"build": str(build), "artifact": str(prep / "artifact")},
+                                        [HERE, build, prep / "artifact"], work / label / "frames", cams)
+        extra["render_nvml_peak_mib"] = peak
         if kind != "ok":
-            scene["models"][label] = {**extra, "error": f"render: {why}"}
+            put(label, {**extra, "error": f"render: {why}"})
             continue
         measured(label, work / label / "frames", extra)
     pool = None
@@ -301,13 +366,14 @@ def calibrate_scene(name: str, mesh_path: Path, model_path: Path, test_dir: Path
                      (f"{label}+ring-scratch", test_cams, d / "scratch-model.npz")]
         for fitted, cams_pool, init in fits:
             out = work / fitted / "fit"
+            log(f"{name} {fitted}: distilling {stats['tets']} tets for {distill_seconds:g} s")
             kind, why, summary = runner.distill(
                 {"mesh": str(d / "mesh.npz"), "init": str(init), "ref_mesh": str(mesh_path),
                  "ref_model": str(model_path), "pool": cams_pool, "seconds": distill_seconds, "seed": 0,
                  "rows": distill_rows},
                 [HERE, d, mesh_path, model_path], out)
             if kind != "ok":
-                scene["models"][fitted] = {**extra, "error": f"distill: {why}", "distill": summary}
+                put(fitted, {**extra, "error": f"distill: {why}", "distill": summary})
                 continue
             tetref_model(fitted, d / "mesh.npz", out / "model.npz", {**extra, "distill": summary})
     return scene
@@ -337,6 +403,9 @@ def table(report: dict) -> str:
         *([f"- Distillation: {report['distill_seconds']:g} s a fit"
            + (f", a band of {report['distill_rows']} pixel rows a step" if report.get("distill_rows") else
               ", whole frames")] if report.get("distill_seconds") else []),
+        "- tetref's renders (the reference and the collapses): "
+        + (f"bands of {report['render_rows']} pixel rows, joined" if report.get("render_rows") else
+           "whole frames (tetref's own chunks of rows)"),
         "",
     ]
 
@@ -384,10 +453,11 @@ def table(report: dict) -> str:
 
 def calibrate(scenes: list, frozen: Path | None, candidates: list, levels: tuple, distill_seconds: float,
               seeds: int, caps: tuple, views: int | None, runner: Runner, workdir: Path | None = None,
-              build=None, counts: dict = renderqual.POSES, distill_rows: int | None = None) -> dict:
+              build=None, counts: dict = renderqual.POSES, distill_rows: int | None = None,
+              render_rows: int | None = None) -> dict:
     """scenes: [(name, mesh, model, test dir)]; candidates: [(label, dir)]."""
     report = {"tool": "guardcal.py", "levels": list(levels), "distill_seconds": distill_seconds,
-              "distill_rows": distill_rows, "seeds": seeds,
+              "distill_rows": distill_rows, "render_rows": render_rows, "seeds": seeds,
               "caps": list(caps), "views": views, "pose_seed": POSE_SEED, "counts": counts, "scenes": {},
               "candidates": {}, "passed": True}
     names = [label for label, _ in candidates] + [f"collapse-{p * 100:g}" for p in levels]
@@ -420,13 +490,15 @@ def calibrate(scenes: list, frozen: Path | None, candidates: list, levels: tuple
                     raise ValueError("the mesh or model is not the freeze's")
                 report["scenes"][name] = calibrate_scene(name, Path(mesh_path), Path(model_path), Path(test_dir), d,
                                                          runner, builds, levels, distill_seconds, seeds, caps, views,
-                                                         counts, distill_rows)
+                                                         counts, distill_rows, render_rows)
             except Exception as e:  # noqa: BLE001 - one scene's failure is reported, the others still run
                 report["scenes"][name] = {"error": f"{type(e).__name__}: {e}"}
             finally:
                 import bench
                 bench.remove(d)
             scene = report["scenes"][name]
+            if "error" in scene:
+                log(f"{name}: not measured: {str(scene['error'])[:600]}")
             if "error" in scene or any("error" in m for m in scene.get("models", {}).values()):
                 report["passed"] = False
     finally:
@@ -459,6 +531,7 @@ def main(argv=None) -> int:
     ap.add_argument("--levels", type=floats, default=LEVELS)
     ap.add_argument("--distill-seconds", type=float, default=DISTILL_SECONDS)
     ap.add_argument("--distill-rows", type=int)
+    ap.add_argument("--render-rows", type=int)
     ap.add_argument("--seeds", type=int, default=SEEDS)
     ap.add_argument("--caps", type=floats, default=CAPS)
     ap.add_argument("--views", type=int)
@@ -467,17 +540,20 @@ def main(argv=None) -> int:
     ap.add_argument("--table", required=True)
     args = ap.parse_args(argv)
     if not args.scene or args.seeds < 1 or not args.levels or any(not 0 < p < 1 for p in args.levels) \
-            or (args.distill_rows is not None and args.distill_rows < distillchild.MIN_ROWS):
-        print(f"guardcal: at least one --scene, --seeds of 1 or more, levels between 0 and 1, and --distill-rows at "
-              f"least {distillchild.MIN_ROWS}", file=sys.stderr)
+            or (args.distill_rows is not None and args.distill_rows < distillchild.MIN_ROWS) \
+            or (args.render_rows is not None and args.render_rows < 1):
+        print(f"guardcal: at least one --scene, --seeds of 1 or more, levels between 0 and 1, --distill-rows at "
+              f"least {distillchild.MIN_ROWS} and --render-rows at least 1", file=sys.stderr)
         return 2
     fitrun.subreaper()
     runner = Runner(device=args.device, nvml=renderqual.open_nvml(args.device))
     report = calibrate(args.scene, Path(args.frozen) if args.frozen else None, args.candidate, args.levels,
                        args.distill_seconds, args.seeds, args.caps, args.views, runner,
-                       distill_rows=args.distill_rows)
+                       distill_rows=args.distill_rows, render_rows=args.render_rows)
     Path(args.out).write_text(json.dumps(report, indent=1))
     Path(args.table).write_text(table(report))
+    log(f"wrote {args.out} and {args.table}; " + ("every model measured" if report["passed"] else
+                                                   "a model or scene failed (its row says why)"))
     return 0 if report["passed"] else 1
 
 

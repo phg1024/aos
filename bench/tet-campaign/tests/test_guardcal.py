@@ -73,7 +73,7 @@ OFFSETS = {"+ring-scratch": (0.002, 0.2), "+ring": (0.001, 0.05), "+distill": (0
 
 class FakeRunner:
     def __init__(self, fail: str = ""):
-        self.fail, self.log, self.inits = fail, [], {}
+        self.fail, self.log, self.inits, self.cams = fail, [], {}, {}
 
     def model_of(self, spec: dict, out: Path) -> str:
         if "build" in spec:
@@ -89,12 +89,13 @@ class FakeRunner:
         out.mkdir(parents=True)
         model = self.model_of(spec, out)
         self.log.append(("render", model, len(cams)))
+        self.cams.setdefault(model, cams)
         if self.fail and self.fail in str(out):
-            return "refused", "boom"
+            return "refused", "boom", 8100.0
         for k, cam in enumerate(cams):
             img = base(cam) + np.float32(OFFSETS[model][0 if is_test(cam) else 1])
             np.save(out / f"pose-{k}.npy", img.astype(np.float32))
-        return "ok", ""
+        return "ok", "", 5000.0
 
     def prepare(self, build, mesh, model, out):
         import artifact
@@ -133,7 +134,10 @@ class GuardCalTest(test_renderqual.Fixture):
                     distill_seconds=60.0, seeds=2, caps=(40.0, 50.0), views=None, runner=runner,
                     workdir=self.work, counts=QUICK)
         args.update(kw)
-        report = guardcal.calibrate(**args)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            report = guardcal.calibrate(**args)
+        self.stderr = err.getvalue()
         self.assertEqual(list(self.work.iterdir()), [])
         json.dumps(report)
         return report
@@ -219,12 +223,25 @@ class GuardCalTest(test_renderqual.Fixture):
         self.assertFalse(report["passed"])
         models = report["scenes"]["lego"]["models"]
         self.assertEqual(models["collapse-25"]["error"], "render: boom")
+        self.assertEqual(models["collapse-25"]["render_nvml_peak_mib"], 8100.0)
+        # Each scene and model on stderr, how it ended and its card memory, never a score.
+        lines = self.stderr.splitlines()
+        self.assertTrue(lines and all(line.startswith("guardcal: ") for line in lines), self.stderr)
+        self.assertIn("guardcal: lego collapse-25: error: render: boom (render peak 8100.0 MiB)", lines)
+        self.assertIn("guardcal: lego collapse-50: measured (render peak 5000.0 MiB)", lines)
+        self.assertTrue(any(line.startswith("guardcal: lego: ") and "tets" in line for line in lines))
+        for m in models.values():
+            if "photo" in m:
+                for v in (m["photo"]["psnr"], m["photo"]["ssim"], m["test"]["raw"], m["gap"]["raw"]["mean"]):
+                    self.assertNotIn(f"{v:.2f}", self.stderr.replace("8100.0", "").replace("5000.0", ""))
         # A failed distillation keeps its summary on the row.
         runner = FakeRunner()
         runner.distill = lambda spec, read, out: ("refused", "memcap: over 8000 MiB", {"nvml_peak_mib": 8012.0})
         report = self.calibrate(runner, levels=(0.5,), scenes=self.four[:1])
         row = report["scenes"]["lego"]["models"]["collapse-50+distill"]
         self.assertEqual((row["error"], row["distill"]), ("distill: memcap: over 8000 MiB", {"nvml_peak_mib": 8012.0}))
+        self.assertIn("guardcal: lego collapse-50+distill: error: distill: memcap: over 8000 MiB "
+                      "(distill peak 8012.0 MiB, None steps)", self.stderr.splitlines())
         self.assertNotIn("error", models["collapse-50"])
         self.assertNotIn("collapse-50+ring", models)  # no distillation asked
         # The freeze's scenes only.
@@ -232,10 +249,39 @@ class GuardCalTest(test_renderqual.Fixture):
                                                        self.tests["lego"])])
         self.assertEqual((report["passed"], report["scenes"]["lego"]["error"]),
                          (False, "ValueError: the mesh or model is not the freeze's"))
+        self.assertIn("guardcal: lego: not measured: ValueError: the mesh or model is not the freeze's",
+                      self.stderr.splitlines())
+        # The reference's renders refused: the scene's row, with their peak.
+        report = self.calibrate(FakeRunner(fail="reference"), scenes=self.four[:1])
+        self.assertEqual(report["scenes"]["lego"]["error"], "the reference's renders: boom")
+        self.assertEqual(report["scenes"]["lego"]["render_nvml_peak_mib"], 8100.0)
+        self.assertIn("guardcal: lego: not measured: the reference's renders: boom", self.stderr.splitlines())
         # A scene's error is its row; the work directory is still removed.
         with mock.patch.object(guardcal, "calibrate_scene", side_effect=RuntimeError("card fell off")):
             report = self.calibrate(FakeRunner(), frozen=None)
         self.assertEqual(report["scenes"]["lego"]["error"], "RuntimeError: card fell off")
+
+    def test_tetref_renders_in_bands(self):
+        # --render-rows: tetref's renders (the reference, the collapses, the fits) as bands, joined into the frames
+        # the scoring reads; the candidate's own renderer still renders whole frames.
+        runner = FakeRunner()
+        report = self.calibrate(runner, scenes=self.four[:1], render_rows=150)
+        self.assertTrue(report["passed"], json.dumps(report)[:2000])
+        self.assertEqual(report["render_rows"], 150)
+        whole = runner.cams["build"]  # the test views and two draws, whole
+        self.assertEqual(len(whole), 3 + 2 * sum(QUICK.values()))
+        bands = [-(-int(c["height"]) // 150) for c in whole]  # 400 rows: 150, 150 and 100
+        renders = [(m, n) for kind, m, n in (e for e in runner.log if e[0] == "render")]
+        self.assertIn(("reference", sum(bands)), renders)
+        self.assertIn(("collapse", sum(bands)), renders)
+        self.assertTrue(all(int(c["height"]) <= 150 for c in runner.cams["reference"]))
+        self.assertTrue(all(c["width"] == w["width"] for c, w in zip(runner.cams["reference"],
+                                                                      (w for w, n in zip(whole, bands)
+                                                                       for _ in range(n)))))
+        models = report["scenes"]["lego"]["models"]
+        self.assertTrue(all("error" not in m and m["render_nvml_peak_mib"] == 5000.0 for m in models.values()))
+        self.assertIn("- tetref's renders (the reference and the collapses): bands of 150 pixel rows, joined",
+                      guardcal.table(report))
 
     def test_the_table(self):
         report = self.calibrate(FakeRunner(fail="collapse-50+distill"))
@@ -247,6 +293,8 @@ class GuardCalTest(test_renderqual.Fixture):
         self.assertIn(f"in the {self.LAYOUT} layout, cap ", text)
         self.assertIn("| collapse-25 | ", text)
         self.assertIn("- Distillation: 60 s a fit, whole frames", text)
+        self.assertIn("- tetref's renders (the reference and the collapses): whole frames (tetref's own chunks of "
+                      "rows)", text)
         self.assertIn("gap cap 40", text)
         self.assertIn("| collapse-50+distill | ", text)
         self.assertIn("error: render: boom", text)
@@ -364,12 +412,13 @@ class VertexLayoutTest(GuardCalTest):
         runner = guardcal.Runner(python=str(stub), device="cpu", confine=test_renderqual.no_confinement([]),
                                  health=lambda: True)
         report = self.calibrate(runner, levels=(0.25,), seeds=1, scenes=self.four[:1], distill_seconds=1.0,
-                                candidates=[])
+                                candidates=[], render_rows=128)  # and tetref's renders in bands
         self.assertTrue(report["passed"], json.dumps(report)[:2000])
         models = report["scenes"]["lego"]["models"]
         self.assertEqual(list(models), ["reference", "collapse-25", "collapse-25+distill", "collapse-25+ring",
                                         "collapse-25+ring-scratch"])
         self.assertTrue(all(m["layout"] == "vertex" and m["gap"]["raw"]["mean"] == 0.0 for m in models.values()))
+        self.assertTrue(all(m["render_nvml_peak_mib"] is None for m in models.values()))  # no card here
         # The distillation's summary is the child's line and NVML's peak (None: no card here).
         self.assertEqual(models["collapse-25+distill"]["distill"], {"steps": sum(guardcal.POOL.values()),
                                                                      "nvml_peak_mib": None})
@@ -486,6 +535,51 @@ class DistillChildTest(unittest.TestCase):
         torch.testing.assert_close(part, full[5:16], rtol=0, atol=1e-12)
         joined = distillchild.banded(lambda c: tetref.render(state, params, c), cam, 11)  # bands of 11, 11 and 2
         torch.testing.assert_close(joined, full, rtol=0, atol=1e-12)
+
+    def test_banded_frames_are_the_whole_ones(self):
+        # guardcal's --render-rows: the bands, rendered in one child and joined, are its whole frames.
+        import tempfile
+        import distillchild
+        import tetmesh
+        import torch
+        import tetref
+        mesh = tetmesh.build(60, seed=2)
+        V = len(mesh.vertices)
+        rng = np.random.default_rng(5)
+        params = {"vertex_log_density": torch.as_tensor(rng.normal(0, 0.5, V)),
+                  "vertex_sh": torch.as_tensor(rng.normal(0, 0.5, (V, 4, 3)))}
+        state = tetref.prepare(torch.as_tensor(mesh.vertices), torch.as_tensor(mesh.tets, dtype=torch.long),
+                               dtype=torch.float64)
+
+        class InProcess:
+            def __init__(self, broken=None):
+                self.broken, self.calls = broken, []
+
+            def render(self, spec, read, out, cams):
+                out.mkdir(parents=True)
+                self.calls.append(len(cams))
+                for k, cam in enumerate(cams):
+                    img = tetref.render(state, params, distillchild.camera(cam)).numpy().astype(np.float32)
+                    if k == self.broken:
+                        img[0, 0, 0] = np.nan
+                    np.save(out / f"pose-{k}.npy", img)
+                return "ok", "", None
+
+        cams = [guardcal.as_json(poses.look_at(eye, [0, 0, 0], 16, 24)) for eye in ([4.0, 1.0, 1.0], [1.0, 4.0, 1.0])]
+        with tempfile.TemporaryDirectory() as tmp:
+            whole, bands, broken = Path(tmp) / "whole", Path(tmp) / "bands", Path(tmp) / "broken"
+            self.assertEqual(guardcal.render_frames(InProcess(), {}, [], whole, cams), ("ok", "", None))
+            runner = InProcess()
+            self.assertEqual(guardcal.render_frames(runner, {}, [], bands, cams, rows=11), ("ok", "", None))
+            self.assertEqual(runner.calls, [6])  # one child: 24 rows as 11, 11 and 2, per camera
+            self.assertEqual(sorted(p.name for p in bands.iterdir()), ["pose-0.npy", "pose-1.npy"])
+            for k in range(2):
+                a, b = np.load(bands / f"pose-{k}.npy"), np.load(whole / f"pose-{k}.npy")
+                self.assertEqual((a.shape, a.dtype), ((24, 16, 3), np.float32))
+                np.testing.assert_allclose(a, b, rtol=0, atol=1e-6)
+            kind, why, _ = guardcal.render_frames(InProcess(broken=4), {}, [], broken, cams, rows=11)
+            self.assertEqual((kind, why), ("refused", "band 4 (pose 1): not finite"))
+            self.assertEqual([p.name for p in broken.iterdir()], ["pose-0.npy"])
 
     def tiny(self, base: Path) -> dict:
         """A vertex reference on a small mesh, its 25% collapse as the start, three 16 x 16 cameras: a spec."""
@@ -629,14 +723,17 @@ class GuardcalMemTest(unittest.TestCase):
         photo = {"psnr": 31.2468, "ssim": 0.95731, "psnr_worst": 27.1357}
         report = {"bar": {"psnr": 30.7468}, "scenes": {
             "ficus": {"bar": {"psnr": 30.7468, "ssim": 0.94731}, "models": {
-                "reference": {"photo": photo, "tets": 9},
-                "collapse-10": {"photo": photo, "test": {"raw": 41.1111}},
-                "collapse-10+distill": {"photo": photo, "distill": {"steps": 40, "nvml_peak_mib": 6123.5,
-                                                                    "loss_last": 0.0123}},
+                "reference": {"photo": photo, "tets": 9, "render_nvml_peak_mib": 5012.0},
+                "collapse-10": {"photo": photo, "test": {"raw": 41.1111}, "render_nvml_peak_mib": 4800.0},
+                "collapse-10+distill": {"photo": photo, "render_nvml_peak_mib": 4790.0,
+                                        "distill": {"steps": 40, "nvml_peak_mib": 6123.5, "loss_last": 0.0123,
+                                                    "target_seconds": 95.5}},
                 "collapse-10+ring": {"error": "distill: memcap: over 8000 MiB",
                                      "distill": {"nvml_peak_mib": 8004.0}},
-                "collapse-10+ring-scratch": {"error": "render: boom"}}},
-            "lego": {"error": "ValueError: x"}}}
+                "collapse-10+ring-scratch": {"error": "render: boom", "render_nvml_peak_mib": 8001.0}}},
+            "lego": {"error": "ValueError: x"},
+            "ship": {"tets": 3, "render_nvml_peak_mib": 8003.0, "models": {},
+                     "error": "the reference's renders: memcap"}}}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "r.json"
             path.write_text(json.dumps(report))
@@ -648,12 +745,19 @@ class GuardcalMemTest(unittest.TestCase):
                 self.assertEqual(guardcal_mem.main([str(Path(tmp) / "missing.json")]), 2)
         text = out.getvalue()
         got = [json.loads(line) for line in text.splitlines()]
+        none = {"model": None, "render_peak_mib": None, "nvml_peak_mib": None, "steps": None, "target_seconds": None,
+                "error": None}
         self.assertEqual(got, [
-            {"scene": "ficus", "model": "collapse-10+distill", "nvml_peak_mib": 6123.5, "steps": 40, "error": None},
-            {"scene": "ficus", "model": "collapse-10+ring", "nvml_peak_mib": 8004.0, "steps": None,
+            {**none, "scene": "ficus", "model": "reference", "render_peak_mib": 5012.0},
+            {**none, "scene": "ficus", "model": "collapse-10", "render_peak_mib": 4800.0},
+            {**none, "scene": "ficus", "model": "collapse-10+distill", "render_peak_mib": 4790.0,
+             "nvml_peak_mib": 6123.5, "steps": 40, "target_seconds": 95.5},
+            {**none, "scene": "ficus", "model": "collapse-10+ring", "nvml_peak_mib": 8004.0,
              "error": "distill: memcap: over 8000 MiB"},
-            {"scene": "ficus", "model": "collapse-10+ring-scratch", "nvml_peak_mib": None, "steps": None,
-             "error": "render: boom"}])
+            {**none, "scene": "ficus", "model": "collapse-10+ring-scratch", "render_peak_mib": 8001.0,
+             "error": "render: boom"},
+            {**none, "scene": "lego", "error": "ValueError: x"},
+            {**none, "scene": "ship", "render_peak_mib": 8003.0, "error": "the reference's renders: memcap"}])
         for number in ("31.2", "0.957", "27.1", "30.7", "0.947", "41.1", "0.0123"):
             self.assertNotIn(number, text)
 
@@ -663,7 +767,7 @@ class CliTest(unittest.TestCase):
         with mock.patch.object(guardcal, "calibrate", return_value={"passed": True, "scenes": {}, "seeds": 1,
                                                                      "models_note": ""}) as cal, \
                 mock.patch("fitrun.subreaper"), \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             import tempfile
             with tempfile.TemporaryDirectory() as tmp:
                 rc = guardcal.main(["--scene", "lego:m:o:t", "--candidate", "tet-2-r10=/c", "--levels", "0.1,0.3",
@@ -675,12 +779,24 @@ class CliTest(unittest.TestCase):
         self.assertEqual((scenes, frozen, candidates), ([("lego", Path("m"), Path("o"), Path("t"))], None,
                                                         [("tet-2-r10", Path("/c"))]))
         self.assertEqual((levels, distill, seeds, caps, views, runner.device), ((0.1, 0.3), 0.0, 3, (45.0,), 10, "cpu"))
-        self.assertEqual(cal.call_args.kwargs, {"distill_rows": None})
+        self.assertEqual(cal.call_args.kwargs, {"distill_rows": None, "render_rows": None})
+        self.assertIn("guardcal: wrote ", err.getvalue())
+        with mock.patch.object(guardcal, "calibrate", return_value={"passed": False, "scenes": {}, "seeds": 1,
+                                                                     "models_note": ""}) as cal, \
+                mock.patch("fitrun.subreaper"), contextlib.redirect_stderr(io.StringIO()):
+            import tempfile
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(guardcal.main(["--scene", "lego:m:o:t", "--distill-rows", "12", "--render-rows",
+                                                "16", "--device", "cpu", "--out", f"{tmp}/o.json", "--table",
+                                                f"{tmp}/o.md"]), 1)
+        self.assertEqual(cal.call_args.kwargs, {"distill_rows": 12, "render_rows": 16})
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(guardcal.main(["--out", "o", "--table", "t"]), 2)
             self.assertEqual(guardcal.main(["--scene", "a:b:c:d", "--levels", "1.0", "--out", "o", "--table", "t"]), 2)
             self.assertEqual(guardcal.main(["--scene", "a:b:c:d", "--distill-rows", "10", "--out", "o", "--table",
                                             "t"]), 2)  # under SSIM's window
+            self.assertEqual(guardcal.main(["--scene", "a:b:c:d", "--render-rows", "0", "--out", "o", "--table",
+                                            "t"]), 2)
 
 
 if __name__ == "__main__":

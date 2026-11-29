@@ -3,9 +3,10 @@ holds test-photo scores). Standard library; reads one file, prints, writes nothi
 
     python3 -I guardcal_mem.py REPORT.json
 
-One line per distilled model (a "+distill", "+ring" or "+ring-scratch" row), as JSON: {"scene", "model",
-"nvml_peak_mib", "steps", "error"}, each null where the row has none. No other field of the report is printed.
-Exit status: 0 printed, 2 usage or a report it cannot read.
+One line per scene not measured (model null), then one per model, as JSON: {"scene", "model", "render_peak_mib"
+(the NVML peak of the renders the row was scored from; a scene's, of the reference's renders), "nvml_peak_mib",
+"steps", "target_seconds" (a distillation's: its peak, its steps, its target pass), "error"}, each null where the
+row has none. No other field of the report is printed. Exit status: 0 printed, 2 usage or a report it cannot read.
 """
 
 from __future__ import annotations
@@ -13,19 +14,22 @@ from __future__ import annotations
 import json
 import sys
 
-FITTED = ("+distill", "+ring", "+ring-scratch")
-
 
 def lines(report: dict) -> list:
     out = []
+
+    def error(row: dict):
+        return None if row.get("error") is None else str(row["error"])[:300]
+
     for scene, row in (report.get("scenes") or {}).items():
+        if "error" in row:
+            out.append({"scene": scene, "model": None, "render_peak_mib": row.get("render_nvml_peak_mib"),
+                        "nvml_peak_mib": None, "steps": None, "target_seconds": None, "error": error(row)})
         for label, model in (row.get("models") or {}).items():
-            if not label.endswith(FITTED):
-                continue
             distill = model.get("distill") or {}
-            out.append({"scene": scene, "model": label, "nvml_peak_mib": distill.get("nvml_peak_mib"),
-                        "steps": distill.get("steps"),
-                        "error": None if model.get("error") is None else str(model["error"])[:300]})
+            out.append({"scene": scene, "model": label, "render_peak_mib": model.get("render_nvml_peak_mib"),
+                        "nvml_peak_mib": distill.get("nvml_peak_mib"), "steps": distill.get("steps"),
+                        "target_seconds": distill.get("target_seconds"), "error": error(model)})
     return out
 
 
