@@ -8,7 +8,7 @@
 // of a pair list, no prefix sum of it, no scatter through it - and what is left is the walk itself:
 //
 //   composite_kernel, one block per pixel of the band per bucket of run lengths: gather the run into
-//   shared memory, sort it by entry with Batcher's bitonic network (the segments must be walked front
+//   shared memory, sort it by entry (then tet) with Batcher's bitonic network (the segments must be walked front
 //   to back; absent slots carry the key +infinity, so they never pass a real one), and composite it
 //   with all 128 threads. A bucket takes the runs of (CAP/2, CAP] and its shared memory is sized for
 //   CAP alone, so a pixel pays only for the length it has.
@@ -42,6 +42,8 @@
 // run-to-run noise. Entries need no key transform for the sort: the candidate stage clamps them at 0
 // and they are finite, and non-negative float32s sort as their bits.
 
+#include <climits>
+
 #include <cuda_runtime.h>
 
 #include <ATen/cuda/CUDAContext.h>
@@ -54,14 +56,24 @@ namespace {
 constexpr int kCompBlock = 128;    // threads per pixel in the composite kernel
 constexpr float kStopTau = 9.2104f;  // -log(1e-4): the optical depth the walk stops at
 
+// The sort's order: by entry, and between equal entries by tet. A pixel's hits take their slots in whatever
+// order the walk's atomics hand them out, so an order by entry alone leaves exactly tied entries (a ray through
+// an edge or a vertex, a grazing hit) in a run-dependent order, and the float32 scan then differs from run to
+// run by a few 1e-6 (the S6 card test's repeat misses, in both layouts). A tet is in a pixel's run at most
+// once, so (entry, tet) is a total order and the sorted run - hence the pixel - is the same on every run; it is
+// also the reference's own tie order (its sort by entry is stable over pairs listed by tet).
+__device__ __forceinline__ bool after(const float ka, const int ta, const float kb, const int tb) {
+    return ka > kb || (ka == kb && ta > tb);
+}
+
 // Batcher's bitonic sort over the CAP slots of shared memory, CAP a power of two: the stages of the
 // classic network, where a stage of span k and half-span j compares the pairs (i, i ^ j) whose partner
-// lies above it, ascending in the lower half of each k block and descending in the upper. The three
-// arrays move together. Absent slots carry the key +infinity, so they never pass a real one and the
-// real keys end up sorted in front.
-template <int CAP>
+// lies above it, ascending in the lower half of each k block and descending in the upper, in after()'s
+// order. The arrays move together (spos only on the vertex layout, VTX). Absent slots carry the key
+// +infinity and the tet INT_MAX, so they never pass a real one and the real keys end up sorted in front.
+template <int CAP, bool VTX>
 __device__ __forceinline__ void sort_run(float *__restrict__ skey, float *__restrict__ slen,
-                                         int *__restrict__ stet) {
+                                         int *__restrict__ stet, int *__restrict__ spos) {
     for (int k = 2; k <= CAP; k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
             for (int i = threadIdx.x; i < CAP; i += kCompBlock) {
@@ -70,7 +82,8 @@ __device__ __forceinline__ void sort_run(float *__restrict__ skey, float *__rest
                     continue;
                 }
                 const bool up = (i & k) == 0;
-                if ((up && skey[i] > skey[l]) || (!up && skey[i] < skey[l])) {
+                if ((up && after(skey[i], stet[i], skey[l], stet[l])) ||
+                    (!up && after(skey[l], stet[l], skey[i], stet[i]))) {
                     const float t = skey[i];
                     skey[i] = skey[l];
                     skey[l] = t;
@@ -80,6 +93,11 @@ __device__ __forceinline__ void sort_run(float *__restrict__ skey, float *__rest
                     const int v = stet[i];
                     stet[i] = stet[l];
                     stet[l] = v;
+                    if (VTX) {
+                        const int q = spos[i];
+                        spos[i] = spos[l];
+                        spos[l] = q;
+                    }
                 }
             }
             __syncthreads();
@@ -91,10 +109,11 @@ __device__ __forceinline__ void sort_run(float *__restrict__ skey, float *__rest
 // another bucket, and an empty pixel keeps the background the caller wrote.
 //
 // VTX is the per-vertex layout (band_vertex's workspace): o_len holds each segment's optical depth, o_g
-// [slots * 3] its own colour g = (A - B) c_in + B c_out, and o_tet is unused - the sort carries each
-// segment's position in the run instead of its tet, and the segment adds T_in g, T_in = exp(-S_{i-1}) the
-// same transmittance the per-tet path weights by (E_{i-1} - E_i = T_in A, times its constant colour). The
-// stop at kStopTau and the background's depth are the same. VTX = false is the per-tet kernel, unchanged.
+// [slots * 3] its own colour g = (A - B) c_in + B c_out, and o_tet its tet as in the per-tet layout (for the
+// tie order) - the sort also carries each segment's position in the run, and the segment adds T_in g,
+// T_in = exp(-S_{i-1}) the same transmittance the per-tet path weights by (E_{i-1} - E_i = T_in A, times its
+// constant colour). The stop at kStopTau and the background's depth are the same. VTX = false is the per-tet
+// kernel, its sort now also in after()'s order.
 template <int CAP, bool VTX>
 __global__ void composite_kernel(const int *__restrict__ counts, const int *__restrict__ o_tet,
                                  const float *__restrict__ o_t, const float *__restrict__ o_len,
@@ -106,6 +125,7 @@ __global__ void composite_kernel(const int *__restrict__ counts, const int *__re
     __shared__ float skey[CAP];
     __shared__ float slen[CAP];
     __shared__ int stet[CAP];
+    __shared__ int spos[VTX ? CAP : 1];
     __shared__ float sh[kCompBlock / 32];
     if (*overflow != 0) {
         return;  // the band will be rendered the PyTorch way, which writes these pixels itself
@@ -120,13 +140,17 @@ __global__ void composite_kernel(const int *__restrict__ counts, const int *__re
     for (int i = tid; i < n; i += kCompBlock) {
         skey[i] = o_t[beg + i];
         slen[i] = o_len[beg + i];
-        stet[i] = VTX ? i : o_tet[beg + i];
+        stet[i] = o_tet[beg + i];
+        if (VTX) {
+            spos[i] = i;
+        }
     }
     for (int i = n + tid; i < CAP; i += kCompBlock) {
         skey[i] = INFINITY;  // absent segments sort behind the real ones
+        stet[i] = INT_MAX;
     }
     __syncthreads();
-    sort_run<CAP>(skey, slen, stet);
+    sort_run<CAP, VTX>(skey, slen, stet, spos);
     // Each thread's contiguous chunk of the sorted run, its optical depths and their sum.
     float tau[PER];
     float part = 0.0f;
@@ -176,7 +200,7 @@ __global__ void composite_kernel(const int *__restrict__ counts, const int *__re
         const float ec = expf(-s);
         if (i < n && before <= kStopTau) {
             if (VTX) {
-                const float *g = o_g + ((size_t)beg + stet[i]) * 3;
+                const float *g = o_g + ((size_t)beg + spos[i]) * 3;
                 cr += e * g[0];
                 cg += e * g[1];
                 cb += e * g[2];
@@ -283,21 +307,23 @@ void composite(const torch::Tensor &sigma, const torch::Tensor &rgb, torch::Tens
     launch_buckets<false>(pixels, stream, countsp, otetp, otp, olenp, sigp, rgbp, outp, bg, ovf, nullptr);
 }
 
-// The per-vertex layout's band (band_vertex's workspace): o_len holds the optical depths and o_g [slots * 3]
-// the segments' own colours; the buckets, the overflow word and the stream are composite()'s.
-void composite_vertex(torch::Tensor out, torch::Tensor counts, torch::Tensor o_t, torch::Tensor o_len,
-                      torch::Tensor o_g, torch::Tensor overflow, double background, int64_t stream_handle) {
+// The per-vertex layout's band (band_vertex's workspace): o_tet holds the tets (the tie order), o_len the optical
+// depths and o_g [slots * 3] the segments' own colours; the buckets, the overflow word and the stream are
+// composite()'s.
+void composite_vertex(torch::Tensor out, torch::Tensor counts, torch::Tensor o_tet, torch::Tensor o_t,
+                      torch::Tensor o_len, torch::Tensor o_g, torch::Tensor overflow, double background,
+                      int64_t stream_handle) {
     const int pixels = (int)out.size(0);
     TORCH_CHECK(pixels > 0 && pixels < (1 << 30), "composite_vertex: bad band size");
     TORCH_CHECK(out.is_contiguous() && out.scalar_type() == torch::kFloat32,
                 "composite_vertex: out must be float32, contiguous");
     const long long slots = (long long)pixels * kCompCap;
-    TORCH_CHECK(counts.numel() >= pixels && o_t.numel() >= slots && o_len.numel() >= slots &&
-                    o_g.numel() >= slots * 3 && overflow.numel() >= 1,
+    TORCH_CHECK(counts.numel() >= pixels && o_tet.numel() >= slots && o_t.numel() >= slots &&
+                    o_len.numel() >= slots && o_g.numel() >= slots * 3 && overflow.numel() >= 1,
                 "composite_vertex: workspaces too small");
     cudaStream_t cur = at::cuda::getCurrentCUDAStream();
     cudaStream_t stream = stream_handle != 0 ? reinterpret_cast<cudaStream_t>(stream_handle) : cur;
-    launch_buckets<true>(pixels, stream, counts.data_ptr<int>(), nullptr, o_t.data_ptr<float>(),
+    launch_buckets<true>(pixels, stream, counts.data_ptr<int>(), o_tet.data_ptr<int>(), o_t.data_ptr<float>(),
                          o_len.data_ptr<float>(), nullptr, nullptr, out.data_ptr<float>(), (float)background,
                          overflow.data_ptr<int>(), o_g.data_ptr<float>());
 }

@@ -113,8 +113,11 @@ class Start2LayoutTest(unittest.TestCase):
                 want = spec.oracle_render(mesh.vertices, mesh.tets, vlog, sh, cam, color="vertex", density="vertex")
                 got = self.image(vertex_model(mesh, vlog, sh, torch), cam)
                 self.assertEqual((got.shape, got.dtype), (want.shape, np.float32))
-                # The cull drops tets whose tau bound is under CULL_TAU: each moves a pixel by at most that.
-                np.testing.assert_allclose(got, want, atol=4 * self.s2.CULL_TAU)
+                np.testing.assert_allclose(got, want, atol=1e-4)  # no cull on this layout: float32 against float64
+                # With a cull, each dropped tet moves a pixel by at most its tau bound.
+                with mock.patch.object(self.s2, "CULL_TAU_VERTEX", 1e-3):
+                    got = self.image(vertex_model(mesh, vlog, sh, torch), cam)
+                np.testing.assert_allclose(got, want, atol=4e-3)
 
     def test_tet_layout_unchanged(self):
         torch = self.torch
@@ -149,6 +152,8 @@ class Start2LayoutTest(unittest.TestCase):
             keep = self.s2._keep_mask(v, t, vertex_log_density=flat)
             want = math.exp(min(level, spec.LOG_MAX)) * edge >= self.s2.CULL_TAU
             self.assertTrue(torch.equal(keep, want), level)
+        keep = self.s2._keep_mask(v, t, vertex_log_density=flat, threshold=1e-9)
+        self.assertTrue(torch.equal(keep, math.exp(min(level, spec.LOG_MAX)) * edge >= 1e-9))
         nan = torch.full((len(mesh.vertices),), -30.0, dtype=torch.float64)
         nan[hot] = float("nan")
         self.assertTrue(bool(self.s2._keep_mask(v, t, vertex_log_density=nan)[touches].all()))  # kept, as per tet
@@ -163,7 +168,12 @@ class Start2LayoutTest(unittest.TestCase):
         vlog = np.full(len(mesh.vertices), -30.0)
         vlog[mesh.tets[0]] = 1.0
         model = vertex_model(mesh, vlog, sh, torch)
-        state = self.s2.load(self.s2.prepare(model))
+        # The vertex layout ships without a cull (CULL_TAU_VERTEX 0): every tet stays, the bound is not computed.
+        self.assertEqual(self.s2.CULL_TAU_VERTEX, 0.0)
+        with mock.patch.object(self.s2, "_keep_mask", side_effect=AssertionError("computed")):
+            self.assertEqual(len(self.s2.load(self.s2.prepare(model))["mesh"]["tets"]), len(mesh.tets))
+        with mock.patch.object(self.s2, "CULL_TAU_VERTEX", 1e-3):
+            state = self.s2.load(self.s2.prepare(model))
         kept = len(state["mesh"]["tets"])
         self.assertLess(kept, len(mesh.tets))
         self.assertGreater(kept, 0)
@@ -172,7 +182,8 @@ class Start2LayoutTest(unittest.TestCase):
         self.assertEqual(state["params"]["vertex_log_density"].shape, (len(mesh.vertices),))
         self.assertEqual(state["params"]["vertex_sh"].shape, (len(mesh.vertices), 4, 3))
         want = spec.oracle_render(mesh.vertices, mesh.tets, vlog, sh, cam, color="vertex", density="vertex")
-        np.testing.assert_allclose(self.image(model, cam), want, atol=4 * self.s2.CULL_TAU)
+        with mock.patch.object(self.s2, "CULL_TAU_VERTEX", 1e-3):
+            np.testing.assert_allclose(self.image(model, cam), want, atol=4e-3)
 
     def test_refusals(self):
         torch = self.torch
@@ -268,9 +279,10 @@ class Start2LayoutTest(unittest.TestCase):
 
 def kernel_model(tetref, mesh_t, params, camera, stop_tau=9.2104):
     """A float32 numpy model of the vertex kernels (candidates.cu vertex_hit, composite.cu composite_kernel<CAP,
-    true>), on tetref's own hits: per hit tau = len exp(a) phi(b - a) and g = (A - B) c_in + B c_out in float32,
-    then per pixel the sorted run composited as the kernel does - running sum S, colour += exp(-S_{i-1}) g, a
-    segment entering past stop_tau masked, background exp(-the deepest S kept)."""
+    true>), on tetref's own hits (the walk's exact second pass gives it tetref's entries): per hit the barycentrics
+    (room - t nd) / h, tau = len exp(a) phi(b - a) and g = (A - B) c_in + B c_out in float32, then per pixel the
+    run sorted by (entry, tet) composited as the kernel does - running sum S, colour += exp(-S_{i-1}) g, a
+    segment entering past stop_tau masked, background exp(-the deepest S kept). Returns (image, lam_in, lam_out)."""
     import torch
     f32 = np.float32
     W, H = int(camera["width"]), int(camera["height"])
@@ -280,14 +292,14 @@ def kernel_model(tetref, mesh_t, params, camera, stop_tau=9.2104):
     t_in, length, hit, nd, room = tetref.vectorized.segments(mesh_t, origin, dirs, pix, tet, planes=True)
     pix, tet, t_in, length, nd, room = (x[hit].numpy() for x in (pix, tet, t_in, length, nd, room))
     tets = mesh_t["tets"].numpy()
-    inv_h = (f32(1) / mesh_t["heights"].numpy()[tet]).astype(f32)
+    h = mesh_t["heights"].numpy()[tet]
     lc = np.clip(params["vertex_log_density"].numpy(), -30, 30).astype(f32)[tets[tet]]
     view = (mesh_t["vertices"] - origin)
     view = view / view.norm(dim=-1, keepdim=True)
     vrgb = tetref.vectorized.sh_rgb(params["vertex_sh"], view).numpy()[tets[tet]]  # [M, 4, 3]
     t_end = (t_in + length).astype(f32)
-    lam_in = ((room - t_in[:, None] * nd) * inv_h).astype(f32)
-    lam_out = ((room - t_end[:, None] * nd) * inv_h).astype(f32)
+    lam_in = ((room - (t_in[:, None] * nd).astype(f32)).astype(f32) / h).astype(f32)
+    lam_out = ((room - (t_end[:, None] * nd).astype(f32)).astype(f32) / h).astype(f32)
     a = np.clip((lam_in * lc).sum(1), -30, 30).astype(f32)
     b = np.clip((lam_out * lc).sum(1), -30, 30).astype(f32)
     q = (b - a).astype(f32)
@@ -304,7 +316,7 @@ def kernel_model(tetref, mesh_t, params, camera, stop_tau=9.2104):
     c_out = (w_out[:, :, None] * vrgb).sum(1)
     g = ((A - B)[:, None] * c_in + B[:, None] * c_out).astype(f32)
     out = np.ones((H * W, 3), np.float32)
-    order = np.lexsort((t_in, pix))
+    order = np.lexsort((tet, t_in, pix))
     pix, tau, g = pix[order], tau[order], g[order]
     starts = np.flatnonzero(np.r_[True, pix[1:] != pix[:-1]])
     for s, e in zip(starts, np.r_[starts[1:], len(pix)]):
@@ -315,7 +327,7 @@ def kernel_model(tetref, mesh_t, params, camera, stop_tau=9.2104):
                 keep = S + tau[i]
             S = f32(S + tau[i])
         out[pix[s]] = acc + np.exp(-keep)
-    return out.reshape(H, W, 3)
+    return out.reshape(H, W, 3), lam_in, lam_out
 
 
 @unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
@@ -333,9 +345,20 @@ class VertexKernelArithmeticTest(unittest.TestCase):
                 params = {"vertex_log_density": torch.as_tensor(vlog, dtype=torch.float32),
                           "vertex_sh": torch.as_tensor(sh, dtype=torch.float32)}
                 want = tetref.render(mesh_t, params, cam).numpy()
-                got = kernel_model(tetref, mesh_t, params, cam)
+                got, lam_in, lam_out = kernel_model(tetref, mesh_t, params, cam)
                 self.assertGreater(np.abs(want - 1).max(), 1e-2)
                 np.testing.assert_allclose(got, want, atol=2e-5)
+                # The barycentrics, which a sliver tet amplifies, are tetref's bit for bit: the same entry, the
+                # products and differences rounded singly, the division correctly rounded.
+                tv = tetref.vectorized
+                W, H = cam["width"], cam["height"]
+                origin, dirs, w2c, K = tv.camera_rays(cam, torch.float32, "cpu")
+                c0, c1, r0, r1 = tv.screen_boxes(mesh_t, w2c, K, W, H)
+                pix, tet = tv.band_pairs(c0, c1, r0, r1, 0, H, W)
+                t_in, length, hit, nd, room = tv.segments(mesh_t, origin, dirs, pix, tet, planes=True)
+                ref_in, ref_out = tv.plane_barycentrics(mesh_t, tet[hit], t_in[hit], length[hit], nd[hit], room[hit])
+                np.testing.assert_array_equal(lam_in, ref_in.numpy())
+                np.testing.assert_array_equal(lam_out, ref_out.numpy())
 
     def test_stop_is_bounded(self):
         # A dense model: the walk stops at 1e-4 transmittance, and the image moves by at most that.
@@ -346,8 +369,8 @@ class VertexKernelArithmeticTest(unittest.TestCase):
         params = {"vertex_log_density": torch.as_tensor(vlog + 4.0, dtype=torch.float32),
                   "vertex_sh": torch.as_tensor(sh, dtype=torch.float32)}
         want = tetref.render(mesh_t, params, cam).numpy()
-        np.testing.assert_allclose(kernel_model(tetref, mesh_t, params, cam), want, atol=2e-4)
-        np.testing.assert_allclose(kernel_model(tetref, mesh_t, params, cam, stop_tau=math.inf), want, atol=2e-5)
+        np.testing.assert_allclose(kernel_model(tetref, mesh_t, params, cam)[0], want, atol=2e-4)
+        np.testing.assert_allclose(kernel_model(tetref, mesh_t, params, cam, stop_tau=math.inf)[0], want, atol=2e-5)
 
 
 class CardScriptTest(unittest.TestCase):
@@ -456,7 +479,7 @@ class CardScriptTest(unittest.TestCase):
             args = self.card.build_parser().parse_args(base)
             self.assertEqual(args.scene, [("lego", Path("/m.npz"), Path("/o.npz"))])
             self.assertEqual(args.cap_mib, 7600)
-            self.assertEqual(args.vertex_culls, (1e-3, 1e-4, 1e-5, 0.0))
+            self.assertEqual(args.vertex_culls, (0.0,))
             self.assertEqual(self.card.build_parser().parse_args(base + ["--vertex-culls", "0,1e-3"]).vertex_culls,
                              (0.0, 1e-3))
             import contextlib

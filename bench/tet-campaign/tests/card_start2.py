@@ -3,7 +3,7 @@ frames against tetref's on reference-sized meshes, under an NVML memory cap, wit
 2080 Ti; never on the Mac (test_start2.py is the CPU side).
 
     python3 -I card_start2.py --build BUILD --scene NAME:MESH.npz:MODEL.npz [--scene ...] --out REPORT.json
-        [--cap-mib 7600] [--vertex-culls 1e-3,1e-4,1e-5,0] [--seed 0] [--ring 4] [--near 4] [--frame 2]
+        [--cap-mib 7600] [--vertex-culls 0] [--seed 0] [--ring 4] [--near 4] [--frame 2]
         [--timed 12] [--ref-timed 2] [--ref-chunk-rows 64] [--ref-pair-budget 10000000]
 
 BUILD is build.py's --out for reference/start2 (its tetcand and the tetcand_fast module). MODEL is a tetloop
@@ -21,11 +21,12 @@ Per scene, for each group (the vertex layout, then the per-tet bake), the child 
 (poses.draw: ring, near, frame) through tetref in float32 under no_grad on the uncompacted model, once: each pose
 at the largest chunk_rows (--ref-chunk-rows, halved) whose bands hold at most --ref-pair-budget candidate pairs
 (ref_chunk_rows), so the reference's own frame stays inside the cap on a mesh of millions of tets. Then the rows:
-start2 loaded (prepare, load) with its CULL_TAU set to each --vertex-culls value in turn ("vertex@<cull>"; start2
-ships 1e-3), and once on the bake at its own ("tet"). Each row records the tets the cull kept and whether the
-card's kernels for the layout were made, renders every pose twice (the repeat), and is judged against the group's
-tetref frames. start2's fuse_bands is wrapped to count the bands the card served, the bands it flagged to the
-PyTorch path, and any frame it failed: a frame the card did not run passes nothing.
+start2 loaded (prepare, load) with its CULL_TAU_VERTEX set to each --vertex-culls value in turn ("vertex@<cull>";
+start2 ships 0, no cull, and that is the default), and once on the bake at its own CULL_TAU ("tet"). Each row
+records the tets the cull kept and whether the card's kernels for the layout were made, renders every pose twice
+(the repeat), and is judged against the group's tetref frames. start2's fuse_bands is wrapped to count the bands the
+card served, the bands it flagged to the PyTorch path, and any frame it failed: a frame the card did not run passes
+nothing.
 
 Per frame (renderdiff.compare_frame, both clamped to [0, 1]): psnr, max_abs and bad_fraction against tetref's
 frame, held to renderdiff's own render-equality floor and ceilings (PSNR_FLOOR_MIN, CEILINGS); float32, finite,
@@ -35,8 +36,8 @@ start2 (each synchronised) per row, and of --ref-timed through tetref per group,
 The report (--out, JSON): per scene the reference's chunk rows, ms and peak memory per group; per row the cull,
 the card's band counts, per pose the metrics, the worst of each class, the timing, the peak reserved memory,
 "problems" and "passed"; the rows that passed; the run's memcap result. A scene passes when start2's shipped
-row (vertex@1e-3) and the tet row pass; the other cull rows are the sweep that picks the vertex layout's
-threshold, judged the same way. Exit status: 0 pass, 1 fail, 2 refused (bad arguments, no cap).
+row (vertex@<CULL_TAU_VERTEX>, vertex@0) and the tet row pass; any other cull rows are a sweep (S6's picked the
+threshold), judged the same way. Exit status: 0 pass, 1 fail, 2 refused (bad arguments, no cap).
 """
 
 from __future__ import annotations
@@ -65,7 +66,7 @@ CAP_MIB = 7600  # under the card's 8000 MiB guard
 # tets reserved sits near the fraction at the peaks, and the watch must not see that plus the context as over.
 CONTEXT_MIB = 1000
 REPEAT_ATOL = 1e-6
-VERTEX_CULLS = (1e-3, 1e-4, 1e-5, 0.0)  # --vertex-culls: start2's CULL_TAU for each vertex row (1e-3 ships)
+VERTEX_CULLS = (0.0,)  # --vertex-culls: start2's CULL_TAU_VERTEX for each vertex row (0 ships; S6 swept 1e-3..0)
 DEVICE = "cuda"  # the card (test_start2's smoke test runs the flow on the CPU with the card calls stubbed)
 REF_PAIR_BUDGET = 10_000_000  # tetref's candidate pairs per band at most (ref_chunk_rows), a few GB of its tensors
 
@@ -161,6 +162,11 @@ class BandCounter:
         return out
 
 
+def vertex_cull_attr(tetcand) -> str:
+    """start2's vertex-layout threshold: CULL_TAU_VERTEX, or CULL_TAU in a start2 from before it had its own."""
+    return "CULL_TAU_VERTEX" if hasattr(tetcand, "CULL_TAU_VERTEX") else "CULL_TAU"
+
+
 def synced_ms(fn, torch) -> float:
     torch.cuda.synchronize()
     t = time.perf_counter()
@@ -217,20 +223,22 @@ def ref_frames(tetref, model, keys, drawn, timed, args, torch, mesh) -> dict:
 
 
 def start2_row(tetcand, model, cull, drawn, timed, args, torch, counter, vertex: bool) -> tuple:
-    """(record, images [(image, repeat max diff, dtype)]) of start2 on model with its CULL_TAU set to cull for the
-    load: the cull's kept tets, whether the card's kernels for the layout were made, each pose rendered twice, the
-    bands the card served, its median ms on the timed ring poses and its peak reserved memory."""
+    """(record, images [(image, repeat max diff, dtype)]) of start2 on model with its vertex cull (vertex_cull_attr)
+    set to cull for the load on the vertex layout, at its own CULL_TAU on the tet one: the cull's kept tets, whether
+    the card's kernels for the layout were made, each pose rendered twice, the bands the card served, its median ms
+    on the timed ring poses and its peak reserved memory."""
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     rec = {"cull_tau": cull}
     with torch.no_grad():
         t = time.perf_counter()
-        shipped = tetcand.CULL_TAU
-        tetcand.CULL_TAU = cull
+        attr = vertex_cull_attr(tetcand) if vertex else "CULL_TAU"
+        shipped = getattr(tetcand, attr)
+        setattr(tetcand, attr, cull)
         try:
             state = tetcand.load(tetcand.prepare(model))
         finally:
-            tetcand.CULL_TAU = shipped
+            setattr(tetcand, attr, shipped)
         torch.cuda.synchronize()
         rec["load_seconds"] = round(time.perf_counter() - t, 3)
         fast = state.get("fast")
@@ -328,9 +336,9 @@ def child_scene(name, mesh_path, model_path, tetcand, args, torch) -> dict:
                   f"reserved {rec['peak_reserved_mib']} MiB (tetref {ref['peak_allocated_mib']} allocated), "
                   f"{'pass' if rec['passed'] else 'FAIL: ' + '; '.join(rec['problems'][:3])}", flush=True)
         del model, ref
-    # The scene passes on the shipped cull (start2's own CULL_TAU) and the per-tet bake; the other cull rows are the
-    # sweep, reported for the choice of the vertex layout's threshold and judged the same way.
-    shipped = f"vertex@{tetcand.CULL_TAU:g}"
+    # The scene passes on the shipped cull (start2's own vertex threshold) and the per-tet bake; any other cull rows
+    # are a sweep, reported and judged the same way.
+    shipped = f"vertex@{getattr(tetcand, vertex_cull_attr(tetcand)):g}"
     out["passed_rows"] = sorted(r for r, rec in out["layouts"].items() if rec["passed"])
     out["passed"] = all(out["layouts"][r]["passed"] for r in (shipped, "tet") if r in out["layouts"]) and \
         shipped in out["layouts"]

@@ -81,7 +81,15 @@ __device__ __forceinline__ Planes planes_of(const int tet, const float *__restri
 // no length is no hit.
 //
 // With ND (the vertex layout's walk) the four n . d are also left in nd_out, for the barycentrics at the
-// segment's two ends; the per-tet walk takes ND = false and is exactly what it was.
+// segment's two ends, and a pair the fast division finds within kNearHit of a hit has its entry and exit
+// recomputed with the correctly rounded division (__fdiv_rn), the PyTorch path's own room / nd, and is judged on
+// those: the barycentric (room - t n . d) / h cancels at the entry face, so in a sliver tet (h small) the fast
+// division's couple of ulps of entry move it by ulp(t) / h - enough, at the reference's steep log densities, to
+// change a segment's tau many times over and to flip colour_weights' slack branch (the S6 card test: lego and
+// ship missed by up to 0.2 on a handful of pixels; the per-tet layout does not care where a segment starts). The
+// per-tet walk takes ND = false and is exactly what it was.
+constexpr float kNearHit = 1e-5f;  // segment<true>: the fast division's margin before the exact pass
+
 template <bool ND>
 __device__ __forceinline__ bool segment(const Planes &p, const float dx, const float dy, const float dz,
                                         float *t_in_out, float *len_out, float *nd_out) {
@@ -112,7 +120,31 @@ __device__ __forceinline__ bool segment(const Planes &p, const float dx, const f
     if (outside) {
         return false;
     }
-    const float start = fmaxf(t_in, 0.0f);
+    float start = fmaxf(t_in, 0.0f);
+    if (ND) {
+        // __fdividef is within 2 ulps of the quotient (its sign exact), so a pair the exact division calls a hit
+        // has a fast exit past the fast entry less a few ulps of either: kNearHit (1e-5 of the larger) is well
+        // above that and lets few misses through to the exact pass, which then decides.
+        if (!(t_out + kNearHit * fmaxf(fabsf(t_out), start) > start)) {
+            return false;
+        }
+        t_in = -INFINITY;
+        t_out = INFINITY;
+#pragma unroll
+        for (int f = 0; f < 4; ++f) {
+            const float d = nd_out[f];
+            if (d == 0.0f) {
+                continue;  // judged above: a parallel face bounds nothing, and one outside already returned
+            }
+            const float ratio = __fdiv_rn(p.room[f], d);
+            if (d < 0.0f) {
+                t_in = fmaxf(t_in, ratio);
+            } else {
+                t_out = fminf(t_out, ratio);
+            }
+        }
+        start = fmaxf(t_in, 0.0f);
+    }
     if (!(t_out > start)) {
         return false;
     }
@@ -123,8 +155,8 @@ __device__ __forceinline__ bool segment(const Planes &p, const float dx, const f
 
 // The vertex layout (the reference's: a log density per vertex, log-linear inside a tet, and degree-1 SH
 // per vertex, interpolated): what a tet's walk needs besides its planes, loaded once per tet and kept in
-// registers while its box is walked - the reciprocals of the four faces' heights over their opposite
-// vertices (barycentric i of o + t d is (room_i - t nd_i) / h_i, plane_barycentrics), the four corners'
+// registers while its box is walked - the four faces' heights over their opposite vertices (barycentric i of
+// o + t d is (room_i - t nd_i) / h_i, plane_barycentrics, divided as it divides), the four corners'
 // log densities clamped to [-kLogMax, kLogMax] (end_logs' clamp, before the interpolation), and the four
 // corners' RGB at this frame's view directions (corner_colors' vertex colours, computed per frame by
 // vectorized.vertex_rgb).
@@ -134,7 +166,7 @@ constexpr float kLamSlack = 0.25f;    // spec.LAM_SLACK
 constexpr float kSeriesBelow = 1e-2f; // spec.SERIES_BELOW
 
 struct Corners {
-    float inv_h[4], lc[4], cr[4], cg[4], cb[4];
+    float h[4], lc[4], cr[4], cg[4], cb[4];
 };
 
 __device__ __forceinline__ Corners corners_of(const int tet, const float *__restrict__ heights,
@@ -148,7 +180,7 @@ __device__ __forceinline__ Corners corners_of(const int tet, const float *__rest
     Corners c;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        c.inv_h[k] = 1.0f / hh[k];
+        c.h[k] = hh[k];
         // fminf/fmaxf would turn a NaN into a bound; the reference's clamp keeps it, and so does this.
         const float l = vlog[ii[k]];
         c.lc[k] = l > kLogMax ? kLogMax : (l < -kLogMax ? -kLogMax : l);
@@ -211,15 +243,17 @@ __device__ __forceinline__ void colour_weights(const float lam[4], float w[4]) {
 // composite's own float32 scan and its 1e-4 stop already allow.
 __device__ __forceinline__ void vertex_hit(const Planes &p, const Corners &c, const float nd[4], const float start,
                                            const float len, float *tau_out, float g[3]) {
+    // plane_barycentrics' and end_logs' operations, rounded as the PyTorch path rounds them (no fused multiply-add,
+    // the division correctly rounded): the barycentrics are the part a sliver tet amplifies.
     const float t_end = __fadd_rn(start, len);
     float lam_in[4], lam_out[4];
     float l_in = 0.0f, l_out = 0.0f;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        lam_in[k] = __fmul_rn(__fsub_rn(p.room[k], __fmul_rn(start, nd[k])), c.inv_h[k]);
-        lam_out[k] = __fmul_rn(__fsub_rn(p.room[k], __fmul_rn(t_end, nd[k])), c.inv_h[k]);
-        l_in += lam_in[k] * c.lc[k];
-        l_out += lam_out[k] * c.lc[k];
+        lam_in[k] = __fdiv_rn(__fsub_rn(p.room[k], __fmul_rn(start, nd[k])), c.h[k]);
+        lam_out[k] = __fdiv_rn(__fsub_rn(p.room[k], __fmul_rn(t_end, nd[k])), c.h[k]);
+        l_in = __fadd_rn(l_in, __fmul_rn(lam_in[k], c.lc[k]));
+        l_out = __fadd_rn(l_out, __fmul_rn(lam_out[k], c.lc[k]));
     }
     const float a = clamp_log(l_in), b = clamp_log(l_out);
     const float q = b - a;
@@ -379,9 +413,10 @@ __device__ __forceinline__ bool box_range(const int64_t *__restrict__ c0s, const
 // row0..row1 and width are uniform across the warp, and so is the row's span - hull_range reads only
 // the tet's own hull and the tet's own box - so every lane takes the same branches.
 //
-// VTX is the vertex layout's walk: the same rows, spans, plane test and slots, and per hit the optical depth
-// (in o_len) and the segment's own colour (o_g, three floats per slot) from vertex_hit instead of the tet
-// and the length; o_tet is not written. VTX = false is the per-tet walk, exactly as it was.
+// VTX is the vertex layout's walk: the same rows, spans and slots (the plane test segment<true>'s), and per hit
+// the optical depth (in o_len) and the segment's own colour (o_g, three floats per slot) from vertex_hit instead
+// of the length; o_tet holds the tet in both, for the composite's tie order. VTX = false is the per-tet walk,
+// exactly as it was.
 template <bool VTX>
 __device__ __forceinline__ void tet_walk(const int tet, const Planes &p, const int64_t *__restrict__ c0s,
                                          const int64_t *__restrict__ c1s, const int64_t *__restrict__ r0s,
@@ -429,6 +464,7 @@ __device__ __forceinline__ void tet_walk(const int tet, const Planes &p, const i
                     if (VTX) {
                         float tau, colour[3];
                         vertex_hit(p, corners, nd, t_in, len, &tau, colour);
+                        o_tet[slot] = tet;
                         o_t[slot] = t_in;
                         o_len[slot] = tau;
                         o_g[slot * 3 + 0] = colour[0];
@@ -480,15 +516,16 @@ __global__ void walk_vertex_kernel(const float *__restrict__ normals, const floa
                                    const int64_t *__restrict__ r1s, const float *__restrict__ verts,
                                    const int *__restrict__ tetsidx, const float *__restrict__ vlog,
                                    const float *__restrict__ vrgb, const int row0, const int row1, const int width,
-                                   const int tets, int *__restrict__ counts, float *__restrict__ o_t,
-                                   float *__restrict__ o_len, float *__restrict__ o_g, int *__restrict__ overflow) {
+                                   const int tets, int *__restrict__ counts, int *__restrict__ o_tet,
+                                   float *__restrict__ o_t, float *__restrict__ o_len, float *__restrict__ o_g,
+                                   int *__restrict__ overflow) {
     const int tet = blockIdx.x * kTets + (threadIdx.x >> 5);
     if (tet >= tets) {
         return;
     }
     const Planes p = planes_of(tet, normals, offsets, origin[0], origin[1], origin[2]);
     const Corners corners = corners_of(tet, heights, tetsidx, vlog, vrgb);
-    tet_walk<true>(tet, p, c0s, c1s, r0s, r1s, row0, row1, width, dirs, verts, tetsidx, counts, nullptr, o_t, o_len,
+    tet_walk<true>(tet, p, c0s, c1s, r0s, r1s, row0, row1, width, dirs, verts, tetsidx, counts, o_tet, o_t, o_len,
                    overflow, corners, o_g);
 }
 
@@ -542,14 +579,15 @@ void band(const torch::Tensor &normals, const torch::Tensor &offsets, const torc
 // The vertex layout's band: band() with the reference's per-vertex model. heights [T, 4] (the faces' heights
 // over their opposite vertices), tets_i [T, 4] int32 (required: the corners' vertices), vlog [V] (the log
 // densities) and vrgb [V, 4] (the frame's vertex colours, the fourth unused), all float32 and contiguous; per
-// hit o_t holds the entry, o_len the optical depth and o_g [slots * 3] the segment's own colour. The counters,
+// hit o_tet holds the tet, o_t the entry, o_len the optical depth and o_g [slots * 3] the segment's own colour. The
+// counters,
 // the overflow word, the projection's use and the stream are band()'s.
 void band_vertex(const torch::Tensor &normals, const torch::Tensor &offsets, const torch::Tensor &heights,
                  const torch::Tensor &dirs, const torch::Tensor &origin, const torch::Tensor &c0,
                  const torch::Tensor &c1, const torch::Tensor &r0, const torch::Tensor &r1, const torch::Tensor &verts,
                  const torch::Tensor &tets_i, const torch::Tensor &vlog, const torch::Tensor &vrgb, int64_t row0,
-                 int64_t row1, int64_t width, torch::Tensor counts, torch::Tensor o_t, torch::Tensor o_len,
-                 torch::Tensor o_g, torch::Tensor overflow, int64_t stream_handle) {
+                 int64_t row1, int64_t width, torch::Tensor counts, torch::Tensor o_tet, torch::Tensor o_t,
+                 torch::Tensor o_len, torch::Tensor o_g, torch::Tensor overflow, int64_t stream_handle) {
     const int tets = (int)normals.size(0);
     TORCH_CHECK(row1 > row0 && tets > 0, "band_vertex: empty band");
     TORCH_CHECK(normals.is_contiguous() && offsets.is_contiguous() && dirs.is_contiguous() && origin.is_contiguous(),
@@ -570,8 +608,8 @@ void band_vertex(const torch::Tensor &normals, const torch::Tensor &offsets, con
     }
     const int pixels = (int)((row1 - row0) * width);
     const long long slots = (long long)pixels * kCompCap;
-    TORCH_CHECK(counts.numel() >= pixels && o_t.numel() >= slots && o_len.numel() >= slots &&
-                    o_g.numel() >= slots * 3 && overflow.numel() >= 1,
+    TORCH_CHECK(counts.numel() >= pixels && o_tet.numel() >= slots && o_t.numel() >= slots &&
+                    o_len.numel() >= slots && o_g.numel() >= slots * 3 && overflow.numel() >= 1,
                 "band_vertex: the pixel-major workspace is too small for this band");
     cudaStream_t cur = at::cuda::getCurrentCUDAStream();
     cudaStream_t stream = stream_handle != 0 ? reinterpret_cast<cudaStream_t>(stream_handle) : cur;
@@ -583,7 +621,8 @@ void band_vertex(const torch::Tensor &normals, const torch::Tensor &offsets, con
         origin.data_ptr<float>(), c0.data_ptr<int64_t>(), c1.data_ptr<int64_t>(), r0.data_ptr<int64_t>(),
         r1.data_ptr<int64_t>(), have_verts ? verts.data_ptr<float>() : nullptr, tets_i.data_ptr<int>(),
         vlog.data_ptr<float>(), vrgb.data_ptr<float>(), (int)row0, (int)row1, (int)width, tets, countsp,
-        o_t.data_ptr<float>(), o_len.data_ptr<float>(), o_g.data_ptr<float>(), overflow.data_ptr<int>());
+        o_tet.data_ptr<int>(), o_t.data_ptr<float>(), o_len.data_ptr<float>(), o_g.data_ptr<float>(),
+        overflow.data_ptr<int>());
 }
 
 // The compositing of one band, in composite.cu: the same extension module, bound here. stream_handle
@@ -591,8 +630,9 @@ void band_vertex(const torch::Tensor &normals, const torch::Tensor &offsets, con
 void composite(const torch::Tensor &sigma, const torch::Tensor &rgb, torch::Tensor out, torch::Tensor counts,
                torch::Tensor o_tet, torch::Tensor o_t, torch::Tensor o_len, torch::Tensor overflow,
                double background, int64_t stream_handle);
-void composite_vertex(torch::Tensor out, torch::Tensor counts, torch::Tensor o_t, torch::Tensor o_len,
-                      torch::Tensor o_g, torch::Tensor overflow, double background, int64_t stream_handle);
+void composite_vertex(torch::Tensor out, torch::Tensor counts, torch::Tensor o_tet, torch::Tensor o_t,
+                      torch::Tensor o_len, torch::Tensor o_g, torch::Tensor overflow, double background,
+                      int64_t stream_handle);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("band", &band, "one band of pixel rows: every hit walked once into the pixel-major workspace",
@@ -611,11 +651,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("origin"), pybind11::arg("c0"), pybind11::arg("c1"), pybind11::arg("r0"), pybind11::arg("r1"),
           pybind11::arg("verts"), pybind11::arg("tets_i"), pybind11::arg("vlog"), pybind11::arg("vrgb"),
           pybind11::arg("row0"), pybind11::arg("row1"), pybind11::arg("width"), pybind11::arg("counts"),
-          pybind11::arg("o_t"), pybind11::arg("o_len"), pybind11::arg("o_g"), pybind11::arg("overflow"),
-          pybind11::arg("stream_handle") = 0);
+          pybind11::arg("o_tet"), pybind11::arg("o_t"), pybind11::arg("o_len"), pybind11::arg("o_g"),
+          pybind11::arg("overflow"), pybind11::arg("stream_handle") = 0);
     m.def("composite_vertex", &composite_vertex,
           "one band's per-vertex workspace: sorted by entry and composited front to back",
-          pybind11::arg("out"), pybind11::arg("counts"), pybind11::arg("o_t"), pybind11::arg("o_len"),
-          pybind11::arg("o_g"), pybind11::arg("overflow"), pybind11::arg("background"),
+          pybind11::arg("out"), pybind11::arg("counts"), pybind11::arg("o_tet"), pybind11::arg("o_t"),
+          pybind11::arg("o_len"), pybind11::arg("o_g"), pybind11::arg("overflow"), pybind11::arg("background"),
           pybind11::arg("stream_handle") = 0);
 }

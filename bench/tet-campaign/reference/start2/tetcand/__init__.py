@@ -24,6 +24,13 @@ __all__ = ["prepare", "load", "render"]
 # 400 x 400 frame time by 1.8x, 3e-3 drops 21.3% for 2.1x but only 55 dB, and 1e-2 for 2.4x only 48 dB.
 CULL_TAU = 1e-3
 
+# The vertex layout's threshold on the same bound (exp of the largest clamped corner log x the longest edge); 0 is
+# no cull at all, and load() then keeps every tet without computing the bound. The S6 card sweep over 1e-3, 1e-4,
+# 1e-5 and 0 on the four reference meshes (3.1M-6.0M tets): 1e-3 kept 99.3-99.7% of the tets and saved only 2-3%
+# of the frame time over no cull, and no threshold fixed a frame that missed without it, so the vertex layout
+# does not cull. The per-tet layout keeps CULL_TAU.
+CULL_TAU_VERTEX = 0.0
+
 _EDGES = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
 
 # The mesh arrays indexed by tet; "vertices" is indexed by vertex and stays whole.
@@ -50,10 +57,10 @@ def _max_edge(vertices: torch.Tensor, tets: torch.Tensor) -> torch.Tensor:
     return longest
 
 
-def _keep_mask(vertices, tets, density=None, vertex_log_density=None) -> torch.Tensor:
-    """Which tets can still move a pixel: sigma_max * longest_edge >= CULL_TAU. Computed on the CPU in
-    float64, once, so it is exact and never depends on where the artifact's arrays sit; tets whose bound
-    is not finite (a NaN density) are kept.
+def _keep_mask(vertices, tets, density=None, vertex_log_density=None, threshold=None) -> torch.Tensor:
+    """Which tets can still move a pixel: sigma_max * longest_edge >= threshold (CULL_TAU by default).
+    Computed on the CPU in float64, once, so it is exact and never depends on where the artifact's arrays
+    sit; tets whose bound is not finite (a NaN density) are kept.
 
     sigma_max is the largest density anywhere in the tet. Per tet it is softplus(density). With the vertex
     layout the log density is the barycentric interpolation of the four corners' values, each clamped to
@@ -72,7 +79,7 @@ def _keep_mask(vertices, tets, density=None, vertex_log_density=None) -> torch.T
         # A NaN corner makes the bound NaN (kept), as a NaN per-tet density does; max() alone would skip it.
         sigma = torch.exp(corners.max(1).values) + corners.sum(1) * 0
     tau = sigma * _max_edge(v, t)
-    return (tau >= CULL_TAU) | ~torch.isfinite(tau)
+    return (tau >= (CULL_TAU if threshold is None else threshold)) | ~torch.isfinite(tau)
 
 
 def load(artifact: dict) -> dict:
@@ -85,10 +92,12 @@ def load(artifact: dict) -> dict:
     # unchanged, the kernel gathers each kept tet's hull vertices from the full vertex array, and the
     # per-vertex parameters stay whole (a kept tet's corners index them as before).
     if layout == "vertex":
-        keep = _keep_mask(artifact["vertices"], artifact["tets"], vertex_log_density=params["vertex_log_density"])
+        keep = None if not CULL_TAU_VERTEX > 0 else _keep_mask(
+            artifact["vertices"], artifact["tets"], vertex_log_density=params["vertex_log_density"],
+            threshold=CULL_TAU_VERTEX)
     else:
         keep = _keep_mask(artifact["vertices"], artifact["tets"], density=params["density"])
-    if not bool(keep.all()) and bool(keep.any()):
+    if keep is not None and not bool(keep.all()) and bool(keep.any()):
         index = torch.nonzero(keep).squeeze(1)
         mesh = {k: (torch.index_select(mesh[k], 0, index.to(mesh[k].device)).contiguous()
                     if k in _TET_KEYS else mesh[k]) for k in mesh}
