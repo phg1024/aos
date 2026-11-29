@@ -74,9 +74,9 @@ class StartTest(unittest.TestCase):
     def test_start2_is_tet2_r10_as_kept(self):
         # Part 2's start: tet-2 r10 as its campaign kept it (candidates/<hash>, tree f4fed586...) and the post-hoc
         # re-gate passed it, ported to decision 25's per-vertex layout by the freeze port's S6 (tree 52ef2ed6...),
-        # then S6's card fix: the vertex walk's exact entries, the (entry, tet) sort in both layouts, no vertex cull.
+        # then S6's card fix: the composite scan's chunk start, the (entry, tet) sort in both layouts, no vertex cull.
         self.assertEqual(refcommon.tree_hash(CAMPAIGN / "reference" / "start2"),
-                         "288b1ae461b892f0efd262cfc04eab9bd2f28eb8fb234ce671d5673bb0dccab3")
+                         "2995c259720afaf50084f99ac9c95bd67a4aba6ee6970a5ed2ec0fc7d845843e")
 
 
 if __name__ == "__main__":
