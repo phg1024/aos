@@ -1,7 +1,14 @@
 """Card memory per pose of the reference's renders, as guardcal asks for them: the diagnosis of a renderchild run
 that memcap refuses. Trusted code; run by hand on the node, one card, nothing else on it.
 
-    python3 -I rendermem.py --scene NAME:MESH:MODEL:TESTDIR [--views 10] [--seeds 1] [--pool-mib N] [--device cuda]
+    python3 -I rendermem.py --scene NAME:MESH:MODEL:TESTDIR [--set guardcal] [--views 10] [--seeds 1] [--pool-mib N]
+        [--device cuda]
+
+--set picks whose cameras, each tool's own pose set for the reference's tetref renders, whole frames: "guardcal"
+(below); "renderqual" (the gate's reference renders: one fresh draw of renderqual.POSES, then every test camera; its
+fresh poses are drawn anew each round, so this is one such draw, from POSE_SEED); "test" (every test camera: the set
+photobar's score child renders, tetloop.evaluate in its own child, through renderchild here); "bench" (bench's 3 + 24
+ring poses, drawn as bench draws them, from POSE_SEED). --views and --seeds apply to "guardcal".
 
 The cameras are guardcal's for the scene (calibrate_scene's): the first --views test cameras (blender.py, 400 x 400;
 their photos are not read), then --seeds fresh-pose draws (guardcal.draws: renderqual.POSES from POSE_SEED, the
@@ -36,12 +43,26 @@ import tetloop  # noqa: E402
 import tetmesh  # noqa: E402
 
 
-def cameras(name: str, mesh, test_dir: Path, views: int | None, seeds: int) -> list:
-    """[(class, camera)]: guardcal's for the scene, in its order."""
+SETS = ("guardcal", "renderqual", "test", "bench")
+
+
+def cameras(name: str, mesh, test_dir: Path, views: int | None, seeds: int, which: str = "guardcal") -> list:
+    """[(class, camera)]: the set's for the scene, in its tool's order."""
+    if which == "bench":
+        import random
+        import bench
+        rng = random.Random(guardcal.POSE_SEED)
+        return [("ring", guardcal.as_json(poses.ring_pose(rng))) for _ in range(bench.WARMUP + bench.POSES)]
     split = blender.load_split(test_dir, "test", poses.SIZE, with_images=False)
-    n = min(len(split.names), views or len(split.names))
-    out = [("test", guardcal.as_json(tetloop.camera(split, i))) for i in range(n)]
-    return out + [(c, cam) for d in guardcal.draws(name, mesh, seeds, renderqual.POSES) for c, cam in d]
+    n = min(len(split.names), (views if which == "guardcal" else None) or len(split.names))
+    test = [("test", guardcal.as_json(tetloop.camera(split, i))) for i in range(n)]
+    if which == "test":
+        return test
+    if which == "renderqual":
+        import numpy as np
+        drawn = poses.draw(np.random.default_rng(guardcal.POSE_SEED), mesh.vertices, mesh.tets, renderqual.POSES)
+        return [(c, guardcal.as_json(cam)) for c, cam, _ in drawn["poses"]] + test
+    return test + [(c, cam) for d in guardcal.draws(name, mesh, seeds, renderqual.POSES) for c, cam in d]
 
 
 def lines(memlog: list, cams: list, pairs: list) -> list:
@@ -59,9 +80,9 @@ def lines(memlog: list, cams: list, pairs: list) -> list:
 
 
 def diagnose(name: str, mesh_path: Path, model_path: Path, test_dir: Path, views: int | None, seeds: int,
-             pool_mib: int, runner: guardcal.Runner, workdir: Path | None = None) -> list:
+             pool_mib: int, runner: guardcal.Runner, workdir: Path | None = None, which: str = "guardcal") -> list:
     mesh = tetmesh.load(mesh_path)
-    cams = cameras(name, mesh, test_dir, views, seeds)
+    cams = cameras(name, mesh, test_dir, views, seeds, which)
     pairs = [poses.candidate_pairs(mesh.vertices, mesh.tets, cam) for _, cam in cams]
     work = Path(tempfile.mkdtemp(prefix="rendermem-", dir=workdir))
     try:
@@ -76,12 +97,13 @@ def diagnose(name: str, mesh_path: Path, model_path: Path, test_dir: Path, views
         bench.remove(work)
     rows = lines(memlog, cams, pairs)
     return rows + [{"result": kind, "why": why[:600], "nvml_peak_mib": peak, "poses": len(cams),
-                    "ended": sum(r["end"] is not None for r in rows), "pool_mib": pool_mib}]
+                    "ended": sum(r["end"] is not None for r in rows), "pool_mib": pool_mib, "set": which}]
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--scene", required=True, type=guardcal.parse_scene)
+    ap.add_argument("--set", default="guardcal", choices=SETS)
     ap.add_argument("--views", type=int, default=10)
     ap.add_argument("--seeds", type=int, default=1)
     ap.add_argument("--pool-mib", type=int, default=renderchild.POOL_MIB)
@@ -94,7 +116,8 @@ def main(argv=None) -> int:
     fitrun.subreaper()
     runner = guardcal.Runner(device=args.device, nvml=renderqual.open_nvml(args.device))
     name, mesh_path, model_path, test_dir = args.scene
-    rows = diagnose(name, mesh_path, model_path, test_dir, args.views, args.seeds, args.pool_mib, runner)
+    rows = diagnose(name, mesh_path, model_path, test_dir, args.views, args.seeds, args.pool_mib, runner,
+                    which=args.set)
     for row in rows:
         print(json.dumps(row, sort_keys=True), flush=True)
     return 0 if rows[-1]["result"] == "ok" else 1

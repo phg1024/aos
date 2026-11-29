@@ -128,6 +128,16 @@ class RendermemTest(unittest.TestCase):
         self.assertEqual([c for c, _ in cams], ["test", "test"] + [c for c, _ in drawn])
         self.assertEqual([cam for _, cam in cams[2:]], [cam for _, cam in drawn])
         self.assertEqual(len(cams), 2 + sum(renderqual.POSES.values()))
+        # The other tools' sets: every test camera (photobar), a renderqual draw then them, bench's ring poses.
+        self.assertEqual([c for c, _ in rendermem.cameras("ficus", self.mesh, self.base / "test", 2, 1, "test")],
+                         ["test"] * 3)
+        rq = rendermem.cameras("ficus", self.mesh, self.base / "test", 2, 1, "renderqual")
+        self.assertEqual(len(rq), sum(renderqual.POSES.values()) + 3)
+        self.assertEqual(sorted({c for c, _ in rq}), ["frame", "near", "ring", "test"])
+        import bench
+        b = rendermem.cameras("ficus", self.mesh, None, None, 1, "bench")
+        self.assertEqual((len(b), {c for c, _ in b}), (bench.WARMUP + bench.POSES, {"ring"}))
+        self.assertEqual(b, rendermem.cameras("ficus", self.mesh, None, None, 1, "bench"))
 
     def test_a_memcapped_run(self):
         seen = {}
@@ -159,7 +169,7 @@ class RendermemTest(unittest.TestCase):
         self.assertEqual(rows[1]["start"]["peak_allocated"], 150.0)
         self.assertTrue(all(isinstance(r["pairs"], int) and r["pairs"] > 0 for r in rows[:3]))
         self.assertEqual(rows[-1], {"result": "refused", "why": "memcap: over 8000 MiB", "nvml_peak_mib": 8050.0,
-                                    "poses": seen["cams"], "ended": 2, "pool_mib": 7000})
+                                    "poses": seen["cams"], "ended": 2, "pool_mib": 7000, "set": "guardcal"})
 
     def test_the_cli(self):
         with contextlib.redirect_stderr(io.StringIO()):
@@ -170,6 +180,7 @@ class RendermemTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(rendermem.main(["--scene", "ficus:m:o:t", "--device", "cpu"]), 0)
         self.assertEqual(diag.call_args.args[:7], ("ficus", Path("m"), Path("o"), Path("t"), 10, 1, 7000))
+        self.assertEqual(diag.call_args.kwargs, {"which": "guardcal"})
         self.assertEqual([json.loads(line) for line in out.getvalue().splitlines()], rows)
 
 
