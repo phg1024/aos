@@ -671,6 +671,16 @@ class DistillChildTest(unittest.TestCase):
         self.assertEqual(seen, [[True]])  # the reference's state was collected before step 1
         self.assertEqual(events, ["empty_cache", "step"])
 
+    def test_the_pool_is_capped(self):
+        # The fit caps torch's allocator first, as renderchild does (a no-op off CUDA).
+        import tempfile
+        import renderchild
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(renderchild, "cap_pool", wraps=renderchild.cap_pool) as cap:
+            spec = dict(self.tiny(Path(tmp)), seconds=0.5)
+            self.run_child(spec)
+        self.assertEqual(cap.call_args.args[1:], ("cpu", renderchild.POOL_MIB))
+
     def test_the_budget_counts_the_target_pass(self):
         # Target renders (no_grad) slowed to 0.5 s each: three of them use the 1 s budget up, so no step is made.
         import tempfile

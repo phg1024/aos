@@ -21,7 +21,8 @@ reference, its log densities at lr_density) when the start is in the reference's
 else tetloop's. In the vertex layout each step ends with the log densities clamped to [-LOG_MAX, LOG_MAX], the render's
 clamp and the artifact rule's range. It stops at the first step past "seconds" and writes <out>/model.npz (tetloop's
 format, the start's layout) and prints one JSON line: steps, seconds, the mean loss of the first and the last 50 steps,
-the layout, the rows, the target pass's seconds, the rates and where they came from.
+the layout, the rows, the target pass's seconds, the rates and where they came from. On CUDA torch's allocator is
+capped at renderchild.POOL_MIB first, as the render child's is.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import artifact  # noqa: E402
+import renderchild  # noqa: E402
 import tetloop  # noqa: E402
 import tetmesh  # noqa: E402
 from tetref import spec as tetspec  # noqa: E402
@@ -114,6 +116,7 @@ def main(argv: list) -> int:
     spec = json.loads(argv[0])
     device, recipe = spec["device"], tetloop.RECIPE
     began = time.monotonic()
+    renderchild.cap_pool(torch, device, renderchild.POOL_MIB)  # torch's pool under the card's guard, as renderchild's
 
     def prepared(mesh):
         return tetref.prepare(torch.as_tensor(mesh.vertices, device=device),
