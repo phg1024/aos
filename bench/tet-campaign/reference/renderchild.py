@@ -17,6 +17,15 @@ rendered, the device synchronized, and answered "done <i> <nonce>"; {"end": true
 answer. The answers go to a copy of stdout taken before the renderer is imported; fd 1 itself is moved to a
 file, so whatever the renderer prints never reaches the parent, and the nonce, the parent's, is in no line
 the renderer is given.
+
+On a CUDA device, before the renderer is imported, torch's caching allocator is capped at POOL_MIB (the card's
+NVML guard, fitrun.LIMIT_MIB, less CONTEXT_MIB for the CUDA context, cuBLAS and margin; card_start2's rule): at
+the cap the allocator frees its cached blocks and retries before it fails, so its pool cannot grow past the guard
+across poses. The cap changes where memory comes from, not what is computed: the images are the same. The same in
+both modes, and nothing else is added between the timed poses. SPEC's optional "pool_mib" sets another cap (0: none,
+for the diagnosis's comparison), and "memlog": true writes <out>/memlog.jsonl, a line before and after each pose
+(rendermem.py's diagnosis): the pose, torch's allocated and reserved MiB and their peaks since the pose began, the
+card's used MiB (cudaMemGetInfo) and the pose's seconds.
 """
 
 from __future__ import annotations
@@ -24,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +41,33 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import tetmesh  # noqa: E402
+
+CONTEXT_MIB = 1000  # kept outside torch's pool: the CUDA context, the extension, cuBLAS, and margin under the guard
+POOL_MIB = 8000 - CONTEXT_MIB  # fitrun.LIMIT_MIB's guard less the context (a test holds the two together)
+MIB = 2 ** 20
+
+
+def cap_pool(torch, device: str, pool_mib) -> float | None:
+    """The fraction of the card torch's allocator may hold (pool_mib of it), set; None off CUDA or with no cap."""
+    if not str(device).startswith("cuda") or not pool_mib:
+        return None
+    dev = torch.device(device)
+    total = torch.cuda.get_device_properties(dev).total_memory / MIB
+    fraction = max(0.05, min(1.0, float(pool_mib) / total))
+    torch.cuda.set_per_process_memory_fraction(fraction, dev)
+    return fraction
+
+
+def memory(torch, device: str) -> dict:
+    """torch's and the card's memory now, in MiB (None off CUDA)."""
+    if not str(device).startswith("cuda"):
+        return {"allocated": None, "reserved": None, "peak_allocated": None, "peak_reserved": None, "used": None}
+    free, total = torch.cuda.mem_get_info(torch.device(device))
+    return {"allocated": round(torch.cuda.memory_allocated(device) / MIB, 1),
+            "reserved": round(torch.cuda.memory_reserved(device) / MIB, 1),
+            "peak_allocated": round(torch.cuda.max_memory_allocated(device) / MIB, 1),
+            "peak_reserved": round(torch.cuda.max_memory_reserved(device) / MIB, 1),
+            "used": round((total - free) / MIB, 1)}
 
 
 def main(argv: list) -> int:
@@ -42,6 +79,8 @@ def main(argv: list) -> int:
     os.close(stray)
     import torch
     device = spec["device"]
+    cap_pool(torch, device, spec.get("pool_mib", POOL_MIB))
+    memlog = open(out / "memlog.jsonl", "w", buffering=1) if spec.get("memlog") else None
     inputs = []
     if spec.get("renderer") == "tetref":
         import tetref
@@ -71,15 +110,25 @@ def main(argv: list) -> int:
         def draw(cam):
             return tetcand.render(state, cam)
     unchanged = [True]
+    drawn = []  # the poses rendered so far (memlog's index)
 
     def render(camera: dict):
         cam = {"w2c": np.array(camera["w2c"], dtype=np.float64), "K": np.array(camera["K"], dtype=np.float64),
                "width": int(camera["width"]), "height": int(camera["height"])}
         saved = (cam["w2c"].copy(), cam["K"].copy())
+        if memlog is not None:
+            if str(device).startswith("cuda"):
+                torch.cuda.reset_peak_memory_stats(device)
+            memlog.write(json.dumps({"pose": len(drawn), "at": "start", **memory(torch, device)}) + "\n")
+            began = time.monotonic()
         with torch.no_grad():
             image = draw(cam)
         if str(device).startswith("cuda"):
             torch.cuda.synchronize()
+        if memlog is not None:
+            memlog.write(json.dumps({"pose": len(drawn), "at": "end", "seconds": round(time.monotonic() - began, 3),
+                                     **memory(torch, device)}) + "\n")
+        drawn.append(None)
         if not (np.array_equal(cam["w2c"], saved[0]) and np.array_equal(cam["K"], saved[1])):
             unchanged[0] = False
         return image
