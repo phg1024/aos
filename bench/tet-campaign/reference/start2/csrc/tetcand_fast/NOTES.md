@@ -212,17 +212,17 @@ from them:
   - g = (A - B) c_in + B c_out, A = 1 - exp(-tau) and B = A / tau - exp(-tau) (series under 1e-2), with
     c_in and c_out the corners' colours weighted by colour_weights at each end (the reference's guarded
     weights, NaN and non-barycentric rows included).
-The hit writes the tet to o_tet, the entry to o_t, tau to o_len and g to o_g (three floats per slot):
+The hit writes the entry to o_t, tau to o_len and g to o_g (three floats per slot). It writes no tet:
 everything about a segment except its transmittance is its own, so it is computed once, by the warp
-that already holds the tet in registers. The composite never gathers mesh data; the tet is only its
-tie order.
+that already holds the tet in registers. The composite never gathers mesh data.
 
 The composite (composite.cu, `composite_kernel<CAP, true>`) is the per-tet kernel with three changes. The
-sort also carries each segment's position in its run. The scan sums o_len directly. A
+sort carries each segment's position in its run in place of its tet (and breaks exact entry ties by tau, then
+g, below). The scan sums o_len directly. A
 segment adds T_in g, with T_in = exp(-S_{i-1}), the same transmittance the per-tet path weights by
 (there, E_{i-1} - E_i = T_in A times a constant colour). The 1e-4 stop, the background and the buckets
-are unchanged; g stays in global memory and is read through the sorted position (one more int array of
-shared memory, 8 KB at CAP 2048).
+are unchanged, and so is the shared memory: g stays in global memory and is read through the sorted
+position.
 
 The arithmetic is float32. tetref does tau and the scan in float64, and start2's float32 tau is about
 1e-6 relative to that, far below the composite's own float32 scan and its stop. tests/test_start2.py has a
@@ -234,8 +234,9 @@ longest edge is under CULL_TAU_VERTEX, which is 0 - no cull (the card sweep belo
 density never exceeds its largest corner, so this bounds tau exactly as softplus(density) x longest edge
 does per tet. The per-vertex parameters stay whole, and the compacted tets still index them.
 
-Memory: each buffer gains o_g, 12 bytes a slot, so a slot is 24 bytes against 12. At 400 x 400 with 64-row
-bands that is 1.26 GB a buffer, about 2.5 GB for the pair, against 1.26 GB for the per-tet layout's.
+Memory: each buffer gains o_g, 12 bytes a slot, and drops o_tet (a one-int placeholder on this layout), so
+a slot is 20 bytes against 12. At 400 x 400 with 64-row bands that is 1.05 GB a buffer, about 2.1 GB for the
+pair, against 1.26 GB for the per-tet layout's.
 tests/card_start2.py measures the peak under an NVML cap.
 
 The first card test (S6, edc3e51, 2026-11-28; tests/card_start2.py on the four reference meshes of 3.1M-6.0M
@@ -255,8 +256,12 @@ exactly. The walk was right; the composite was not. Two causes, and the two chan
   - The tie order. The sort keyed on the entry alone, and a pixel's slots come in the order the walk's atomics
     hand them out, so exactly tied entries (a ray through an edge or a vertex) were summed in a run-dependent
     order: the dump found one or two tied entries, in a different slot order between two runs, at every pixel
-    that repeated differently. Both kernels now sort by (entry, tet), a total order and the reference's own
-    tie order, so a frame is the same on every run. That is why the vertex walk writes o_tet again.
+    that repeated differently. The per-tet kernel now sorts by (entry, tet), a total order and the
+    reference's own tie order; the vertex kernel, which has no tet per slot, by (entry, tau, g), g read from
+    the workspace only on an exact tie - slots equal in all five are interchangeable. Either way a frame is the
+    same on every run. (A first version wrote the tet per vertex slot and carried a fourth array through the
+    sort: repeats 0, but the vertex frames about 10% slower and 0.4 GB more; on the per-tet layout the tie key
+    cost nothing.)
 The walk itself is unchanged (the fast division stays: its entries' couple of ulps showed nowhere near the
 tolerance).
 The cull sweep (1e-3, 1e-4, 1e-5, 0) kept 99.3-99.7% of the tets at 1e-3 and saved 2-3% of the frame time

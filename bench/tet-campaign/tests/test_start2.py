@@ -280,7 +280,7 @@ class Start2LayoutTest(unittest.TestCase):
 def kernel_model(tetref, mesh_t, params, camera, stop_tau=9.2104):
     """A float32 numpy model of the vertex kernels (candidates.cu vertex_hit, composite.cu composite_kernel<CAP,
     true>), on tetref's own hits: per hit the barycentrics (room - t nd) x (1 / h), tau = len exp(a) phi(b - a)
-    and g = (A - B) c_in + B c_out in float32, then per pixel the run sorted by (entry, tet) composited
+    and g = (A - B) c_in + B c_out in float32, then per pixel the run sorted by (entry, tau, g) composited
     sequentially - running sum S, colour += exp(-S_{i-1}) g, a segment entering past stop_tau masked, background
     exp(-the deepest S kept). (The kernel's own chunked scan is kernel_scan's, below.)"""
     import torch
@@ -316,7 +316,7 @@ def kernel_model(tetref, mesh_t, params, camera, stop_tau=9.2104):
     c_out = (w_out[:, :, None] * vrgb).sum(1)
     g = ((A - B)[:, None] * c_in + B[:, None] * c_out).astype(f32)
     out = np.ones((H * W, 3), np.float32)
-    order = np.lexsort((tet, t_in, pix))
+    order = np.lexsort((g[:, 2], g[:, 1], g[:, 0], tau, t_in, pix))
     pix, tau, g = pix[order], tau[order], g[order]
     starts = np.flatnonzero(np.r_[True, pix[1:] != pix[:-1]])
     for s, e in zip(starts, np.r_[starts[1:], len(pix)]):

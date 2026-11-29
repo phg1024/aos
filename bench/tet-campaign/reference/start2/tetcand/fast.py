@@ -64,8 +64,7 @@ def for_mesh(mesh: dict, wcap: int = WCAP, vertex: bool = False):
     vertex: the model is the reference's per-vertex layout, so the frames take band_vertex and
     composite_vertex, and each buffer also holds o_g, three floats per slot - the segment's own colour,
     (A - B) c_in + B c_out, which the vertex walk leaves for the composite; o_len then holds the
-    segment's optical depth instead of its length, and o_tet the tet, as on the per-tet layout (the
-    composite's tie order between equal entries). None when the extension has no
+    segment's optical depth instead of its length, and o_tet is unused. None when the extension has no
     vertex entry points: the frames are then vertex_band's."""
     if _band is None or _composite is None or mesh["normals"].device.type != "cuda":
         return None
@@ -143,10 +142,10 @@ def ensure(state: dict, pixels: int) -> None:
     dev = state["covf"].device
     vertex = bool(state.get("vertex"))
     for i in range(len(state["buffers"])):
-        # Both layouts write the tet per slot: the composite breaks ties between equal entries by it, so a
-        # pixel is the same on every run (the vertex layout's o_g, its colours, comes on top: 24 B a slot).
+        # The vertex layout writes no tet per slot (its o_g carries the segment's colour instead), so its
+        # o_tet is a placeholder of one int.
         state["buffers"][i] = (torch.empty(slots // STRIDE, dtype=torch.int32, device=dev),
-                               torch.empty(slots, dtype=torch.int32, device=dev),
+                               torch.empty(1 if vertex else slots, dtype=torch.int32, device=dev),
                                torch.empty(slots, dtype=torch.float32, device=dev),
                                torch.empty(slots, dtype=torch.float32, device=dev))
     state["counts"], state["o_tet"], state["o_t"], state["o_len"] = state["buffers"][0]
@@ -253,8 +252,7 @@ def _walk(state, i, dirs_all, origin, c0, c1, r0, r1, verts, row0, row1, width, 
     else:
         vlog, vrgb = vertex
         _band_vertex(state["normals4"], state["offsets"], state["heights"], dirs_all, origin, c0, c1, r0, r1, verts,
-                     state["tets4"], vlog, vrgb, row0, row1, width, counts, o_tet, o_t, o_len, state["gbuf"][i], ovf,
-                     handle)
+                     state["tets4"], vlog, vrgb, row0, row1, width, counts, o_t, o_len, state["gbuf"][i], ovf, handle)
 
 
 def _comp(state, i, sigma, rgb, out, ovf, background, vertex, handle):
@@ -263,7 +261,7 @@ def _comp(state, i, sigma, rgb, out, ovf, background, vertex, handle):
     if vertex is None:
         _composite(sigma, rgb, out, counts, o_tet, o_t, o_len, ovf, background, handle)
     else:
-        _composite_vertex(out, counts, o_tet, o_t, o_len, state["gbuf"][i], ovf, background, handle)
+        _composite_vertex(out, counts, o_t, o_len, state["gbuf"][i], ovf, background, handle)
 
 
 def _pipeline(state, side, handle, ev_w, ev_c, ev0, dirs_all, origin, c0, c1, r0, r1, verts, rows, width, sigma,
