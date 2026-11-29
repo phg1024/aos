@@ -15,7 +15,8 @@ their photos are not read), then --seeds fresh-pose draws (guardcal.draws: rende
 seed's index and the scene's name). renderchild renders them all with tetref in float32 over its pipe, confined and
 under memcap at fitrun.LIMIT_MIB, as guardcal's Runner runs it (guardcal.groups' children), with "memlog" on and its
 pool cap (renderchild.POOL_MIB; --pool-mib 0 for none: the child as it was before the cap, to see what the cap
-changes). The images are deleted with the work directory; no image, photo or score is read or printed.
+changes), all in one child as a batch renders them (the pipe holds each frame on the card, 1.83 MiB a 400 x 400
+pose, in "allocated"). The images are deleted with the work directory; no image, photo or score is read or printed.
 Prints one JSON line per pose: {"pose", "class" (test, ring, near or frame), "pairs" (poses.candidate_pairs: the
 pose's (pixel, tet) candidates), "start" and "end" (renderchild.memory's MiB: torch's allocated and reserved, their
 peaks since the pose began, the card's used), "seconds"}, a pose that began but never ended (the one memcap killed)
@@ -85,6 +86,8 @@ def diagnose(name: str, mesh_path: Path, model_path: Path, test_dir: Path, views
     cams = cameras(name, mesh, test_dir, views, seeds, which)
     pairs = [poses.candidate_pairs(mesh.vertices, mesh.tets, cam) for _, cam in cams]
     work = Path(tempfile.mkdtemp(prefix="rendermem-", dir=workdir))
+    group = guardcal.GROUP_MIB
+    guardcal.GROUP_MIB = float("inf")  # one child for the whole set, as a batch renders it
     try:
         out = work / "frames"
         kind, why, peak = runner.render({"renderer": "tetref", "mesh": str(mesh_path), "params": str(model_path),
@@ -93,6 +96,7 @@ def diagnose(name: str, mesh_path: Path, model_path: Path, test_dir: Path, views
         log = out / "memlog.jsonl"
         memlog = [json.loads(line) for line in log.read_text().splitlines() if line.strip()] if log.is_file() else []
     finally:
+        guardcal.GROUP_MIB = group
         import bench
         bench.remove(work)
     rows = lines(memlog, cams, pairs)

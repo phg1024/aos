@@ -144,7 +144,7 @@ class RendermemTest(unittest.TestCase):
 
         class Runner:
             def render(self, spec, read, out, cams):
-                seen.update(spec=spec, cams=len(cams), read=read)
+                seen.update(spec=spec, cams=len(cams), read=read, groups=len(guardcal.groups(cams)))
                 out.mkdir(parents=True)
                 with open(out / "memlog.jsonl", "w") as f:
                     for k in range(3):
@@ -162,6 +162,7 @@ class RendermemTest(unittest.TestCase):
         self.assertEqual((seen["spec"]["memlog"], seen["spec"]["pool_mib"], seen["spec"]["renderer"],
                           seen["spec"]["dtype"]), (True, 7000, "tetref", "float32"))
         self.assertEqual(seen["cams"], 3 + sum(renderqual.POSES.values()))
+        self.assertEqual((seen["groups"], guardcal.GROUP_MIB), (1, 256.0))  # one child, and the default back after
         self.assertEqual(seen["read"], [guardcal.HERE, self.base / "mesh.npz", self.base / "model.npz"])
         self.assertEqual([(r["pose"], r["class"], r["seconds"]) for r in rows[:3]],
                          [(0, "test", 0.5), (1, "test", 0.5), (2, "test", None)])
