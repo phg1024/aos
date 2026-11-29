@@ -359,19 +359,20 @@ def child(args) -> int:
 
 # --- the parent: the cap ------------------------------------------------------------------------------------------
 
-def parent(args, argv) -> int:
+def parent(args, argv, script=None, label: str = "card_start2") -> int:
+    """Runs script (this file by default) as the child under the NVML cap; dump_start2.py reuses it."""
     import memcap
     uuid = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     try:
         nvml = memcap.Nvml()
         card = nvml.card(uuid)
     except Exception as e:  # noqa: BLE001 - no cap, no run
-        print(f"card_start2: refused, no NVML cap on CUDA_VISIBLE_DEVICES={uuid!r}: {e}", file=sys.stderr)
+        print(f"{label}: refused, no NVML cap on CUDA_VISIBLE_DEVICES={uuid!r}: {e}", file=sys.stderr)
         return 2
     others = memcap.foreign(nvml.processes(card), memcap.tree(os.getpid()))
     with tempfile.TemporaryDirectory() as tmp:
         child_out = Path(tmp) / "child.json"
-        cmd = [sys.executable, "-I", str(Path(__file__).resolve()), *argv, "--child-out", str(child_out)]
+        cmd = [sys.executable, "-I", str(Path(script or __file__).resolve()), *argv, "--child-out", str(child_out)]
         t = time.perf_counter()
         proc = subprocess.Popen(cmd, start_new_session=True)
 
@@ -401,7 +402,7 @@ def parent(args, argv) -> int:
     report["problems"] = problems
     report["passed"] = bool(report.get("passed")) and not problems
     Path(args.out).write_text(json.dumps(report, indent=1, default=float))
-    print(f"card_start2: {'PASS' if report['passed'] else 'FAIL'}; peak {mem['peak_mib']} MiB of cap {args.cap_mib}; "
+    print(f"{label}: {'PASS' if report['passed'] else 'FAIL'}; peak {mem['peak_mib']} MiB of cap {args.cap_mib}; "
           f"{report['wall_seconds']} s; {'; '.join(problems)}", flush=True)
     return 0 if report["passed"] else 1
 

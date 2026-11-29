@@ -477,3 +477,190 @@ class CardScriptTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DumpScriptTest(unittest.TestCase):
+    """dump_start2.py's helpers (the card-side diagnosis of card_start2's misses), on the CPU."""
+
+    @classmethod
+    def setUpClass(cls):
+        import dump_start2
+        cls.dump = dump_start2
+
+    def ref_case(self, seed=0):
+        import torch
+        import tetref.vectorized as tv
+        mesh, vlog, sh, cam = vertex_case(seed, "vertex", points=12, size=9)
+        vlog = (vlog + 2.0).astype(np.float32)
+        sh = sh.astype(np.float32)
+        vt = torch.as_tensor(mesh.vertices, dtype=torch.float32)
+        tt = torch.as_tensor(mesh.tets, dtype=torch.long)
+        rm = tv.prepare(vt, tt, dtype=torch.float32)
+        params = {"vertex_log_density": torch.as_tensor(vlog), "vertex_sh": torch.as_tensor(sh)}
+        with torch.no_grad():
+            image = tv.render(rm, params, cam).numpy()
+        _, _, w2c, K = tv.camera_rays(cam, torch.float32, None)
+        boxes = [x.numpy() for x in tv.screen_boxes({"vertices": vt, "tets": tt}, w2c, K, cam["width"], cam["height"])]
+        return mesh, vlog, sh, cam, image, boxes
+
+    def segments_at(self, mesh, vlog, sh, cam, boxes, r, c, dtype):
+        import torch
+        import tetref
+        c0, c1, r0, r1 = boxes
+        cand = np.nonzero((c0 <= c) & (c <= c1) & (r0 <= r) & (r <= r1))[0]
+        with torch.no_grad():
+            return self.dump.ref_segments(tetref, mesh.vertices, mesh.tets, cand, vlog, sh, cam, r, c, dtype, None,
+                                          torch, spec.BACKGROUND)
+
+    def busy_pixels(self, mesh, vlog, sh, cam, boxes, least=3):
+        import torch
+        out = []
+        for r in range(cam["height"]):
+            for c in range(cam["width"]):
+                seg = self.segments_at(mesh, vlog, sh, cam, boxes, r, c, torch.float32)
+                if len(seg["t_in"]) >= least:
+                    out.append((r, c, seg))
+        return out
+
+    @staticmethod
+    def slots_of(seg, tets=True):
+        """The card's slots for tetref's segments: entry, tau, g = contribution / T_in."""
+        g = (seg["contrib"].astype(np.float64) / seg["trans"][:, None]).astype(np.float32)
+        return {"n": len(seg["t_in"]), "t": seg["t_in"].astype(np.float32), "len": seg["tau"].astype(np.float32),
+                "g": g, "tet": seg["tet"].astype(np.int32) if tets else None}
+
+    @unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+    def test_ref_segments_is_tetrefs_pixel(self):
+        import torch
+        mesh, vlog, sh, cam, image, boxes = self.ref_case()
+        busy = self.busy_pixels(mesh, vlog, sh, cam, boxes)
+        self.assertGreater(len(busy), 3)
+        for r, c, seg in busy:
+            np.testing.assert_allclose(seg["value"], image[r, c], atol=2e-6)
+            self.assertTrue((np.diff(seg["t_in"]) >= 0).all())
+            np.testing.assert_allclose(seg["contrib"].sum(0) + spec.BACKGROUND * math.exp(-seg["tau"].sum()),
+                                       seg["value"], atol=1e-6)
+            f64 = self.segments_at(mesh, vlog, sh, cam, boxes, r, c, torch.float64)
+            np.testing.assert_allclose(f64["value"], seg["value"], atol=1e-4)
+            np.testing.assert_array_equal(np.sort(f64["tet"]), np.sort(seg["tet"]))
+
+    @unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+    def test_slots_composite_match_and_divergence(self):
+        mesh, vlog, sh, cam, image, boxes = self.ref_case(1)
+        r, c, seg = max(self.busy_pixels(mesh, vlog, sh, cam, boxes), key=lambda b: len(b[2]["t_in"]))
+        f64 = self.segments_at(mesh, vlog, sh, cam, boxes, r, c, self.torch_f64())
+        rng = np.random.default_rng(0)
+        for tets in (True, False):
+            with self.subTest(tets=tets):
+                slots = self.slots_of(seg, tets)
+                perm = rng.permutation(slots["n"])  # the walk's arbitrary slot order
+                slots = {k: (v[perm] if isinstance(v, np.ndarray) else v) for k, v in slots.items()}
+                s2 = self.dump.slot_composite(slots, spec.BACKGROUND)
+                np.testing.assert_allclose(s2["value"], seg["value"], atol=1e-5)
+                d = self.dump.diagnose_pixel(seg, f64, s2, vlog, mesh.tets)
+                self.assertIsNone(d["first_divergence"])
+                self.assertEqual(d["start2_unmatched"], [])
+                self.assertTrue(all(row["start2"]["t_ulps"] == 0 for row in d["segments"]))
+                # The kernel's arithmetic at the same entry is tetref's tau, to float32.
+                for row in d["segments"]:
+                    self.assertAlmostEqual(row["start2"]["kernel_at_start2_entry"]["tau"] / row["tau"], 1.0, places=4)
+                # A wrong colour on the first segment that carries weight is the first divergence (a wrong tau
+                # shows on the segments behind it).
+                k = int(np.argmax(np.abs(seg["contrib"]).max(1) > 0.01))
+                bad = dict(slots, g=slots["g"].copy())
+                bad["g"][np.nonzero(perm == k)[0][0]] += 0.5
+                d = self.dump.diagnose_pixel(seg, f64, self.dump.slot_composite(bad, spec.BACKGROUND), vlog,
+                                             mesh.tets)
+                self.assertEqual(d["first_divergence"], k)
+
+    @staticmethod
+    def torch_f64():
+        import torch
+        return torch.float64
+
+    def test_compare_runs_finds_reordered_ties(self):
+        t = np.array([0.5, 1.0, 1.0, 2.0], np.float32)
+        a = {"n": 4, "t": t, "len": np.array([1, 2, 3, 4], np.float32), "g": None, "tet": np.array([7, 3, 5, 9])}
+        b = {"n": 4, "t": t[[0, 2, 1, 3]], "len": a["len"][[0, 2, 1, 3]], "g": None, "tet": a["tet"][[0, 2, 1, 3]]}
+        out = self.dump.compare_runs(a, b)
+        self.assertTrue(out["same_multiset"])
+        self.assertEqual(out["tied_entries"], 1)
+        self.assertTrue(out["slot_order_differs"])
+        self.assertTrue(out["tied_groups"][0]["order_differs"])
+        self.assertFalse(self.dump.compare_runs(a, a)["slot_order_differs"])
+        c = dict(b, len=b["len"] + np.float32(1e-3))
+        self.assertFalse(self.dump.compare_runs(a, c)["same_multiset"])
+
+    def test_pick_pixels(self):
+        a = np.zeros((3, 4, 3), np.float32)
+        b = a.copy()
+        b[1, 2, 0], b[2, 3, 1], b[0, 0, 2] = 0.5, 0.2, 0.005
+        self.assertEqual([(r, c) for r, c, _ in self.dump.pick_pixels(a, b, 4, 0.01)], [(1, 2), (2, 3)])
+        self.assertEqual(len(self.dump.pick_pixels(a, b, 1, 0.01)), 1)
+        b[1, 2, 0] = 2.0  # clamped to [0, 1] first, as renderdiff does
+        self.assertAlmostEqual(self.dump.pick_pixels(a, b, 1, 0.01)[0][2], 1.0)
+
+    def test_arguments_and_refusals(self):
+        import contextlib
+        import io
+        import tempfile
+        self.assertEqual(self.dump.parse_target("ship:vertex:9"), ("ship", "vertex", 9))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "d.json"
+            base = ["--build", tmp, "--scene", "ship:/m.npz:/o.npz", "--out", str(out)]
+            args = self.dump.build_parser().parse_args(base + ["--target", "ship:tet:0"])
+            self.assertEqual((args.vertex_cull, args.cap_mib, args.pixels), (0.0, 7600, 4))
+            with contextlib.redirect_stderr(io.StringIO()):
+                for bad in ("ship:voxel:0", "ship:vertex:x", "ship:vertex"):
+                    self.assertEqual(self.dump.main(base + ["--target", bad]), 2, bad)
+                self.assertEqual(self.dump.main(base + ["--target", "lego:vertex:1"]), 2)  # no such scene
+                self.assertEqual(self.dump.main(base + ["--target", "ship:vertex:1", "--cap-mib", "9000"]), 2)
+                self.assertEqual(self.dump.main(base + ["--target", "ship:vertex:1", "--vertex-cull", "-1"]), 2)
+                import memcap
+                with mock.patch.object(memcap, "Nvml", side_effect=memcap.NvmlError("no NVML")), \
+                        mock.patch("subprocess.Popen") as popen:
+                    self.assertEqual(self.dump.main(base + ["--target", "ship:vertex:1"]), 2)
+                    popen.assert_not_called()
+            self.assertFalse(out.exists())
+
+    @unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+    def test_child_target_flow_on_the_cpu(self):
+        # The child's flow on a small vertex model, on the CPU with the card's calls stubbed: with no card start2
+        # has no kernels, so nothing is captured and each picked pixel says so; the flow itself runs end to end.
+        import contextlib
+        import io
+        import tempfile
+        import torch
+        import tetloop
+        import tetmesh
+        mesh = tetmesh.build(60, seed=3, extent=1.0)
+        rng = np.random.default_rng(0)
+        vlog = rng.normal(1.0, 1.0, len(mesh.vertices)).astype(np.float32)
+        sh = rng.normal(0, 0.3, (len(mesh.vertices), 4, 3)).astype(np.float32)
+        args = self.dump.build_parser().parse_args(
+            ["--build", "b", "--scene", "x:m:o", "--target", "x:vertex:1", "--out", "o", "--ring", "1", "--near", "1",
+             "--frame", "1", "--floor", "-1", "--pixels", "2"])
+        stubs = {n: (lambda *a, **k: 0) for n in ("synchronize", "empty_cache")}
+        pose = CardScriptTest.card_pose
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(self.dump.card_start2, "DEVICE", "cpu"), \
+                mock.patch.multiple(torch.cuda, **stubs), mock.patch("poses.ring_pose", pose), \
+                mock.patch("poses.frame_pose", lambda rng, k: pose(rng)), \
+                mock.patch("poses.near_pose", lambda rng, v, grazing, closer=False: pose(rng)):
+            tetmesh.save(mesh, Path(tmp) / "m.npz")
+            tetloop.save_model(Path(tmp) / "o.npz", {"vertex_log_density": vlog, "vertex_sh": sh}, {})
+            import poses as poses_mod
+            drawn = poses_mod.draw(np.random.default_rng(0), mesh.vertices, mesh.tets, {"ring": 1, "near": 1,
+                                                                                        "frame": 1})
+            params, _ = tetloop.load_model(Path(tmp) / "o.npz")
+            scene = {"mesh": mesh, "params": params, "drawn": drawn}
+            with contextlib.redirect_stdout(io.StringIO()):
+                out = {lay: self.dump.child_target("x", lay, 1, scene, load_start2(), args, torch)
+                       for lay in ("vertex", "tet")}
+        v = out["vertex"]
+        self.assertEqual(v["kept_tets"], len(mesh.tets))
+        self.assertFalse(v["card_kernels"])
+        self.assertEqual(v["metrics"]["max_abs"], 0.0)
+        self.assertEqual(len(v["accuracy"]), 2)
+        self.assertTrue(all("no slots captured" in a["error"] for a in v["accuracy"]))
+        self.assertEqual(v["repeat"], [])
+        self.assertEqual(out["tet"]["accuracy"], [])
