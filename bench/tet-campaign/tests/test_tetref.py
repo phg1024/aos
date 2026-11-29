@@ -19,6 +19,7 @@ import math
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -638,6 +639,38 @@ class PairBudgetTest(unittest.TestCase):
         for row0, row1 in ((0, H), (0, 1), (5, 9), (H - 3, H), (11, 12)):
             pix, _ = self.V.band_pairs(c0, c1, r0, r1, row0, row1, W)
             self.assertEqual(len(pix), sum(per_row[row0:row1]), (row0, row1))
+
+    def test_row_pairs_are_the_index_add_counts(self):
+        # The histogram form against the first one, two index_add_ into a long difference array, on random boxes
+        # (off screen, empty and full width among them): the same counts, so the same bands.
+        torch = self.torch
+
+        def index_add(c0, c1, r0, r1, H):
+            width = c1 - c0 + 1
+            w = torch.where((width > 0) & (r1 >= r0), width, torch.zeros_like(width))
+            diff = torch.zeros(H + 1, dtype=torch.long)
+            diff.index_add_(0, r0.clamp(max=H), w)
+            diff.index_add_(0, (r1 + 1).clamp(min=0, max=H), -w)
+            return torch.cumsum(diff, 0)[:H].tolist()
+
+        rng = np.random.default_rng(5)
+        for T, W, H in ((1, 5, 3), (500, 9, 7), (200_000, 400, 400)):
+            with self.subTest(T=T):
+                c, r = rng.integers(-60, W + 60, T), rng.integers(-60, H + 60, T)
+                c0 = torch.as_tensor(c).clamp(min=0)
+                c1 = torch.as_tensor(c + rng.integers(-5, W, T)).clamp(max=W - 1)
+                r0 = torch.as_tensor(r).clamp(min=0)
+                r1 = torch.as_tensor(r + rng.integers(-5, 80, T)).clamp(max=H - 1)
+                got = self.V.row_pairs(c0, c1, r0, r1, H)
+                self.assertEqual(got, index_add(c0, c1, r0, r1, H))
+                self.assertTrue(all(type(x) is int for x in got))
+                for budget in (1, max(max(got), 1), sum(got) // 3 + 1):
+                    with mock.patch.object(self.V, "row_pairs", index_add):
+                        before = self.V.bands(c0, c1, r0, r1, H, 8, budget)
+                    self.assertEqual(self.V.bands(c0, c1, r0, r1, H, 8, budget), before)
+        mesh, _, _, cam = busy_case()
+        _, boxes = self.boxes(mesh, cam)
+        self.assertEqual(self.V.row_pairs(*boxes, cam["height"]), index_add(*boxes, cam["height"]))
 
     def test_the_cuts(self):
         mesh, _, _, cam = busy_case()

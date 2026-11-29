@@ -40,15 +40,16 @@ import torch
 from . import spec
 
 CHUNK_ROWS = 64
-# Candidate pairs per band at most (bands()); None: fixed bands only. A band's working set is about 165 bytes a pair in
-# float32 no_grad, either layout (measured on the CPU, one 96-row band of 1.3M pairs: band_pairs's indices and
-# segments()'s normals, n . d and b - n . o), on top of the mesh, its colours and the screen boxes. On the 2080 Ti,
-# ficus (5.96M tets, 400 x 400) peaked at 3.2 to 3.9 GiB allocated on its test and ring poses (about 36M pairs a
-# frame; by the estimate above about 2.4 GiB of that is not the band's) and went past the 8000 MiB guard on a near
-# pose of 98M pairs. 16M pairs, about 2.5 GiB of band, should keep a band's peak near 5 GiB allocated and leave the
-# test and ring poses' bands uncut (tests/tetref_bands.py lists each pose's bands on the node). With autograd the
-# segments that survive stay in the graph whatever the bands, so the budget bounds only the forward's transient
-# pairs (distillchild bounds its graph with its own row bands).
+# Candidate pairs per band at most (bands()); None: fixed bands only. Measured on the 2080 Ti on ficus (5.96M tets,
+# 400 x 400, float32 no_grad, through renderchild): about 0.8 GiB stays allocated between poses (the mesh, its colours,
+# the model), and a band costs 280 to 325 bytes a candidate pair at its peak (band_pairs's indices and segments()'s
+# normals, n . d and b - n . o). The test, ring and bench poses (34 to 38M pairs a frame) hold at most 11.1M pairs in a
+# fixed 64-row band, and the test and ring poses peak at 3.2 to 3.8 GiB allocated; uncut at 16M, their frames are the
+# fixed bands' bit for bit. Of guardcal's poses two near ones are cut (98.2M and 76.8M pairs a frame, fixed bands of
+# 25.0M and 22.3M): cut to at most 16M, they peak at 5.0 and 5.1 GiB, where the fixed bands went past the card's
+# 8000 MiB guard. The gate's 220 poses (renderqual) hold at most 13.7M in a band and peak at 4.5 GiB. With autograd the
+# segments that survive stay in the graph whatever the bands, so the budget bounds only the forward's transient pairs
+# (distillchild bounds its graph with its own row bands).
 PAIR_BUDGET = 16_000_000
 # The variants the sizing job times (order(), log_transmittance_*); the freeze keeps the fastest
 # whose images match.
@@ -207,13 +208,17 @@ def order(pix, t_in, sort: str = "two"):
 
 def row_pairs(c0, c1, r0, r1, H: int):
     """The candidate pairs of each pixel row [H], as band_pairs counts them: each tet's box width over its rows,
-    from a difference array on the boxes' device (integers, so the same on every run), as Python ints."""
+    from a difference array on the boxes' device, as Python ints. The two ends are histograms (bincount, a
+    shared-memory histogram on the card for H + 1 bins) weighted by the widths in float64: every partial sum is an
+    integer far under 2^53, so the counts are exact in any order and the same on every run. Its first form, two
+    index_add_ into the H + 1 bins (6M global atomics each on so few addresses), measured 1.4 to 1.6% of a frame on the
+    2080 Ti on ficus's test and ring poses (4.6 to 5.3 ms against 0.31 to 0.33 s); the same counts by bincount are
+    tests/tetref_bands.py --time's to measure."""
     width = c1 - c0 + 1
-    w = torch.where((width > 0) & (r1 >= r0), width, torch.zeros_like(width))
-    diff = torch.zeros(H + 1, dtype=torch.long, device=c0.device)
-    diff.index_add_(0, r0.clamp(max=H), w)
-    diff.index_add_(0, (r1 + 1).clamp(min=0, max=H), -w)
-    return torch.cumsum(diff, 0)[:H].tolist()
+    w = torch.where((width > 0) & (r1 >= r0), width, torch.zeros_like(width)).to(torch.float64)
+    diff = (torch.bincount(r0.clamp(max=H), weights=w, minlength=H + 1)
+            - torch.bincount((r1 + 1).clamp(min=0, max=H), weights=w, minlength=H + 1))
+    return torch.cumsum(diff, 0)[:H].round().long().tolist()
 
 
 def bands(c0, c1, r0, r1, H: int, chunk_rows: int, pair_budget: int | None = None) -> list:
