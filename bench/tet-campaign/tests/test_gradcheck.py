@@ -646,6 +646,38 @@ class ChildTest(Tmp):
         self.assertEqual(run["status"], 0, log.read_text()[-3000:])
         return out
 
+    def test_the_pool_is_capped_and_the_outputs_do_not_change(self):
+        """gradchild.main in process: torch's pool is capped before the renderer is loaded, and every output file
+        is the child's with no cap at all, byte for byte (on the card the cap is the allocator's setting alone)."""
+        import gradchild
+        import renderchild
+        inputs = self.base / "in"
+        cases = gradcheck.write_cases(inputs, 11, Path("unused"), Path("unused"), small_only=True)
+        jobs = [j for j in cases["jobs"] if j["id"] in ("ring-400-0-a", "ring-400-0-b")]
+        self.assertEqual(len(jobs), 2)
+        (inputs / "cases.json").write_text(json.dumps(dict(cases, jobs=jobs)))
+        spec_ = {"inputs": str(inputs), "renderer": "tetref", "dtype": "float64", "device": "cpu",
+                 "variants": [{"name": "truth", "chunk_rows": gradcheck.TRUTH_CHUNK_ROWS}]}
+        events, cap_pool, load_renderer = [], renderchild.cap_pool, gradchild.load_renderer
+        with mock.patch.object(renderchild, "cap_pool",
+                               side_effect=lambda *a: events.append("cap") or cap_pool(*a)) as cap, \
+                mock.patch.object(gradchild, "load_renderer",
+                                  side_effect=lambda *a: events.append("renderer") or load_renderer(*a)):
+            self.assertEqual(gradchild.main([json.dumps(dict(spec_, out=str(self.base / "capped")))]), 0)
+        self.assertEqual(events, ["cap", "renderer"])  # set once, before the renderer is loaded
+        self.assertEqual(cap.call_args.args[1:], ("cpu", renderchild.POOL_MIB))
+        with mock.patch.object(renderchild, "cap_pool", return_value=None) as none:
+            self.assertEqual(gradchild.main([json.dumps(dict(spec_, out=str(self.base / "plain")))]), 0)
+        none.assert_called_once()
+        for job in jobs:
+            with np.load(self.base / "capped" / "truth" / f"{job['id']}.npz") as a, \
+                    np.load(self.base / "plain" / "truth" / f"{job['id']}.npz") as b:
+                self.assertEqual(sorted(a.files), sorted(b.files))
+                for k in a.files:
+                    self.assertEqual(a[k].tobytes(), b[k].tobytes(), (job["id"], k))
+        results = json.loads((self.base / "capped" / "results.json").read_text())["truth"]
+        self.assertEqual([results[j["id"]]["error"] for j in jobs], [None, None])
+
     def test_the_jittered_truth_moves_a_well_posed_image_by_little(self):
         """add_spread with the real gradchild: a ring view's spread is its gradient times a ~1e-4 px step."""
         work = self.base / "w"

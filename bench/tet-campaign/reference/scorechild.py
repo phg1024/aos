@@ -10,7 +10,8 @@ pickles; exactly one layout's arrays and meta, either Part 1's (density float32 
 color "tet") or decision 25's reference (vertex_log_density float32 [V] within [-30, 30] and vertex_sh float32
 [V, 4, 3], meta density and color "vertex"), for the mesh's T tets and V vertices, all finite; the format, and the
 recipe (unless null) and the mesh's hash as frozen. Then tetloop.evaluate with tetref (float32, as the sizing scored), and <out>/scores.json:
-{"psnr", "ssim", "views", "psnr_per_view"}. Exit status: 0 scored, 3 the model was refused, 1 failed.
+{"psnr", "ssim", "views", "psnr_per_view"}. Exit status: 0 scored, 3 the model was refused, 1 failed. On CUDA torch's
+allocator is capped at renderchild.POOL_MIB before tetref is imported, as the render child's is.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import renderchild  # noqa: E402
 import tetloop  # noqa: E402
 import tetmesh  # noqa: E402
 
@@ -76,6 +78,8 @@ def main(argv: list) -> int:
         (out / "refused.json").write_text(json.dumps({"reason": str(e)}) + "\n")
         print(f"scorechild: refused: {e}", file=sys.stderr)
         return 3
+    import torch
+    renderchild.cap_pool(torch, spec["device"], renderchild.POOL_MIB)  # torch's pool under the card's guard
     import tetref
     scores = tetloop.evaluate(tetref, Path(spec["scene_dir"]), Path(spec["mesh"]), Path(spec["model"]), spec["split"],
                               spec["device"], spec.get("views"))

@@ -1,4 +1,5 @@
-"""Tests for reference/gatefit.py, fitrun.py and scorechild.py's model checks. numpy only.
+"""Tests for reference/gatefit.py, fitrun.py and scorechild.py's model checks. numpy only, but for
+ScoreChildPoolTest: the real scorechild on the CPU with torch (the tet env), for its pool cap.
 
 A stub stands in for the interpreter that runs tetloop.py and scorechild.py: it reads what it should do
 from mode.json beside it (fitrun clears the child's environment), writes checkpoints and a real-format
@@ -12,6 +13,7 @@ the subreaper and the leftover check need Linux and /proc and are tested where t
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -37,6 +39,8 @@ import gatefit  # noqa: E402
 import scorechild  # noqa: E402
 import tetloop  # noqa: E402
 import tetmesh  # noqa: E402
+
+HAVE_TORCH = importlib.util.find_spec("torch") is not None
 
 STUB = f"""#!{sys.executable}
 import json, os, signal, sys, time
@@ -582,6 +586,63 @@ class FreezeTest(Tmp):
     def test_threshold_rule(self):
         t = gatefit.thresholds([{"psnr": p, "ssim": 0.9} for p in (30.0, 30.6, 29.4)])
         self.assertAlmostEqual(t["psnr_min"], 30.0 - 3 * 0.6)
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU")
+class ScoreChildPoolTest(Tmp):
+    """scorechild.main in process on a tiny scene: torch's pool is capped before the reference renders, and the
+    scores are those of the child with no cap at all (on the card the cap is the allocator's setting alone)."""
+
+    def setUp(self):
+        super().setUp()
+        import math
+        from PIL import Image
+        self.mesh = tetmesh.build(40, seed=0, extent=1.5)
+        mesh_path, scene, model = self.base / "mesh.npz", self.base / "scene", self.base / "model.npz"
+        tetmesh.save(self.mesh, mesh_path)
+        rng = np.random.default_rng(3)
+        (scene / "test").mkdir(parents=True)
+        frames = []
+        for k in range(2):
+            a, el = math.pi * k, 0.45
+            pos = 4.0 * np.array([math.cos(el) * math.cos(a), math.cos(el) * math.sin(a), math.sin(el)])
+            back = pos / np.linalg.norm(pos)
+            right = np.cross([0.0, 0.0, 1.0], back)
+            right /= np.linalg.norm(right)
+            c2w = np.eye(4)
+            c2w[:3, 0], c2w[:3, 1], c2w[:3, 2], c2w[:3, 3] = right, np.cross(back, right), back, pos
+            Image.fromarray(rng.integers(0, 256, (16, 16, 4), dtype=np.uint8), "RGBA").save(scene / "test" / f"r_{k}.png")
+            frames.append({"file_path": f"./test/r_{k}", "transform_matrix": c2w.tolist()})
+        (scene / "transforms_test.json").write_text(json.dumps({"camera_angle_x": 0.69, "frames": frames}))
+        recipe = dict(tetloop.RECIPE, size=16)
+        T = len(self.mesh.tets)
+        tetloop.save_model(model, {"density": rng.normal(0.5, 1.0, T), "sh": rng.normal(0.0, 0.5, (T, 4, 3))},
+                           {"recipe": recipe, "mesh_sha256": self.mesh.meta["sha256"]})
+        self.spec = {"model": str(model), "mesh": str(mesh_path), "scene_dir": str(scene), "split": "test",
+                     "views": None, "device": "cpu", "recipe": recipe, "mesh_sha256": self.mesh.meta["sha256"],
+                     "max_bytes": gatefit.model_bytes(T)}
+
+    def score(self, name: str) -> bytes:
+        out = self.base / name
+        out.mkdir()
+        self.assertEqual(scorechild.main([json.dumps(dict(self.spec, out=str(out)))]), 0)
+        return (out / "scores.json").read_bytes()
+
+    def test_the_pool_is_capped_and_the_scores_do_not_change(self):
+        import renderchild
+        events, cap_pool, evaluate = [], renderchild.cap_pool, tetloop.evaluate
+        with mock.patch.object(renderchild, "cap_pool",
+                               side_effect=lambda *a: events.append("cap") or cap_pool(*a)) as cap, \
+                mock.patch.object(tetloop, "evaluate",
+                                  side_effect=lambda *a, **k: events.append("evaluate") or evaluate(*a, **k)):
+            capped = self.score("capped")
+        self.assertEqual(events, ["cap", "evaluate"])  # set once, before the reference renders
+        self.assertEqual(cap.call_args.args[1:], ("cpu", renderchild.POOL_MIB))
+        with mock.patch.object(renderchild, "cap_pool", return_value=None) as none:
+            plain = self.score("plain")
+        none.assert_called_once()
+        self.assertEqual(capped, plain)
+        self.assertEqual(json.loads(capped)["views"], 2)
 
 
 class CandidateRefusalsTest(unittest.TestCase):

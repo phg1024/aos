@@ -19,7 +19,8 @@ of the random linear functional sum(cotangent * image)), and, for a job with a t
 and sh_train (the gradients of the training loss, tetloop's L1 and SSIM against the target).
 <out>/results.json records, per variant and job, an error if the renderer raised, and whether the
 inputs (params, mesh) were unchanged after the call. Every mesh is prepared once per variant and
-reused by its jobs in order, as a fit does; each camera has two jobs with different params.
+reused by its jobs in order, as a fit does; each camera has two jobs with different params. On CUDA torch's
+allocator is capped at renderchild.POOL_MIB before the renderer is imported, as the render child's is.
 
 A fault is a simulated bad candidate for the calibration's detection check: "sh_degree0" (the SH
 linear terms dropped), "skip_pixels" (every second pixel left out of the backward),
@@ -41,6 +42,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import renderchild  # noqa: E402
 import tetmesh  # noqa: E402
 
 TETREF_OPTIONS = ("chunk_rows", "sort", "scan", "stop_below")
@@ -150,6 +152,7 @@ def main(argv: list) -> int:
     import torch
 
     spec = json.loads(argv[0])
+    renderchild.cap_pool(torch, spec["device"], renderchild.POOL_MIB)  # torch's pool under the card's guard
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import tetloop
     inputs, out = Path(spec["inputs"]), Path(spec["out"])
