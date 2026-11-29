@@ -22,7 +22,13 @@ params: {"density": [T] raw densities, "sh": [T, 4, 3]}, or a vertex density, {"
    float32 stays accurate (the 2080 Ti runs float64 at 1/32 of float32).
 The bands are the chunks: a band's candidate pairs are built, intersected and composited, and only
 its surviving segments stay in the graph. chunk_rows is the reference's one size knob; the freeze
-sets it to the fastest value that fits, and records it.
+sets it to the fastest value that fits, and records it. pair_budget bounds a band's working set: the
+frame is cut into bands of chunk_rows rows as before, and a band whose candidate pairs (counted per row
+from the screen boxes, row_pairs) pass pair_budget is cut again, from its top, into bands of at most
+pair_budget pairs each (a row over it alone). A frame whose bands all keep within the budget is cut
+exactly as before, so its image is bit for bit the same; a cut band's pixels have the same segments in
+the same order, and only the float64 scan's running sum (and the key sort's quantization, relative to
+a band's largest entry) round differently. The cuts depend only on the mesh and the camera.
 """
 
 from __future__ import annotations
@@ -34,6 +40,16 @@ import torch
 from . import spec
 
 CHUNK_ROWS = 64
+# Candidate pairs per band at most (bands()); None: fixed bands only. A band's working set is about 165 bytes a pair in
+# float32 no_grad, either layout (measured on the CPU, one 96-row band of 1.3M pairs: band_pairs's indices and
+# segments()'s normals, n . d and b - n . o), on top of the mesh, its colours and the screen boxes. On the 2080 Ti,
+# ficus (5.96M tets, 400 x 400) peaked at 3.2 to 3.9 GiB allocated on its test and ring poses (about 36M pairs a
+# frame; by the estimate above about 2.4 GiB of that is not the band's) and went past the 8000 MiB guard on a near
+# pose of 98M pairs. 16M pairs, about 2.5 GiB of band, should keep a band's peak near 5 GiB allocated and leave the
+# test and ring poses' bands uncut (tests/tetref_bands.py lists each pose's bands on the node). With autograd the
+# segments that survive stay in the graph whatever the bands, so the budget bounds only the forward's transient
+# pairs (distillchild bounds its graph with its own row bands).
+PAIR_BUDGET = 16_000_000
 # The variants the sizing job times (order(), log_transmittance_*); the freeze keeps the fastest
 # whose images match.
 # s1 (20k points, 400 px): the key sort saved about 2% of a step (317 against 325 ms); the float32 scan
@@ -189,6 +205,40 @@ def order(pix, t_in, sort: str = "two"):
     raise ValueError(f"sort is two or key, not {sort!r}")
 
 
+def row_pairs(c0, c1, r0, r1, H: int):
+    """The candidate pairs of each pixel row [H], as band_pairs counts them: each tet's box width over its rows,
+    from a difference array on the boxes' device (integers, so the same on every run), as Python ints."""
+    width = c1 - c0 + 1
+    w = torch.where((width > 0) & (r1 >= r0), width, torch.zeros_like(width))
+    diff = torch.zeros(H + 1, dtype=torch.long, device=c0.device)
+    diff.index_add_(0, r0.clamp(max=H), w)
+    diff.index_add_(0, (r1 + 1).clamp(min=0, max=H), -w)
+    return torch.cumsum(diff, 0)[:H].tolist()
+
+
+def bands(c0, c1, r0, r1, H: int, chunk_rows: int, pair_budget: int | None = None) -> list:
+    """[(row0, row1)]: the frame's bands of chunk_rows rows; with pair_budget, each band holding more candidate pairs
+    than that is cut, from its top, into bands of at most pair_budget pairs (a row over the budget is a band of its
+    own). Bands within the budget are never moved or joined."""
+    fixed = [(row0, min(row0 + chunk_rows, H)) for row0 in range(0, H, chunk_rows)]
+    if pair_budget is None:
+        return fixed
+    per_row = row_pairs(c0, c1, r0, r1, H)
+    out = []
+    for row0, row1 in fixed:
+        if sum(per_row[row0:row1]) <= pair_budget:
+            out.append((row0, row1))
+            continue
+        start, held = row0, 0
+        for row in range(row0, row1):
+            if row > start and held + per_row[row] > pair_budget:
+                out.append((start, row))
+                start, held = row, 0
+            held += per_row[row]
+        out.append((start, row1))
+    return out
+
+
 def runs(pix):
     """For pixel-ordered segments: which are the first of their pixel, and each one's run number."""
     first = torch.ones_like(pix, dtype=torch.bool)
@@ -304,7 +354,7 @@ def colour_weights(lam):
 
 
 def render_vertex(mesh: dict, params: dict, camera: dict, background: float = spec.BACKGROUND,
-                  chunk_rows: int = CHUNK_ROWS, sort: str = SORT):
+                  chunk_rows: int = CHUNK_ROWS, sort: str = SORT, pair_budget: int | None = PAIR_BUDGET):
     """[H, W, 3] of a vertex-density model (spec.py): render()'s bands, pairs, segments, order and float64 scan, each
     segment's tau from its end logs; with "vertex_sh" each end's colour from colour_weights and the segment adding
     T [c_in (A - B) + c_out B], A and B linear_segment's of its tau (the "const" term)."""
@@ -316,9 +366,10 @@ def render_vertex(mesh: dict, params: dict, camera: dict, background: float = sp
     origin, dirs, w2c, K = camera_rays(camera, dtype, device)
     c0, c1, r0, r1 = screen_boxes(mesh, w2c, K, W, H)
     rgb = colors(mesh, sh, origin) if kind == "tet" else corner_colors(mesh, params, "vertex", origin)
-    bands = []
-    for row0 in range(0, H, chunk_rows):
-        row1 = min(row0 + chunk_rows, H)
+    with torch.no_grad():
+        cuts = bands(c0, c1, r0, r1, H, chunk_rows, pair_budget)
+    images = []
+    for row0, row1 in cuts:
         n_pixels = (row1 - row0) * W
         with torch.no_grad():
             pix, tet = band_pairs(c0, c1, r0, r1, row0, row1, W)
@@ -344,8 +395,8 @@ def render_vertex(mesh: dict, params: dict, camera: dict, background: float = sp
                    + (trans * B).to(dtype)[:, None] * c_out)
         image = torch.zeros(n_pixels, 3, dtype=dtype, device=device).index_add(0, pix, seg)
         left = torch.zeros(n_pixels, dtype=total.dtype, device=device).index_add(0, pix[first], total)
-        bands.append(image + background * torch.exp(-left).to(dtype)[:, None])
-    return torch.cat(bands).reshape(H, W, 3)
+        images.append(image + background * torch.exp(-left).to(dtype)[:, None])
+    return torch.cat(images).reshape(H, W, 3)
 
 
 def _tick(profile: dict | None, stage: str) -> None:
@@ -362,18 +413,18 @@ def _tick(profile: dict | None, stage: str) -> None:
 
 def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACKGROUND,
            chunk_rows: int = CHUNK_ROWS, sort: str = SORT, scan: str = SCAN, profile: dict | None = None,
-           stop_below: float | None = None):
+           stop_below: float | None = None, pair_budget: int | None = PAIR_BUDGET):
     """[H, W, 3] in params' dtype and device. params: "density" [T] and one color layout (spec.py):
     "sh" [T, 4, 3], "corner_sh" [T, 4, 4, 3] or "vertex_sh" [V, 4, 3]. sort and scan pick the variants (order(), the two
     log_transmittance functions); profile, a dict, collects seconds per stage (rays, candidates,
     segments, sort, composite), synchronizing the card between stages, so only for measuring, and the
-    frame's candidate_pairs and hit_segments. stop_below is gradcheck's early-termination probe
+    frame's candidate_pairs, hit_segments and bands. pair_budget is bands()'s (None: fixed bands of chunk_rows). stop_below is gradcheck's early-termination probe
     (composite()); the reference itself composites every segment. A vertex density (spec.density_layout) renders
     through render_vertex: the float64 scan, every segment, no profile."""
     if spec.density_layout(params) == "vertex":
         if scan != "float64" or profile is not None or stop_below is not None:
             raise ValueError("a vertex density renders with the float64 scan, unprofiled, every segment")
-        return render_vertex(mesh, params, camera, background, chunk_rows, sort)
+        return render_vertex(mesh, params, camera, background, chunk_rows, sort, pair_budget)
     density = params["density"]
     kind = spec.color_kind(params)
     dtype, device = density.dtype, density.device
@@ -383,10 +434,13 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
     c0, c1, r0, r1 = screen_boxes(mesh, w2c, K, W, H)
     sigma = torch.nn.functional.softplus(density)
     rgb = colors(mesh, params["sh"], origin) if kind == "tet" else corner_colors(mesh, params, kind, origin)
+    with torch.no_grad():
+        cuts = bands(c0, c1, r0, r1, H, chunk_rows, pair_budget)
+    if profile is not None:
+        profile["bands"] = profile.get("bands", 0) + len(cuts)
     _tick(profile, "rays")
-    bands = []
-    for row0 in range(0, H, chunk_rows):  # the chunks: bands of pixel rows
-        row1 = min(row0 + chunk_rows, H)
+    images = []
+    for row0, row1 in cuts:  # the chunks: bands of pixel rows
         with torch.no_grad():
             pix, tet = band_pairs(c0, c1, r0, r1, row0, row1, W)
             _tick(profile, "candidates")
@@ -398,9 +452,9 @@ def render(mesh: dict, params: dict, camera: dict, background: float = spec.BACK
             pix, tet, t_in, length = pix[hit], tet[hit], t_in[hit], length[hit]
             lam = plane_barycentrics(mesh, tet, t_in, length, planes[0][hit], planes[1][hit]) if linear else None
             _tick(profile, "segments")
-        bands.append(composite(pix - row0 * W, t_in, length, tet, sigma, rgb, (row1 - row0) * W, background,
+        images.append(composite(pix - row0 * W, t_in, length, tet, sigma, rgb, (row1 - row0) * W, background,
                                sort, scan, profile, lam, stop_below))
     if profile is not None:
         profile.pop("start", None)
         profile.pop("_last", None)
-    return torch.cat(bands).reshape(H, W, 3)
+    return torch.cat(images).reshape(H, W, 3)

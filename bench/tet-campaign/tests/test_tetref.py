@@ -353,8 +353,9 @@ class VectorizedTest(unittest.TestCase):
         mesh, raw, sh, cam = random_case(3)
         profile = {}
         self.render(mesh.vertices, mesh.tets, raw, sh, cam, chunk_rows=3, profile=profile)
-        self.assertEqual(sorted(profile), ["candidate_pairs", "candidates", "composite", "hit_segments", "rays",
-                                           "segments", "sort"])
+        self.assertEqual(sorted(profile), ["bands", "candidate_pairs", "candidates", "composite", "hit_segments",
+                                           "rays", "segments", "sort"])
+        self.assertEqual(profile["bands"], 3)  # 7 rows at 3 a band, far within the pair budget
         self.assertTrue(all(v >= 0 for v in profile.values()))
         self.assertGreater(profile["hit_segments"], 0)
         self.assertGreaterEqual(profile["candidate_pairs"], profile["hit_segments"])
@@ -603,13 +604,221 @@ class VertexDensityVectorizedTest(unittest.TestCase):
                 self.tetref.render(prepared, p, cam, **kw)
 
 
+def busy_case(seed: int = 4, points: int = 300, size: int = 24):
+    """random_case's model on a mesh of many tets, seen close: thousands of candidate pairs a row."""
+    mesh, raw, sh, cam = random_case(seed, points=points, size=size)
+    cam = look_at(np.array([2.2, 1.3, 1.0]), size, focal=size * 1.2)
+    return mesh, raw, sh, cam
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+class PairBudgetTest(unittest.TestCase):
+    """bands(): a band over pair_budget candidate pairs is cut; within it nothing moves."""
+
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        import tetref
+        from tetref import vectorized
+        cls.torch, cls.tetref, cls.V = torch, tetref, vectorized
+
+    def boxes(self, mesh, cam, dtype=None):
+        torch = self.torch
+        prepared = self.tetref.prepare(mesh.vertices, mesh.tets, dtype=dtype or torch.float64)
+        W, H = cam["width"], cam["height"]
+        boxes = self.V.screen_boxes(prepared, torch.as_tensor(cam["w2c"]), torch.as_tensor(cam["K"]), W, H)
+        return prepared, boxes
+
+    def test_row_pairs_count_what_band_pairs_builds(self):
+        mesh, _, _, cam = busy_case()
+        _, (c0, c1, r0, r1) = self.boxes(mesh, cam)
+        H, W = cam["height"], cam["width"]
+        per_row = self.V.row_pairs(c0, c1, r0, r1, H)
+        self.assertGreater(min(per_row[4:-4]), 1000)  # busy rows
+        for row0, row1 in ((0, H), (0, 1), (5, 9), (H - 3, H), (11, 12)):
+            pix, _ = self.V.band_pairs(c0, c1, r0, r1, row0, row1, W)
+            self.assertEqual(len(pix), sum(per_row[row0:row1]), (row0, row1))
+
+    def test_the_cuts(self):
+        mesh, _, _, cam = busy_case()
+        _, (c0, c1, r0, r1) = self.boxes(mesh, cam)
+        H = cam["height"]
+        per_row = self.V.row_pairs(c0, c1, r0, r1, H)
+        fixed = [(a, min(a + 8, H)) for a in range(0, H, 8)]
+        self.assertEqual(self.V.bands(c0, c1, r0, r1, H, 8, None), fixed)
+        self.assertEqual(self.V.bands(c0, c1, r0, r1, H, 8, max(sum(per_row[a:b]) for a, b in fixed)), fixed)
+        for budget in (1, max(per_row) // 2, max(per_row), 3 * max(per_row), sum(per_row[8:16]) - 1):
+            with self.subTest(budget=budget):
+                cuts = self.V.bands(c0, c1, r0, r1, H, 8, budget)
+                self.assertEqual(cuts, self.V.bands(c0, c1, r0, r1, H, 8, budget))  # the same every time
+                self.assertEqual([a for a, _ in cuts][0], 0)
+                self.assertEqual([b for _, b in cuts][-1], H)
+                self.assertTrue(all(b == c for (_, b), (c, _) in zip(cuts, cuts[1:])))  # contiguous, in order
+                for a, b in cuts:
+                    held = sum(per_row[a:b])
+                    self.assertTrue(held <= budget or b - a == 1, (a, b, held))  # a row over budget alone
+                    self.assertEqual(a // 8, (b - 1) // 8)  # never across a fixed band's edge
+                for a, b in fixed:  # a fixed band within the budget is kept whole
+                    if sum(per_row[a:b]) <= budget:
+                        self.assertIn((a, b), cuts)
+                    else:
+                        self.assertNotIn((a, b), cuts)
+        self.assertEqual(self.V.bands(c0, c1, r0, r1, H, 8, 1), [(r, r + 1) for r in range(H)])
+
+    def test_within_the_budget_the_images_are_bit_for_bit_the_same(self):
+        torch = self.torch
+        mesh, raw, sh, cam = busy_case()
+        prepared, (c0, c1, r0, r1) = self.boxes(mesh, cam, torch.float32)
+        per_row = self.V.row_pairs(c0, c1, r0, r1, cam["height"])
+        self.assertLess(sum(per_row), self.V.PAIR_BUDGET)
+        _, vlog, vsh, _ = vertex_case(4, "vertex", points=300, size=24)
+        for params in ({"density": torch.as_tensor(raw, dtype=torch.float32),
+                        "sh": torch.as_tensor(sh, dtype=torch.float32)},
+                       {"vertex_log_density": torch.as_tensor(vlog, dtype=torch.float32),
+                        "vertex_sh": torch.as_tensor(vsh, dtype=torch.float32)}):
+            with self.subTest(layout=sorted(params)[0]):
+                fixed = self.tetref.render(prepared, params, cam, pair_budget=None)
+                default = self.tetref.render(prepared, params, cam)
+                exact = self.tetref.render(prepared, params, cam, pair_budget=sum(per_row))
+                self.assertEqual(fixed.numpy().tobytes(), default.numpy().tobytes())
+                self.assertEqual(fixed.numpy().tobytes(), exact.numpy().tobytes())
+
+    def test_cut_bands_differ_only_by_rounding(self):
+        # One fixed band holds the whole frame; a budget of a seventh of it cuts it into about seven.
+        torch = self.torch
+        mesh, raw, sh, cam = busy_case()
+        _, vlog, vsh, _ = vertex_case(4, "vertex", points=300, size=24)
+        H = cam["height"]
+        for dtype, atol in ((torch.float32, 1e-5), (torch.float64, 1e-12)):
+            prepared, (c0, c1, r0, r1) = self.boxes(mesh, cam, dtype)
+            budget = sum(self.V.row_pairs(c0, c1, r0, r1, H)) // 7
+            self.assertGreaterEqual(len(self.V.bands(c0, c1, r0, r1, H, 64, budget)), 7)
+            for params in ({"density": torch.as_tensor(raw, dtype=dtype), "sh": torch.as_tensor(sh, dtype=dtype)},
+                           {"vertex_log_density": torch.as_tensor(vlog, dtype=dtype),
+                            "vertex_sh": torch.as_tensor(vsh, dtype=dtype)}):
+                with self.subTest(dtype=str(dtype), layout=sorted(params)[0]):
+                    whole = self.tetref.render(prepared, params, cam, chunk_rows=64, pair_budget=None).numpy()
+                    cut = self.tetref.render(prepared, params, cam, chunk_rows=64, pair_budget=budget).numpy()
+                    self.assertGreater(np.abs(whole - 1.0).max(), 0.05)  # something was drawn
+                    np.testing.assert_allclose(cut, whole, rtol=0, atol=atol)
+
+    def test_cut_bands_keep_the_gradients(self):
+        torch = self.torch
+        mesh, raw, sh, cam = busy_case(points=60, size=12)
+        prepared, (c0, c1, r0, r1) = self.boxes(mesh, cam)
+        budget = sum(self.V.row_pairs(c0, c1, r0, r1, cam["height"])) // 5
+        weights = torch.as_tensor(np.random.default_rng(3).normal(size=(12, 12, 3)))
+        grads = []
+        for pb in (None, budget):
+            d = torch.as_tensor(raw).requires_grad_()
+            s_ = torch.as_tensor(sh).requires_grad_()
+            (self.tetref.render(prepared, {"density": d, "sh": s_}, cam, chunk_rows=64, pair_budget=pb)
+             * weights).sum().backward()
+            grads.append((d.grad.numpy(), s_.grad.numpy()))
+        for a, b in zip(*grads):
+            np.testing.assert_allclose(a, b, rtol=0, atol=1e-12)
+
+
+@unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+class BandsToolTest(unittest.TestCase):
+    """tests/tetref_bands.py on a tiny scene on the CPU: its lines and summary, and the timing fields."""
+
+    def setUp(self):
+        import json
+        import tempfile
+        from PIL import Image
+        sys.path.insert(0, str(CAMPAIGN / "tests"))
+        import tetloop
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self.tmp.name)
+        mesh = tetmesh.build(40, seed=0, extent=1.0)
+        tetmesh.save(mesh, tmp / "mesh.npz")
+        rng = np.random.default_rng(0)
+        V = len(mesh.vertices)
+        tetloop.save_model(tmp / "model.npz", {"vertex_log_density": rng.normal(0, 1, V),
+                                               "vertex_sh": rng.normal(0, 0.3, (V, 4, 3))},
+                           {"recipe": dict(tetloop.RECIPE, size=400), "mesh_sha256": mesh.meta["sha256"]})
+        (tmp / "test").mkdir()
+        frames = []
+        for k in range(2):
+            a = math.pi * k
+            pos = 4.0 * np.array([math.cos(0.45) * math.cos(a), math.cos(0.45) * math.sin(a), math.sin(0.45)])
+            back = pos / np.linalg.norm(pos)
+            right = np.cross([0.0, 0.0, 1.0], back)
+            right /= np.linalg.norm(right)
+            m = np.eye(4)
+            m[:3, 0], m[:3, 1], m[:3, 2], m[:3, 3] = right, np.cross(back, right), back, pos
+            Image.fromarray(np.zeros((8, 8, 4), np.uint8), "RGBA").save(tmp / "test" / f"r_{k}.png")
+            frames.append({"file_path": f"./test/r_{k}", "transform_matrix": m.tolist()})
+        (tmp / "transforms_test.json").write_text(json.dumps({"camera_angle_x": 0.69, "frames": frames}))
+        self.scene = f"lego:{tmp / 'mesh.npz'}:{tmp / 'model.npz'}:{tmp}"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_tool(self, *argv):
+        import contextlib
+        import io
+        import json
+        import tetref_bands
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = tetref_bands.main(["--scene", self.scene, *argv])
+        return code, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_lines_and_summary(self):
+        code, lines = self.run_tool("--views", "2")
+        self.assertEqual(code, 0)
+        *rows, summary = lines
+        self.assertEqual([r["class"] for r in rows[:2]], ["test", "test"])
+        self.assertEqual(summary["poses"], len(rows))
+        self.assertEqual((summary["set"], summary["cut"], summary["timed_classes_cut"]), ("guardcal", [], []))
+        for r in rows:
+            self.assertEqual((r["cut"], r["cut_max"]), (False, r["fixed_max"]))
+            self.assertLessEqual(r["fixed_max"], r["pairs"])
+        # A budget under a test pose's largest band cuts it: exit 1, and the pose is named.
+        budget = rows[0]["fixed_max"] - 1
+        code, lines = self.run_tool("--views", "2", "--budget", str(budget))
+        self.assertEqual(code, 1)
+        self.assertIn(0, lines[-1]["timed_classes_cut"])
+        self.assertLessEqual(lines[0]["cut_max"], budget)
+        self.assertGreater(lines[0]["bands"], rows[0]["bands"])
+
+    def test_the_timing_fields(self):
+        import tetref_bands
+        args = tetref_bands.build_parser().parse_args(["--scene", self.scene, "--set", "test", "--repeats", "1"])
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            report = tetref_bands.survey(args, "cpu", True)
+        self.assertTrue(report["passed"])
+        for r in report["rows"]:
+            self.assertGreater(r["frame_s"], 0)
+            self.assertAlmostEqual(r["row_pairs_share"], r["row_pairs_s"] / r["frame_s"], places=3)
+        self.assertEqual(report["summary"]["row_pairs_share_max"], max(r["row_pairs_share"] for r in report["rows"]))
+
+    def test_time_needs_out_and_a_cap(self):
+        import tetref_bands
+        for argv in (["--time"], ["--time", "--out", "x.json", "--cap-mib", "9000"]):
+            with contextlib_quiet():
+                self.assertEqual(tetref_bands.main(["--scene", self.scene, *argv]), 2)
+
+
+def contextlib_quiet():
+    import contextlib
+    import io
+    return contextlib.redirect_stderr(io.StringIO())
+
+
 class NoTetLoopTest(unittest.TestCase):
     def test_the_only_loops_are_over_faces_and_bands(self):
         tree = ast.parse((CAMPAIGN / "reference" / "tetref" / "vectorized.py").read_text())
         loops = [n for n in ast.walk(tree) if isinstance(n, (ast.For, ast.While, ast.comprehension))]
-        # prepare's loop and generator over a tet's 4 faces, and render's and render_vertex's loops over the bands.
+        # prepare's loop and generator over a tet's 4 faces; bands()'s over the fixed bands and a cut band's rows;
+        # render's and render_vertex's over the bands.
         iters = sorted(ast.unparse(n.iter) for n in loops)
-        self.assertEqual(iters, ["range(0, H, chunk_rows)", "range(0, H, chunk_rows)", "range(4)", "range(4)"])
+        self.assertEqual(iters, ["cuts", "cuts", "fixed", "range(0, H, chunk_rows)", "range(4)", "range(4)",
+                                 "range(row0, row1)"])
 
 
 if __name__ == "__main__":
