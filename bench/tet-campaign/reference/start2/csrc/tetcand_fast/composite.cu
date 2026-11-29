@@ -186,8 +186,17 @@ __global__ void composite_kernel(const int *__restrict__ counts, const int *__re
     }
     __syncthreads();
     // sh[w] now holds the depth before warp w, so this thread's chunk starts there plus the depth of
-    // this warp's lower lanes.
-    float before = __fadd_rn(sh[tid >> 5], incl - part);
+    // this warp's lower lanes: the inclusive sum of the lane below, taken as it is. It used to be incl - part,
+    // which cancels when this thread's own part dwarfs what lies before it - the reference's vertex fits have
+    // segments of tau 1e6-1e8 (an exp(30) corner over a long chord), and at 1e8 a float32 ulp is 8, so the
+    // depth in front, a few units, came out as 0 or 8 and the chunk's segments ahead of the opaque one were
+    // weighted by e^(+-several) (the S6 card test's lego and ship misses, up to 0.2; dump_start2 showed the
+    // card's slots composited sequentially giving the reference renderer's pixel exactly).
+    float excl = __shfl_up_sync(0xffffffffu, incl, 1);
+    if (lane == 0) {
+        excl = 0.0f;
+    }
+    float before = __fadd_rn(sh[tid >> 5], excl);
     __syncthreads();  // sh is reused below for the per-warp maxima: every warp must have read its
     // carry first, or a fast warp's keep would overwrite a slow warp's carry.
     // The weights and the colour, and the depth the walk reached before it stopped.

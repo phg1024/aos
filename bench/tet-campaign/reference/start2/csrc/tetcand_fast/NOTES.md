@@ -201,8 +201,8 @@ vertex=(log densities, vertex colours))` and renders any band the card flags (or
 run) with `vertex_band`. `vertex_band` is tetref's render_vertex band, line for line.
 
 What the walk does differently (candidates.cu, `tet_walk<true>`): the rows, the hull spans, the plane test
-and the slot each hit takes are the per-tet walk's (the plane test with an exact second pass, below). Per
-tet it also loads a `Corners` once: the four faces' heights, the four corners' log densities clamped to
+and the slot each hit takes are the per-tet walk's. Per tet it also loads a `Corners` once: the
+reciprocals of the four faces' heights, the four corners' log densities clamped to
 [-30, 30], and the corners' RGB at this frame's view directions (`vectorized.vertex_rgb`, computed per
 frame from the vertex SH, [V, 4] so a corner is one float4). `segment<true>` also leaves the four n . d.
 Then per hit, `vertex_hit` finds the barycentrics at the entry and the exit, (room_i - t nd_i) / h_i, and
@@ -242,18 +242,22 @@ The first card test (S6, edc3e51, 2026-11-28; tests/card_start2.py on the four r
 tets, 10 poses each, against tetref): no band flagged, NVML peak 5368 MiB, 3.3-4.9x tetref's frame time on the
 vertex rows. Ficus passed every row; lego and ship missed renderdiff's max_abs 0.04 on a handful of pixels
 (bad_fraction about 3e-5; up to 0.2 on ship) on every vertex row and never on the per-tet bake; and four rows of
-both layouts repeated only to 3-7e-6, over the 1e-6 bar. Two causes, and the two changes:
-  - The entry. The walk's plane test divided with __fdividef, a couple of ulps from the PyTorch path's
-    correctly rounded room / nd. The per-tet layout does not care where a segment starts to that precision, but
-    the vertex layout's barycentric (room - t nd) / h cancels at the entry face: in a sliver tet an ulp of t is
-    ulp(t) / h of barycentric, which at the reference's steep log densities changes tau many times over and can
-    flip colour_weights' slack branch. `segment<true>` now recomputes every hit, and every pair the fast
-    division finds within 1e-5 of one, with __fdiv_rn and judges it on that; vertex_hit divides by h instead of
-    multiplying by its reciprocal and rounds its products and sums singly, as the PyTorch path does. The per-tet
-    walk keeps the fast division.
+both layouts repeated only to 3-7e-6, over the 1e-6 bar. tests/dump_start2.py read the card's own slots back
+for the worst pixels and listed them against tetref's segments: every slot matched (entries within 5 ulps, no
+segment's contribution off by more than 1.4e-4), and those slots composited sequentially gave tetref's pixel
+exactly. The walk was right; the composite was not. Two causes, and the two changes:
+  - The scan. A thread's chunk started after incl - part, its lane's inclusive sum less its own part. The
+    vertex fits put segments of tau 1e6-1e8 into a run (an exp(30) corner over a long chord), and a float32 ulp
+    at 1e8 is 8, so when a thread's part held one of those, the depth in front of it - a few units - came out
+    as 0 or 8, and the chunk's segments ahead of the opaque one were weighted by e^(+-several). The chunk now
+    starts after the lane below's inclusive sum, taken as it is (__shfl_up_sync), which adds and never
+    subtracts. The per-tet bake's densities are means of the corners' logs, so it rarely has such taus.
   - The tie order. The sort keyed on the entry alone, and a pixel's slots come in the order the walk's atomics
     hand them out, so exactly tied entries (a ray through an edge or a vertex) were summed in a run-dependent
-    order. Both kernels now sort by (entry, tet), a total order and the reference's own tie order, so a frame
-    is the same on every run. That is why the vertex walk writes o_tet again.
+    order: the dump found one or two tied entries, in a different slot order between two runs, at every pixel
+    that repeated differently. Both kernels now sort by (entry, tet), a total order and the reference's own
+    tie order, so a frame is the same on every run. That is why the vertex walk writes o_tet again.
+The walk itself is unchanged (the fast division stays: its entries' couple of ulps showed nowhere near the
+tolerance).
 The cull sweep (1e-3, 1e-4, 1e-5, 0) kept 99.3-99.7% of the tets at 1e-3 and saved 2-3% of the frame time
 over no cull, and no threshold fixed a miss, so CULL_TAU_VERTEX is 0.

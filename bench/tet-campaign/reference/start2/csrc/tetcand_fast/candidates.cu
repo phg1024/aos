@@ -81,15 +81,7 @@ __device__ __forceinline__ Planes planes_of(const int tet, const float *__restri
 // no length is no hit.
 //
 // With ND (the vertex layout's walk) the four n . d are also left in nd_out, for the barycentrics at the
-// segment's two ends, and a pair the fast division finds within kNearHit of a hit has its entry and exit
-// recomputed with the correctly rounded division (__fdiv_rn), the PyTorch path's own room / nd, and is judged on
-// those: the barycentric (room - t n . d) / h cancels at the entry face, so in a sliver tet (h small) the fast
-// division's couple of ulps of entry move it by ulp(t) / h - enough, at the reference's steep log densities, to
-// change a segment's tau many times over and to flip colour_weights' slack branch (the S6 card test: lego and
-// ship missed by up to 0.2 on a handful of pixels; the per-tet layout does not care where a segment starts). The
-// per-tet walk takes ND = false and is exactly what it was.
-constexpr float kNearHit = 1e-5f;  // segment<true>: the fast division's margin before the exact pass
-
+// segment's two ends; the per-tet walk takes ND = false and is exactly what it was.
 template <bool ND>
 __device__ __forceinline__ bool segment(const Planes &p, const float dx, const float dy, const float dz,
                                         float *t_in_out, float *len_out, float *nd_out) {
@@ -120,31 +112,7 @@ __device__ __forceinline__ bool segment(const Planes &p, const float dx, const f
     if (outside) {
         return false;
     }
-    float start = fmaxf(t_in, 0.0f);
-    if (ND) {
-        // __fdividef is within 2 ulps of the quotient (its sign exact), so a pair the exact division calls a hit
-        // has a fast exit past the fast entry less a few ulps of either: kNearHit (1e-5 of the larger) is well
-        // above that and lets few misses through to the exact pass, which then decides.
-        if (!(t_out + kNearHit * fmaxf(fabsf(t_out), start) > start)) {
-            return false;
-        }
-        t_in = -INFINITY;
-        t_out = INFINITY;
-#pragma unroll
-        for (int f = 0; f < 4; ++f) {
-            const float d = nd_out[f];
-            if (d == 0.0f) {
-                continue;  // judged above: a parallel face bounds nothing, and one outside already returned
-            }
-            const float ratio = __fdiv_rn(p.room[f], d);
-            if (d < 0.0f) {
-                t_in = fmaxf(t_in, ratio);
-            } else {
-                t_out = fminf(t_out, ratio);
-            }
-        }
-        start = fmaxf(t_in, 0.0f);
-    }
+    const float start = fmaxf(t_in, 0.0f);
     if (!(t_out > start)) {
         return false;
     }
@@ -155,8 +123,8 @@ __device__ __forceinline__ bool segment(const Planes &p, const float dx, const f
 
 // The vertex layout (the reference's: a log density per vertex, log-linear inside a tet, and degree-1 SH
 // per vertex, interpolated): what a tet's walk needs besides its planes, loaded once per tet and kept in
-// registers while its box is walked - the four faces' heights over their opposite vertices (barycentric i of
-// o + t d is (room_i - t nd_i) / h_i, plane_barycentrics, divided as it divides), the four corners'
+// registers while its box is walked - the reciprocals of the four faces' heights over their opposite
+// vertices (barycentric i of o + t d is (room_i - t nd_i) / h_i, plane_barycentrics), the four corners'
 // log densities clamped to [-kLogMax, kLogMax] (end_logs' clamp, before the interpolation), and the four
 // corners' RGB at this frame's view directions (corner_colors' vertex colours, computed per frame by
 // vectorized.vertex_rgb).
@@ -166,7 +134,7 @@ constexpr float kLamSlack = 0.25f;    // spec.LAM_SLACK
 constexpr float kSeriesBelow = 1e-2f; // spec.SERIES_BELOW
 
 struct Corners {
-    float h[4], lc[4], cr[4], cg[4], cb[4];
+    float inv_h[4], lc[4], cr[4], cg[4], cb[4];
 };
 
 __device__ __forceinline__ Corners corners_of(const int tet, const float *__restrict__ heights,
@@ -180,7 +148,7 @@ __device__ __forceinline__ Corners corners_of(const int tet, const float *__rest
     Corners c;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        c.h[k] = hh[k];
+        c.inv_h[k] = 1.0f / hh[k];
         // fminf/fmaxf would turn a NaN into a bound; the reference's clamp keeps it, and so does this.
         const float l = vlog[ii[k]];
         c.lc[k] = l > kLogMax ? kLogMax : (l < -kLogMax ? -kLogMax : l);
@@ -243,17 +211,15 @@ __device__ __forceinline__ void colour_weights(const float lam[4], float w[4]) {
 // composite's own float32 scan and its 1e-4 stop already allow.
 __device__ __forceinline__ void vertex_hit(const Planes &p, const Corners &c, const float nd[4], const float start,
                                            const float len, float *tau_out, float g[3]) {
-    // plane_barycentrics' and end_logs' operations, rounded as the PyTorch path rounds them (no fused multiply-add,
-    // the division correctly rounded): the barycentrics are the part a sliver tet amplifies.
     const float t_end = __fadd_rn(start, len);
     float lam_in[4], lam_out[4];
     float l_in = 0.0f, l_out = 0.0f;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        lam_in[k] = __fdiv_rn(__fsub_rn(p.room[k], __fmul_rn(start, nd[k])), c.h[k]);
-        lam_out[k] = __fdiv_rn(__fsub_rn(p.room[k], __fmul_rn(t_end, nd[k])), c.h[k]);
-        l_in = __fadd_rn(l_in, __fmul_rn(lam_in[k], c.lc[k]));
-        l_out = __fadd_rn(l_out, __fmul_rn(lam_out[k], c.lc[k]));
+        lam_in[k] = __fmul_rn(__fsub_rn(p.room[k], __fmul_rn(start, nd[k])), c.inv_h[k]);
+        lam_out[k] = __fmul_rn(__fsub_rn(p.room[k], __fmul_rn(t_end, nd[k])), c.inv_h[k]);
+        l_in += lam_in[k] * c.lc[k];
+        l_out += lam_out[k] * c.lc[k];
     }
     const float a = clamp_log(l_in), b = clamp_log(l_out);
     const float q = b - a;
@@ -413,10 +379,9 @@ __device__ __forceinline__ bool box_range(const int64_t *__restrict__ c0s, const
 // row0..row1 and width are uniform across the warp, and so is the row's span - hull_range reads only
 // the tet's own hull and the tet's own box - so every lane takes the same branches.
 //
-// VTX is the vertex layout's walk: the same rows, spans and slots (the plane test segment<true>'s), and per hit
-// the optical depth (in o_len) and the segment's own colour (o_g, three floats per slot) from vertex_hit instead
-// of the length; o_tet holds the tet in both, for the composite's tie order. VTX = false is the per-tet walk,
-// exactly as it was.
+// VTX is the vertex layout's walk: the same rows, spans, plane test and slots, and per hit the optical depth
+// (in o_len) and the segment's own colour (o_g, three floats per slot) from vertex_hit instead of the length;
+// o_tet holds the tet in both, for the composite's tie order. VTX = false is the per-tet walk, exactly as it was.
 template <bool VTX>
 __device__ __forceinline__ void tet_walk(const int tet, const Planes &p, const int64_t *__restrict__ c0s,
                                          const int64_t *__restrict__ c1s, const int64_t *__restrict__ r0s,

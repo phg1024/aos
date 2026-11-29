@@ -28,6 +28,16 @@ way in float32 (the reciprocal of the height), so a divergence can be told apart
 For a repeat pixel it compares the two captured runs: whether the slots hold the same (entry, o_len, g) multiset,
 how many entries are tied exactly, and whether the tied slots came in a different order.
 
+With --frames-out DIR it also saves, per target, start2's two frames and, from a third render with every band
+read back after its walk (SlotStats), each pixel's hit count, an order-free hash of its slots (entry, o_len and
+on the vertex layout g; not the tet, which an older vertex walk did not write) and whether two of its entries are
+exactly tied: DIR/<scene>-<layout>-<pose>.npz. Two such directories from two builds are compared on the CPU,
+
+    python3 -I dump_start2.py --compare OLD_DIR NEW_DIR
+
+which reports per target whether the walks agree (the same counts and slot hashes at every pixel) and how far the
+frames differ at the tied pixels and at the others. Use --pixels 0 --repeat-pixels 0 for frames alone.
+
 The report (--out, JSON) and one stdout line per pixel. Exit status: 0 ran, 1 the child failed, 2 refused.
 """
 
@@ -117,6 +127,96 @@ class Capture:
     def __exit__(self, *exc):
         self.fast.fuse_bands, self.fast._comp = self.fuse, self.comp
         return False
+
+
+class SlotStats:
+    """Wraps start2's fast.fuse_bands and fast._comp like Capture, for every band of a frame: after the band's walk
+    and before its composite, each pixel's hit count, an order-free hash of its slots (the int64 wrapping sum over
+    its slots of entry bits x HASH[0] + o_len bits x HASH[1] + the three g bits x HASH[2:]) and whether two of its
+    entries are exactly equal, computed on the card in chunks of CHUNK pixels. frame() is the [H * W] arrays."""
+
+    HASH = (1000003, 2654435761, 97, 1009, 10007)
+    CHUNK = 4096
+
+    def __init__(self, fast, torch):
+        self.fast, self.torch = fast, torch
+        self.parts = []
+
+    def __enter__(self):
+        self.fuse, self.comp = self.fast.fuse_bands, self.fast._comp
+        st = self
+
+        def fuse(state, dirs_all, origin, boxes, verts, rows, width, *a, **kw):
+            st.rows, st.width, st.k = list(rows), int(width), 0
+            return st.fuse(state, dirs_all, origin, boxes, verts, rows, width, *a, **kw)
+
+        def comp(state, i, *a, **kw):
+            row0, row1 = st.rows[st.k]
+            st.k += 1
+            st.parts.append((row0, st.band(state, i, (row1 - row0) * st.width)))
+            return st.comp(state, i, *a, **kw)
+
+        self.fast.fuse_bands, self.fast._comp = fuse, comp
+        return self
+
+    def band(self, state, i, pixels: int):
+        torch = self.torch
+        counts, _, o_t, o_len = state["buffers"][i]
+        S = self.fast.STRIDE
+        gbuf = state["gbuf"][i] if state.get("vertex") else None
+        n_all, h_all, tie_all = [], [], []
+        lane = torch.arange(S, device=o_t.device)
+        for c0 in range(0, pixels, self.CHUNK):
+            c1 = min(c0 + self.CHUNK, pixels)
+            n = counts[c0:c1].clamp(max=S).long()
+            valid = lane[None, :] < n[:, None]
+            t = o_t[c0 * S:c1 * S].view(-1, S)
+            srt = torch.where(valid, t, torch.full_like(t, float("inf"))).sort(1).values
+            tie = ((srt[:, 1:] == srt[:, :-1]) & torch.isfinite(srt[:, 1:])).any(1)
+            h = t.view(torch.int32).long() * self.HASH[0] + o_len[c0 * S:c1 * S].view(-1, S).view(torch.int32).long() \
+                * self.HASH[1]
+            if gbuf is not None:
+                g = gbuf[c0 * S * 3:c1 * S * 3].view(-1, S, 3).view(torch.int32).long()
+                h = h + (g * torch.as_tensor(self.HASH[2:], device=g.device)).sum(-1)
+            h = torch.where(valid, h, torch.zeros_like(h)).sum(1)
+            n_all.append(counts[c0:c1].cpu())
+            h_all.append(h.cpu())
+            tie_all.append(tie.cpu())
+        return torch.cat(n_all).numpy(), torch.cat(h_all).numpy(), torch.cat(tie_all).numpy()
+
+    def frame(self, H: int, W: int) -> dict:
+        out = {"counts": np.zeros(H * W, np.int32), "hash": np.zeros(H * W, np.int64), "tie": np.zeros(H * W, bool)}
+        for row0, (n, h, tie) in self.parts:
+            sl = slice(row0 * W, row0 * W + len(n))
+            out["counts"][sl], out["hash"][sl], out["tie"][sl] = n, h, tie
+        return out
+
+    def __exit__(self, *exc):
+        self.fast.fuse_bands, self.fast._comp = self.fuse, self.comp
+        return False
+
+
+def compare_frames(old_dir: Path, new_dir: Path) -> list:
+    """Per target saved in both directories: whether the walks agree (counts and slot hashes at every pixel, where
+    both runs read every band back), and the largest frame difference at the tied pixels and at the others."""
+    out = []
+    for new_path in sorted(Path(new_dir).glob("*.npz")):
+        old_path = Path(old_dir) / new_path.name
+        if not old_path.is_file():
+            continue
+        a, b = np.load(old_path), np.load(new_path)
+        tie = a["tie"] | b["tie"]
+        d = np.abs(a["frame_a"].astype(np.float64) - b["frame_a"].astype(np.float64)).max(-1).reshape(-1)
+        rec = {"target": new_path.stem, "walk_counts_equal": bool(np.array_equal(a["counts"], b["counts"])),
+               "walk_slots_equal": bool(np.array_equal(a["hash"], b["hash"])),
+               "pixels": int(d.size), "tied_pixels": int(tie.sum()), "differing_pixels": int((d > 0).sum()),
+               "differing_untied": int(((d > 0) & ~tie).sum()),
+               "max_diff_tied": float(d[tie].max()) if tie.any() else 0.0,
+               "max_diff_untied": float(d[~tie].max()) if (~tie).any() else 0.0,
+               "repeat_old": float(np.abs(a["frame_a"] - a["frame_b"]).max()),
+               "repeat_new": float(np.abs(b["frame_a"] - b["frame_b"]).max())}
+        out.append(rec)
+    return out
 
 
 def ref_segments(tetref, vertices, tets, cand, vlog, vsh, cam, r: int, c: int, dtype, device, torch,
@@ -361,6 +461,13 @@ def child_target(name, layout, pose, scene, tetcand, args, torch) -> dict:
             with Capture(tetcand.fast, flat, torch) as cap:
                 c3 = tetcand.render(state, cam).cpu().numpy()
             caps.append((cap.got, c3))
+        if args.frames_out is not None:
+            with SlotStats(tetcand.fast, torch) as stats:
+                tetcand.render(state, cam)
+            st = stats.frame(int(cam["height"]), int(cam["width"]))
+            path = Path(args.frames_out) / f"{name}-{layout}-{pose}.npz"
+            np.savez_compressed(path, frame_a=a, frame_b=b, **st)
+            out["frames"] = {"path": path.name, "bands_read": len(stats.parts), "tied_pixels": int(st["tie"].sum())}
         del state
         torch.cuda.empty_cache()
     out["accuracy"], out["repeat"] = [], []
@@ -484,12 +591,21 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--near", type=int, default=4)
     ap.add_argument("--frame", type=int, default=2)
     ap.add_argument("--ref-pair-budget", type=int, default=card_start2.REF_PAIR_BUDGET)
+    ap.add_argument("--frames-out", type=Path)
     ap.add_argument("--child-out", type=Path, help=argparse.SUPPRESS)
     return ap
 
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--compare"]:
+        if len(argv) != 3 or not all(Path(d).is_dir() for d in argv[1:]):
+            print("dump_start2: --compare OLD_DIR NEW_DIR", file=sys.stderr)
+            return 2
+        recs = compare_frames(Path(argv[1]), Path(argv[2]))
+        for r in recs:
+            print(json.dumps(r), flush=True)
+        return 0 if recs else 2
     try:
         args = build_parser().parse_args(argv)
     except SystemExit as e:
@@ -507,6 +623,11 @@ def main(argv=None) -> int:
         return 2
     if args.child_out is not None:
         return child(args)
+    if args.frames_out is not None:
+        if args.frames_out.exists() and any(args.frames_out.iterdir()):
+            print(f"dump_start2: {args.frames_out} is not empty", file=sys.stderr)
+            return 2
+        args.frames_out.mkdir(parents=True, exist_ok=True)
     return card_start2.parent(args, argv, script=__file__, label="dump_start2")
 
 

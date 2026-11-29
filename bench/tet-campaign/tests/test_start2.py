@@ -279,10 +279,10 @@ class Start2LayoutTest(unittest.TestCase):
 
 def kernel_model(tetref, mesh_t, params, camera, stop_tau=9.2104):
     """A float32 numpy model of the vertex kernels (candidates.cu vertex_hit, composite.cu composite_kernel<CAP,
-    true>), on tetref's own hits (the walk's exact second pass gives it tetref's entries): per hit the barycentrics
-    (room - t nd) / h, tau = len exp(a) phi(b - a) and g = (A - B) c_in + B c_out in float32, then per pixel the
-    run sorted by (entry, tet) composited as the kernel does - running sum S, colour += exp(-S_{i-1}) g, a
-    segment entering past stop_tau masked, background exp(-the deepest S kept). Returns (image, lam_in, lam_out)."""
+    true>), on tetref's own hits: per hit the barycentrics (room - t nd) x (1 / h), tau = len exp(a) phi(b - a)
+    and g = (A - B) c_in + B c_out in float32, then per pixel the run sorted by (entry, tet) composited
+    sequentially - running sum S, colour += exp(-S_{i-1}) g, a segment entering past stop_tau masked, background
+    exp(-the deepest S kept). (The kernel's own chunked scan is kernel_scan's, below.)"""
     import torch
     f32 = np.float32
     W, H = int(camera["width"]), int(camera["height"])
@@ -292,14 +292,14 @@ def kernel_model(tetref, mesh_t, params, camera, stop_tau=9.2104):
     t_in, length, hit, nd, room = tetref.vectorized.segments(mesh_t, origin, dirs, pix, tet, planes=True)
     pix, tet, t_in, length, nd, room = (x[hit].numpy() for x in (pix, tet, t_in, length, nd, room))
     tets = mesh_t["tets"].numpy()
-    h = mesh_t["heights"].numpy()[tet]
+    inv_h = (f32(1) / mesh_t["heights"].numpy()[tet]).astype(f32)
     lc = np.clip(params["vertex_log_density"].numpy(), -30, 30).astype(f32)[tets[tet]]
     view = (mesh_t["vertices"] - origin)
     view = view / view.norm(dim=-1, keepdim=True)
     vrgb = tetref.vectorized.sh_rgb(params["vertex_sh"], view).numpy()[tets[tet]]  # [M, 4, 3]
     t_end = (t_in + length).astype(f32)
-    lam_in = ((room - (t_in[:, None] * nd).astype(f32)).astype(f32) / h).astype(f32)
-    lam_out = ((room - (t_end[:, None] * nd).astype(f32)).astype(f32) / h).astype(f32)
+    lam_in = ((room - t_in[:, None] * nd) * inv_h).astype(f32)
+    lam_out = ((room - t_end[:, None] * nd) * inv_h).astype(f32)
     a = np.clip((lam_in * lc).sum(1), -30, 30).astype(f32)
     b = np.clip((lam_out * lc).sum(1), -30, 30).astype(f32)
     q = (b - a).astype(f32)
@@ -327,7 +327,87 @@ def kernel_model(tetref, mesh_t, params, camera, stop_tau=9.2104):
                 keep = S + tau[i]
             S = f32(S + tau[i])
         out[pix[s]] = acc + np.exp(-keep)
-    return out.reshape(H, W, 3), lam_in, lam_out
+    return out.reshape(H, W, 3)
+
+
+def kernel_scan(tau, g, background=1.0, cap=512, block=128, stop_tau=9.2104, old_prefix=False):
+    """composite_kernel<CAP, true>'s compositing of one sorted run, its float32 steps in its own order: each of block
+    threads sums its chunk of PER = cap / block segments, a warp's inclusive Hillis-Steele scan of those sums
+    (shuffle by shuffle), the warps' carries added in order, then each thread walks its chunk from its start depth
+    "before", masking a segment that enters past stop_tau. old_prefix: the start depth as incl - part, the formula
+    the S6 card test caught (it cancels when a thread's own part dwarfs the depth in front of it); otherwise the
+    lane below's inclusive sum. Returns the pixel's RGB."""
+    f = np.float32
+    n = len(tau)
+    per = max(1, cap // block)
+    taus = np.zeros(block * per, f)
+    taus[:n] = np.asarray(tau, f)
+    part = np.zeros(block, f)
+    for t in range(block):
+        for q in range(per):
+            part[t] = f(part[t] + taus[t * per + q])
+    incl = part.copy()
+    for w in range(block // 32):
+        lanes = incl[w * 32:(w + 1) * 32]
+        d = 1
+        while d < 32:
+            other = lanes.copy()
+            for lane in range(d, 32):
+                lanes[lane] = f(lanes[lane] + other[lane - d])
+            d *= 2
+        incl[w * 32:(w + 1) * 32] = lanes
+    carry = np.zeros(block // 32, f)
+    run = f(0)
+    for w in range(block // 32):
+        carry[w], run = run, f(run + incl[w * 32 + 31])
+    colour, keep = np.zeros(3, np.float64), f(-1)
+    for t in range(block):
+        lane = t % 32
+        excl = f(incl[t] - part[t]) if old_prefix else (incl[t - 1] if lane else f(0))
+        before = f(carry[t // 32] + excl)
+        s, e = before, f(np.exp(-before))
+        for q in range(per):
+            i = t * per + q
+            s = f(s + taus[i])
+            ec = f(np.exp(-s))
+            if i < n and before <= stop_tau:
+                colour += float(e) * np.asarray(g[i], np.float64)
+                keep = max(keep, s)
+            e, before = ec, s
+    return colour + background * math.exp(-max(float(keep), 0.0))
+
+
+class CompositeScanTest(unittest.TestCase):
+    """The composite kernel's chunked scan (kernel_scan, a float32 model of composite_kernel's steps) against the
+    sequential front-to-back walk, on runs like the reference's: a few hundred segments, one of tau 1e8."""
+
+    def run_case(self, seed, big_at, big=1.4e8, n=268):
+        rng = np.random.default_rng(seed)
+        tau = rng.exponential(0.02, n).astype(np.float32)
+        tau[big_at] = big
+        g = rng.uniform(0, 0.05, (n, 3)).astype(np.float32)
+        S, want = 0.0, np.zeros(3)
+        for i in range(n):
+            if S <= 9.2104:
+                want += math.exp(-S) * g[i].astype(np.float64)
+            S += float(tau[i])
+        return tau, g, want  # the background is fully hidden behind the opaque segment
+
+    def test_the_lane_below_is_the_start(self):
+        worst_old = 0.0
+        for seed in range(6):
+            for big_at in (53, 158, 166, 61, 3, 200):
+                tau, g, want = self.run_case(seed, big_at)
+                np.testing.assert_allclose(kernel_scan(tau, g), want, atol=2e-5)
+                worst_old = max(worst_old, float(np.abs(kernel_scan(tau, g, old_prefix=True) - want).max()))
+        self.assertGreater(worst_old, 0.04)  # the old start depth misses the gate on runs like these
+
+    def test_ordinary_runs_are_unchanged(self):
+        rng = np.random.default_rng(1)
+        for n in (1, 40, 64, 300, 512):
+            tau = rng.exponential(0.05, n).astype(np.float32)
+            g = rng.uniform(0, 0.05, (n, 3)).astype(np.float32)
+            np.testing.assert_allclose(kernel_scan(tau, g), kernel_scan(tau, g, old_prefix=True), atol=1e-5)
 
 
 @unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
@@ -345,20 +425,9 @@ class VertexKernelArithmeticTest(unittest.TestCase):
                 params = {"vertex_log_density": torch.as_tensor(vlog, dtype=torch.float32),
                           "vertex_sh": torch.as_tensor(sh, dtype=torch.float32)}
                 want = tetref.render(mesh_t, params, cam).numpy()
-                got, lam_in, lam_out = kernel_model(tetref, mesh_t, params, cam)
+                got = kernel_model(tetref, mesh_t, params, cam)
                 self.assertGreater(np.abs(want - 1).max(), 1e-2)
                 np.testing.assert_allclose(got, want, atol=2e-5)
-                # The barycentrics, which a sliver tet amplifies, are tetref's bit for bit: the same entry, the
-                # products and differences rounded singly, the division correctly rounded.
-                tv = tetref.vectorized
-                W, H = cam["width"], cam["height"]
-                origin, dirs, w2c, K = tv.camera_rays(cam, torch.float32, "cpu")
-                c0, c1, r0, r1 = tv.screen_boxes(mesh_t, w2c, K, W, H)
-                pix, tet = tv.band_pairs(c0, c1, r0, r1, 0, H, W)
-                t_in, length, hit, nd, room = tv.segments(mesh_t, origin, dirs, pix, tet, planes=True)
-                ref_in, ref_out = tv.plane_barycentrics(mesh_t, tet[hit], t_in[hit], length[hit], nd[hit], room[hit])
-                np.testing.assert_array_equal(lam_in, ref_in.numpy())
-                np.testing.assert_array_equal(lam_out, ref_out.numpy())
 
     def test_stop_is_bounded(self):
         # A dense model: the walk stops at 1e-4 transmittance, and the image moves by at most that.
@@ -369,8 +438,8 @@ class VertexKernelArithmeticTest(unittest.TestCase):
         params = {"vertex_log_density": torch.as_tensor(vlog + 4.0, dtype=torch.float32),
                   "vertex_sh": torch.as_tensor(sh, dtype=torch.float32)}
         want = tetref.render(mesh_t, params, cam).numpy()
-        np.testing.assert_allclose(kernel_model(tetref, mesh_t, params, cam)[0], want, atol=2e-4)
-        np.testing.assert_allclose(kernel_model(tetref, mesh_t, params, cam, stop_tau=math.inf)[0], want, atol=2e-5)
+        np.testing.assert_allclose(kernel_model(tetref, mesh_t, params, cam), want, atol=2e-4)
+        np.testing.assert_allclose(kernel_model(tetref, mesh_t, params, cam, stop_tau=math.inf), want, atol=2e-5)
 
 
 class CardScriptTest(unittest.TestCase):
@@ -662,7 +731,7 @@ class DumpScriptTest(unittest.TestCase):
         sh = rng.normal(0, 0.3, (len(mesh.vertices), 4, 3)).astype(np.float32)
         args = self.dump.build_parser().parse_args(
             ["--build", "b", "--scene", "x:m:o", "--target", "x:vertex:1", "--out", "o", "--ring", "1", "--near", "1",
-             "--frame", "1", "--floor", "-1", "--pixels", "2"])
+             "--frame", "1", "--floor", "-1", "--pixels", "2", "--frames-out", "FRAMES"])
         stubs = {n: (lambda *a, **k: 0) for n in ("synchronize", "empty_cache")}
         pose = CardScriptTest.card_pose
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(self.dump.card_start2, "DEVICE", "cpu"), \
@@ -676,6 +745,7 @@ class DumpScriptTest(unittest.TestCase):
                                                                                         "frame": 1})
             params, _ = tetloop.load_model(Path(tmp) / "o.npz")
             scene = {"mesh": mesh, "params": params, "drawn": drawn}
+            args.frames_out = Path(tmp)
             with contextlib.redirect_stdout(io.StringIO()):
                 out = {lay: self.dump.child_target("x", lay, 1, scene, load_start2(), args, torch)
                        for lay in ("vertex", "tet")}
@@ -687,3 +757,61 @@ class DumpScriptTest(unittest.TestCase):
         self.assertTrue(all("no slots captured" in a["error"] for a in v["accuracy"]))
         self.assertEqual(v["repeat"], [])
         self.assertEqual(out["tet"]["accuracy"], [])
+        self.assertEqual(v["frames"]["path"], "x-vertex-1.npz")
+        self.assertEqual(v["frames"]["bands_read"], 0)  # no card: no band was walked on it
+
+    @unittest.skipUnless(HAVE_TORCH, "needs torch (the tet env); CPU only")
+    def test_slot_stats_and_compare(self):
+        import tempfile
+        import torch
+        S = 8
+        fast = mock.Mock(STRIDE=S)
+        o_t = torch.full((3 * S,), 99.0)
+        o_len = torch.zeros(3 * S)
+        o_t[0:3], o_len[0:3] = torch.tensor([0.5, 1.0, 1.0]), torch.tensor([1.0, 2.0, 3.0])  # pixel 0: a tie
+        o_t[S:S + 2], o_len[S:S + 2] = torch.tensor([0.25, 2.0]), torch.tensor([4.0, 5.0])  # pixel 1
+        counts = torch.tensor([3, 2, 0], dtype=torch.int32)
+        gbuf = torch.arange(3 * S * 3, dtype=torch.float32)
+        state = {"buffers": [(counts, None, o_t, o_len)], "gbuf": [gbuf], "vertex": True}
+        stats = self.dump.SlotStats(fast, torch)
+        stats.CHUNK = 2
+        n, h, tie = stats.band(state, 0, 3)
+        self.assertEqual(n.tolist(), [3, 2, 0])
+        self.assertEqual(tie.tolist(), [True, False, False])
+        self.assertEqual(h[2], 0)
+        # The hash ignores the slot order, and sees a changed slot or a garbage slot past the count.
+        perm = torch.tensor([2, 0, 1])
+        o_t2, o_len2, g2 = o_t.clone(), o_len.clone(), gbuf.clone().view(-1, 3)
+        o_t2[0:3], o_len2[0:3], g2[0:3] = o_t[perm], o_len[perm], gbuf.view(-1, 3)[perm]
+        state2 = {"buffers": [(counts, None, o_t2, o_len2)], "gbuf": [g2.reshape(-1)], "vertex": True}
+        self.assertEqual(stats.band(state2, 0, 3)[1].tolist(), h.tolist())
+        o_t2[1] += 1e-3
+        self.assertNotEqual(stats.band(state2, 0, 3)[1][0], h[0])
+        o_t2[1] -= 1e-3
+        o_t2[5] = -1.0  # past the count
+        self.assertEqual(stats.band(state2, 0, 3)[1].tolist(), h.tolist())
+        stats.parts = [(0, (n, h, tie))]
+        fr = stats.frame(1, 3)
+        self.assertEqual(fr["counts"].tolist(), [3, 2, 0])
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = Path(tmp) / "old", Path(tmp) / "new"
+            old.mkdir()
+            new.mkdir()
+            img = np.zeros((1, 3, 3), np.float32)
+            np.savez_compressed(old / "x-tet-0.npz", frame_a=img, frame_b=img, **fr)
+            img2 = img.copy()
+            img2[0, 0, 1] = 1e-6  # at the tied pixel only
+            np.savez_compressed(new / "x-tet-0.npz", frame_a=img2, frame_b=img2, **fr)
+            np.savez_compressed(new / "y-tet-0.npz", frame_a=img2, frame_b=img2, **fr)  # not in old: skipped
+            (rec,) = self.dump.compare_frames(old, new)
+            self.assertTrue(rec["walk_counts_equal"] and rec["walk_slots_equal"])
+            self.assertEqual((rec["differing_pixels"], rec["differing_untied"], rec["tied_pixels"]), (1, 0, 1))
+            self.assertAlmostEqual(rec["max_diff_tied"], 1e-6)
+            self.assertEqual(rec["max_diff_untied"], 0.0)
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()) as so:
+                self.assertEqual(self.dump.main(["--compare", str(old), str(new)]), 0)
+            self.assertIn('"walk_slots_equal": true', so.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.dump.main(["--compare", str(old)]), 2)
