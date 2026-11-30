@@ -48,8 +48,6 @@
    "hull_sha256": "303d39b46f3e3950bf50b488c3a3d70f2ea98059e30e2071e800a3a59dbe979c",
    "measured": {
     "run": "h3t",
-    "test_psnr": 26.308,
-    "test_ssim": 0.9143,
     "seconds_per_iteration": 0.3956,
     "loop_seconds": 989.1,
     "nvml_peak_mib": 5064.0,
@@ -85,7 +83,6 @@
    "run": "h3t",
    "mesh": "shell-0.9-400k-tet",
    "iterations": 2000,
-   "test_psnr": 26.32,
    "seconds_per_iteration": 0.486,
    "nvml_peak_mib": 6504.0
   },
@@ -93,7 +90,6 @@
    "run": "h3c",
    "mesh": "shell-0.9-100k-corner",
    "iterations": 2000,
-   "test_psnr": 26.274,
    "seconds_per_iteration": 0.5198,
    "nvml_peak_mib": 7204.0
   },
@@ -101,7 +97,6 @@
    "run": "h3c",
    "mesh": "shell-0.9-80k-corner",
    "iterations": 2000,
-   "test_psnr": 26.128,
    "seconds_per_iteration": 0.4813,
    "nvml_peak_mib": 6644.0
   }

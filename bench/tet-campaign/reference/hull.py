@@ -41,8 +41,8 @@ GRID = 128
 ALPHA = 127  # alpha > 127 of 255: above one half
 DILATION_PX = 2
 MARGIN_VOXELS = 2
-# h2 (lego, 50k points, 1500 iterations): shell 0.9 24.571 dB test at 0.275 s an iteration, shell 0.8
-# 24.473 at 0.307, fill 0.8 24.222 at 0.307. Shell 0.9 led on quality, speed and memory.
+# h2 (lego, 50k points, 1500 iterations) compared shell 0.9 (0.275 s an iteration), shell 0.8 and fill 0.8 (0.307 s
+# each). Shell 0.9 led on quality, speed and memory.
 PLACEMENT = {"mode": "shell", "inside": 0.9, "shell_voxels": 4.0}
 # Frozen 2026-11-13 (freeze-size.json): h3t and h3c compared tet 200k and 400k with corner 80k and 100k
 # at equal time; 200k ties 400k on quality with 1.4 GB less memory and 20 percent faster rendering.

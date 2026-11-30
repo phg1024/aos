@@ -59,8 +59,8 @@ import tetmesh  # noqa: E402
 from tetref import spec  # noqa: E402
 
 RECIPE = {
-    # Frozen 2026-11-13 (freeze-size.json): h3t, lego, 200k hull points, 26.31 dB test at 2500
-    # iterations, 0.396 s an iteration.
+    # Frozen 2026-11-13 (freeze-size.json): h3t, lego, 200k hull points, 2500 iterations, 0.396 s an
+    # iteration.
     "iterations": 2500,
     "size": blender.SIZE,
     "lr_density": 0.05,

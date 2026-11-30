@@ -83,7 +83,10 @@ class FreezeTest(unittest.TestCase):
         cell = [c for c in h3t["cells"] if c["mesh"] == name and c["iterations"] == tetloop.RECIPE["iterations"]]
         self.assertEqual(len(cell), 1)
         self.assertFalse(cell[0]["fit_wall_derived"])  # the fit's own end, not a level read off a longer fit
-        self.assertAlmostEqual(cell[0]["test"]["psnr"], lego["measured"]["test_psnr"], places=3)
+        # Its test score stays in the sizing report, which freeze-size.json cites by hash (evidence): no
+        # test-photo score is in the reference tree, which every agent reads.
+        self.assertIn("psnr", cell[0]["test"])
+        self.assertFalse(any(k.startswith("test_") for k in lego["measured"]))
         self.assertEqual(cell[0]["color"], FREEZE["renderer"]["color"])
 
 
