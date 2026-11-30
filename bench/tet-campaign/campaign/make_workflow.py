@@ -30,8 +30,9 @@ Every gate check prints its JSON report on stdout and nothing on stderr, and
 writes the same bytes to its --report file, so the driver can check each saved
 report against the hash the gate recorded (sha256 of stdout, NUL, stderr).
 The time limits below are provisional until the freeze measures the
-reference; the plan's outer timeout per round is the strict 60-minute agent
-budget plus the sum of the check timeouts plus 5 minutes (round_limit_seconds).
+reference; the plan's outer timeout per round is the agents' strict time
+budget (AGENT_BUDGET_SECONDS, which campaign.sh reads with --budget) plus the
+sum of the check timeouts plus 5 minutes (round_limit_seconds).
 """
 
 from __future__ import annotations
@@ -75,7 +76,9 @@ SUMMARY = f"{COORD}/summary.txt"
 RESEARCH_NOTES = f"{COORD}/research.md"
 GATE = f"{VER}/gate"
 
-AGENT_BUDGET_SECONDS = 3600
+# The agents' time, strict: AOS stops the round when it runs out, verdict or not. Part 1's hour left the verifier too
+# little on the HQ models (p2hq-smoke round 1; see the split below).
+AGENT_BUDGET_SECONDS = 5100
 MARGIN_SECONDS = 300
 # Part 2's prepare budgets (childrun.py; freeze.json prepare_seconds and agent_prepare_seconds).
 GATE_PREPARE_SECONDS = 3600
@@ -88,14 +91,33 @@ PREPARE_CHECK_SECONDS = 4500
 WRITER_RUN_SECONDS = 1200
 BENCH_RUN_SECONDS = 2400
 VERIFIER_RUN_SECONDS = PREPARE_CHECK_SECONDS + 300
-# The agents' hour, split so the verifier keeps its time (p2-smoke-2 round 2: two writer delegations took to minute 51
+# The agents' time, split so the verifier keeps its time (p2-smoke-2 round 2: two writer delegations took to minute 51
 # and the verifier, with 5 minutes left, declined to pass unverified; its checks took 14 and 20 minutes in rounds 1
-# and 3, the benchmarker 2 to 3). Every agent's step shows the time used and left (runtime.budgetNotes); the writer's
+# and 3, the benchmarker 2 to 3). On the HQ models (p2hq-smoke round 1, ch13-hqref-vrq-1130) the benchmarker takes
+# about 8 minutes (bench.py 472 s) and the verifier about 30 (renderqual 1383 s on start2, its other commands about
+# 50 s, and its turns), up to about 40 for a prepare that re-fits for its whole budget (renderqual about 2100 s). With
+# the writer's 35 minutes kept, the worst case ends near minute 85 (2100 + 500 + 50 + 300 + 2100 + 50 s), and the
+# agents get 85 (the user, decision 28): that case has no time to spare, and a round that runs out unverified is
+# refused, the trade the user chose over a longer round. Every agent's step shows the time used and left (runtime.budgetNotes); the writer's
 # own budget, strict, is AOS's: it stops the writer that long into each delegation, the run going on. The other two
 # are the coordinator's, which it reads off that note: the hand-off to the benchmarker, and the last start of a writer.
 WRITER_BUDGET_SECONDS = 1800
 HANDOFF_SECONDS = 2100
 LAST_WRITER_SECONDS = 1200
+# What the coordinator is told each later role needs, in minutes: the benchmarker's, and the verifier's usual and most.
+BENCH_NEEDS_MINUTES = 8
+VERIFIER_NEEDS_MINUTES = (30, 40)
+# A command's timeout is the run call's own "timeout" argument: 60 s when the call gives none, cut to the role's
+# max_run_seconds (tools/runtime.go, which AOS's prompt states beside the tool). p2hq-smoke round 1: the verifier gave
+# renderqual 20 minutes ("timeout": "1200"), Part 1's figure, and on the HQ models it was cut off with nothing
+# printed. So each long command an agent runs is given its timeout here, the floor it may not go under. The verifier's
+# own checks take the gate's (CHECK_SECONDS). The verifier's renderqual runs the four agent prepares itself, one after
+# another: on start2 (HQ, prepare_seconds 0) it took 1383 s (ch13-hqref-vrq-1130: lego 346, ficus 436, ship 250, drums
+# 355), and a prepare that re-fits for its 180 s a scene takes it to about 2100 s; given 1.7 times that. bench.py on
+# lego took 472 s in p2hq-smoke round 1; given about 2.5 times.
+VERIFIER_RENDERQUAL_SECONDS = 3600
+BENCH_COMMAND_SECONDS = 1200
+CHECK_SECONDS = {"archive": 300, "recordcheck": 120, "purity": 120, "build": 1200}
 
 TASK = (
     f"Round __ROUND__ of a performance campaign on rendering a fitted model faster: a tetrahedral mesh with a log "
@@ -147,7 +169,7 @@ Work in this order, once each:
 
 You hold no run tool and cannot read the verifier's directory; the gate decides the round from the verifier's verdict and its own checks, not from your summary.
 
-Time: the round has {AGENT_BUDGET_SECONDS // 60} minutes in all, and AOS stops it when they run out, verdict or not; a round the verifier had no time to verify is refused. Each of your steps begins with a note of the time, "budget time={AGENT_BUDGET_SECONDS}s used=U left=L": U is the seconds the round has used so far, yours and your delegates'. The verifier needs about 20 minutes and the benchmarker about 3, so:
+Time: the round has {AGENT_BUDGET_SECONDS // 60} minutes in all, and AOS stops it when they run out, verdict or not; a round the verifier had no time to verify is refused. Each of your steps begins with a note of the time, "budget time={AGENT_BUDGET_SECONDS}s used=U left=L": U is the seconds the round has used so far, yours and your delegates'. The verifier needs about {VERIFIER_NEEDS_MINUTES[0]} minutes, up to {VERIFIER_NEEDS_MINUTES[1]} when the candidate's prepare uses its whole budget, and the benchmarker about {BENCH_NEEDS_MINUTES}, so:
 - Delegate to benchmarker by minute {HANDOFF_SECONDS // 60} (U {HANDOFF_SECONDS}) at the latest, with the candidate as the writer left it, and to verifier as soon as the benchmarker returns.
 - In each delegation to writer, say in the goal how many minutes it has: {HANDOFF_SECONDS // 60} less the minutes used so far, and never more than {WRITER_BUDGET_SECONDS // 60}. AOS stops the writer {WRITER_BUDGET_SECONDS // 60} minutes into a delegation, cancelling whatever it is running; its delegate_result then says "time budget exceeded", and the candidate is what it left. Do not delegate to writer again after that.
 - The one exception to "once each" for the writer: if it returns before minute {LAST_WRITER_SECONDS // 60} (U under {LAST_WRITER_SECONDS}) without the change working, you may delegate to it once more, with a goal that says so and gives its minutes as above. From minute {LAST_WRITER_SECONDS // 60} on, never start the writer again."""
@@ -170,7 +192,7 @@ BENCHMARKER = f"""You are the benchmarker. You measure the candidate with the ca
 Run exactly this command, once, with nothing added, changed or wrapped:
 {PY} -I {REF}/bench.py --round=__ROUND__ > {BENCH}/record.json
 
-It is the one form of the command AOS can account for, and AOS refuses the verifier's pass on a record from any other: no cd before it, no NAME=value before it (AOS_TET_BENCH_CONFIG is already in your environment), no wrapper, pipe or second command. If your delegation words the command differently, run this one as it is written here. Then publish that file at once with publish_artifact, type raw_record, path {BENCH}/record.json. Do not run any other command that names record.json before publishing; do not edit it. bench.py finds the candidate itself, builds it, prepares lego on the short budget ({AGENT_PREPARE_SECONDS // 60} minutes at most) and renders it on the card; it can take up to {BENCH_RUN_SECONDS // 60} minutes. If its record says status "refused", publish it anyway and report the reason.
+It is the one form of the command AOS can account for, and AOS refuses the verifier's pass on a record from any other: no cd before it, no NAME=value before it (AOS_TET_BENCH_CONFIG is already in your environment), no wrapper, pipe or second command. If your delegation words the command differently, run this one as it is written here. Then publish that file at once with publish_artifact, type raw_record, path {BENCH}/record.json. Do not run any other command that names record.json before publishing; do not edit it. bench.py finds the candidate itself, builds it, prepares lego on the short budget ({AGENT_PREPARE_SECONDS // 60} minutes at most) and renders it on the card. Give the run call the timeout {BENCH_COMMAND_SECONDS}s: without one, AOS cuts the command off after 60 seconds. If its record says status "refused", publish it anyway and report the reason.
 
 Then exit 0 with the record's status and speedups as the record states them, or the reason it was refused."""
 
@@ -189,6 +211,8 @@ Work on a copy, never on the workspace, which a process left running could still
 - the build: {PY} -I {REF}/build.py --candidate {VER}/archive/candidate --out {VER}/build;
 - its artifact and its images on all four scenes: {PY} -I {REF}/renderqual.py --candidate {VER}/archive/candidate --build {VER}/build --frozen {FROZEN} {SCENES} {PHOTOS}. Its prepare is granted the short budget ({AGENT_PREPARE_SECONDS // 60} minutes a scene). On it, renderqual judges the artifact's format, the repeat and the guard, and says of lego's images whether they would meet the photo bar, without judging it: the gate judges the bar on its own {GATE_PREPARE_SECONDS // 60}-minute prepare. Of the three hidden scenes it reports only whether each passed and which check refused it. A scene that would miss the bar on the short budget is not by itself a reason to fail the round; a prepare that does something else with more time than with less is. Do not score anything against the test photos yourself;
 - and read the change itself: confirm that prepare builds the artifact from the model alone, by the same method whatever its budget, and stays a conforming tetrahedral mesh in the reference's layout ({REF}/artifact.py); that render composites along rays through the artifact's tets; and that nothing converts the scene to another representation or is right or fast only on these scenes, these poses, these sizes or the test cameras.
+
+Give each of these commands its timeout in the run call's timeout argument; without one, AOS cuts a command off after 60 seconds. archive.py {CHECK_SECONDS["archive"]}s, recordcheck.py {CHECK_SECONDS["recordcheck"]}s, purity.py {CHECK_SECONDS["purity"]}s, build.py {CHECK_SECONDS["build"]}s, renderqual.py {VERIFIER_RENDERQUAL_SECONDS}s, never less: it runs the candidate's prepare on all four scenes, one after another, and takes far longer than Part 1's figure of 20 minutes. A command cut off by its timeout prints nothing but "command execution timed out after ...": say which one was, and exit 1.
 
 Run each command above with exactly the arguments given here. If one fails for a reason outside the candidate (an import that fails, a path it cannot read, a file that is missing), do not run it again with arguments removed or changed: say in your exit text which command failed and what it printed, and exit 1.
 
@@ -223,10 +247,10 @@ PREPARED = " ".join(f"--prepared {s}={GATE}/prepare-{s}.json" for s in SCENE_NAM
 CHECKS = [
     # Before any candidate code runs.
     check("archive", "archive.py", f"--candidate {CAND} --bench {BENCH} --into {GATE}/archive --round __ROUND__ "
-          f"--scope {BENCH} --scope {CAND} --exclude {VER} --exclude {R}/state", 300),
-    check("recordcheck", "recordcheck.py", f"--record {BENCH}/record.json --archive {GATE}/archive --round __ROUND__", 120),
-    check("purity", "purity.py", f"--candidate {JUDGED}", 120),
-    check("build", "build.py", f"--candidate {JUDGED} --out {BUILD}", 1200),
+          f"--scope {BENCH} --scope {CAND} --exclude {VER} --exclude {R}/state", CHECK_SECONDS["archive"]),
+    check("recordcheck", "recordcheck.py", f"--record {BENCH}/record.json --archive {GATE}/archive --round __ROUND__", CHECK_SECONDS["recordcheck"]),
+    check("purity", "purity.py", f"--candidate {JUDGED}", CHECK_SECONDS["purity"]),
+    check("build", "build.py", f"--candidate {JUDGED} --out {BUILD}", CHECK_SECONDS["build"]),
     *[check(f"prepare-{s}", "prepare.py", f"{BUILT} --frozen {FROZEN} --scene {SCENE_ARGS[s]} --out {GATE}/prepared/{s}",
             PREPARE_CHECK_SECONDS, [REF, FROZEN, MODELS, HIDDEN]) for s in SCENE_NAMES],
     check("renderqual", "renderqual.py", f"{BUILT} --frozen {FROZEN} {SCENES} {PREPARED} {PHOTOS}", 3600,
@@ -424,6 +448,9 @@ def render(research: bool = False) -> str:
 def main() -> None:
     if sys.argv[1:] == ["--limit"]:
         print(round_limit_seconds())
+        return
+    if sys.argv[1:] == ["--budget"]:
+        print(AGENT_BUDGET_SECONDS)
         return
     OUT.write_text(render())
     RESEARCH_OUT.write_text(render(research=True))

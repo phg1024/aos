@@ -89,9 +89,16 @@ if [[ $mode == freeze-fits ]]; then
 fi
 # One preflight case: its whole gate (build, gradcheck, renderdiff, both fits, bench) and its independent runs.
 preflight_case_limit=7200
-# One scripted round through campaign.sh: preflight_rounds.py's 4 h a case (both attempts of the leftover case),
-# and room for it to write its row.
-preflight_round_limit=15000
+# Scripted rounds go through campaign.sh, which refuses a round (exit 8) that would cross a quiet window: one round's
+# outer limit (make_workflow.py --limit) and kill-after. The window check before each case is that span with the
+# margin, as submit.sh's. A case's own limit is preflight_rounds.LIMIT (two rounds, for both attempts of the leftover
+# case, and an hour; must match it) and room for it to write its row. Part 1's 15,000 s was below one HQ round.
+if [[ $mode == preflight-rounds ]]; then
+  round_limit=$(python3 -I "$code/campaign/make_workflow.py" --limit) && [[ $round_limit =~ ^[1-9][0-9]*$ ]] ||
+    { echo "job: make_workflow.py --limit failed" >&2; exit 2; }
+  preflight_round_window=$((round_limit + kill_after + margin))
+  preflight_round_limit=$((2 * round_limit + 3600 + 600))
+fi
 if [[ $mode == preflight || $mode == preflight-rounds ]]; then
   [[ $# -ge 1 && $1 =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "job: preflight takes a set name and optionally cases" >&2; exit 2; }
   for c in "${@:2}"; do
@@ -435,7 +442,7 @@ if [[ $mode == preflight-rounds ]]; then
   py=$root/envs/tet/bin/python
   left=()
   for c in "${cases[@]}"; do
-    if (( ${#left[@]} )) || ! window_clear $((preflight_round_limit + kill_after + margin)); then
+    if (( ${#left[@]} )) || ! window_clear $preflight_round_window; then
       left+=("$c")
       continue
     fi

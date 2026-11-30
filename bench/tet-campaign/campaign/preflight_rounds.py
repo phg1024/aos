@@ -85,7 +85,7 @@ import scripted_model  # noqa: E402
 
 EDIT = "PREFLIGHT-EDIT"
 # One case's driver, both attempts of the leftover case included: each round within the driver's own outer
-# limit (make_workflow.round_limit_seconds, Part 2's 8.2 hours; Part 1's 4 hours no longer covered one).
+# limit (make_workflow.round_limit_seconds, Part 2's 8.65 hours; Part 1's 4 hours no longer covered one).
 LIMIT = 2 * make_workflow.round_limit_seconds() + 3600
 WINDOW = 8  # campaign.sh's exit before a quiet window: the case is not done, and a later job resumes it
 

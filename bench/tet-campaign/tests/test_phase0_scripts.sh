@@ -55,6 +55,7 @@ STUB
 if [[ -z $REAL_TIMEOUT ]]; then
   cat > "$T/bin/timeout" <<'STUB'
 #!/bin/bash
+echo "$*" >> "$STUB_LOG/timeout"
 while [[ $1 == --* ]]; do shift; done
 shift
 exec "$@"
@@ -410,6 +411,22 @@ expect_job "a preflight round stopped by the driver's window check" 8 pr5 AOS_BI
 [[ $(cat "$S/phase0/runs/pr5/remaining.txt" 2>/dev/null) == "preflight-rounds p5 reference stale" ]]
 outcome "job.sh: a round the driver stopped for a window is left in remaining.txt, with the rest" "$([[ $? == 0 ]] || cat "$S/phase0/runs/pr5/remaining.txt" "$T/out")"
 NOW=2026-11-11T05:20:00-08:00 expect_job "preflight-rounds stopped by a window" 8 pr6 AOS_BIN=/bin/sh -- preflight-rounds p6 reference
+# The span campaign.sh checks before a scripted round, one round's outer limit (8.2 h with the margins), not Part 1's
+# 4.2 h: from 00:46 the case is left for a later job without running.
+NOW=2026-11-11T00:46:00-08:00 expect_job "preflight-rounds at 00:46, whose round would cross 06:00" 8 pr12 AOS_BIN=/bin/sh -- preflight-rounds p12 reference
+outcome "job.sh: that case is left in remaining.txt and preflight_rounds.py never ran" \
+  "$([[ $(cat "$S/phase0/runs/pr12/remaining.txt" 2>/dev/null) == "preflight-rounds p12 reference" && ! -e $STUB_LOG/calls ]] ||
+     cat "$S/phase0/runs/pr12/remaining.txt" "$T/out")"
+# A case's own limit: preflight_rounds.LIMIT (two rounds and an hour) and 600 s for its row, from make_workflow.
+if [[ -z $REAL_TIMEOUT ]]; then
+  rm -f "$STUB_LOG/timeout"
+  expect_job "preflight-rounds, one case" 0 pr13 AOS_BIN=/bin/sh -- preflight-rounds p13 reference
+  want=$(( 2 * $(python3 -I "$campaign/campaign/make_workflow.py" --limit) + 3600 + 600 ))
+  outcome "job.sh: a scripted case's limit is preflight_rounds.LIMIT and its row's room ($want s)" \
+    "$(grep -q -- "--kill-after=60 $want .*preflight_rounds.py" "$STUB_LOG/timeout" || cat "$STUB_LOG/timeout")"
+else
+  skip "job.sh: a scripted case's limit (GNU timeout is real here)"
+fi
 # pb-r1b: the node check inside the job's group (campaign.sh's, under preflight_rounds.py) took the job's own
 # group and processes, which carry its AOS_CH13_RUN, for an earlier run's. They are the caller's own run.
 expect_job "the node check inside a preflight round passes: its own group and run are not leftovers" 0 pr7 \
@@ -786,6 +803,10 @@ outcome "submit.sh preflight-rounds: the dashboard's and the endpoint's addresse
 refuse_submit "preflight-rounds with an endpoint that is not one URL" 2 AOS_BIN=/opt/aos/bin/aos AOS_LLM_BASE_URL='http://x y' \
   zsh "$campaign/phase0/submit.sh" pr4 preflight-rounds p1 network
 refuse_submit "preflight-rounds without aos" 2 zsh "$campaign/phase0/submit.sh" pr2 preflight-rounds p1
+# The span campaign.sh checks before each scripted round (one round's outer limit, 8.2 h with the margins), not Part
+# 1's 4.2 h: from 00:46 it crosses 06:00 (a preflight submitted then exited 8 in campaign.sh within a second).
+NOW=2026-11-11T00:46:00-08:00 refuse_submit "preflight-rounds whose round would cross a window" 3 \
+  AOS_BIN=/opt/aos/bin/aos zsh "$campaign/phase0/submit.sh" pr5 preflight-rounds p1 reference
 # A live campaign: campaign.sh is the entrypoint, with aos, the endpoint and the key's file path; never a key.
 live=(AOS_BIN=/opt/aos/bin/aos AOS_LLM_BASE_URL=http://model.invalid:8000 AOS_LLM_MODEL=org/model-x
       AOS_LLM_KEY_FILE=/node/keys/model.key)

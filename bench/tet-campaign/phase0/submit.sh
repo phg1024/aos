@@ -114,8 +114,11 @@ case $mode in
       for value in $probe_ray $probe_model; do
         [[ $value =~ '^https?://[A-Za-z0-9._:/-]+$' ]] || { echo "submit: not a plain http(s) URL: $value" >&2; exit 2; }
       done
-      # Must match job.sh: one round's 15,000 s.
-      span=$(( 15000 + kill_after + margin ))
+      # Must match campaign.sh, which runs each scripted round and refuses one (exit 8) that would cross a window:
+      # one round's outer limit (make_workflow.py --limit) and kill-after, as for a campaign.
+      round_limit=$(python3 -I $campaign/campaign/make_workflow.py --limit) ||
+        { echo "submit: make_workflow.py --limit failed" >&2; exit 2; }
+      span=$(( round_limit + kill_after + margin ))
     elif [[ $mode == preflight ]]; then
       [[ $# -ge 1 && $1 =~ '^[a-z0-9][a-z0-9-]{0,30}$' ]] || { echo "submit: preflight takes a set name and optionally cases" >&2; exit 2; }
       for c in ${@:2}; do

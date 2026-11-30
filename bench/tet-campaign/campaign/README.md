@@ -123,15 +123,19 @@ renderqual and speed take those reports (`--prepared`) and judge and time the ar
 held to their hashes; nothing prepares the round's candidate again. After the round the driver keeps
 each artifact as `artifacts/<hash>` (`treehash.py --keep-artifact`), `outcome.py` records the four
 hashes in the round's end and holds an accepted round to having them kept, and a re-gate or the
-post-hoc grade (`regate.py`) judges the kept artifacts. A round's outer limit is the agents' hour, every
-check's bound and 5 minutes: 29,640 s (8.2 h) at most, which the quiet-window check (`node_ready`)
+post-hoc grade (`regate.py`) judges the kept artifacts. A round's outer limit is the agents' 85 minutes, every
+check's bound and 5 minutes: 31,140 s (8.65 h) at most, which the quiet-window check (`node_ready`)
 uses; most rounds take far less. The counted rounds' time cap is ten rounds' bound (the limit and the kill's
 grace) at least (`AOS_TET_TIME_CAP_SECONDS`; `ledger.py init` refuses less), so it never stops a campaign
 before its ten rounds.
 
-Within the agents' hour the verifier keeps its time (p2-smoke-2 round 2: two writer delegations ran to
-minute 51 and the verifier declined to pass unverified). The writer holds a strict budget of its own, 30
-minutes a delegation (`make_workflow.WRITER_BUDGET_SECONDS`): AOS stops it then, with its command in flight,
+Within the agents' time the verifier keeps its own (p2-smoke-2 round 2: two writer delegations ran to
+minute 51 and the verifier declined to pass unverified). On the HQ models the verifier needs about 30 minutes, up
+to 40 for a prepare that re-fits for its whole budget, and the benchmarker about 8, so the agents get 85 minutes
+(`make_workflow.AGENT_BUDGET_SECONDS`, which `campaign.sh` reads; Part 1's hour cut the verifier's
+renderqual off in p2hq-smoke round 1). The worst case has no time to spare in them, and a round that runs
+out unverified is refused: the user's pick (decision 28) over a longer round. The writer holds a strict
+budget of its own, 30 minutes a delegation (`make_workflow.WRITER_BUDGET_SECONDS`): AOS stops it then, with its command in flight,
 and the coordinator, told so in the delegate_result, goes on. Every agent's step carries AOS's note of the
 time used and left; by it the coordinator hands the candidate to the benchmarker by minute 35, tells each
 writer how many minutes it has, and starts none from minute 20. Layer B's `overrun` case shows the stop

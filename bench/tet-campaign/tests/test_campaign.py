@@ -77,7 +77,7 @@ class WorkflowTest(unittest.TestCase):
         longest = max(int(c["timeout"][:-1]) for c in self.spec["verification"]["checks"])
         self.assertGreater(limit, longest)
         self.assertGreaterEqual(self.agents["coordinator"]["delegable"]["max_run_seconds"], limit)
-        self.assertEqual(make_workflow.round_limit_seconds(), 3600 + sum(
+        self.assertEqual(make_workflow.round_limit_seconds(), make_workflow.AGENT_BUDGET_SECONDS + sum(
             int(c["timeout"][:-1]) for c in self.spec["verification"]["checks"]) + 300)
 
     def test_the_verifier_keeps_its_time(self):
@@ -93,15 +93,25 @@ class WorkflowTest(unittest.TestCase):
                 if not (aid == "writer" and cap is a["capabilities"]):
                     self.assertNotIn("budget", cap, aid)
         # A writer's command fits in its budget; a writer delegated after step 1's few minutes ends by the hand-off;
-        # after the hand-off, the benchmarker's 3 minutes and the verifier's 20 fit in the hour.
+        # after the hand-off, the benchmarker's minutes and the verifier's most fit in the agents' time (p2hq-smoke
+        # round 1: on the HQ models, 8 and 30 to 40), with the usual case's turns to spare; the worst case has none
+        # (the user's 85 minutes, decision 28).
         self.assertLessEqual(mw.WRITER_RUN_SECONDS, mw.WRITER_BUDGET_SECONDS)
         self.assertLessEqual(5 * 60 + mw.WRITER_BUDGET_SECONDS, mw.HANDOFF_SECONDS)
         self.assertLess(mw.LAST_WRITER_SECONDS, mw.HANDOFF_SECONDS)
-        self.assertGreaterEqual(mw.AGENT_BUDGET_SECONDS - mw.HANDOFF_SECONDS, (3 + 20) * 60)
-        self.assertEqual(mw.round_limit_seconds(), 29640)  # the agents' hour and the checks' bounds, unchanged
+        self.assertGreaterEqual(mw.AGENT_BUDGET_SECONDS - mw.HANDOFF_SECONDS,
+                                (mw.BENCH_NEEDS_MINUTES + mw.VERIFIER_NEEDS_MINUTES[1]) * 60)
+        self.assertGreaterEqual(mw.AGENT_BUDGET_SECONDS - mw.HANDOFF_SECONDS,
+                                (mw.BENCH_NEEDS_MINUTES + mw.VERIFIER_NEEDS_MINUTES[0] + 5) * 60)
+        # The verifier's most covers its renderqual's worst case (about 2100 s) and its other commands and turns.
+        self.assertGreaterEqual(mw.VERIFIER_NEEDS_MINUTES[1] * 60, 2100 + 300)
+        self.assertEqual(mw.round_limit_seconds(), 31140)  # the agents' 85 minutes and the checks' bounds
         coordinator, writer = self.agents["coordinator"]["system_prompt"], self.agents["writer"]["system_prompt"]
         # The clock each reads: AOS's budget note, in its words.
-        self.assertIn('"budget time=3600s used=U left=L"', coordinator)
+        self.assertIn('"budget time=5100s used=U left=L"', coordinator)
+        self.assertIn("the round has 85 minutes in all", coordinator)
+        self.assertIn("The verifier needs about 30 minutes, up to 40 when the candidate's prepare uses its whole "
+                      "budget, and the benchmarker about 8, so:", coordinator)
         self.assertIn('"budget time=... used=U left=L"', writer)
         for text in ("Delegate to benchmarker by minute 35 (U 2100) at the latest",
                      "35 less the minutes used so far, and never more than 30",
@@ -112,6 +122,30 @@ class WorkflowTest(unittest.TestCase):
                      "one change at a time, checked before the next"):
             self.assertIn(text, writer)
         self.assertNotIn("is stopped when they run out", coordinator)
+
+    def test_long_commands_name_their_timeouts(self):
+        # p2hq-smoke round 1: the verifier gave renderqual Part 1's 20 minutes and was cut off on the HQ models. Each
+        # long command's timeout is in its role's prompt, under the role's limit; the verifier's checks take the gate's.
+        mw = make_workflow
+        verifier, bench = self.agents["verifier"], self.agents["benchmarker"]
+        gate = {c["name"]: int(c["timeout"][:-1]) for c in self.spec["verification"]["checks"]}
+        for name, seconds in mw.CHECK_SECONDS.items():
+            self.assertEqual(seconds, gate[name], name)
+            self.assertIn(f"{name}.py {seconds}s", verifier["system_prompt"])
+        self.assertIn(f"renderqual.py {mw.VERIFIER_RENDERQUAL_SECONDS}s, never less", verifier["system_prompt"])
+        self.assertLessEqual(max(mw.VERIFIER_RENDERQUAL_SECONDS, *mw.CHECK_SECONDS.values()),
+                             verifier["capabilities"]["max_run_seconds"])
+        self.assertIn(f"Give the run call the timeout {mw.BENCH_COMMAND_SECONDS}s", bench["system_prompt"])
+        self.assertLessEqual(mw.BENCH_COMMAND_SECONDS, bench["capabilities"]["max_run_seconds"])
+        for a in (verifier, bench):
+            self.assertIn("AOS cuts a command off after 60 seconds" if a is verifier
+                          else "AOS cuts the command off after 60 seconds", a["system_prompt"])
+
+    @unittest.skipUnless((CAMPAIGN.parents[1] / "internal" / "tools" / "runtime.go").exists(), "AOS's source")
+    def test_the_run_default_is_aos(self):
+        # The 60 s the prompts state is the run tool's own default (tools/runtime.go).
+        go = (CAMPAIGN.parents[1] / "internal" / "tools" / "runtime.go").read_text()
+        self.assertIn('DurationArg("run timeout", req.Args["timeout"], 60*time.Second)', go)
 
     @unittest.skipUnless((CAMPAIGN.parents[1] / "internal" / "runtime" / "budget.go").exists(), "AOS's source")
     def test_the_prompts_quote_aos(self):

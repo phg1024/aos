@@ -14,7 +14,7 @@
 #      candidate, AOS_TET_START, in round 1), its tree hash checked; the ledger's markdown,
 #      read-only; the bench's configuration in trusted/, read-only, named in AOS_TET_BENCH_CONFIG;
 #      the workflow rendered (render.py);
-#   4. aos run, with a strict 60-minute time budget, under the round's outer limit (the budget, the
+#   4. aos run, with the agents' strict time budget (make_workflow.py --budget), under the round's outer limit (the budget, the
 #      gate checks' timeouts and 5 minutes: make_workflow.py --limit), in a systemd scope of its own,
 #      ch13-round-<campaign>-<round>-<attempt>: required live, optional scripted (scope.txt says),
 #      and in a process group of its own whose id is in the round's fit.pgid, with AOS_CH13_RUN
@@ -81,7 +81,7 @@ tests=$root/hidden
 bar=$root/frozen-gate
 scenes=(lego ficus ship drums)
 campaign=$root/campaigns/$name
-budget=3600 kill_after=60
+kill_after=60
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "campaign: bad campaign name: $name" >&2; exit 2; }
 [[ $rounds =~ ^[1-9][0-9]*$ ]] || { echo "campaign: rounds must be a positive number" >&2; exit 2; }
 [[ $AOS_BIN == /* && -x $AOS_BIN ]] || { echo "campaign: AOS_BIN must be the absolute path of aos" >&2; exit 2; }
@@ -220,6 +220,9 @@ card=${CUDA_VISIBLE_DEVICES-}
 [[ $card =~ ^GPU-[0-9a-f-]+$ ]] || { echo "campaign: CUDA_VISIBLE_DEVICES is '$card', want one card's UUID" >&2; exit 3; }
 [[ -x $py ]] || { echo "campaign: no tet env at $env_dir" >&2; exit 5; }
 limit=${AOS_TET_ROUND_LIMIT:-$(python3 -I "$camp/make_workflow.py" --limit)} || exit 5
+# The agents' strict budget, which the limit holds: the workflow's prompts give the agents its minutes.
+budget=$(python3 -I "$camp/make_workflow.py" --budget) || exit 5
+[[ $budget =~ ^[1-9][0-9]*$ ]] || { echo "campaign: bad agent budget: $budget" >&2; exit 5; }
 # A round's outer limit as the ledger counts it: the run's timeout and the kill's grace. The counted rounds' time
 # cap is ten of them at least (ledger.py refuses less), so the cap never stops a campaign before its ten rounds.
 round_bound=$((limit + kill_after))
