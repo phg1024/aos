@@ -62,9 +62,14 @@ def subreaper() -> bool:
 
 
 def child_env(out: Path, alloc_conf: str) -> dict:
+    # NUMPY_MADVISE_HUGEPAGE=0: numpy otherwise marks every array of 4 MiB or more MADV_HUGEPAGE, and under the
+    # node's THP defrag=madvise each first touch of such an array tries direct compaction in the caller, which on
+    # a fragmented host mostly fails, in kernel time (S10 dry2's refspeed). The driver exports it with the rest
+    # (campaign.sh), so the gate's parents and every agent run as its children do. No timed frame allocates with
+    # numpy (renderchild's loop renders on the card; the start packages' renders are torch).
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "CUDA_VISIBLE_DEVICES", "LANG")}
     env.update(PYTORCH_CUDA_ALLOC_CONF=alloc_conf, HOME=str(out), TMPDIR=str(out), CUDA_CACHE_PATH=str(out / ".nv"),
-               PYTHONDONTWRITEBYTECODE="1", OMP_NUM_THREADS="8")
+               PYTHONDONTWRITEBYTECODE="1", OMP_NUM_THREADS="8", NUMPY_MADVISE_HUGEPAGE="0")
     return env
 
 

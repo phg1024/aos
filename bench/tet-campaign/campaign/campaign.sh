@@ -102,7 +102,8 @@ export TORCH_CUDA_ARCH_LIST
 # it, which is why the writer's prompt asks for -B as well.
 export PYTHONDONTWRITEBYTECODE=1
 # The gate's measurement settings, the ones its children run under (fitrun.child_env with childrun.ALLOC_CONF:
-# the CUDA allocator's configuration and the thread count), for every agent process too: aos passes its
+# the CUDA allocator's configuration, the thread count and numpy's huge-page advice), for every agent process too,
+# and for the gate's own parents, which this driver starts: aos passes its
 # environment to every run, so a verifier's own measurement sees what the gate's will. tet-5 round 6's verifier
 # measured peak memory without expandable_segments and failed a correct candidate on it; round 7's set it by
 # hand and passed the same buffers. Read from the gate's code, never copied here.
@@ -111,10 +112,10 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import childrun, fitrun
 env = fitrun.child_env(Path("/nonexistent"), childrun.ALLOC_CONF)
-for k in ("PYTORCH_CUDA_ALLOC_CONF", "OMP_NUM_THREADS"):
+for k in ("PYTORCH_CUDA_ALLOC_CONF", "OMP_NUM_THREADS", "NUMPY_MADVISE_HUGEPAGE"):
     print(f"{k}={env[k]}")' "$ref") || { echo "campaign: cannot read the gate's settings from $ref" >&2; exit 5; }
 while IFS== read -r key value; do
-  [[ $key =~ ^(PYTORCH_CUDA_ALLOC_CONF|OMP_NUM_THREADS)$ && $value =~ ^[A-Za-z0-9_:.,]+$ ]] ||
+  [[ $key =~ ^(PYTORCH_CUDA_ALLOC_CONF|OMP_NUM_THREADS|NUMPY_MADVISE_HUGEPAGE)$ && $value =~ ^[A-Za-z0-9_:.,]+$ ]] ||
     { echo "campaign: a gate setting not as expected: $key=$value" >&2; exit 5; }
   export "$key=$value"
 done <<< "$gate_env"

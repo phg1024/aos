@@ -125,6 +125,7 @@ with open(os.environ["STUB_LOG"], "a") as f:
                         "temperature": os.environ.get("AOS_LLM_TEMPERATURE"), "seed": refcommon.tree_hash(cand),
                         "dont_write_bytecode": os.environ.get("PYTHONDONTWRITEBYTECODE"),
                         "alloc_conf": os.environ.get("PYTORCH_CUDA_ALLOC_CONF"), "omp": os.environ.get("OMP_NUM_THREADS"),
+                        "thp": os.environ.get("NUMPY_MADVISE_HUGEPAGE"),
                         "pgid": os.getpgid(0)}) + "\n")
 if mode == "hang":
     time.sleep(600)
@@ -351,9 +352,9 @@ else
   done
   # The gate child's measurement settings, as its own code gives them (tet-5 round 6), for every agent process.
   gate=$(python3 -I -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import childrun, fitrun
-e = fitrun.child_env(Path("/x"), childrun.ALLOC_CONF); print(e["PYTORCH_CUDA_ALLOC_CONF"], e["OMP_NUM_THREADS"])' "$S/code/reference")
-  [[ $(python3 -c 'import json,sys; r = json.loads(sys.argv[1]); print(r["alloc_conf"], r["omp"])' "$log") == "$gate" &&
-     $gate == "expandable_segments:True 8" ]] || why="$why; aos not given the gate's settings ($gate)"
+e = fitrun.child_env(Path("/x"), childrun.ALLOC_CONF); print(e["PYTORCH_CUDA_ALLOC_CONF"], e["OMP_NUM_THREADS"], e["NUMPY_MADVISE_HUGEPAGE"])' "$S/code/reference")
+  [[ $(python3 -c 'import json,sys; r = json.loads(sys.argv[1]); print(r["alloc_conf"], r["omp"], r["thp"])' "$log") == "$gate" &&
+     $gate == "expandable_segments:True 8 0" ]] || why="$why; aos not given the gate's settings ($gate)"
   [[ -e $rd/fit.pgid ]] && why="$why; fit.pgid left behind"
   grep -q '| 1 | accepted (new best) |' "$S/campaigns/c1/ledger.md" || why="$why; ledger.md"
   [[ -z $why ]] && ok "accepted round: kept, recorded, configured" || bad "accepted round" "${why#; }"

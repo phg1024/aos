@@ -88,9 +88,9 @@ tree makes the section infrastructure ("card busy").
 
 ## The gate's settings for every agent, and a defective best
 
-The gate's children run with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` and
-`OMP_NUM_THREADS=8` (`fitrun.child_env`, `childrun.ALLOC_CONF`). The driver reads both from that code
-and exports them, and `aos` passes its environment to every run, so a verifier measures what the gate
+The gate's children run with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`,
+`OMP_NUM_THREADS=8` and `NUMPY_MADVISE_HUGEPAGE=0` (`fitrun.child_env`, `childrun.ALLOC_CONF`). The
+driver reads them from that code and exports them, which also covers the gate's own parents, and `aos` passes its environment to every run, so a verifier measures what the gate
 will (tet-5 round 6's verifier measured peak memory without the allocator setting and failed a
 correct candidate).
 

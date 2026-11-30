@@ -133,6 +133,18 @@ class Tmp(unittest.TestCase):
         self.tmp.cleanup()
 
 
+class ChildEnvTest(unittest.TestCase):
+    def test_numpy_gives_no_huge_page_advice(self):
+        # Every confined child (fitrun.run, childrun's prepare, frames and batch) imports numpy with its huge-page
+        # advice off: numpy reads NUMPY_MADVISE_HUGEPAGE at import, and python -I does not clear it.
+        env = fitrun.child_env(Path("/x"), "expandable_segments:True")
+        self.assertEqual(env["NUMPY_MADVISE_HUGEPAGE"], "0")
+        r = subprocess.run([sys.executable, "-I", "-c", "import numpy, os; print(os.environ['NUMPY_MADVISE_HUGEPAGE'])"],
+                           env={**env, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}, capture_output=True, text=True,
+                           cwd=tempfile.gettempdir())
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "0"), r.stderr)
+
+
 class ClassifyTest(unittest.TestCase):
     def test_parent_side_signals_only(self):
         base = {"status": 0, "signal": None, "killed_by_parent": None, "leftovers": [], "xid": [], "nvml": {}}

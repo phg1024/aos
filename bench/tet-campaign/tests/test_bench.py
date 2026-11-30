@@ -374,6 +374,11 @@ class BenchTest(Tmp):
             self.assertEqual((len(row["runs"]), len(row["raw"][0])), (2, bench.POSES))
             self.assertEqual(row["ms"], sorted(row["runs"])[0] + (sorted(row["runs"])[1] - sorted(row["runs"])[0]) / 2)
             self.assertEqual(r["inputs"][name], self.hashes[name])
+            # The run's own seconds, beside the frame times: each frames child's setup and each scene's pass.
+            self.assertEqual((len(row["setup_seconds"]), len(row["wall_seconds"])), (2, 2))
+            self.assertTrue(all(0 <= a <= w for a, w in zip(row["setup_seconds"], row["wall_seconds"])))
+        self.assertIsInstance(r["build_seconds"], float)
+        self.assertGreaterEqual(r["wall_seconds"], sum(w for row in r["scenes"].values() for w in row["wall_seconds"]))
         self.assertEqual(r["start_sha256"], refcommon.tree_hash(bench.START))
         self.assertEqual([p.name for p in self.bench_dir.iterdir() if p.name.startswith(".refspeed-")], [])
         # Part 2's start, measured the same way for its speedup.

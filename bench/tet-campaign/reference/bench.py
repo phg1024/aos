@@ -523,12 +523,16 @@ def reference_speed(config: dict, runs: int, python: str = sys.executable, confi
     """The freeze's frame times of a package (the reference's start, the denominator; or Part 2's start, tet-2
     r10, whose speedup is the campaigns' first best), built and measured as a candidate is, runs times over the
     config's scenes, its prepare granted childrun.AGENT_PREPARE_SECONDS. {"scenes": {name: {"ms": median of the
-    runs' medians, "runs": [...], "prepare_seconds": [...]}}, "start_sha256", "status"}."""
+    runs' medians, "runs": [...], "prepare_seconds": [...], "setup_seconds": [...], "wall_seconds": [...]}},
+    "start_sha256", "build_seconds", "wall_seconds", "status"}. The seconds are the run's own, which the freeze
+    does not read (reference_block): the whole build, each frames child's setup, each scene's whole pass
+    (prepare child, the artifact's checks and re-save, frames), and the record's from preflight to the end."""
     health = health or node_healthy
     rng = rng or random.Random(secrets.randbits(64))
     record = {"tool": "bench.py --reference-speed", "runs": runs, "status": "refused", "reason": None,
               "infrastructure": None, "scenes": {}}
     work = None
+    t0 = time.monotonic()
     try:
         bench_dir, _, gpu, nvml = preflight(config, None, device, nvml, proc, record)
         # Before the freeze: the scenes' own hashes, recorded, which the freeze holds its inputs to.
@@ -539,7 +543,9 @@ def reference_speed(config: dict, runs: int, python: str = sys.executable, confi
         record["inputs"] = scenes
         work = Path(tempfile.mkdtemp(prefix=".refspeed-", dir=bench_dir))
         import build
+        t_build = time.monotonic()
         b = build.build(package, work / "build", confine=confine, python=python)
+        record["build_seconds"] = round(time.monotonic() - t_build, 3)  # the copy and hashes, and the compile if any
         if not b["passed"]:
             raise Infrastructure(f"the package's build: {b['reason']}")
         record["start_sha256"] = refcommon.tree_hash(package)
@@ -549,13 +555,17 @@ def reference_speed(config: dict, runs: int, python: str = sys.executable, confi
                 name = scene["name"]
                 run_dir = work / f"run-{k}"
                 run_dir.mkdir(exist_ok=True)
+                t_scene = time.monotonic()
                 row = scene_speed(python, (work / "build").resolve(), scene, scenes[name], run_dir, gpu, nvml, confine,
                                   health, lambda limit: limit, device, rng, False,
                                   seconds=childrun.AGENT_PREPARE_SECONDS)
-                r = record["scenes"].setdefault(name, {"runs": [], "prepare_seconds": [], "raw": []})
+                r = record["scenes"].setdefault(name, {"runs": [], "prepare_seconds": [], "setup_seconds": [],
+                                                       "wall_seconds": [], "raw": []})
                 r["runs"].append(row["median"])
                 r["raw"].append(row["ms"])
                 r["prepare_seconds"].append(row["prepare_seconds"])
+                r["setup_seconds"].append(row["setup_seconds"])
+                r["wall_seconds"].append(round(time.monotonic() - t_scene, 3))
         for r in record["scenes"].values():
             r["ms"] = statistics.median(r["runs"])
             r["cv"] = statistics.pstdev(r["runs"]) / statistics.mean(r["runs"]) if len(r["runs"]) > 1 else 0.0
@@ -569,6 +579,7 @@ def reference_speed(config: dict, runs: int, python: str = sys.executable, confi
     finally:
         if work is not None:
             remove(work)
+    record["wall_seconds"] = round(time.monotonic() - t0, 3)
     return record
 
 
