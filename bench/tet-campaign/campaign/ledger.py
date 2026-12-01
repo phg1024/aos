@@ -8,6 +8,7 @@
     python3 -I ledger.py end CAMPAIGN_DIR OUTCOME.json
     python3 -I ledger.py regate CAMPAIGN_DIR REGATE.json
     python3 -I ledger.py note CAMPAIGN_DIR TEXT
+    python3 -I ledger.py amend CAMPAIGN_DIR --plateau-rounds N --reason TEXT  # between jobs, never during one
     python3 -I ledger.py markdown CAMPAIGN_DIR OUT.md
 
 CAMPAIGN_DIR/ledger.jsonl holds one JSON record per line:
@@ -18,7 +19,8 @@ CAMPAIGN_DIR/ledger.jsonl holds one JSON record per line:
     round_end    the outcome (outcome.py): accepted, refused, infrastructure or pipeline, and why
     regate       the best candidate's gate checks run again (regate.py): passed, failed or infrastructure
     note         something the driver saw that is not a round (a skipped start)
-    stop         why the campaign ended
+    rules        an amendment to the rules, applied from its place on: the rules it sets and why
+    stop         why the campaign ended, and by which rule
 
 A round counts when it ends accepted or refused. An infrastructure round
 counts toward no rule and is rerun with the next attempt number, at most
@@ -28,8 +30,9 @@ checked before each round: a pipeline failure; the same candidate's round
 ending infrastructure twice in a row; more infrastructure rounds than
 may be rerun; max_rounds counted; dry_rounds counted in a row with nothing
 accepted; plateau_rounds accepted in a row, each improving the best by less
-than plateau_improvement (5%, the plan's; never less than min_improvement);
-or the next round would take the counted rounds past
+than plateau_improvement (5%, the plan's; never less than min_improvement),
+a rule off when plateau_rounds is 0, as it is for every campaign from decision 29
+(the user: every formal campaign runs its ten rounds); or the next round would take the counted rounds past
 round_time_cap_seconds, estimating it by the longest counted round so far (the
 round's outer limit before there is one). The best candidate starts as the
 campaign's start: the reference at a speedup of 1, or (Part 2) the start package
@@ -54,6 +57,13 @@ by their hashes ("artifacts", from its round_end), never a new prepare. The fall
 always an earlier new best, never an accepted round that was not one: that
 round started from a best now dethroned, or from one before it.
 
+The rules are the campaign record's, and amended only by a rules record (amend), which
+holds from its place in the ledger on and never rewrites a line before it: decision 29
+turned the plateau off in campaigns begun with it on (p2hq-c1). A stop by a rule an
+amendment then turns off no longer holds, so the campaign may go on, its rounds and
+streaks counted as before; a stop by any other rule still ends it. Only AMENDABLE's
+rules may be amended, and an amendment that changes nothing is not recorded.
+
 ledger.md, which the agents read, gives per round the hypothesis, the outcome,
 the gate check that refused it (renderqual's with the scene and what failed),
 per scene whether it passed the gate's quality checks, lego's guard gap and
@@ -75,7 +85,9 @@ DEFAULTS = {
     "max_rounds": 10,
     "max_infrastructure": 3,
     "dry_rounds": 3,
-    "plateau_rounds": 2,
+    # Off (0): decision 29, every formal campaign runs its ten rounds. Campaigns begun before it recorded 2 and
+    # were amended (amend); a positive count turns the rule back on.
+    "plateau_rounds": 0,
     # The noise floor: the least improvement that makes a new best. A campaign takes the freeze's
     # (freeze.json reference.min_improvement, max(2%, 3 CVs)); this default is for tests.
     "min_improvement": 0.05,
@@ -86,6 +98,8 @@ DEFAULTS = {
     "round_time_cap_seconds": None,
 }
 COUNTED = ("accepted", "refused")
+# The rules an amendment may set: those a running campaign may change without remeasuring anything.
+AMENDABLE = ("plateau_rounds",)
 OUTCOMES = (*COUNTED, "infrastructure", "pipeline")
 
 
@@ -158,10 +172,20 @@ class State:
 
     def __init__(self, records: list):
         self.records = records
-        self.rules = records[0]["rules"]
+        # The rules as amended, in order; a stop by a rule an amendment since turned off is lifted.
+        self.rules = dict(records[0]["rules"])
+        self.amendments = []
+        self.stopped = None
+        for r in records[1:]:
+            if r["type"] == "rules":
+                self.rules.update(r["set"])
+                self.amendments.append(r)
+                if self.stopped is not None and stop_rule(self.stopped) == "plateau" and not plateau_on(self.rules):
+                    self.stopped = None
+            elif r["type"] == "stop":
+                self.stopped = r
         self.starts = [r for r in records if r["type"] == "round_start"]
         self.ends = [r for r in records if r["type"] == "round_end"]
-        self.stopped = next((r for r in records if r["type"] == "stop"), None)
         self.counted = [r for r in self.ends if r["outcome"] in COUNTED]
         self.infrastructure = [r for r in self.ends if r["outcome"] == "infrastructure"]
         self.pipeline = [r for r in self.ends if r["outcome"] == "pipeline"]
@@ -213,37 +237,77 @@ class State:
         return outcome
 
     def stop_reason(self):
+        return self.stop()[1]
+
+    def stop(self) -> tuple:
+        """(rule, reason) of the stop, (None, None) for none."""
         r = self.rules
         if self.stopped:
-            return self.stopped["reason"]
+            return stop_rule(self.stopped), self.stopped["reason"]
         if self.pipeline:
             last = self.pipeline[-1]
-            return f"pipeline failure in {last['dir']}: {last['cause']}"
+            return "pipeline", f"pipeline failure in {last['dir']}: {last['cause']}"
         last = self.ends[-2:]
         if len(last) == 2 and all(e["outcome"] == "infrastructure" for e in last) and \
                 last[0].get("candidate_sha256") and last[0].get("candidate_sha256") == last[1].get("candidate_sha256"):
-            return (f"the same candidate ({last[1]['candidate_sha256'][:12]}) hit infrastructure twice in a row: "
-                    f"{last[1].get('cause')}")
+            return "infrastructure_twice", (f"the same candidate ({last[1]['candidate_sha256'][:12]}) hit "
+                                            f"infrastructure twice in a row: {last[1].get('cause')}")
         if len(self.infrastructure) > r["max_infrastructure"]:
-            return f"{len(self.infrastructure)} infrastructure rounds; at most {r['max_infrastructure']} may be rerun"
+            return "max_infrastructure", (f"{len(self.infrastructure)} infrastructure rounds; at most "
+                                          f"{r['max_infrastructure']} may be rerun")
         if len(self.counted) >= r["max_rounds"]:
-            return f"{r['max_rounds']} rounds counted"
+            return "max_rounds", f"{r['max_rounds']} rounds counted"
         tail = self.counted[-r["dry_rounds"]:]
         if len(tail) == r["dry_rounds"] and all(e["outcome"] != "accepted" for e in tail):
-            return f"{r['dry_rounds']} rounds in a row with nothing accepted"
-        # Never below the noise floor: a round that is not a new best is not progress either.
-        plateau = max(r.get("plateau_improvement", DEFAULTS["plateau_improvement"]), r["min_improvement"])
-        tail = self.counted[-r["plateau_rounds"]:]
-        if len(tail) == r["plateau_rounds"] and all(
-                e["outcome"] == "accepted" and e["improvement"] < plateau for e in tail):
-            return (f"{r['plateau_rounds']} accepted rounds in a row each improved the best by less than "
-                    f"{plateau:.0%}")
+            return "dry_rounds", f"{r['dry_rounds']} rounds in a row with nothing accepted"
+        if plateau_on(r):
+            # Never below the noise floor: a round that is not a new best is not progress either.
+            plateau = max(r.get("plateau_improvement", DEFAULTS["plateau_improvement"]), r["min_improvement"])
+            tail = self.counted[-r["plateau_rounds"]:]
+            if len(tail) == r["plateau_rounds"] and all(
+                    e["outcome"] == "accepted" and e["improvement"] < plateau for e in tail):
+                return "plateau", (f"{r['plateau_rounds']} accepted rounds in a row each improved the best by less "
+                                   f"than {plateau:.0%}")
         used = sum(e["seconds"] for e in self.counted)
         estimate = max((e["seconds"] for e in self.counted), default=r["round_limit_seconds"])
         if used + estimate > r["round_time_cap_seconds"]:
-            return (f"the next round, estimated at {estimate:.0f} s, would take the counted rounds' "
-                    f"{used:.0f} s past {r['round_time_cap_seconds']} s")
+            return "time_cap", (f"the next round, estimated at {estimate:.0f} s, would take the counted rounds' "
+                                f"{used:.0f} s past {r['round_time_cap_seconds']} s")
+        return None, None
+
+
+def plateau_on(rules: dict) -> bool:
+    """The plateau rule is on for a positive plateau_rounds; 0 (decision 29) or none is off."""
+    return bool(rules.get("plateau_rounds"))
+
+
+# A stop recorded before stops named their rule: the plateau's reason, as ledger.py wrote it (8d0c897 and before).
+LEGACY_PLATEAU_STOP = " accepted rounds in a row each improved the best by less than "
+
+
+def stop_rule(record: dict) -> str:
+    """The rule a stop record names, or, for one written before stops named it, the plateau's by its words."""
+    if record.get("rule"):
+        return record["rule"]
+    return "plateau" if LEGACY_PLATEAU_STOP in record.get("reason", "") else "unknown"
+
+
+def amend(campaign: Path, values: dict, reason: str) -> dict | None:
+    """Appends a rules record setting values, or nothing when the rules already hold them; returns the record."""
+    if not reason.strip():
+        raise ValueError("an amendment needs its reason")
+    for k, v in values.items():
+        if k not in AMENDABLE:
+            raise ValueError(f"{k} is not a rule an amendment may set ({', '.join(AMENDABLE)})")
+        if k == "plateau_rounds" and (not isinstance(v, int) or isinstance(v, bool) or v < 0):
+            raise ValueError("plateau_rounds is a count: 0 (off) or more")
+    state = State(read(campaign))
+    if state.open_start() is not None:
+        raise ValueError("a round is open: amend only between jobs, after `next` has closed it")
+    changed = {k: v for k, v in values.items() if state.rules.get(k) != v}
+    if not changed:
         return None
+    return append(campaign, {"type": "rules", "set": changed, "reason": reason})
 
 
 def resume(campaign: Path) -> State:
@@ -327,6 +391,9 @@ def markdown(state: State) -> str:
             scenes({k: (b or {}).get("speedup") for k, b in (speed.get("scenes") or {}).items()}, x),
             x(e.get("speedup")), cell(redact(e.get("hypothesis") or "")),
         ]) + " |")
+    for a in state.amendments:
+        lines += ["", "Rules amended: " + ", ".join(f"{k} {v}" for k, v in sorted(a["set"].items()))
+                  + f" ({cell(a.get('reason'))}), from here on."]
     if state.stopped:
         lines += ["", f"Stopped: {state.stopped['reason']}"]
     return "\n".join(lines) + "\n"
@@ -369,7 +436,7 @@ def main(argv=None) -> int:
                       else json.dumps(due, sort_keys=True))
             elif reason is not None:
                 if not state.stopped:
-                    append(campaign, {"type": "stop", "reason": reason})
+                    append(campaign, {"type": "stop", "rule": state.stop()[0], "reason": reason})
                 print("stop=1" if "--shell" in rest else json.dumps({"stop": reason}))
                 if "--shell" in rest:
                     print(f"stop: {reason}", file=sys.stderr)
@@ -418,6 +485,14 @@ def main(argv=None) -> int:
             print(json.dumps({k: record.get(k) for k in ("round", "after", "outcome", "reason")}))
         elif command == "note":
             append(campaign, {"type": "note", "text": " ".join(rest)})
+        elif command == "amend":
+            if "--plateau-rounds" not in rest or "--reason" not in rest:
+                raise ValueError("amend takes --plateau-rounds N --reason TEXT")
+            values = {"plateau_rounds": int(opt("--plateau-rounds"))}
+            record = amend(campaign, values, opt("--reason"))
+            state = State(read(campaign))
+            print(json.dumps({"amended": record is not None, "rules": {k: state.rules.get(k) for k in values},
+                              "stopped": state.stopped["reason"] if state.stopped else None}, sort_keys=True))
         elif command == "markdown":
             Path(rest[0]).write_text(markdown(State(read(campaign))))
         else:

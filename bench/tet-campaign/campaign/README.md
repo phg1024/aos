@@ -17,7 +17,7 @@ at the speedup the freeze measured.
 | `make_workflow.py` | Writes `workflows/tet-round.json`, one round's template, and `workflows/tet-round-research.json`, the same round with web research for the coordinator alone (tet-5); `--limit` prints a round's outer limit |
 | `render.py` | Fills the template for one round; refuses unplain or nested paths and a used round |
 | `stage.py` | Once per node: splits the unpacked scenes into `visible/` and `hidden/`, read-only, with tree hashes; `--add` stages what a node staged before lacks (Part 2's ship-test and drums-test); `--verify` before each round |
-| `ledger.py` | The append-only ledger: resume, the stop rules, the best candidate, the agents' `ledger.md` |
+| `ledger.py` | The append-only ledger: resume, the stop rules (no plateau stop since decision 29: every campaign runs its ten rounds), the rules' amendments (`amend`), the best candidate, the agents' `ledger.md` |
 | `outcome.py` | One round's outcome from the verdict artifact, the gate's saved reports and the bench record |
 | `identity.py` | The model endpoint's identity, before and after each round; the key stays in its file |
 | `treehash.py` | A candidate's tree hash after the size cap; `--keep` keeps a read-only copy by its hash; `--keep-artifact` keeps a prepared artifact the same way |

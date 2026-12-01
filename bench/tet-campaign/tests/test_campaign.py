@@ -587,7 +587,7 @@ class LedgerTest(unittest.TestCase):
     def test_the_plateau_is_its_own_rule(self):
         # A 2% noise floor: 3% improvements are new bests, but two in a row are a plateau under the plan's 5%.
         c = Path(self.tmp.name) / "c3"
-        ledger.init(c, "c3", round_limit_seconds=12540, min_improvement=0.02)
+        ledger.init(c, "c3", round_limit_seconds=12540, min_improvement=0.02, plateau_rounds=2)
         self.c = c
         s = self.run_round(end(1, "accepted", speedup=1.03))
         self.assertTrue(s.ends[-1]["new_best"])
@@ -599,7 +599,7 @@ class LedgerTest(unittest.TestCase):
     def test_a_noise_floor_above_the_plateau_raises_it(self):
         # A floor of 8%: a 6% round is not a new best, so it cannot count as progress either.
         c = Path(self.tmp.name) / "c4"
-        ledger.init(c, "c4", round_limit_seconds=12540, min_improvement=0.08)
+        ledger.init(c, "c4", round_limit_seconds=12540, min_improvement=0.08, plateau_rounds=2)
         self.c = c
         s = self.run_round(end(1, "accepted", speedup=1.06))
         self.assertFalse(s.ends[-1]["new_best"])
@@ -644,11 +644,127 @@ class LedgerTest(unittest.TestCase):
         self.assertRegex(s.stop_reason(), "3 rounds in a row with nothing accepted")
 
     def test_plateau_stops(self):
+        # On only where a campaign's rules turn it on (p2hq-c1 began with 2; decision 29 turned it off).
+        self.c = Path(self.tmp.name) / "on"
+        ledger.init(self.c, "on", round_limit_seconds=12540, plateau_rounds=2)
         s = self.run_round(end(1, "accepted", speedup=1.5))
         s = self.run_round(end(2, "accepted", speedup=1.52))
         self.assertIsNone(s.stop_reason())  # round 1 improved by a half
         s = self.run_round(end(3, "accepted", speedup=1.53))
         self.assertRegex(s.stop_reason(), "2 accepted rounds in a row")
+
+    def next_(self, *extra):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ledger.main(["next", str(self.c), "--shell", *extra]), 0)
+        return dict(line.split("=", 1) for line in out.getvalue().split())
+
+    def amend(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            status = ledger.main(["amend", str(self.c), *args])
+        return status, (json.loads(out.getvalue()) if status == 0 else None)
+
+    def test_the_plateau_is_off_by_default(self):
+        # Decision 29: no plateau stop; the rules line says so. Ten accepted rounds of 1% each run to the tenth.
+        first = json.loads(ledger.path(self.c).read_text().split("\n")[0])
+        self.assertEqual(first["rules"]["plateau_rounds"], 0)
+        s = None
+        for n in range(1, 11):
+            self.assertEqual(self.next_()["round"], str(n))
+            s = self.run_round(end(n, "accepted", seconds=100, speedup=1.01 ** n))
+        self.assertEqual(s.stop(), ("max_rounds", "10 rounds counted"))
+
+    def plateau_stopped(self, legacy=False):
+        # p2hq-c1's rules (plateau 2), an infrastructure rerun, then two accepted rounds of under 5%: stopped.
+        self.c = Path(self.tmp.name) / f"hqc1-{legacy}"
+        ledger.init(self.c, "hqc1", round_limit_seconds=31200, plateau_rounds=2)
+        self.run_round(end(1, "accepted", speedup=1.5))
+        self.run_round(end(2, "infrastructure", sha="i2"))
+        self.run_round(end(2, "accepted", attempt=2, speedup=1.52))
+        self.run_round(end(3, "accepted", speedup=1.53))
+        if legacy:  # as 8d0c897's ledger.py wrote it: the reason alone
+            ledger.append(self.c, {"type": "stop", "reason": ledger.State(ledger.read(self.c)).stop_reason()})
+        self.assertEqual(self.next_(), {"stop": "1"})
+        stop = ledger.read(self.c)[-1]
+        self.assertEqual((stop["type"], stop.get("rule", "plateau")), ("stop", "plateau"))
+
+    def test_an_amendment_lifts_a_plateau_stop(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.plateau_stopped(legacy)
+                before = ledger.path(self.c).read_bytes()
+                status, out = self.amend("--plateau-rounds", "0", "--reason", "decision 29")
+                self.assertEqual((status, out), (0, {"amended": True, "rules": {"plateau_rounds": 0}, "stopped": None}))
+                # Append-only: every earlier line as it was, one rules record after them.
+                after = ledger.path(self.c).read_bytes()
+                self.assertTrue(after.startswith(before))
+                added = json.loads(after[len(before):])
+                self.assertEqual((added["type"], added["set"], added["reason"]),
+                                 ("rules", {"plateau_rounds": 0}, "decision 29"))
+                # The campaign goes on: round 4, the best and the earlier rounds as recorded.
+                self.assertEqual(self.next_()["round"], "4")
+                s = ledger.State(ledger.read(self.c))
+                self.assertEqual((s.best["round"], len(s.counted), len(s.infrastructure)), (1, 3, 1))
+                self.assertEqual(s.rules["plateau_rounds"], 0)
+                self.assertIn("Rules amended: plateau_rounds 0 (decision 29), from here on.", ledger.markdown(s))
+                self.assertNotIn("Stopped:", ledger.markdown(s))
+                # More rounds of under 5% no longer stop it; the dry streak counts on as before.
+                s = self.run_round(end(4, "accepted", speedup=1.54))
+                self.assertIsNone(s.stop_reason())
+                self.run_round(end(5, "refused"))
+                s = self.run_round(end(6, "refused"))
+                self.assertIsNone(s.stop_reason())
+                s = self.run_round(end(7, "refused"))
+                self.assertEqual(s.stop(), ("dry_rounds", "3 rounds in a row with nothing accepted"))
+                # Infrastructure counts on too: three more reruns pass the campaign's three.
+                self.c = Path(self.tmp.name) / f"infra{legacy}"
+                ledger.init(self.c, "x", round_limit_seconds=31200, plateau_rounds=2)
+                self.run_round(end(1, "infrastructure", sha="a"))
+                ledger.amend(self.c, {"plateau_rounds": 0}, "decision 29")
+                for attempt, sha in ((2, "b"), (3, "c")):
+                    s = self.run_round(end(1, "infrastructure", attempt=attempt, sha=sha))
+                self.assertIsNone(s.stop_reason())
+                s = self.run_round(end(1, "infrastructure", attempt=4, sha="d"))
+                self.assertEqual(s.stop()[0], "max_infrastructure")
+
+    def test_an_amendment_does_not_lift_another_stop(self):
+        self.c = Path(self.tmp.name) / "dry"
+        ledger.init(self.c, "dry", round_limit_seconds=31200, plateau_rounds=2)
+        for n in (1, 2, 3):
+            self.run_round(end(n, "refused"))
+        self.assertEqual(self.next_(), {"stop": "1"})
+        self.assertEqual(ledger.read(self.c)[-1]["rule"], "dry_rounds")
+        status, out = self.amend("--plateau-rounds", "0", "--reason", "decision 29")
+        self.assertEqual((status, out["amended"], out["stopped"]), (0, True, "3 rounds in a row with nothing accepted"))
+        self.assertEqual(self.next_(), {"stop": "1"})
+        s = ledger.State(ledger.read(self.c))
+        self.assertEqual(s.stop(), ("dry_rounds", "3 rounds in a row with nothing accepted"))
+        self.assertEqual(sum(r["type"] == "stop" for r in s.records), 1)  # no second stop written
+        self.assertIn("Stopped: 3 rounds in a row", ledger.markdown(s))
+
+    def test_amend_is_idempotent_and_refuses_what_it_may_not_set(self):
+        self.plateau_stopped()
+        self.assertEqual(self.amend("--plateau-rounds", "0", "--reason", "decision 29")[1]["amended"], True)
+        snapshot = ledger.path(self.c).read_bytes()
+        status, out = self.amend("--plateau-rounds", "0", "--reason", "decision 29")
+        self.assertEqual((status, out["amended"]), (0, False))
+        self.assertEqual(ledger.path(self.c).read_bytes(), snapshot)
+        for args in (["--plateau-rounds", "-1", "--reason", "x"], ["--plateau-rounds", "two", "--reason", "x"],
+                     ["--plateau-rounds", "0", "--reason", " "], ["--plateau-rounds", "0"], []):
+            self.assertEqual(self.amend(*args), (1, None), args)
+        with self.assertRaisesRegex(ValueError, "not a rule an amendment may set"):
+            ledger.amend(self.c, {"max_rounds": 20}, "more")
+        # Never while a round is open: a job is running, or one died and `next` has not closed its round.
+        ledger.append(self.c, {"type": "round_start", "round": 4, "attempt": 1, "dir": "rounds/04-1", "from": "x",
+                               "candidate_sha256": "s"})
+        self.assertEqual(self.amend("--plateau-rounds", "2", "--reason", "x"), (1, None))
+        self.assertEqual(ledger.path(self.c).read_bytes()[:len(snapshot)], snapshot)
+        # A ledger begun with the plateau off takes no amendment to turn it off.
+        fresh = Path(self.tmp.name) / "fresh"
+        ledger.init(fresh, "fresh", round_limit_seconds=31200)
+        self.assertIsNone(ledger.amend(fresh, {"plateau_rounds": 0}, "decision 29"))
+        self.assertEqual(len(ledger.read(fresh)), 1)
 
     def test_ten_rounds_and_the_time_cap(self):
         s = None
