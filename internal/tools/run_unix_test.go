@@ -59,6 +59,61 @@ func TestRunToolTimeoutKillsDescendants(t *testing.T) {
 	}
 }
 
+// A child a command leaves running in the background, nohup'd or not, ends
+// when the run call returns (p2hs2 round 1: the verifier's nohup'd renderqual
+// ran on for 1429 s past a 60 s call), and the result says so.
+func TestRunToolReturnKillsBackground(t *testing.T) {
+	for name, command := range map[string]string{
+		"plain": "sleep 30 > /dev/null 2>&1 & echo $! > child.pid",
+		"nohup": "nohup sleep 30 > /dev/null 2>&1 & echo $! > child.pid",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			result, err := tools.NewRuntime().Execute(tools.Request{
+				Tool:          "run",
+				Args:          map[string]string{"command": command},
+				Mounts:        []capability.Mount{{Name: "workspace", HostPath: root}},
+				CapabilitySet: capability.Set{Tools: []string{"run"}, ReadPaths: []string{root}, WritePaths: []string{root}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Output["exit_code"] != "0" || !strings.HasPrefix(result.Output["background"], "killed") {
+				t.Fatalf("output %v", result.Output)
+			}
+			raw, err := os.ReadFile(filepath.Join(root, "child.pid"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for syscall.Kill(pid, 0) == nil {
+				if time.Now().After(deadline) {
+					t.Fatalf("background child %d survived the call", pid)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
+	}
+	// A command that leaves nothing running says nothing.
+	root := t.TempDir()
+	result, err := tools.NewRuntime().Execute(tools.Request{
+		Tool:          "run",
+		Args:          map[string]string{"command": "echo done"},
+		Mounts:        []capability.Mount{{Name: "workspace", HostPath: root}},
+		CapabilitySet: capability.Set{Tools: []string{"run"}, ReadPaths: []string{root}, WritePaths: []string{root}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := result.Output["background"]; ok {
+		t.Fatalf("output %v", result.Output)
+	}
+}
+
 func TestRunToolCancelledByContext(t *testing.T) {
 	root := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())

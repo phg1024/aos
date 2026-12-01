@@ -464,6 +464,10 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		cmd.Stdout = &stdoutBuf
 		cmd.Stderr = &stderrBuf
 		err = cmd.Run()
+		// Nothing a command starts outlives its call: a child it left running
+		// in the background (`cmd &`, nohup) is killed with the group now, so it
+		// cannot run on past the call's timeout, the agent, or into the gate.
+		leftRunning := stopProcessGroup(cmd)
 		exitCode := 0
 		if err != nil {
 			// A command cut off may have changed files before it stopped; the
@@ -495,6 +499,9 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		}
 		if clamped {
 			output["timeout_clamped"] = "true"
+		}
+		if leftRunning {
+			output["background"] = "killed: a run call's processes end when it returns; run long commands in the foreground with a timeout"
 		}
 		result := Result{
 			Tool:    req.Tool,

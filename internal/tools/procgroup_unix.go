@@ -16,3 +16,13 @@ func isolateProcessGroup(cmd *exec.Cmd) {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 }
+
+// stopProcessGroup kills what is left of the command's process group once
+// the command has returned, as a timeout does, and says whether anything
+// was. A process that left the group (setsid) is not reached here.
+func stopProcessGroup(cmd *exec.Cmd) bool {
+	if cmd.Process == nil {
+		return false
+	}
+	return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) == nil
+}
