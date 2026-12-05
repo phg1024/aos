@@ -254,19 +254,16 @@ func TestSignalsStayInside(t *testing.T) {
 	}
 }
 
-// Shared memory: on macOS, a stream Unix socket in the scratch directory (torch's
-// shm manager listens there) and none elsewhere; on Linux, no stream Unix socket
-// at all (filter.go). Without it, none anywhere.
-func TestSharedMemoryAndUnixSockets(t *testing.T) {
+// Shared memory opens no Unix socket, on either system: not in the scratch
+// directory, where torch's shm manager would listen, and not elsewhere.
+func TestSharedMemoryOpensNoUnixSocket(t *testing.T) {
 	r := newConfined(t)
 	shm := r.policy
 	shm.SharedMemory = true
-	if v := r.probe(r.policy, "unixloop", r.policy.Temp); v == "open" {
-		t.Errorf("a Unix socket in scratch without shared memory: %s", v)
-	}
-	v := r.probe(shm, "unixloop", r.policy.Temp)
-	if (v == "open") != (runtime.GOOS == "darwin") {
-		t.Errorf("a Unix socket in scratch with shared memory on %s: %s", runtime.GOOS, v)
+	for _, p := range []sandbox.Policy{r.policy, shm} {
+		if v := r.probe(p, "unixloop", r.policy.Temp); v == "open" {
+			t.Errorf("a Unix socket in scratch, shared memory %v: %s", p.SharedMemory, v)
+		}
 	}
 	outside := filepath.Join(shortDir(t), "stream")
 	listen(t, "unix", outside)

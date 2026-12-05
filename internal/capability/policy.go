@@ -37,13 +37,12 @@ type Set struct {
 	// AllowSharedMemory lets a confined run keep POSIX semaphores and shared
 	// memory, which Python's multiprocessing queues and locks (a DataLoader's
 	// workers) need: on Linux, read and write under /dev/shm, where sem_open
-	// and shm_open keep them, and nothing else. Other processes' segments
-	// there become reachable as far as file permissions allow, so it is a
-	// grant, not a default. It gives no Unix socket on Linux: torch's tensor
-	// sharing between processes needs one under either strategy, so workers
-	// must send plain bytes. On macOS, where semaphores and segments are
-	// outside the file system and already allowed, it opens Unix sockets in
-	// the run's scratch directory only (a test host's convenience).
+	// and shm_open keep them. Other processes' segments there become reachable
+	// as far as file permissions allow, so it is a grant, not a default. It
+	// gives no socket on either system: torch's tensor sharing between
+	// processes needs a Unix socket under either strategy, so workers must
+	// send plain bytes. macOS keeps semaphores and segments outside the file
+	// system and allows them anyway, so there it changes nothing.
 	AllowSharedMemory bool `json:"allow_shm,omitempty"`
 	// GPURequiresLease ties AllowGPU to leases: a run that would open the cards is
 	// refused unless the process holds a live lease on "gpu:<UUID>" for each of
