@@ -112,6 +112,13 @@ class TrainrunTest(unittest.TestCase):
         rc, rec = self.go([1000, 0.02, 0, 0, 0], "--budget-file", ledger, "--budget-seconds", "10.6")
         self.assertEqual((rc, rec["status"]), (8, "budget"))
         self.assertAlmostEqual(trainrun.spent(ledger), 10.0 + rec["seconds"], places=2)
+        # Another role's file counts against the same budget.
+        other = os.path.join(self.dir, "other.jsonl")
+        with open(other, "w") as f:
+            f.write(json.dumps({"gpu_seconds": 5.0}) + "\n")
+        fresh = os.path.join(self.dir, "fresh.jsonl")
+        rc, rec = self.go([2, 0, 0, 0, 0], "--budget-file", fresh, "--budget-seconds", "5", "--budget-also", other)
+        self.assertEqual((rc, rec["status"]), (8, "budget"))
 
     def test_a_kill_from_outside_is_killed(self):
         def injector():

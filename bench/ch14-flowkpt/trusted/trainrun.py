@@ -1,7 +1,8 @@
 """Runs one training process on the card and says, in a structured way, how it ended. Standard library.
 
     python3 -I trainrun.py --run-dir DIR --uuid GPU-... --limit-mib N --timeout S
-        [--stall-seconds 600] [--budget-file F --budget-seconds B] [--poll 1] [--kill-after 30] -- COMMAND...
+        [--stall-seconds 600] [--budget-file F --budget-seconds B [--budget-also G ...]] [--poll 1] [--kill-after 30]
+        -- COMMAND...
 
 An agent calls this through `run` instead of running its training command bare. COMMAND must write:
 - DIR/metrics.jsonl, one record per step with "step" and "loss" (or "finite"), as start/'s training does
@@ -17,8 +18,11 @@ While COMMAND runs, trainrun:
   for --stall-seconds, counted from the start or from the last step, stops it as "stalled";
 - **hashes every checkpoint as it appears.** It records its path, step, size and sha256;
 - **spends GPU time from a budget.** With --budget-file, every run's wall seconds on the card are
-  appended there. A run is refused once the file's total reaches --budget-seconds, and its timeout is cut
-  to what is left. Running out mid-run stops it as "budget";
+  appended there. A run is refused once the total reaches --budget-seconds, and its timeout is cut to what
+  is left. Running out mid-run stops it as "budget".
+  - The total also counts every --budget-also file, read only: other roles' spending from the same
+    budget. In arm B the trainer and the evaluator each append to a file of their own (AOS lets no
+    verifier write where a worker writes) and count both;
 - **writes DIR/trainrun.pid** ({"pid", "pgid"}) so a driver can inject a fault. A SIGKILL from outside
   ends the run as "killed".
 
@@ -69,15 +73,16 @@ def sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def spent(budget_file: str) -> float:
-    if not budget_file or not os.path.exists(budget_file):
-        return 0.0
+def spent(*budget_files: str) -> float:
     total = 0.0
-    with open(budget_file) as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                total += float(json.loads(line).get("gpu_seconds", 0.0))
+    for budget_file in budget_files:
+        if not budget_file or not os.path.exists(budget_file):
+            continue
+        with open(budget_file) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    total += float(json.loads(line).get("gpu_seconds", 0.0))
     return total
 
 
@@ -165,6 +170,7 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
     ap.add_argument("--stall-seconds", type=float, default=600)
     ap.add_argument("--budget-file", default="")
     ap.add_argument("--budget-seconds", type=float, default=0)
+    ap.add_argument("--budget-also", action="append", default=[])
     ap.add_argument("--poll", type=float, default=1.0)
     ap.add_argument("--kill-after", type=float, default=30)
     ap.add_argument("command", nargs=argparse.REMAINDER)
@@ -187,7 +193,7 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
 
     left = math.inf
     if a.budget_file:
-        left = a.budget_seconds - spent(a.budget_file)
+        left = a.budget_seconds - spent(a.budget_file, *a.budget_also)
         rec["budget_left_s"] = left
         if left <= 0:
             return finish("budget", "the GPU budget is spent")

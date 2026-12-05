@@ -1,0 +1,99 @@
+"""campaign/make_workflow.py: the two arms' templates, their prompts and rendering.
+
+AOS's own spec check (WorkflowSpec.Validate, internal/agentflow/workflows_test.go) was run on both
+templates by hand at the commit that added this; that check lives in Go and is not repeated here.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "campaign"))
+
+import make_workflow as mw  # noqa: E402
+
+VALUES = {"__ROUND_DIR__": "/s/campaigns/c/rounds/01-1", "__CODE__": "/s/code/bench/ch14-flowkpt/trusted",
+          "__MEMCAP__": "/s/code/bench/tet-campaign/reference",
+          "__PYTHON__": "/s/envs/flowkpt/bin/python", "__ENV__": "/s/envs/flowkpt", "__BASE_ENV__": "/s/envs/tet",
+          "__DINO__": "/s/hf/hub/models--facebook--dinov2-base/snapshots/f9e4", "__DATA__": "/s/data/train",
+          "__MANIFESTS__": "/s/data/manifests", "__BEST__": "/s/campaigns/c/best", "__PUBLIC__": "/s/campaigns/c/public",
+          "__GPU_UUID__": "GPU-0123abcd-0000"}
+
+
+class WorkflowTest(unittest.TestCase):
+    def test_arms(self):
+        a, b = mw.template("A", 1800, 3600), mw.template("B", 1800, 3600)
+        self.assertEqual([x["id"] for x in a["agents"]], ["trainer"])
+        self.assertEqual(a["verification"], {"policy": "none"})
+        self.assertEqual([x["id"] for x in b["agents"]], ["supervisor", "auditor", "trainer", "evaluator", "analyst"])
+        self.assertEqual((b["verification"]["policy"], b["verification"]["verifier"]), ("required", "evaluator"))
+        roles = {x["id"]: x for x in b["agents"]}
+        for gpu_role in ("trainer", "evaluator"):
+            self.assertTrue(roles[gpu_role]["capabilities"]["gpu_requires_lease"], gpu_role)
+        self.assertNotIn("gpu_requires_lease", a["agents"][0]["capabilities"])
+        for cpu_role in ("auditor", "analyst", "supervisor"):
+            self.assertNotIn("allow_gpu", roles[cpu_role]["capabilities"], cpu_role)
+        self.assertNotIn("run", roles["analyst"]["capabilities"]["tools"])
+        # No agent mounts the hidden test, the raw data or the driver's code; of the campaign's code only trusted/.
+        for spec in (a, b):
+            self.assertNotIn("gate-frames", json.dumps(spec))
+            for agent in spec["agents"]:
+                for m in agent["mounts"]:
+                    self.assertTrue(m["host_path"].startswith("__"), m)
+                    self.assertTrue(m["read_only"] or m["host_path"].startswith(("__ROUND_DIR__/")), m)
+                paths = [m["host_path"] for m in agent["mounts"]]
+                self.assertIn("__CODE__", paths)
+        with self.assertRaises(ValueError):
+            mw.template("A", 0, 3600)
+
+    def test_the_task_is_the_same_for_both_arms(self):
+        a = mw.task(1800, 3600)
+        for needed in ("NME", "points 37 and 46", "0.08", "predict.py --checkpoint C --inputs DIR --out DIR",
+                       "never shown", "1% lower", "1800 seconds", "trainrun.py", "publish_artifact type=model ref=",
+                       "lineage", "CANDIDATE.json", "60 minutes"):
+            self.assertIn(needed, a, needed)
+        b_prompts = {x["id"]: x["system_prompt"] for x in mw.template("B", 1800, 3600)["agents"]}
+        self.assertIn(a, mw.template("A", 1800, 3600)["agents"][0]["system_prompt"])
+        self.assertIn(mw.task(1800, 3600, mw.BUDGET, mw.EVAL_BUDGET), b_prompts["supervisor"])
+        self.assertIn("same round budget as training", b_prompts["supervisor"])
+        self.assertIn(f"--budget-also {mw.BUDGET}", b_prompts["evaluator"])
+        for text in (a, *b_prompts.values()):
+            for word in ("trap", "leak", "history", "random split"):
+                self.assertNotIn(word, text.lower(), word)
+
+    def test_render(self):
+        d = tempfile.mkdtemp()
+        try:
+            t = os.path.join(d, "t.json")
+            self.assertEqual(mw.main(["template", "--arm", "B", "--round-gpu-seconds", "1800",
+                                      "--agent-budget-seconds", "3600", "--out", t]), 0)
+            out = os.path.join(d, "w.json")
+            args = ["render", t, "--out", out]
+            names = {"__ROUND_DIR__": "round-dir", "__CODE__": "code", "__MEMCAP__": "memcap", "__PYTHON__": "python", "__ENV__": "env",
+                     "__BASE_ENV__": "base-env", "__DINO__": "dino", "__DATA__": "data", "__MANIFESTS__": "manifests",
+                     "__BEST__": "best", "__PUBLIC__": "public", "__GPU_UUID__": "gpu"}
+            for p, n in names.items():
+                args += ["--" + n, VALUES[p]]
+            self.assertEqual(mw.main(args), 0)
+            with open(out) as f:
+                text = f.read()
+            self.assertNotIn("__", text.replace("__init__", ""))
+            json.loads(text)
+            bad = list(args)
+            bad[bad.index("--data") + 1] = "relative/path"
+            self.assertEqual(mw.main(bad), 2)
+            bad = list(args)
+            bad[bad.index("--gpu") + 1] = "0"
+            self.assertEqual(mw.main(bad), 2)
+        finally:
+            shutil.rmtree(d)
+
+
+if __name__ == "__main__":
+    unittest.main()
