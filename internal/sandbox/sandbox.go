@@ -50,6 +50,16 @@ type Policy struct {
 	Temp string
 }
 
+// SocketFilterArg makes any binary that links this package (aos itself) a
+// filter-then-exec helper for a process that is confined by other means but
+// lacks the socket filter: `aos __aos_socket_filter_exec PROGRAM ARGS...`
+// installs the filter of a policy with no grants (no network, no device, no
+// socket at all but connected Unix pairs; filter.go), sets no_new_privs, and
+// execs PROGRAM, which keeps the filter, as do its children. It confines no
+// file: the caller does that itself, before (Ch 14's gate applies Landlock to
+// the child that runs it). It exists on Linux only; elsewhere it exits 126.
+const SocketFilterArg = "__aos_socket_filter_exec"
+
 // SharedMemoryDir is where Linux keeps POSIX shared memory and named
 // semaphores; Policy.SharedMemory grants it.
 const SharedMemoryDir = "/dev/shm"

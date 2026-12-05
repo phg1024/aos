@@ -278,3 +278,40 @@ func TestASiblingDirectoryIsOutOfReach(t *testing.T) {
 		t.Fatalf("a subtree of a granted root must be refused: %v", err)
 	}
 }
+
+// The SocketFilterArg helper: the program it execs cannot make a stream Unix
+// socket (so cannot reach a listener such as the user's service manager), nor
+// an IPv4 one; a connected pair still works; and nothing runs if the program
+// cannot be executed.
+func TestSocketFilterHelper(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	listener := filepath.Join(dir, "s")
+	l, err := net.Listen("unix", listener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	probe := func(args ...string) string {
+		out, _ := exec.Command(self, append([]string{sandbox.SocketFilterArg, self, "__aos_test_probe"}, args...)...).CombinedOutput()
+		return strings.TrimSpace(string(out))
+	}
+	if v := probe("unix", listener); !strings.Contains(v, "socket: operation not permitted") {
+		t.Errorf("a stream Unix socket through the helper: %s", v)
+	}
+	if v := probe("tcp", "1"); !strings.Contains(v, "socket: operation not permitted") {
+		t.Errorf("an IPv4 socket through the helper: %s", v)
+	}
+	unfiltered, _ := exec.Command(self, "__aos_test_probe", "unix", listener).CombinedOutput()
+	if v := strings.TrimSpace(string(unfiltered)); v != "open" {
+		t.Fatalf("the same probe without the helper: %s", v)
+	}
+	out, err := exec.Command(self, sandbox.SocketFilterArg, "/nonexistent/program").CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 126 {
+		t.Errorf("an unrunnable program: %v %s", err, out)
+	}
+}

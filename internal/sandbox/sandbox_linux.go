@@ -83,6 +83,35 @@ func init() {
 	if len(os.Args) > 1 && os.Args[1] == helperArg {
 		os.Exit(confineAndExec(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == SocketFilterArg {
+		os.Exit(filterAndExec(os.Args[2:]))
+	}
+}
+
+// filterAndExec runs in the SocketFilterArg helper: the default socket filter
+// on this thread, then exec args on it. Any failure exits 126 with nothing run.
+func filterAndExec(args []string) int {
+	runtime.LockOSThread()
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "aos socket filter: no program")
+		return 126
+	}
+	if _, _, errno := syscall.Syscall6(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0); errno != 0 {
+		fmt.Fprintln(os.Stderr, "aos socket filter: no_new_privs:", errno)
+		return 126
+	}
+	if err := installSocketFilter(Policy{}); err != nil {
+		fmt.Fprintln(os.Stderr, "aos socket filter:", err)
+		return 126
+	}
+	// A socket handed down by the caller would carry straight past the filter.
+	if _, _, errno := syscall.Syscall(sysCloseRange, 3, ^uintptr(0), closeRangeCloexec); errno != 0 {
+		fmt.Fprintln(os.Stderr, "aos socket filter: close_range:", errno)
+		return 126
+	}
+	err := syscall.Exec(args[0], args, os.Environ())
+	fmt.Fprintln(os.Stderr, "aos socket filter: exec:", err)
+	return 126
 }
 
 // abi is the Landlock ABI version the kernel supports, 0 for none.
