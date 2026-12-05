@@ -9,7 +9,9 @@ What the Mac cannot do here, and what stands in for it:
 - no DINOv2 weights: paths.dino=stub (the stub encoder; the weights load is test_dino_paths' and the node's);
 - no hydra in the test env: training calls flowkpt.train.run, which start/train.py wraps;
 - no NVML: trainrun imports a stand-in memcap from a copy of the code tree;
-- no Landlock: the gate's child runs under a no-op confine; allow_gpu is dropped (no card).
+- no Landlock: the gate's child runs under a no-op confine; allow_gpu is dropped (no card);
+- no seccomp: aos's socket filter refuses to run on macOS, so the gate's --sockfilter is a pass-through stand-in
+  (the filter's EPERM is test_gate's Linux test and the node's a-gate-socket).
 
 The agent's sandbox, its mounts, read and write paths and allow_shm, the run tool, trainrun, publish_artifact
 by ref, read_artifact's re-hash, the DataLoader's worker processes, checkpoints, pruning and the gate's contract
@@ -213,6 +215,10 @@ class RoundTest(unittest.TestCase):
                                      verdict=os.path.join(S, "campaigns", "e2e", "public", "verdicts", "01-1.json"),
                                      scores=os.path.join(hidden, "scores-01-1.json"), python=sys.executable,
                                      uuid="GPU-0123abcd-0000", limit_mib=9000, timeout=300, hf_home="", device="cpu")
+        args.sockfilter = os.path.join(self.dir, "sockfilter")  # pass-through: macOS has no seccomp
+        with open(args.sockfilter, "w") as f:
+            f.write('#!/bin/sh\n[ "$1" = __aos_socket_filter_exec ] || exit 2\nshift\nexec "$@"\n')
+        os.chmod(args.sockfilter, 0o755)
         res = gate.run(args, memcap=stub, landlock=landlock)
         self.assertEqual(res["status"], "accepted", res.get("reason"))
 

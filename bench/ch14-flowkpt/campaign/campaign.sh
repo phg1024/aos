@@ -200,7 +200,7 @@ for (( job_round = 1; job_round <= rounds; job_round++ )); do
   scores=$(printf '%s/scores/%02d-%d.json' "$hidden_c" "$n" "$attempt")
   # The gate needs numpy and torch's world (score.py, flowkpt): the flowkpt env's python, as its predict.
   "$py" -I -B "$gate_cmd" --round-dir "$r" --hidden "$S/hidden" --out "$r/gate" --verdict "$verdict" --scores "$scores" \
-    --python "$py" --uuid "$AOS_CH14_UUID" --hf-home "$S/hf" > "$r/gate.log" 2>&1
+    --python "$py" --uuid "$AOS_CH14_UUID" --hf-home "$S/hf" --sockfilter "$AOS_BIN" > "$r/gate.log" 2>&1
   # The disk: only the round's newest checkpoints, the registered ones and the candidate's stay (prune.py).
   python3 -I -B "$here/prune.py" --round-dir "$r" --keep-last "$keep_last" > "$r/prune.log" 2>&1
   gpu=$(python3 -I -B -c 'import json, os, sys

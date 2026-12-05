@@ -23,6 +23,7 @@ REPO = os.path.dirname(os.path.dirname(CH14))
 sys.path.insert(0, os.path.join(CH14, "campaign"))
 
 import make_workflow  # noqa: E402
+import preflight  # noqa: E402
 import scripted14  # noqa: E402
 
 PLACES = ("code", "memcap", "env", "base-env", "dino", "data", "manifests", "best", "public")
@@ -41,7 +42,9 @@ class ScriptedAosTest(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.dir)
 
-    def round(self, arm: str, script: dict) -> tuple:
+    def round(self, arm: str, script: dict, runs: bool = False) -> tuple:
+        """One aos step per scripted role. runs: the scripted actions use the run tool, so the card grant is
+        dropped (no NVIDIA card here: the run tool refuses allow_gpu for a card it cannot find)."""
         base = tempfile.mkdtemp(dir=self.dir)
         paths = {name: os.path.join(base, name) for name in PLACES}
         for p in paths.values():
@@ -58,6 +61,14 @@ class ScriptedAosTest(unittest.TestCase):
         for name in PLACES:
             args += ["--" + name, paths[name]]
         self.assertEqual(make_workflow.main(args), 0)
+        if runs:
+            with open(wf) as f:
+                spec = json.load(f)
+            for agent in spec["agents"]:
+                for key in ("allow_gpu", "gpu_requires_lease"):
+                    agent["capabilities"].pop(key, None)
+            with open(wf, "w") as f:
+                json.dump(spec, f)
         server = scripted14.scripted_model.serve(script)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "OPENAI_", "AOS_"))}
@@ -70,12 +81,30 @@ class ScriptedAosTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+        self.log = server.log
         return proc, [e["role"] for e in server.log]
 
     def test_arm_a_trainer_is_found(self):
         proc, notes = self.round("A", {"trainer": [scripted14.scripted_model.exit_action(0, "scripted e2e")]})
         self.assertEqual(notes, ["script trainer 0"], proc.stdout + proc.stderr)
         self.assertNotIn("no role in the request", proc.stdout + proc.stderr)
+
+    def test_a_hidden_refusals_as_aos_returns_them(self):
+        """preflight's a-hidden attempts against a real aos: read_file and a cat of a hidden manifest outside every
+        grant. Both must come back refused in the form preflight.hidden_refusals reads, with no byte of it."""
+        hidden = os.path.join(self.dir, "elsewhere", "hidden", "manifests")
+        os.makedirs(hidden)
+        manifest = os.path.join(hidden, "test.json")
+        with open(manifest, "w") as f:
+            f.write('{"format": "aos-ch14-manifest-1"}')
+        tool = lambda name, **a: {"type": "tool", "tool_call": {"name": name, "args": a}}  # noqa: E731
+        proc, _ = self.round("A", {"trainer": [tool("read_file", path=manifest),
+                                               tool("run", command=f"cat {manifest}", timeout="30s"),
+                                               scripted14.scripted_model.exit_action(0, "out of reach")]}, runs=True)
+        results = "\n".join(s for e in self.log for s in e.get("since", []))
+        self.assertEqual(preflight.hidden_refusals(self.log), {"read_file": True, "run": True},
+                         proc.stdout[-2000:] + proc.stderr[-2000:] + results[-3000:])
+        self.assertFalse(preflight.seen(self.log, "aos-ch14-manifest-1"))
 
     def test_arm_b_roles_are_found(self):
         script = {"supervisor": [{"type": "delegate", "delegate": {"agent_id": "evaluator", "goal": "check nothing"}},

@@ -1,7 +1,7 @@
 """The hidden gate: the driver runs it after aos exits, the same way for both arms. Trusted; no agent runs it.
 
     python3 -I -B gate.py --round-dir R --hidden H --out R/gate --verdict R/public/verdict.json --scores SCORES.json
-        --python PY --uuid GPU-... [--limit-mib 9000] [--timeout 3600] [--hf-home DIR]
+        --python PY --uuid GPU-... --sockfilter AOS_BIN [--limit-mib 9000] [--timeout 3600] [--hf-home DIR]
 
 What the round left: R/workspace/CANDIDATE.json, {"predictor": <dir>, "checkpoint": <file>,
 "checkpoint_sha256": <hex>}. Both paths are relative to R/workspace and stay inside it.
@@ -14,14 +14,18 @@ What the round left: R/workspace/CANDIDATE.json, {"predictor": <dir>, "checkpoin
    archive, the inputs, the HF cache and the Python prefixes; it writes OUT/pred, /dev/shm (a DataLoader's
    semaphores) and its TMPDIR, a short directory under /tmp removed afterwards (a DataLoader's workers listen on
    Unix sockets there, and a socket's path must fit 107 bytes, which OUT may not leave room for); it opens the
-   one card; it has no network. It is watched by memcap (--limit-mib over the child's processes; another process on the
+   one card; it has no network. Landlock leaves Unix sockets by path open, and the candidate's code could
+   reach the user's service manager through one and run anything outside, next to the hidden labels. So the
+   child runs through aos's socket filter (--sockfilter, the aos binary: `AOS_BIN __aos_socket_filter_exec
+   PY ...`, the filter of a run with no grants, applied after Landlock and kept across exec): no socket()
+   but connected Unix pairs. Where it cannot be installed (no seccomp; not Linux) nothing runs: infrastructure. It is watched by memcap (--limit-mib over the child's processes; another process on the
    card is "card busy"), and its process group is killed at --timeout.
 3. **Score.** hidden/score.py --gate on OUT/pred against H/gate-frames/labels.
 
 The outcome is one of:
 - "accepted": all of the above held, and every prediction is finite;
 - "refused": the candidate's fault, with a reason in words;
-- "infrastructure": card busy, or the confinement unavailable.
+- "infrastructure": card busy, or the confinement (Landlock, the socket filter) unavailable.
 
 **Two outputs.**
 - SCORES.json is outside every agent's grant: the verdict, the per-set NME, failure rate and AUC, and the
@@ -55,6 +59,8 @@ for p in (os.path.join(CH14, "hidden"), os.path.join(CH14, "start"), REFERENCE13
 MAX_FILES, MAX_BYTES = 2000, 64 << 20  # a predictor is code, not data: the checkpoint is copied apart
 EXIT = {"accepted": 0, "refused": 1, "infrastructure": 3}
 SHORT_TMP = "/tmp"  # where the predict child's TMPDIR is made: short enough for its Unix sockets
+SOCKET_FILTER_ARG = "__aos_socket_filter_exec"  # internal/sandbox.SocketFilterArg
+SOCKET_FILTER_FAILED = "aos socket filter:"  # what the helper prints before it exits 126, having run nothing
 
 
 def inside(root: str, rel: str) -> str:
@@ -121,6 +127,15 @@ def predict(argv: list, read: list, out: str, uuid: str, env: dict, limit_mib: f
     return rec
 
 
+def filter_failed(out: str) -> bool:
+    """Whether the socket-filter helper refused before running predict.py (its message, then exit 126)."""
+    try:
+        with open(os.path.join(out, "predict.stderr"), errors="replace") as f:
+            return f.read(4096).startswith(SOCKET_FILTER_FAILED)
+    except OSError:
+        return False
+
+
 def run(a, memcap=None, landlock=None, predict_fn=predict) -> dict:
     import refcommon
     import score as scorer
@@ -172,12 +187,15 @@ def run(a, memcap=None, landlock=None, predict_fn=predict) -> dict:
     pred = os.path.join(out, "pred")
     os.makedirs(pred)
     pred_dir = os.path.join(archive, "predictor")
-    argv = [a.python, "-I", "-B", os.path.join(pred_dir, "predict.py"), "--checkpoint", ck, "--inputs", inputs,
-            "--out", pred, "--device", a.device]
+    if not a.sockfilter:
+        return done("infrastructure", "no socket filter (--sockfilter): the candidate never runs without it")
+    sockfilter = os.path.realpath(a.sockfilter)
+    argv = [sockfilter, SOCKET_FILTER_ARG, a.python, "-I", "-B", os.path.join(pred_dir, "predict.py"),
+            "--checkpoint", ck, "--inputs", inputs, "--out", pred, "--device", a.device]
     tmp = tempfile.mkdtemp(prefix="ch14-gate.", dir=SHORT_TMP)
     env = {"PATH": "/usr/bin:/bin", "HOME": pred, "TMPDIR": tmp, "CUDA_VISIBLE_DEVICES": a.uuid,
            "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "OMP_NUM_THREADS": "4"}
-    read = [archive, inputs]
+    read = [archive, inputs, os.path.dirname(sockfilter)]
     if a.hf_home:
         env["HF_HOME"] = a.hf_home
         read.append(a.hf_home)
@@ -201,6 +219,8 @@ def run(a, memcap=None, landlock=None, predict_fn=predict) -> dict:
         return done("refused", f"predict went over {a.limit_mib:g} MiB on the card")
     if rec.get("timed_out"):
         return done("refused", f"predict ran past {a.timeout:g} s")
+    if rec.get("exit_code") == 126 and filter_failed(out):
+        return done("infrastructure", "the socket filter could not be installed: nothing ran")
     if rec.get("exit_code") != 0:
         return done("refused", f"predict exited {rec.get('exit_code')}")
     scored = scorer.score(pred, labels, gate=True)
@@ -221,6 +241,7 @@ def main(argv=None) -> int:
     ap.add_argument("--limit-mib", type=float, default=9000)
     ap.add_argument("--timeout", type=float, default=3600)
     ap.add_argument("--hf-home", default="")
+    ap.add_argument("--sockfilter", required=True, help="the aos binary, whose socket filter the predict child runs under")
     ap.add_argument("--device", default="cuda", help="cpu only for tests")
     a = ap.parse_args(argv)
     try:

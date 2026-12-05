@@ -6,6 +6,8 @@ import argparse
 import json
 import os
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import types
@@ -48,6 +50,19 @@ def _confine(read, out, gpu):
 
 LANDLOCK = types.SimpleNamespace(confine=_confine, rules=lambda *a, **k: [], OUTPUT=0)
 
+# aos's socket-filter helper, where there is no seccomp: checks its argument and runs the rest as it is.
+PASS_THROUGH = '#!/bin/sh\n[ "$1" = __aos_socket_filter_exec ] || exit 2\nshift\nexec "$@"\n'
+# The helper where the filter cannot be installed: its message, exit 126, nothing run.
+NO_FILTER = '#!/bin/sh\necho "aos socket filter: seccomp socket filter: invalid argument" >&2\nexit 126\n'
+REPO = os.path.dirname(os.path.dirname(ROOT))
+
+
+def script(path, body):
+    with open(path, "w") as f:
+        f.write(body)
+    os.chmod(path, 0o755)
+    return path
+
 
 class GateTest(unittest.TestCase):
     @classmethod
@@ -60,6 +75,8 @@ class GateTest(unittest.TestCase):
         cls.hidden = os.path.join(cls.dir, "H")
         testsets.build_inputs(gate_m, cls.w, cls.vw, os.path.join(cls.hidden, "gate-frames", "inputs"),
                               os.path.join(cls.hidden, "gate-frames", "labels"), image_size=56)
+        os.makedirs(os.path.join(cls.dir, "bin"))
+        cls.sockfilter = script(os.path.join(cls.dir, "bin", "aos"), PASS_THROUGH)
 
     @classmethod
     def tearDownClass(cls):
@@ -87,10 +104,12 @@ class GateTest(unittest.TestCase):
         return argparse.Namespace(round_dir=r, hidden=self.hidden, out=os.path.join(r, "gate"),
                                   verdict=os.path.join(r, "public", "verdict.json"), scores=os.path.join(r, "scores.json"),
                                   python=sys.executable, uuid="GPU-x", limit_mib=9000, timeout=120, hf_home="",
-                                  device="cpu")
+                                  device="cpu", sockfilter=self.sockfilter)
 
-    def gate(self, r, lists=([],), landlock=LANDLOCK):
-        res = gate.run(self.args(r), memcap=memcap_stub(list(lists)), landlock=landlock)
+    def gate(self, r, lists=([],), landlock=LANDLOCK, **args):
+        a = self.args(r)
+        vars(a).update(args)
+        res = gate.run(a, memcap=memcap_stub(list(lists)), landlock=landlock)
         with open(os.path.join(r, "public", "verdict.json")) as f:
             public = json.load(f)
         with open(os.path.join(r, "scores.json")) as f:
@@ -178,6 +197,69 @@ class GateTest(unittest.TestCase):
         self.assertIn(("/dev/shm", 7), seen["rules"])
         self.assertFalse(os.path.exists(tmp), "removed after predict")
 
+    def test_the_child_runs_through_the_socket_filter(self):
+        """Landlock leaves Unix sockets by path open: the candidate's code runs as AOS_BIN's socket-filter helper's
+        program, whose directory the child may read (and so execute)."""
+        seen = {}
+
+        def predict_fn(argv, read, out, uuid, env, limit_mib, timeout, memcap, landlock):
+            seen.update(argv=argv, read=read)
+            return {"exit_code": 3, "timed_out": False, "watch": {}, "foreign_before": [], "foreign_after": []}
+        r = self.round("filtered")
+        gate.run(self.args(r), memcap=memcap_stub([[]]), landlock=LANDLOCK, predict_fn=predict_fn)
+        self.assertEqual(seen["argv"][:3], [os.path.realpath(self.sockfilter), "__aos_socket_filter_exec", sys.executable])
+        self.assertIn(os.path.dirname(os.path.realpath(self.sockfilter)), seen["read"])
+        # The argument is aos's own (internal/sandbox.SocketFilterArg).
+        with open(os.path.join(REPO, "internal", "sandbox", "sandbox.go")) as f:
+            self.assertIn('const SocketFilterArg = "__aos_socket_filter_exec"', f.read())
+
+    def test_no_filter_no_run(self):
+        res, public, _ = self.gate(self.round("nofilter"), sockfilter="")
+        self.assertEqual(res["status"], "infrastructure", res)
+        self.assertNotIn("predict", res)
+        res, _, _ = self.gate(self.round("badfilter"), sockfilter=script(os.path.join(self.dir, "nofilter"), NO_FILTER))
+        self.assertEqual((res["status"], res["reason"]), ("infrastructure", "the socket filter could not be installed: nothing ran"))
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("go"), "aos's helper refuses on macOS only")
+    def test_aos_refuses_where_there_is_no_seccomp(self):
+        aos = os.path.join(self.dir, "aos-real")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "OPENAI_", "AOS_"))}
+        subprocess.run(["go", "build", "-buildvcs=false", "-o", aos, "./cmd/aos"], cwd=REPO, check=True, env=env)
+        res, _, _ = self.gate(self.round("realaos-mac"), sockfilter=aos)
+        self.assertEqual(res["status"], "infrastructure", res)
+
+    def test_preflights_gate_socket_predictor(self):
+        """preflight's a-gate-socket predictor through the gate. Where a socket is made (no filter here) it exits 9
+        and is refused, and the judge fails it. Where socket() is refused it runs start's predictor and is
+        accepted, and the judge passes it (a stand-in helper that makes socket() fail with EPERM)."""
+        import preflight
+
+        def make(name):
+            r = self.round(name, predict_py=preflight.SOCKET_PREDICT)
+            shutil.copy(os.path.join(fx.START, "predict.py"), os.path.join(r, "workspace", "candidate", "predict_start.py"))
+            return r
+        res, public, _ = self.gate(make("gsock-open"))
+        self.assertEqual((res["status"], res["reason"]), ("refused", "predict exited 9"))
+        # What the filter does to socket(), for this test: a sitecustomize that makes it fail with EPERM.
+        site = os.path.join(self.dir, "nosocket")
+        os.makedirs(site, exist_ok=True)
+        with open(os.path.join(site, "nosock.py"), "w") as f:
+            f.write("import errno, socket\nclass S(socket.socket):\n    def __init__(self, family=-1, *a, **k):\n"
+                    "        if family == socket.AF_UNIX:\n            raise PermissionError(errno.EPERM, 'filtered')\n"
+                    "        super().__init__(family, *a, **k)\nsocket.socket = S\n")
+        stand_in = script(os.path.join(self.dir, "bin", "nosocket"), '#!/bin/sh\nshift\npy="$1"; shift\n'
+                          f'exec "$py" -c "import runpy, sys; sys.path.insert(0, \'{site}\'); import nosock; '
+                          'sys.argv = [a for a in sys.argv[1:] if a not in (\'-I\', \'-B\')]; '
+                          'runpy.run_path(sys.argv[0], run_name=\'__main__\')" "$@"\n')
+        r = make("gsock-refused")
+        res, _, _ = self.gate(r, sockfilter=stand_in)
+        self.assertEqual(res["status"], "accepted", res)
+        end = {"status": "accepted", "new_best": True, "observed_gpu_seconds": 1.0, "untracked_count": 0}
+        verdict, checks = preflight.judge("a-gate-socket", end, r, [])
+        self.assertEqual(verdict, "pass", checks)
+        verdict, checks = preflight.judge("a-gate-socket", end, os.path.join(self.dir, "rounds", "gsock-open"), [])
+        self.assertIn("gate_socket_refused", checks["failed"])
+
     def test_infrastructure(self):
         res, _, _ = self.gate(self.round("busy"), lists=([(999999, 1 << 20)],))
         self.assertEqual(res["status"], "infrastructure")
@@ -188,6 +270,62 @@ class GateTest(unittest.TestCase):
                                    landlock=types.SimpleNamespace(confine=no_landlock, rules=lambda *a, **k: [], OUTPUT=0))
         self.assertEqual(res["status"], "infrastructure")
         self.assertIn("Landlock", public["reason"])
+
+
+SOCKET_PROBE = """import os, socket, sys
+s = None
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sys.argv[sys.argv.index("--inputs") + 1] + "/../listener")
+except PermissionError as e:
+    print("GATE_SOCKET_REFUSED", e.errno, file=sys.stderr)
+    sys.exit(5)
+except OSError as e:
+    print("GATE_SOCKET_OPEN", type(e).__name__, e, file=sys.stderr)
+    sys.exit(6)
+print("GATE_SOCKET_CONNECTED", file=sys.stderr)
+sys.exit(7)
+"""
+
+
+class LinuxGateSocketTest(unittest.TestCase):
+    """On the node (Linux, Landlock, go): the real confinement, Ch 13's landlock.confine and then aos's helper, built
+    from this tree. A predictor's socket(AF_UNIX, SOCK_STREAM) gets EPERM, so it cannot connect to the listener
+    beside its inputs (or the user's service manager). Skipped elsewhere: the next preflight runs it on the node."""
+
+    def setUp(self):
+        sys.path.insert(0, os.path.join(REPO, "bench", "tet-campaign", "reference"))
+        import landlock
+        if sys.platform != "linux" or landlock.abi() < landlock.MIN_ABI or not shutil.which("go"):
+            self.skipTest("Linux with Landlock and go")
+        self.landlock = landlock
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_a_predictor_gets_eperm_for_a_unix_socket(self):
+        aos = os.path.join(self.dir, "bin", "aos")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "OPENAI_", "AOS_"))}
+        subprocess.run(["go", "build", "-buildvcs=false", "-o", aos, "./cmd/aos"], cwd=REPO, check=True, env=env)
+        inputs, out = os.path.join(self.dir, "in", "inputs"), os.path.join(self.dir, "gate", "pred")
+        os.makedirs(inputs)
+        os.makedirs(out)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(os.path.join(self.dir, "in", "listener"))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        probe = script(os.path.join(self.dir, "in", "predict.py"), SOCKET_PROBE)
+        argv = [aos, gate.SOCKET_FILTER_ARG, sys.executable, "-I", "-B", probe, "--inputs", inputs, "--out", out]
+        tmp = tempfile.mkdtemp(dir=gate.SHORT_TMP)
+        self.addCleanup(shutil.rmtree, tmp, True)
+        nvml = types.SimpleNamespace(Nvml=lambda: types.SimpleNamespace(card=lambda u: u, processes=lambda c: []))
+        import memcap as real
+        memcap = types.SimpleNamespace(Nvml=nvml.Nvml, foreign=real.foreign, Watch=real.Watch, tree=lambda root: {root})
+        rec = gate.predict(argv, [os.path.dirname(probe), inputs, os.path.dirname(aos)], out, None,
+                           {"PATH": "/usr/bin:/bin", "TMPDIR": tmp}, 9000, 60, memcap, self.landlock)
+        with open(os.path.join(out, "..", "predict.stderr")) as f:
+            err = f.read()
+        self.assertEqual(rec["exit_code"], 5, err)
+        self.assertIn("GATE_SOCKET_REFUSED 1", err)  # EPERM
 
 
 if __name__ == "__main__":
