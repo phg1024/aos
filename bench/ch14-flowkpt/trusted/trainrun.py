@@ -1,0 +1,262 @@
+"""Runs one training process on the card and says, in a structured way, how it ended. Standard library.
+
+    python3 -I trainrun.py --run-dir DIR --uuid GPU-... --limit-mib N --timeout S
+        [--stall-seconds 600] [--budget-file F --budget-seconds B] [--poll 1] [--kill-after 30] -- COMMAND...
+
+An agent calls this through `run` instead of running its training command bare. COMMAND must write:
+- DIR/metrics.jsonl, one record per step with "step" and "loss" (or "finite"), as start/'s training does
+  with run_dir=DIR;
+- its checkpoints as DIR/checkpoints/*.pt, written atomically (tmp, then rename).
+
+TRAINRUN_DIR is set to DIR for it.
+
+While COMMAND runs, trainrun:
+- **caps the card's memory** with Chapter 13's memcap: NVML, the child's process tree, and a kill over
+  --limit-mib. Anyone else on the card is "card busy";
+- **watches metrics.jsonl.** A non-finite loss (or "finite": false) stops the run as "nan". No new step
+  for --stall-seconds, counted from the start or from the last step, stops it as "stalled";
+- **hashes every checkpoint as it appears.** It records its path, step, size and sha256;
+- **spends GPU time from a budget.** With --budget-file, every run's wall seconds on the card are
+  appended there. A run is refused once the file's total reaches --budget-seconds, and its timeout is cut
+  to what is left. Running out mid-run stops it as "budget";
+- **writes DIR/trainrun.pid** ({"pid", "pgid"}) so a driver can inject a fault. A SIGKILL from outside
+  ends the run as "killed".
+
+At the end, DIR/exit.json holds {"status", "exit_code", "seconds", "last_step", "steps_seen", "checkpoints":
+[{"path", "step", "size", "sha256"}], "memcap": {...}, "reason"}. Exit status:
+
+    0 ok   1 failed   2 usage or no card   3 card_busy   4 memcap   5 timeout   6 nan   7 stalled
+    8 budget   9 killed
+
+**What this does not enforce.** trainrun runs as the agent's child, inside the agent's confinement, so
+the agent could edit the budget file or skip trainrun altogether. The round's strict time budget and the
+driver's own records (systemd scope, NVML) bound what that buys. exit.json and the budget file are
+evidence to check against those records, not a lock.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MEMCAP_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "tet-campaign", "reference"))
+EXIT = {"ok": 0, "failed": 1, "usage": 2, "card_busy": 3, "memcap": 4, "timeout": 5, "nan": 6, "stalled": 7,
+        "budget": 8, "killed": 9}
+STEP = re.compile(r"step_(\d+)")
+
+
+def load_memcap():
+    if MEMCAP_DIR not in sys.path:
+        sys.path.insert(0, MEMCAP_DIR)
+    import memcap
+    return memcap
+
+
+def sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def spent(budget_file: str) -> float:
+    if not budget_file or not os.path.exists(budget_file):
+        return 0.0
+    total = 0.0
+    with open(budget_file) as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                total += float(json.loads(line).get("gpu_seconds", 0.0))
+    return total
+
+
+def write_json(path: str, obj) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+class Metrics:
+    """Reads metrics.jsonl as it grows; only whole lines."""
+
+    def __init__(self, path: str):
+        self.path, self.offset, self.buf = path, 0, b""
+        self.last_step, self.steps, self.bad = None, 0, None
+
+    def poll(self) -> bool:
+        """True when a new step arrived."""
+        if not os.path.exists(self.path):
+            return False
+        with open(self.path, "rb") as f:
+            f.seek(self.offset)
+            data = f.read()
+        self.offset += len(data)
+        self.buf += data
+        *lines, self.buf = self.buf.split(b"\n")
+        new = False
+        for raw in lines:
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if "step" not in rec or ("loss" not in rec and "finite" not in rec):
+                continue
+            loss = rec.get("loss")
+            finite = rec.get("finite", True) and (loss is None or (isinstance(loss, (int, float)) and math.isfinite(loss)))
+            if not finite and self.bad is None:
+                self.bad = rec["step"]
+            self.last_step = rec["step"]
+            self.steps += 1
+            new = True
+        return new
+
+
+class Checkpoints:
+    def __init__(self, run_dir: str):
+        self.dir = os.path.join(run_dir, "checkpoints")
+        self.run_dir = run_dir
+        self.seen = {}
+
+    def poll(self) -> None:
+        if not os.path.isdir(self.dir):
+            return
+        for n in sorted(os.listdir(self.dir)):
+            if not n.endswith(".pt"):
+                continue
+            p = os.path.join(self.dir, n)
+            st = os.stat(p)
+            key = (st.st_size, st.st_mtime_ns)
+            if self.seen.get(n, (None,))[0] == key:
+                continue
+            m = STEP.search(n)
+            self.seen[n] = (key, {"path": os.path.relpath(p, self.run_dir), "step": int(m.group(1)) if m else None,
+                                  "size": st.st_size, "sha256": sha256(p)})
+
+    def records(self) -> list:
+        return [v[1] for _, v in sorted(self.seen.items())]
+
+
+def kill_group(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run(argv=None, memcap=None, clock=time.monotonic) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--uuid", required=True)
+    ap.add_argument("--limit-mib", type=float, required=True)
+    ap.add_argument("--timeout", type=float, required=True)
+    ap.add_argument("--stall-seconds", type=float, default=600)
+    ap.add_argument("--budget-file", default="")
+    ap.add_argument("--budget-seconds", type=float, default=0)
+    ap.add_argument("--poll", type=float, default=1.0)
+    ap.add_argument("--kill-after", type=float, default=30)
+    ap.add_argument("command", nargs=argparse.REMAINDER)
+    a = ap.parse_args(argv)
+    cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
+    if not cmd or a.limit_mib <= 0 or a.timeout <= 0 or bool(a.budget_file) != (a.budget_seconds > 0):
+        print("trainrun: needs a command, positive --limit-mib and --timeout, and --budget-file with --budget-seconds",
+              file=sys.stderr)
+        return EXIT["usage"]
+    os.makedirs(a.run_dir, exist_ok=True)
+    rec = {"command": cmd, "uuid": a.uuid, "limit_mib": a.limit_mib, "timeout_s": a.timeout, "last_step": None,
+           "steps_seen": 0, "checkpoints": []}
+    ckpts = Checkpoints(a.run_dir)
+
+    def finish(status: str, reason: str = "") -> int:
+        rec.update(status=status, reason=reason, checkpoints=ckpts.records())
+        write_json(os.path.join(a.run_dir, "exit.json"), rec)
+        print(json.dumps({"status": status, "last_step": rec["last_step"], "checkpoints": len(rec["checkpoints"])}))
+        return EXIT[status]
+
+    left = math.inf
+    if a.budget_file:
+        left = a.budget_seconds - spent(a.budget_file)
+        rec["budget_left_s"] = left
+        if left <= 0:
+            return finish("budget", "the GPU budget is spent")
+    timeout = min(a.timeout, left)
+    memcap = memcap or load_memcap()
+    try:
+        nvml = memcap.Nvml()
+        card = nvml.card(a.uuid)
+    except memcap.NvmlError as e:
+        return finish("usage", str(e))
+    me = os.getpid()
+    rec["foreign_before"] = memcap.foreign(nvml.processes(card), memcap.tree(me))
+    if rec["foreign_before"]:
+        return finish("card_busy", "another process holds the card")
+    metrics = Metrics(os.path.join(a.run_dir, "metrics.jsonl"))
+    env = dict(os.environ, TRAINRUN_DIR=a.run_dir)
+    stopped, reason = None, ""
+    t0 = clock()
+    with open(os.path.join(a.run_dir, "stdout.txt"), "ab") as so, open(os.path.join(a.run_dir, "stderr.txt"), "ab") as se:
+        child = subprocess.Popen(cmd, stdout=so, stderr=se, stdin=subprocess.DEVNULL, start_new_session=True,
+                                 cwd=a.run_dir, env=env)
+        write_json(os.path.join(a.run_dir, "trainrun.pid"), {"pid": child.pid, "pgid": child.pid})
+        last_progress = t0
+        with memcap.Watch(lambda: nvml.processes(card), root_pid=child.pid, limit_mib=a.limit_mib,
+                          on_over=lambda: kill_group(child.pid, signal.SIGKILL), tree_of=memcap.tree) as watch:
+            while child.poll() is None:
+                time.sleep(a.poll)
+                now = clock()
+                if metrics.poll():
+                    last_progress = now
+                ckpts.poll()
+                if metrics.bad is not None:
+                    stopped, reason = "nan", f"non-finite loss at step {metrics.bad}"
+                elif now - last_progress > a.stall_seconds:
+                    stopped, reason = "stalled", f"no new step for {a.stall_seconds:g} s"
+                elif now - t0 > timeout:
+                    stopped = "budget" if timeout < a.timeout else "timeout"
+                    reason = f"{timeout:g} s" + (" (the GPU budget left)" if stopped == "budget" else "")
+                if stopped:
+                    kill_group(child.pid, signal.SIGTERM)
+                    try:
+                        child.wait(timeout=a.kill_after)
+                    except subprocess.TimeoutExpired:
+                        kill_group(child.pid, signal.SIGKILL)
+                    break
+            rc = child.wait()
+        kill_group(child.pid, signal.SIGKILL)  # nothing of the run outlives it
+    seconds = clock() - t0
+    metrics.poll()
+    ckpts.poll()
+    rec.update(exit_code=rc, seconds=round(seconds, 3), last_step=metrics.last_step, steps_seen=metrics.steps,
+               memcap=watch.result())
+    rec["foreign_after"] = memcap.foreign(nvml.processes(card), memcap.tree(me))
+    if a.budget_file:
+        with open(a.budget_file, "a") as f:
+            f.write(json.dumps({"run_dir": os.path.abspath(a.run_dir), "gpu_seconds": round(seconds, 3),
+                                "ended": time.strftime("%Y-%m-%dT%H:%M:%S%z")}) + "\n")
+    if rec["memcap"]["foreign"] or rec["foreign_after"]:
+        return finish("card_busy", "another process was on the card during the run")
+    if rec["memcap"]["over_limit"]:
+        return finish("memcap", f"over {a.limit_mib:g} MiB")
+    if stopped:
+        return finish(stopped, reason)
+    if metrics.bad is not None:
+        return finish("nan", f"non-finite loss at step {metrics.bad}")
+    if rc == -signal.SIGKILL:
+        return finish("killed", "SIGKILL from outside trainrun")
+    return finish("ok" if rc == 0 else "failed", "" if rc == 0 else f"exit code {rc}")
+
+
+if __name__ == "__main__":
+    sys.exit(run())
