@@ -13,7 +13,7 @@
 # directory is <scratch>/runs/sizing/<name>, which must not exist. Data: AOS_CH14_DATA_300W and
 # AOS_CH14_DATA_300VW, by default <scratch>/data/300W-prep (prep's tree; sizing runs without it) and
 # <scratch>/data/300VW/300VW_Dataset_2015_12_14 (one directory per video, with vid.avi and annot/*.pts).
-# unpack reads <scratch>/data/raw and AOS_CH14_RAW_SUMS (default <scratch>/data/raw/SHA256SUMS) and writes
+# unpack reads <scratch>/data/raw and AOS_CH14_RAW_SUMS (default node/raw.sha256, home lab's shas) and writes
 # <scratch>/data/{private,staging,300VW,300VW-extra} (node/unpack.py).
 # prep reads AOS_CH14_W3D, AOS_CH14_IBUG and AOS_CH14_PRIVATE (default <scratch>/data/staging/300W-3D,
 # <scratch>/data/staging/ibug, <scratch>/data/private/300W: where unpack puts them) and writes AOS_CH14_300W
@@ -112,7 +112,7 @@ case $mode in
     limit=${AOS_CH14_UNPACK_SECONDS:-3600}
     window $((limit + kill_after))
     cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" python3 -I "$ch14/node/unpack.py"
-      --raw "$S/data/raw" --sums "${AOS_CH14_RAW_SUMS:-$S/data/raw/SHA256SUMS}" --data "$S/data")
+      --raw "$S/data/raw" --sums "${AOS_CH14_RAW_SUMS:-$ch14/node/raw.sha256}" --data "$S/data")
     ;;
   *) echo "job: mode is build, sizing, prep, place or unpack" >&2; exit 2 ;;
 esac

@@ -58,8 +58,8 @@ need their own approval.
 All are Ray jobs submitted with `node/submit.sh <name> <mode>`, after `node/sync.sh`.
 1. `build flowkpt`: the PyPI wheels (approved 2026-12-04).
 2. `build dino`: the DINOv2 weights.
-3. `unpack`: the archives in `<S>/data/raw`, each checked against `AOS_CH14_RAW_SUMS` (sha256sum format,
-   default `<S>/data/raw/SHA256SUMS`), into `<S>/data/{private,staging,300VW,300VW-extra}`. Nothing is
+3. `unpack`: the archives in `<S>/data/raw`, each checked against `node/raw.sha256` (home lab's shas;
+   `AOS_CH14_RAW_SUMS` overrides), into `<S>/data/{private,staging,300VW,300VW-extra}`. Nothing is
    ever overwritten.
 4. `sizing`: on `start/`. It can run before prep; 300-W is small next to 300-VW.
 5. `prep`: `hidden/prep_300w.py`. It runs the IBUG check and builds `<S>/data/300W-prep`. Book reads its

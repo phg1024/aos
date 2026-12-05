@@ -110,7 +110,7 @@ class ScriptTest(unittest.TestCase):
     def test_unpack_and_the_default_roots(self):
         r = self.job("u1", "unpack")
         self.assertEqual(r.returncode, 0, r.stderr)
-        for part in ("python3 -I", "node/unpack.py --raw", "/data/raw --sums", "/data/raw/SHA256SUMS --data"):
+        for part in ("python3 -I", "node/unpack.py --raw", "/data/raw --sums", "node/raw.sha256 --data"):
             self.assertIn(part, r.stdout)
         r = self.submit("u1", "unpack", AOS_CH14_RAW_SUMS="/x/sums.txt")
         self.assertEqual(r.returncode, 0, r.stderr)

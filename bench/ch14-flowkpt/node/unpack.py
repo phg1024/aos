@@ -23,6 +23,9 @@ It refuses:
 - a member path that is absolute or climbs out with "..";
 - a file in SUMS that is missing or has the wrong hash.
 
+macOS debris (__MACOSX/, ._* and .DS_Store) is skipped and counted. node/raw.sha256 holds home lab's
+shas for the seven archives, and the unpack job uses it by default.
+
 zipfile checks each member's CRC as it extracts. DATA/UNPACK.json records the verified shas, the member
 counts and the top-level names. Exit status: 0 unpacked, 1 a check failed, 2 usage.
 """
@@ -90,24 +93,32 @@ def classify(names) -> dict:
     return by
 
 
-def safe_members(z: zipfile.ZipFile, skip=lambda name: False) -> list:
-    out = []
+def debris(name: str) -> bool:
+    parts = [p for p in name.split("/") if p]
+    return any(p == "__MACOSX" or p.startswith("._") or p == ".DS_Store" for p in parts)
+
+
+def safe_members(z: zipfile.ZipFile, skip=lambda name: False) -> tuple:
+    out, skipped = [], 0
     for info in z.infolist():
         name = info.filename
         if name.startswith("/") or "\\" in name or ".." in name.split("/"):
             raise UnpackError(f"{z.filename}: unsafe member {name}")
-        if not skip(name):
+        if debris(name):
+            skipped += 1
+        elif not skip(name):
             out.append(info)
-    return out
+    return out, skipped
 
 
 def extract(path: str, dest: str, skip=lambda name: False) -> dict:
     with zipfile.ZipFile(path) as z:
-        members = safe_members(z, skip)
+        members, skipped = safe_members(z, skip)
         for info in members:
             z.extract(info, dest)  # reads the member and checks its CRC
     tops = sorted({m.filename.split("/")[0] for m in members})
-    return {"members": len(members), "top": tops}
+    files = sum(1 for m in members if not m.is_dir())
+    return {"members": len(members), "files": files, "debris_skipped": skipped, "top": tops}
 
 
 def unpack(raw: str, sums_path: str, data: str) -> dict:

@@ -53,7 +53,8 @@ class UnpackTest(unittest.TestCase):
         files = {f"300w.zip.00{i + 1}": private[i * third:(i + 1) * third if i < 2 else None] for i in range(3)}
         files["300W-3D.zip"] = zipped({"300W-3D/AFW/1_1.jpg": b"j", "300W-3D/AFW/1_1.mat": b"m",
                                        "300W-3D/Code/fit.m": b"matlab"})
-        files["ibug.zip"] = zipped({"image_003_1.jpg": b"j", "image_003_1.pts": b"p"})
+        files["ibug.zip"] = zipped({"image_003_1.jpg": b"j", "image_003_1.pts": b"p", "__MACOSX/._image_003_1.jpg": b"x",
+                                    "._image_003_1.pts": b"x", ".DS_Store": b"x"})
         files["300VW_Dataset_2015_12_14.zip"] = zipped({
             "300VW_Dataset_2015_12_14/ReadMe.txt": b"readme", "300VW_Dataset_2015_12_14/001/vid.avi": b"v",
             "300VW_Dataset_2015_12_14/001/annot/000001.pts": b"p",
@@ -84,6 +85,7 @@ class UnpackTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(d, "staging", "300W-3D", "AFW", "1_1.mat")))
         self.assertFalse(os.path.exists(os.path.join(d, "staging", "300W-3D", "Code")))
         self.assertTrue(os.path.exists(os.path.join(d, "staging", "ibug", "image_003_1.pts")))
+        self.assertEqual(sorted(os.listdir(os.path.join(d, "staging", "ibug"))), ["image_003_1.jpg", "image_003_1.pts"])
         self.assertTrue(os.path.exists(os.path.join(d, "300VW", "300VW_Dataset_2015_12_14", "001", "vid.avi")))
         with open(os.path.join(d, "300VW-extra", "401.mat"), "rb") as f:
             self.assertEqual(f.read(), b"m401")
@@ -91,7 +93,16 @@ class UnpackTest(unittest.TestCase):
             rec = json.load(f)
         self.assertEqual(rec["archives"]["private_parts"], ["300w.zip.001", "300w.zip.002", "300w.zip.003"])
         self.assertEqual(rec["out"]["300VW-extra"]["from"], "300VW/300VW_Dataset_2015_12_14/extra.zip")
+        self.assertEqual(rec["out"]["ibug"]["debris_skipped"], 3)
         self.assertEqual(self.run_(), 1, "never overwrites")
+
+    def test_the_committed_sums_name_the_seven_archives(self):
+        sums = unpack.read_sums(os.path.join(ROOT, "node", "raw.sha256"))
+        self.assertEqual(len(sums), 7)
+        by = unpack.classify(sums)
+        self.assertEqual(by["private_parts"], ["300w.zip.001", "300w.zip.002", "300w.zip.003", "300w.zip.004"])
+        self.assertEqual((by["w3d"], by["ibug"], by["vw"], by["extra"]),
+                         ("300W-3D.zip", "ibug.zip", "300VW_Dataset_2015_12_14.zip", None))
 
     def test_a_wrong_sha_unpacks_nothing(self):
         with open(self.sums) as f:

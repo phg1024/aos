@@ -1,0 +1,9 @@
+# The Chapter 14 archives in <scratch>/data/raw, as home lab reported them (Book, 2026-12-04).
+# sha256sum format; node/unpack.py refuses to unpack anything unless every file matches.
+2869365123c3ab7360f29ddc5a2bf2344d9e6df325abe930864fca5dee409342  300w.zip.001
+8a62c01f4749b56d422e78afbcb5ba45ca10d79e37c952011f4a6f9227807e69  300w.zip.002
+56c9b8d0e8bca0b81cec11012b6bd9080f0a96cc1b4003f07ad5db50b30e2d6b  300w.zip.003
+f8bf7872ad1f2519919bda5c08cd7d4a13524157a91a1b92733aaf66a98963fa  300w.zip.004
+8dd5b8a200a4d9804253be79f504100a0305b87510363de7d1b79da6c6d8dbe0  300VW_Dataset_2015_12_14.zip
+826f683136f66f6af2c46ef3c0298190292bca70d9b267f54402124b8f4413eb  300W-3D.zip
+2ffc559fee5fe9d7247479cdc201dbc6f4882a88db3b638b82e04f6e342d3c07  ibug.zip
