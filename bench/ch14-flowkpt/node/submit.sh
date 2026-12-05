@@ -44,7 +44,7 @@ print(json.dumps({hosts[0]: 0.001}, separators=(",", ":")))' $AOS_RAY_RESOURCES 
 entry=(env AOS_CH14_SCRATCH=$AOS_CH14_SCRATCH)
 case $mode in
   build)
-    [[ $# == 1 && $1 == (flowkpt|dino) ]] || { echo "submit: build flowkpt or build dino" >&2; exit 2; }
+    [[ $# == 1 && $1 == (flowkpt|dino|dino-flat) ]] || { echo "submit: build flowkpt, dino or dino-flat" >&2; exit 2; }
     if [[ $1 == flowkpt ]]; then
       [[ ${AOS_CH14_BASE_PYTHON:-} =~ '^/[A-Za-z0-9._/-]+$' ]] ||
         { echo "submit: build flowkpt needs AOS_CH14_BASE_PYTHON, the tet env's python on the node" >&2; exit 2; }

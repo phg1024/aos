@@ -4,7 +4,9 @@
 # never on the host by hand: the host is shared with Strata.
 #
 #   build_env.sh flowkpt [--from-lock DIR]   a venv over Chapter 13's tet env, plus versions.env's OVERLAY_PIP
-#   build_env.sh dino                        DINOv2-base at DINO_REVISION into <scratch>/hf, then loaded offline
+#   build_env.sh dino                        DINOv2-base at DINO_REVISION into <scratch>/hf, then loaded offline,
+#                                            then copied flat (real files) to <scratch>/hf/dinov2-base
+#   build_env.sh dino-flat                   only the flat copy, from the snapshot dino already recorded
 #
 # AOS_CH14_SCRATCH is the scratch directory. AOS_CH14_BASE_PYTHON is the tet env's python (an absolute path);
 # its PyTorch must be BASE_TORCH. The env goes to <scratch>/envs/flowkpt, which must not exist yet; its locks
@@ -29,6 +31,23 @@ py=$prefix/bin/python
 run() {
   if [[ $dry == 1 ]]; then echo "+ $*"; return 0; fi
   "$@" || { echo "build_env: failed: $*" >&2; exit 1; }
+}
+
+# The snapshot's files are links into the HF cache's blobs/, which no confinement that grants the snapshot alone
+# can follow (Landlock checks the resolved path; preflight p2). Every place that loads DINO reads this flat copy
+# of real files instead: <scratch>/hf/dinov2-base, sha-checked against dino.json, then loaded offline from it.
+flat_copy() {
+  local flat=$AOS_CH14_SCRATCH/hf/dinov2-base
+  run "$py" -I -B "$here/dino_flat.py" --record "$AOS_CH14_SCRATCH/hf/dino.json" --out "$flat"
+  run env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 "$py" -I -c '
+import sys, torch
+from transformers import AutoModel
+m = AutoModel.from_pretrained(sys.argv[1]).eval()
+with torch.no_grad():
+    h = m(pixel_values=torch.zeros(1, 3, 224, 224)).last_hidden_state
+assert tuple(h.shape) == (1, 257, 768), tuple(h.shape)
+print("build_env: the flat copy loads:", sys.argv[1])
+' "$flat"
 }
 
 case $what in
@@ -60,13 +79,20 @@ assert tuple(h.shape) == (1, 1 + 16 * 16, 768), tuple(h.shape)
 files = {n: hashlib.sha256(open(os.path.join(snap, n), "rb").read()).hexdigest() for n in sys.argv[4:]}
 print(json.dumps({"repo": repo, "revision": rev, "snapshot": snap, "files": files, "tokens": list(h.shape)}))
 ' "$DINO_REPO" "$DINO_REVISION" "$cache/snapshots/$DINO_REVISION" $DINO_FILES)
-    if [[ $dry == 1 ]]; then echo "+ ${offline[*]}"; exit 0; fi
+    if [[ $dry == 1 ]]; then echo "+ ${offline[*]}"; flat_copy; exit 0; fi
     out=$AOS_CH14_SCRATCH/hf/dino.json
     "${offline[@]}" > "$out.tmp" || { echo "build_env: the offline load failed" >&2; exit 1; }
     mv "$out.tmp" "$out"
+    flat_copy
     cat "$out"
     exit 0 ;;
-  *) echo "usage: build_env.sh flowkpt [--from-lock DIR] | dino" >&2; exit 2 ;;
+  dino-flat)
+    # The flat copy alone, from a snapshot `dino` already fetched and recorded: nothing is downloaded.
+    [[ $dry == 1 || -s $AOS_CH14_SCRATCH/hf/dino.json ]] || { echo "build_env: run build dino first" >&2; exit 2; }
+    flat_copy
+    [[ $dry == 1 ]] || cat "$AOS_CH14_SCRATCH/hf/dino.json"
+    exit 0 ;;
+  *) echo "usage: build_env.sh flowkpt [--from-lock DIR] | dino | dino-flat" >&2; exit 2 ;;
 esac
 
 : "${AOS_CH14_BASE_PYTHON:?AOS_CH14_BASE_PYTHON is the tet env python}"

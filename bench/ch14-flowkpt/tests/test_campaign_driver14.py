@@ -81,7 +81,7 @@ class DriverTest(unittest.TestCase):
         self.s = os.path.join(self.dir, "s")
         os.makedirs(os.path.join(self.s, "hf"))
         with open(os.path.join(self.s, "hf", "dino.json"), "w") as f:
-            json.dump({"snapshot": "/s/hf/hub/models--facebook--dinov2-base/snapshots/f9e4"}, f)
+            json.dump({"snapshot": "/s/hf/hub/models--facebook--dinov2-base/snapshots/f9e4", "flat": "/s/hf/dinov2-base"}, f)
         self.bin = os.path.join(self.dir, "bin")
         os.makedirs(self.bin)
         stub(os.path.join(self.bin, "aos"), FAKE_AOS.replace("#!/usr/bin/env python3", "#!" + sys.executable))

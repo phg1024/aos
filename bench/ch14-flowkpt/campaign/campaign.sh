@@ -83,6 +83,10 @@ print(r["arm"], int(r["rules"]["round_gpu_seconds"]), int(r["rules"]["agent_budg
   "$camp/ledger.jsonl") || exit 5
 read -r arm round_gpu budget fault_fraction keep_last <<< "$rules"
 gate_timeout=3600
+# paths.dino is the flat copy (build dino or dino-flat): real files, no links into the HF cache's blobs/, which a
+# confinement granting the snapshot alone cannot follow (preflight p2).
+dino=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["flat"])' "$S/hf/dino.json" 2>/dev/null) ||
+  { say "no flat DINOv2 copy in $S/hf/dino.json: run build dino-flat"; exit 5; }
 span=$(( budget + 300 + kill_after + gate_timeout + 600 ))
 
 # Fault injection: SIGKILL a running trainrun's training group once the round has spent its share of the GPU budget.
@@ -142,7 +146,7 @@ for (( job_round = 1; job_round <= rounds; job_round++ )); do
   chmod -R u+w "$r/workspace/candidate"
   python3 -I -B "$here/make_workflow.py" render "$camp/workflow-template.json" --out "$r/workflow.json" --round-dir "$r" \
     --code "$ch14/trusted" --memcap "$code_root/bench/tet-campaign/reference" --python "$py" --env "$S/envs/flowkpt" \
-    --base-env "$base_env" --dino "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot"])' "$S/hf/dino.json")" \
+    --base-env "$base_env" --dino "$dino" \
     --data "$S/data/train" --manifests "$S/data/manifests" --best "$camp/best" --public "$camp/public" \
     --gpu "$AOS_CH14_UUID" || exit 5
   scope=()

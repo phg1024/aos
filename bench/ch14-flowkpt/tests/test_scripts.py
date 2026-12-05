@@ -209,6 +209,12 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("f9e44c814b77203eaa57a6bdbbd535f21ede1415", r.stdout)
         self.assertIn("HF_HUB_OFFLINE=1", r.stdout)
+        self.assertIn("dino_flat.py --record", r.stdout)
+        self.assertIn("/hf/dinov2-base", r.stdout)
+        r = subprocess.run(["bash", script, "dino-flat"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("dino_flat.py --record", r.stdout)
+        self.assertNotIn("snapshot_download", r.stdout, "dino-flat downloads nothing")
         r = subprocess.run(["bash", script, "lpips"], env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
 

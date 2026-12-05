@@ -94,7 +94,7 @@ class Paths:
         self.uuid = uuid
         self.hidden_manifest = f"{S}/hidden/manifests/test.json"
         with open(f"{S}/hf/dino.json") as f:
-            self.dino = json.load(f)["snapshot"]
+            self.dino = json.load(f)["flat"]  # real files: the snapshot's links reach blobs/, outside any grant
 
     def trainrun(self, run: str, timeout: int, budget: str = "budget", also: str = "") -> str:
         also = f" --budget-also {self.r}/{also}/gpu.jsonl" if also else ""

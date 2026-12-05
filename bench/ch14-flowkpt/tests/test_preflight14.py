@@ -24,7 +24,7 @@ class PreflightTest(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         os.makedirs(os.path.join(self.dir, "hf"))
         with open(os.path.join(self.dir, "hf", "dino.json"), "w") as f:
-            json.dump({"snapshot": "/s/hf/snap"}, f)
+            json.dump({"snapshot": "/s/hf/snap", "flat": "/s/hf/dinov2-base"}, f)
         self.p = preflight.Paths(self.dir, "pf-x-a-clean", "GPU-0123abcd-0000")
 
     def tearDown(self):

@@ -1,7 +1,8 @@
 #!/bin/bash
 # The Ray entrypoint for Chapter 14's S1 jobs on the node. submit.sh submits it; never run by hand on the host.
 #
-#   job.sh <name> build flowkpt|dino   env/build_env.sh in a CPU job (it downloads: the user approves first)
+#   job.sh <name> build flowkpt|dino|dino-flat   env/build_env.sh in a CPU job (flowkpt and dino download: the user
+#                                      approves first; dino-flat only copies the recorded snapshot flat)
 #   job.sh <name> sizing               sizing/sizing.py on the card, under sizing/cardrun.py's NVML cap
 #   job.sh <name> campaign NAME ROUNDS campaign/campaign.sh for one arm's campaign (live or scripted), with the card resolved
 #   job.sh <name> preflight SET [CASE ...]  campaign/preflight.py: scripted rounds of both arms on the card (no key)
@@ -70,7 +71,7 @@ resolve_card() {  # sets uuid and gpu_name
 
 case $mode in
   build)
-    [[ ${1:-} == flowkpt || ${1:-} == dino ]] || { echo "job: build flowkpt or dino" >&2; exit 2; }
+    [[ ${1:-} == flowkpt || ${1:-} == dino || ${1:-} == dino-flat ]] || { echo "job: build flowkpt, dino or dino-flat" >&2; exit 2; }
     limit=${AOS_CH14_BUILD_SECONDS:-3600}
     window $((limit + kill_after))
     cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$ch14/env/build_env.sh" "$@")
