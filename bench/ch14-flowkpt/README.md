@@ -55,17 +55,18 @@ need their own approval.
 
 ## The order on the node (Eval)
 
-All are Ray jobs submitted with `node/submit.sh <name> <mode>`, after `node/sync.sh`.
-1. `build flowkpt`: the PyPI wheels (approved 2026-12-04).
-2. `build dino`: the DINOv2 weights.
-3. `unpack`: the archives in `<S>/data/raw`, each checked against `node/raw.sha256` (home lab's shas;
-   `AOS_CH14_RAW_SUMS` overrides), into `<S>/data/{private,staging,300VW,300VW-extra}`. Nothing is
-   ever overwritten.
-4. `sizing`: on `start/`. It can run before prep; 300-W is small next to 300-VW.
-5. `prep`: `hidden/prep_300w.py`. It runs the IBUG check and builds `<S>/data/300W-prep`. Book reads its
-   report before place.
-6. `place`: `hidden/place.py`. It builds the agents' linked data tree and `<S>/hidden` (S2), with
+All are Ray jobs submitted with `node/submit.sh <name> <mode>`, after `node/sync.sh`. This is Book's order:
+1. `unpack`: the archives in `<S>/data/raw`, each checked against `node/raw.sha256` (home lab's shas;
+   `AOS_CH14_RAW_SUMS` overrides), into `<S>/data/{private,staging,300VW,300VW-extra}`. Nothing is ever
+   overwritten.
+2. `prep`: `hidden/prep_300w.py`, run on the tet env's python (`AOS_CH14_BASE_PYTHON`), since the
+   flowkpt env doesn't exist yet. It runs the IBUG check and builds `<S>/data/300W-prep`. Book reads its
+   report before going on.
+3. `build flowkpt`: the PyPI wheels (approved 2026-12-04).
+4. `build dino`: the DINOv2 weights.
+5. `place`: `hidden/place.py`. It builds the agents' linked data tree and `<S>/hidden` (S2), with
    extra.zip's exclusions.
+6. `sizing`: on `start/`.
 
 ## Sizing (what Eval runs)
 
