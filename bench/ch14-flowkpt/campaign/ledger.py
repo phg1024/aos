@@ -42,7 +42,7 @@ import sys
 import time
 
 DEFAULTS = {"max_rounds": 10, "dry_rounds": 3, "max_infrastructure": 3, "fault_round": 3, "fault_fraction": 0.5,
-            "accept_ratio": 0.99}
+            "accept_ratio": 0.99, "keep_checkpoints": 3}
 REQUIRED = ("round_gpu_seconds", "agent_budget_seconds", "campaign_gpu_seconds")
 
 

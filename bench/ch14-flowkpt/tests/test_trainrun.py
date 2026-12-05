@@ -86,6 +86,18 @@ class TrainrunTest(unittest.TestCase):
         with open(os.path.join(self.run_dir, "trainrun.pid")) as f:
             self.assertIn("pgid", json.load(f))
 
+    def test_only_the_newest_checkpoints_stay_unless_kept(self):
+        os.makedirs(self.run_dir)
+        with open(os.path.join(self.run_dir, "KEEP"), "w") as f:
+            f.write("checkpoints/step_00000002.pt\n")
+        rc, rec = self.go([10, 0.05, 1, 0, 0], "--keep-last", "3")
+        self.assertEqual((rc, rec["status"]), (0, "ok"))
+        left = sorted(os.listdir(os.path.join(self.run_dir, "checkpoints")))
+        self.assertEqual(left, ["step_00000002.pt", "step_00000008.pt", "step_00000009.pt", "step_00000010.pt"])
+        pruned = sorted(c["step"] for c in rec["checkpoints"] if c.get("pruned"))
+        self.assertEqual(pruned, [1, 3, 4, 5, 6, 7])
+        self.assertTrue(all("sha256" in c for c in rec["checkpoints"]))
+
     def test_nan_stops_it(self):
         t = time.monotonic()
         rc, rec = self.go([3, 0.01, 0, 2, 30])

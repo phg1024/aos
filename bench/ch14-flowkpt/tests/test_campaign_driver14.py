@@ -144,6 +144,8 @@ class DriverTest(unittest.TestCase):
         self.assertNotIn("__", wf.replace("__init__", ""))
         with open(os.path.join(self.s, "hidden", "campaigns", "c1", "best.json")) as f:
             self.assertEqual(json.load(f)["round"], 1)
+        with open(os.path.join(camp, "rounds", "01-1", "pruned.json")) as f:
+            self.assertEqual(json.load(f)["keep_last"], 3)
 
     def test_arm_b_needs_the_evaluators_pass(self):
         self.write({"01-1": {"exit": 1}}, {"01-1": {"status": "accepted", "gate": 0.1}})
@@ -171,6 +173,18 @@ class DriverTest(unittest.TestCase):
         r = self.drive(rounds="4", AOS_CH14_DRY_ROUNDS="0")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual([e["injected"] for e in self.ends()], [None, None, "no", "no"])
+
+    def test_the_budgets_default_to_the_users(self):
+        self.write({}, {})
+        r = self.drive(name="d1", AOS_CH14_ROUND_GPU_SECONDS="", AOS_CH14_AGENT_BUDGET_SECONDS="",
+                       AOS_CH14_CAMPAIGN_GPU_SECONDS="")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.s, "campaigns", "d1", "ledger.jsonl")) as f:
+            rules = json.loads(f.readline())["rules"]
+        self.assertEqual((rules["round_gpu_seconds"], rules["agent_budget_seconds"], rules["campaign_gpu_seconds"],
+                          rules["max_rounds"]), (3600, 5400, 36000, 10))
+        with open(os.path.join(self.s, "campaigns", "d1", "workflow-template.json")) as f:
+            self.assertIn("3600 seconds of training", f.read())
 
     def test_refusals(self):
         r = self.drive(AOS_CH14_NOW="2026-12-05T05:30:00-08:00")

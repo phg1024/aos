@@ -56,7 +56,7 @@ class WorkflowTest(unittest.TestCase):
         a = mw.task(1800, 3600)
         for needed in ("NME", "points 37 and 46", "0.08", "predict.py --checkpoint C --inputs DIR --out DIR",
                        "never shown", "1% lower", "1800 seconds", "trainrun.py", "publish_artifact type=model ref=",
-                       "lineage", "CANDIDATE.json", "60 minutes"):
+                       "lineage", "CANDIDATE.json", "60 minutes", "--keep-last 3", "KEEP"):
             self.assertIn(needed, a, needed)
         b_prompts = {x["id"]: x["system_prompt"] for x in mw.template("B", 1800, 3600)["agents"]}
         self.assertIn(a, mw.template("A", 1800, 3600)["agents"][0]["system_prompt"])

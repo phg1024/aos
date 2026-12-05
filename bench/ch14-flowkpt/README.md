@@ -70,8 +70,9 @@ All are Ray jobs submitted with `node/submit.sh <name> <mode>`, after `node/sync
 7. `frames`: the jpg frames, linked into the agents' and the hidden trees, and the gate's inputs cut from them.
 8. `preflight SET`: `campaign/preflight.py`, scripted rounds of both arms through the driver on the card,
    with no model key.
-9. `campaign NAME ROUNDS`: `campaign/campaign.sh`, one arm's campaign. The round and campaign budgets are
-   parameters (`AOS_CH14_*`) until the user sets them. The hidden gate (`campaign/gate.py`) runs after aos
+9. `campaign NAME ROUNDS`: `campaign/campaign.sh`, one arm's campaign. The budgets are parameters
+   (`AOS_CH14_*`). Their defaults are the user's decision of 2026-12-05: one campaign per arm, 10 rounds,
+   3600 GPU seconds a round, 36000 for the campaign. The agents get 5400 s a round, with the gate outside it. The hidden gate (`campaign/gate.py`) runs after aos
    in every round, the same way for both arms.
 
 ## Sizing (what Eval runs)

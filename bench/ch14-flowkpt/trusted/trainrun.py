@@ -1,8 +1,8 @@
 """Runs one training process on the card and says, in a structured way, how it ended. Standard library.
 
     python3 -I trainrun.py --run-dir DIR --uuid GPU-... --limit-mib N --timeout S
-        [--stall-seconds 600] [--budget-file F --budget-seconds B [--budget-also G ...]] [--poll 1] [--kill-after 30]
-        -- COMMAND...
+        [--stall-seconds 600] [--budget-file F --budget-seconds B [--budget-also G ...]] [--keep-last 3] [--poll 1]
+        [--kill-after 30] -- COMMAND...
 
 An agent calls this through `run` instead of running its training command bare. COMMAND must write:
 - DIR/metrics.jsonl, one record per step with "step" and "loss" (or "finite"), as start/'s training does
@@ -17,6 +17,10 @@ While COMMAND runs, trainrun:
 - **watches metrics.jsonl.** A non-finite loss (or "finite": false) stops the run as "nan". No new step
   for --stall-seconds, counted from the start or from the last step, stops it as "stalled";
 - **hashes every checkpoint as it appears.** It records its path, step, size and sha256;
+- **keeps only the newest --keep-last checkpoints** (default 3) of DIR/checkpoints, ordered by step, deleting
+  the older ones as new ones appear. The node's disk is tight: a full checkpoint is about 240 MB. It never
+  deletes a file named in DIR/KEEP (one path per line, absolute or relative to DIR). Its record in exit.json
+  then says "pruned": true;
 - **spends GPU time from a budget.** With --budget-file, every run's wall seconds on the card are
   appended there. A run is refused once the total reaches --budget-seconds, and its timeout is cut to what
   is left. Running out mid-run stops it as "budget".
@@ -130,10 +134,40 @@ class Metrics:
 
 
 class Checkpoints:
-    def __init__(self, run_dir: str):
+    def __init__(self, run_dir: str, keep_last: int = 3):
         self.dir = os.path.join(run_dir, "checkpoints")
         self.run_dir = run_dir
+        self.keep_last = keep_last
         self.seen = {}
+
+    def kept(self) -> set:
+        """The real paths DIR/KEEP names."""
+        out = set()
+        try:
+            with open(os.path.join(self.run_dir, "KEEP")) as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        out.add(os.path.realpath(os.path.join(self.run_dir, line)))
+        except OSError:
+            pass
+        return out
+
+    def prune(self) -> None:
+        live = [(rec["step"] if rec["step"] is not None else -1, n) for n, (_, rec) in self.seen.items()
+                if not rec.get("pruned")]
+        if self.keep_last <= 0 or len(live) <= self.keep_last:
+            return
+        keep = self.kept()
+        for _, n in sorted(live)[:-self.keep_last]:
+            p = os.path.join(self.dir, n)
+            if os.path.realpath(p) in keep:
+                continue
+            try:
+                os.remove(p)
+                self.seen[n][1]["pruned"] = True
+            except OSError:
+                pass
 
     def poll(self) -> None:
         if not os.path.isdir(self.dir):
@@ -144,11 +178,12 @@ class Checkpoints:
             p = os.path.join(self.dir, n)
             st = os.stat(p)
             key = (st.st_size, st.st_mtime_ns)
-            if self.seen.get(n, (None,))[0] == key:
+            if self.seen.get(n, (None,))[0] == key or self.seen.get(n, (None, {}))[1].get("pruned"):
                 continue
             m = STEP.search(n)
             self.seen[n] = (key, {"path": os.path.relpath(p, self.run_dir), "step": int(m.group(1)) if m else None,
                                   "size": st.st_size, "sha256": sha256(p)})
+        self.prune()
 
     def records(self) -> list:
         return [v[1] for _, v in sorted(self.seen.items())]
@@ -171,6 +206,7 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
     ap.add_argument("--budget-file", default="")
     ap.add_argument("--budget-seconds", type=float, default=0)
     ap.add_argument("--budget-also", action="append", default=[])
+    ap.add_argument("--keep-last", type=int, default=3)
     ap.add_argument("--poll", type=float, default=1.0)
     ap.add_argument("--kill-after", type=float, default=30)
     ap.add_argument("command", nargs=argparse.REMAINDER)
@@ -183,7 +219,7 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
     os.makedirs(a.run_dir, exist_ok=True)
     rec = {"command": cmd, "uuid": a.uuid, "limit_mib": a.limit_mib, "timeout_s": a.timeout, "last_step": None,
            "steps_seen": 0, "checkpoints": []}
-    ckpts = Checkpoints(a.run_dir)
+    ckpts = Checkpoints(a.run_dir, a.keep_last)
 
     def finish(status: str, reason: str = "") -> int:
         rec.update(status=status, reason=reason, checkpoints=ckpts.records())

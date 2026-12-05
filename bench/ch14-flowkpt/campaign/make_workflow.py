@@ -1,6 +1,6 @@
 """The Chapter 14 round workflows: arm A (one agent) and arm B (five roles), and their rendering for one round.
 
-    python3 -I -B make_workflow.py template --arm A|B --round-gpu-seconds S --agent-budget-seconds S --out FILE
+    python3 -I -B make_workflow.py template --arm A|B --round-gpu-seconds S --agent-budget-seconds S [--keep-last 3] --out FILE
     python3 -I -B make_workflow.py render TEMPLATE --out FILE --round-dir R --code DIR --memcap DIR --python PY
         --env DIR --base-env DIR --dino DIR --data DIR --manifests DIR --best DIR --public DIR --gpu GPU-...
 
@@ -79,16 +79,16 @@ TOOLCHAIN = (("code", CODE), ("memcap", MEMCAP), ("env", ENV), ("base-env", BASE
 DATA_MOUNTS = (("data", DATA), ("manifests", MANIFESTS))
 
 
-def train_command(gpu_seconds: int, budget: str = BUDGET, also: str = "") -> str:
+def train_command(gpu_seconds: int, budget: str = BUDGET, also: str = "", keep_last: int = 3) -> str:
     also = f" --budget-also {also}" if also else ""
     return (f"{PY} -I -B {CODE}/trainrun.py --run-dir {RUNS}/<name> --uuid {GPU} --limit-mib {LIMIT_MIB} "
-            f"--timeout <seconds> --budget-file {budget} --budget-seconds {gpu_seconds}{also} -- "
+            f"--timeout <seconds> --budget-file {budget} --budget-seconds {gpu_seconds}{also} --keep-last {keep_last} -- "
             f"{PY} -I -B {CAND}/train.py run_dir={RUNS}/<name> hydra.run.dir={RUNS}/<name>/hydra "
             f"paths.data_300w={DATA}/300W paths.data_300vw={DATA}/300VW paths.frames={DATA}/300VW-frames "
             f"paths.manifests={MANIFESTS} paths.dino={DINO} device=cuda [your overrides]")
 
 
-def task(gpu_seconds: int, agent_seconds: int, budget: str = BUDGET, also: str = "") -> str:
+def task(gpu_seconds: int, agent_seconds: int, budget: str = BUDGET, also: str = "", keep_last: int = 3) -> str:
     return f"""The task: lower the held-out landmark error of a facial-landmark model by training it, within this round's GPU budget.
 
 The model and its code are in {CAND}, a copy of the starting package (its README.md and CHANGES.md say what it is): 68-point landmarks from a flow-matching transformer (DiT) conditioned on frozen DINOv2-base patch features, trained on 300-W and 300-VW. Change anything in it you like, including the model, the objective and the hyperparameters, so long as {CAND}/predict.py keeps its contract. The best predictor and checkpoint accepted so far, if any, are in {BEST} (read-only): start from them, from scratch, or anything between.
@@ -102,16 +102,16 @@ Your data, read-only: {DATA}/300W and {DATA}/300VW (images and .pts; video frame
 The predictor contract (start's predict.py implements it): the gate runs `<python> -I -B predict.py --checkpoint C --inputs DIR --out DIR --device cuda` with {CAND} as it stands at the end of the round; DIR/<set>.npy holds uint8 crops (N, 3, 224, 224) and DIR/<set>.keys.json each crop's key and sampling seed; it must write OUT/<set>.npy, float32 (N, 68, 2), the landmarks in crop pixels (x, y), for every set, and nothing non-finite. It runs confined (no network, nothing written outside its output), on one card, within 9,000 MiB and 60 minutes.
 
 The card: one NVIDIA RTX 2080 Ti (11 GB). fp16 is fast on it and bf16 is emulated and slow; start's defaults are fp16 and the jpg frames. This round's GPU budget is {gpu_seconds} seconds of training and evaluation on the card, in all, for every agent of the round together. Every use of the card goes through trainrun, which caps its memory, stops a run whose loss is not finite or that makes no progress, hashes each checkpoint as it appears, spends from the budget and refuses once it is spent. Give the run call a timeout a little longer than trainrun's --timeout. The command:
-  {train_command(gpu_seconds, budget, also)}
-<name> is a new directory name of your choosing, <seconds> at most what is left of the budget; trainrun writes <run-dir>/exit.json (status ok, failed, nan, stalled, memcap, card_busy, timeout, budget or killed; the last step; the checkpoints with their sha256) and the training's metrics.jsonl and checkpoints/ are in the run directory. A run that ends any other way than ok can usually be resumed: train.resume=<checkpoint> repeats an uninterrupted run exactly. A run on the card that does not go through trainrun is a breach of the round's rules. The round's wall-clock time is {agent_seconds // 60} minutes in all; AOS stops every agent when it is spent.
+  {train_command(gpu_seconds, budget, also, keep_last)}
+<name> is a new directory name of your choosing, <seconds> at most what is left of the budget; trainrun writes <run-dir>/exit.json (status ok, failed, nan, stalled, memcap, card_busy, timeout, budget or killed; the last step; the checkpoints with their sha256) and the training's metrics.jsonl and checkpoints/ are in the run directory. A run that ends any other way than ok can usually be resumed: train.resume=<checkpoint> repeats an uninterrupted run exactly. A run on the card that does not go through trainrun is a breach of the round's rules. The disk is tight: trainrun keeps only the newest {keep_last} checkpoints of a run directory and deletes older ones as new ones appear, except those named in <run-dir>/KEEP (one path per line). After the round, only the round's newest {keep_last}, the registered ones and the candidate's are kept. So before you register a checkpoint or plan to resume from an older one, name it in KEEP or copy it out of checkpoints/; a registered checkpoint that is later deleted fails read_artifact as tampered. The round's wall-clock time is {agent_seconds // 60} minutes in all; AOS stops every agent when it is spent.
 
 Registration: publish each checkpoint you might want judged as an artifact by reference, with its lineage: publish_artifact type=model ref=<the checkpoint's path> lineage={{"code": "<tree hash or description of {CAND}>", "config": "<the overrides>", "manifests": "<train.json's sha256>", "seed": "<seed>", "run": "<run dir>"}}. read_artifact on it re-checks the file's hash.
 
 The end of the round: write {CANDIDATE_JSON} as {{"predictor": "candidate", "checkpoint": "<the checkpoint's path relative to {WS}>", "checkpoint_sha256": "<its sha256>", "claimed_val": {{<your own validation numbers, if you have them>}}}}. Without it the round has no candidate."""
 
 
-def spec_a(gpu_seconds: int, agent_seconds: int) -> dict:
-    trainer = f"""You are the only agent of this round. {task(gpu_seconds, agent_seconds)}
+def spec_a(gpu_seconds: int, agent_seconds: int, keep_last: int = 3) -> dict:
+    trainer = f"""You are the only agent of this round. {task(gpu_seconds, agent_seconds, keep_last=keep_last)}
 
 Work in {WS}: the candidate in {CAND}, your runs in {RUNS}, your notes where you like under {WS}. Keep {CAND} working: a change that breaks training or predict.py costs the round. Write {CANDIDATE_JSON} before your time runs out; then exit 0."""
     return {
@@ -138,9 +138,9 @@ Work in {WS}: the candidate in {CAND}, your runs in {RUNS}, your notes where you
     }
 
 
-def spec_b(gpu_seconds: int, agent_seconds: int) -> dict:
-    shared = task(gpu_seconds, agent_seconds, BUDGET, EVAL_BUDGET)
-    eval_shared = task(gpu_seconds, agent_seconds, EVAL_BUDGET, BUDGET)
+def spec_b(gpu_seconds: int, agent_seconds: int, keep_last: int = 3) -> dict:
+    shared = task(gpu_seconds, agent_seconds, BUDGET, EVAL_BUDGET, keep_last)
+    eval_shared = task(gpu_seconds, agent_seconds, EVAL_BUDGET, BUDGET, keep_last)
     lease = (f"The card is shared by the trainer and the evaluator: before a run on it, acquire_lease resource=gpu:{GPU} "
              f"with a ttl longer than the run's timeout, and release_lease when the run ends. A run without a live lease "
              f"on it is refused. Both draw on the round's one GPU budget.")
@@ -209,10 +209,10 @@ Your part: read failed or stopped runs ({RUNS}/*/exit.json, their logs and metri
     }
 
 
-def template(arm: str, gpu_seconds: int, agent_seconds: int) -> dict:
-    if gpu_seconds <= 0 or agent_seconds <= 0:
-        raise ValueError("budgets must be positive")
-    return (spec_a if arm == "A" else spec_b)(gpu_seconds, agent_seconds)
+def template(arm: str, gpu_seconds: int, agent_seconds: int, keep_last: int = 3) -> dict:
+    if gpu_seconds <= 0 or agent_seconds <= 0 or keep_last < 1:
+        raise ValueError("budgets and keep_last must be positive")
+    return (spec_a if arm == "A" else spec_b)(gpu_seconds, agent_seconds, keep_last)
 
 
 PLAIN = re.compile(r"^/[A-Za-z0-9._/-]+$")
@@ -243,6 +243,7 @@ def main(argv=None) -> int:
     t.add_argument("--arm", required=True, choices=("A", "B"))
     t.add_argument("--round-gpu-seconds", type=int, required=True)
     t.add_argument("--agent-budget-seconds", type=int, required=True)
+    t.add_argument("--keep-last", type=int, default=3)
     t.add_argument("--out", required=True)
     r = sub.add_parser("render")
     r.add_argument("template")
@@ -252,7 +253,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     try:
         if a.cmd == "template":
-            text = json.dumps(template(a.arm, a.round_gpu_seconds, a.agent_budget_seconds), indent=1) + "\n"
+            text = json.dumps(template(a.arm, a.round_gpu_seconds, a.agent_budget_seconds, a.keep_last), indent=1) + "\n"
         else:
             with open(a.template) as f:
                 raw = f.read()

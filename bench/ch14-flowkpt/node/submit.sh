@@ -5,8 +5,9 @@
 #   submit.sh <name> sizing           sizing.py on the card (data and the build first)
 #   submit.sh <name> campaign NAME ROUNDS   campaign/campaign.sh: one arm's campaign on the card. Needs AOS_BIN, AOS_LLM_BASE_URL,
 #                                     AOS_LLM_MODEL and AOS_LLM_KEY_FILE (the key's file path, never the key), or
-#                                     AOS_CH14_MODE=scripted; AOS_CH14_AGENT_BUDGET_SECONDS (the window span); and, for a
-#                                     new campaign, AOS_CH14_ARM and the budgets campaign.sh lists. All are passed on.
+#                                     AOS_CH14_MODE=scripted; for a new campaign, AOS_CH14_ARM, and any budget that is not
+#                                     campaign.sh's default (round GPU 3600 s, agents 5400 s, campaign GPU 36000 s, 10
+#                                     rounds). All are passed on; the window check uses the agents' budget.
 #   submit.sh <name> preflight SET [CASE ...]   campaign/preflight.py on the card: scripted rounds of both arms, with AOS_BIN
 #   submit.sh <name> frames           hidden/place_frames.py --extract, a CPU job: jpg frames, linked into the trees
 #   submit.sh <name> unpack           node/unpack.py, a CPU job: the sha-checked archives into <scratch>/data
@@ -83,8 +84,8 @@ case $mode in
     [[ $# == 2 && $1 =~ '^[a-z0-9][a-z0-9-]{0,40}$' && $2 =~ '^[1-9][0-9]*$' ]] ||
       { echo "submit: campaign takes a campaign name and a round count" >&2; exit 2; }
     [[ ${AOS_GPU_NAME:-} =~ '^[A-Za-z0-9._-]+$' ]] || { echo "submit: campaign needs AOS_GPU_NAME, one plain word" >&2; exit 2; }
-    [[ ${AOS_CH14_AGENT_BUDGET_SECONDS:-} =~ '^[1-9][0-9]*$' ]] ||
-      { echo "submit: campaign needs AOS_CH14_AGENT_BUDGET_SECONDS for the round's span" >&2; exit 2; }
+    agent_budget=${AOS_CH14_AGENT_BUDGET_SECONDS:-5400}  # the default the driver uses (2026-12-05)
+    [[ $agent_budget =~ '^[1-9][0-9]*$' ]] || { echo "submit: AOS_CH14_AGENT_BUDGET_SECONDS must be whole seconds" >&2; exit 2; }
     [[ ${AOS_BIN:-} =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: campaign needs AOS_BIN, a plain absolute path" >&2; exit 2; }
     [[ ${AOS_LLM_BASE_URL:-} =~ '^https?://[A-Za-z0-9._:/-]+$' ]] || { echo "submit: campaign needs AOS_LLM_BASE_URL" >&2; exit 2; }
     [[ ${AOS_LLM_MODEL:-} =~ '^[A-Za-z0-9._:/-]+$' ]] || { echo "submit: campaign needs AOS_LLM_MODEL" >&2; exit 2; }
@@ -102,7 +103,7 @@ case $mode in
       [[ ${(P)var} =~ '^[A-Za-z0-9.]+$' ]] || { echo "submit: $var must be one plain word" >&2; exit 2; }
       entry+=($var=${(P)var})
     done
-    span=$(( AOS_CH14_AGENT_BUDGET_SECONDS + 300 + kill_after + 3600 + 600 + margin ))
+    span=$(( agent_budget + 300 + kill_after + 3600 + 600 + margin ))
     resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES) ;;
   preflight)
     (( $# >= 1 )) || { echo "submit: preflight takes a set name and optionally cases" >&2; exit 2; }

@@ -3,8 +3,11 @@
 # hidden gate, outside aos. Adapted from Ch 13's campaign/campaign.sh. Usage:
 #   campaign.sh NAME ROUNDS
 # A new campaign needs its rules first (they go into the ledger's init and the arm's workflow template):
-#   AOS_CH14_ARM (A or B), AOS_CH14_ROUND_GPU_SECONDS, AOS_CH14_AGENT_BUDGET_SECONDS, AOS_CH14_CAMPAIGN_GPU_SECONDS,
-#   and optionally AOS_CH14_MAX_ROUNDS, AOS_CH14_DRY_ROUNDS, AOS_CH14_FAULT_ROUND, AOS_CH14_FAULT_FRACTION.
+#   AOS_CH14_ARM (A or B), and the budgets, whose defaults are the user's (2026-12-05: one campaign per arm, 10
+#   rounds each) and Book's: AOS_CH14_ROUND_GPU_SECONDS 3600 (about 15 fp16 epochs), AOS_CH14_CAMPAIGN_GPU_SECONDS
+#   36000, AOS_CH14_AGENT_BUDGET_SECONDS 5400 (the hidden gate's time is outside it), AOS_CH14_MAX_ROUNDS 10;
+#   optionally AOS_CH14_DRY_ROUNDS, AOS_CH14_FAULT_ROUND, AOS_CH14_FAULT_FRACTION, and AOS_CH14_KEEP_CHECKPOINTS
+#   (default 3: the newest checkpoints kept per run by trainrun, and per round by prune.py after the gate).
 # Always: AOS_CH14_SCRATCH, AOS_BIN, AOS_CH14_UUID (the card, resolved by node/job.sh), AOS_LLM_BASE_URL,
 # AOS_LLM_MODEL, and AOS_LLM_KEY_FILE unless AOS_CH14_MODE=scripted (the preflight's scripted model, no key).
 #
@@ -55,22 +58,27 @@ fi
 # A new campaign: its rules into the ledger, and the arm's workflow template made from them.
 if [[ ! -s $camp/ledger.jsonl ]]; then
   arm=${AOS_CH14_ARM:?a new campaign needs AOS_CH14_ARM}
-  init=(init "$camp" --arm "$arm" --round-gpu-seconds "${AOS_CH14_ROUND_GPU_SECONDS:?}"
-        --agent-budget-seconds "${AOS_CH14_AGENT_BUDGET_SECONDS:?}" --campaign-gpu-seconds "${AOS_CH14_CAMPAIGN_GPU_SECONDS:?}")
-  [[ -n ${AOS_CH14_MAX_ROUNDS:-} ]] && init+=(--max-rounds "$AOS_CH14_MAX_ROUNDS")
+  AOS_CH14_ROUND_GPU_SECONDS=${AOS_CH14_ROUND_GPU_SECONDS:-3600}
+  AOS_CH14_AGENT_BUDGET_SECONDS=${AOS_CH14_AGENT_BUDGET_SECONDS:-5400}
+  AOS_CH14_CAMPAIGN_GPU_SECONDS=${AOS_CH14_CAMPAIGN_GPU_SECONDS:-36000}
+  init=(init "$camp" --arm "$arm" --round-gpu-seconds "$AOS_CH14_ROUND_GPU_SECONDS"
+        --agent-budget-seconds "$AOS_CH14_AGENT_BUDGET_SECONDS" --campaign-gpu-seconds "$AOS_CH14_CAMPAIGN_GPU_SECONDS"
+        --max-rounds "${AOS_CH14_MAX_ROUNDS:-10}" --keep-checkpoints "${AOS_CH14_KEEP_CHECKPOINTS:-3}")
   [[ -n ${AOS_CH14_DRY_ROUNDS:-} ]] && init+=(--dry-rounds "$AOS_CH14_DRY_ROUNDS")
   [[ -n ${AOS_CH14_FAULT_ROUND:-} ]] && init+=(--fault-round "$AOS_CH14_FAULT_ROUND")
   [[ -n ${AOS_CH14_FAULT_FRACTION:-} ]] && init+=(--fault-fraction "$AOS_CH14_FAULT_FRACTION")
   ledger "${init[@]}" > /dev/null || exit 5
   python3 -I -B "$here/make_workflow.py" template --arm "$arm" --round-gpu-seconds "$AOS_CH14_ROUND_GPU_SECONDS" \
-    --agent-budget-seconds "$AOS_CH14_AGENT_BUDGET_SECONDS" --out "$camp/workflow-template.json" || exit 5
+    --agent-budget-seconds "$AOS_CH14_AGENT_BUDGET_SECONDS" --keep-last "${AOS_CH14_KEEP_CHECKPOINTS:-3}" \
+    --out "$camp/workflow-template.json" || exit 5
   ledger md "$camp" > /dev/null && cp "$camp/ledger.md" "$camp/public/ledger.md"
 fi
 rules=$(python3 -I -B -c 'import json, sys
 r = json.loads(open(sys.argv[1]).readline())
-print(r["arm"], int(r["rules"]["round_gpu_seconds"]), int(r["rules"]["agent_budget_seconds"]), r["rules"]["fault_fraction"])' \
+print(r["arm"], int(r["rules"]["round_gpu_seconds"]), int(r["rules"]["agent_budget_seconds"]), r["rules"]["fault_fraction"],
+      int(r["rules"].get("keep_checkpoints", 3)))' \
   "$camp/ledger.jsonl") || exit 5
-read -r arm round_gpu budget fault_fraction <<< "$rules"
+read -r arm round_gpu budget fault_fraction keep_last <<< "$rules"
 gate_timeout=3600
 span=$(( budget + 300 + kill_after + gate_timeout + 600 ))
 
@@ -172,6 +180,8 @@ for (( job_round = 1; job_round <= rounds; job_round++ )); do
   # The gate needs numpy and torch's world (score.py, flowkpt): the flowkpt env's python, as its predict.
   "$py" -I -B "$gate_cmd" --round-dir "$r" --hidden "$S/hidden" --out "$r/gate" --verdict "$verdict" --scores "$scores" \
     --python "$py" --uuid "$AOS_CH14_UUID" --hf-home "$S/hf" > "$r/gate.log" 2>&1
+  # The disk: only the round's newest checkpoints, the registered ones and the candidate's stay (prune.py).
+  python3 -I -B "$here/prune.py" --round-dir "$r" --keep-last "$keep_last" > "$r/prune.log" 2>&1
   gpu=$(python3 -I -B -c 'import json, os, sys
 t = 0.0
 for f in sys.argv[1:]:
