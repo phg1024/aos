@@ -3,6 +3,7 @@
 #
 #   job.sh <name> build flowkpt|dino   env/build_env.sh in a CPU job (it downloads: the user approves first)
 #   job.sh <name> sizing               sizing/sizing.py on the card, under sizing/cardrun.py's NVML cap
+#   job.sh <name> unpack               node/unpack.py in a CPU job: the sha-checked archives into <scratch>/data
 #   job.sh <name> prep                 hidden/prep_300w.py in a CPU job: the IBUG check, then the 300-W tree
 #   job.sh <name> place [--final]      hidden/place.py in a CPU job: the splits, the agents' linked data tree,
 #                                      the hidden manifests and the gate's inputs and labels (S2)
@@ -10,15 +11,19 @@
 # Code is <scratch>/code (node/sync.sh puts the commit there, laid out as in the repository).
 # sizing needs AOS_GPU_NAME (the card's name, spaces as underscores) and the env and weights built; its run
 # directory is <scratch>/runs/sizing/<name>, which must not exist. Data: AOS_CH14_DATA_300W and
-# AOS_CH14_DATA_300VW, by default <scratch>/data/300W and <scratch>/data/300VW (DATA_300W is a tree of
-# images with .pts beside them; DATA_300VW holds one directory per video, with vid.avi and annot/*.pts).
-# prep reads AOS_CH14_W3D, AOS_CH14_IBUG and AOS_CH14_PRIVATE (default <scratch>/data/raw/300W-3D, .../ibug,
-# .../300W) and writes AOS_CH14_300W (default <scratch>/data/300W-prep), with its report at
+# AOS_CH14_DATA_300VW, by default <scratch>/data/300W-prep (prep's tree; sizing runs without it) and
+# <scratch>/data/300VW/300VW_Dataset_2015_12_14 (one directory per video, with vid.avi and annot/*.pts).
+# unpack reads <scratch>/data/raw and AOS_CH14_RAW_SUMS (default <scratch>/data/raw/SHA256SUMS) and writes
+# <scratch>/data/{private,staging,300VW,300VW-extra} (node/unpack.py).
+# prep reads AOS_CH14_W3D, AOS_CH14_IBUG and AOS_CH14_PRIVATE (default <scratch>/data/staging/300W-3D,
+# <scratch>/data/staging/ibug, <scratch>/data/private/300W: where unpack puts them) and writes AOS_CH14_300W
+# (default <scratch>/data/300W-prep), with its report at
 # <scratch>/runs/prep/<name>.json. It needs only numpy, scipy and Pillow, so it runs on the flowkpt env if
 # that is built, otherwise on AOS_CH14_BASE_PYTHON (the tet env's python).
 # place reads AOS_CH14_300W (prep's tree), AOS_CH14_300VW_RAW (default
-# <scratch>/data/raw/300VW_Dataset_2015_12_14, holding the video directories and ReadMe.txt) and, if set,
-# AOS_CH14_VW_EXCLUDE (the JSON of excluded test frames); it needs the flowkpt env (opencv).
+# <scratch>/data/300VW/300VW_Dataset_2015_12_14, holding the video directories and ReadMe.txt) and the
+# excluded test frames from <scratch>/data/300VW-extra (or AOS_CH14_VW_EXCLUDE, a JSON, if set); it needs
+# the flowkpt env (opencv, scipy).
 # Limits: AOS_CH14_SIZING_SECONDS (default 5400) and AOS_CH14_VRAM_MIB (default 9000).
 # Before starting it checks the quiet windows again (the job may have queued). AOS_CH14_DRY_RUN=1 prints
 # the command instead of running it. Exit status: cardrun.py's for sizing, build_env.sh's for build,
@@ -72,7 +77,8 @@ case $mode in
       python3 -I "$ch14/sizing/cardrun.py" --uuid "$uuid" --limit-mib "$vram" --timeout "$limit"
       --kill-after 30 --out "$run" --
       "$py" -I "$ch14/sizing/sizing.py" --out "$run/report.json" --cache-dir "$run/cache"
-      --data-300w "${AOS_CH14_DATA_300W:-$S/data/300W}" --data-300vw "${AOS_CH14_DATA_300VW:-$S/data/300VW}"
+      --data-300w "${AOS_CH14_DATA_300W:-$S/data/300W-prep}"
+      --data-300vw "${AOS_CH14_DATA_300VW:-$S/data/300VW/300VW_Dataset_2015_12_14}"
       --vram-limit-mib "$vram" --deadline $((limit - 60)) --workers 8)
     ;;
   prep)
@@ -86,8 +92,8 @@ case $mode in
     [[ -e $report ]] && { echo "job: $report exists" >&2; exit 2; }
     [[ -n ${AOS_CH14_DRY_RUN:-} ]] || mkdir -p "$S/runs/prep"
     cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -I "$ch14/hidden/prep_300w.py"
-      --w3d "${AOS_CH14_W3D:-$S/data/raw/300W-3D}" --ibug "${AOS_CH14_IBUG:-$S/data/raw/ibug}"
-      --private "${AOS_CH14_PRIVATE:-$S/data/raw/300W}" --out "${AOS_CH14_300W:-$S/data/300W-prep}" --report "$report")
+      --w3d "${AOS_CH14_W3D:-$S/data/staging/300W-3D}" --ibug "${AOS_CH14_IBUG:-$S/data/staging/ibug}"
+      --private "${AOS_CH14_PRIVATE:-$S/data/private/300W}" --out "${AOS_CH14_300W:-$S/data/300W-prep}" --report "$report")
     ;;
   place)
     [[ $# == 0 || ( $# == 1 && $1 == --final ) ]] || { echo "job: place takes only --final" >&2; exit 2; }
@@ -95,12 +101,20 @@ case $mode in
     window $((limit + kill_after))
     py=$S/envs/flowkpt/bin/python
     [[ -n ${AOS_CH14_DRY_RUN:-} || -x $py ]] || { echo "job: place needs the flowkpt env" >&2; exit 2; }
-    vw=${AOS_CH14_300VW_RAW:-$S/data/raw/300VW_Dataset_2015_12_14}
+    vw=${AOS_CH14_300VW_RAW:-$S/data/300VW/300VW_Dataset_2015_12_14}
+    if [[ -n ${AOS_CH14_VW_EXCLUDE:-} ]]; then excl=(--vw-exclude "$AOS_CH14_VW_EXCLUDE"); else excl=(--vw-extra "$S/data/300VW-extra"); fi
     cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -I "$ch14/hidden/place.py" --scratch "$S"
       --data-300w "${AOS_CH14_300W:-$S/data/300W-prep}" --data-300vw "$vw" --vw-readme "$vw/ReadMe.txt"
-      ${AOS_CH14_VW_EXCLUDE:+--vw-exclude "$AOS_CH14_VW_EXCLUDE"} "$@")
+      "${excl[@]}" "$@")
     ;;
-  *) echo "job: mode is build, sizing, prep or place" >&2; exit 2 ;;
+  unpack)
+    (( $# == 0 )) || { echo "job: unpack takes no arguments" >&2; exit 2; }
+    limit=${AOS_CH14_UNPACK_SECONDS:-3600}
+    window $((limit + kill_after))
+    cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" python3 -I "$ch14/node/unpack.py"
+      --raw "$S/data/raw" --sums "${AOS_CH14_RAW_SUMS:-$S/data/raw/SHA256SUMS}" --data "$S/data")
+    ;;
+  *) echo "job: mode is build, sizing, prep, place or unpack" >&2; exit 2 ;;
 esac
 if [[ -n ${AOS_CH14_DRY_RUN:-} ]]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
 exec "${cmd[@]}"

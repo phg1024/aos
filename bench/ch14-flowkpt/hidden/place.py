@@ -1,7 +1,9 @@
 """S2 placement on the node: what agents may read, and what only the evaluator may. Trusted, one-time.
 
     python3 -I place.py --scratch S --data-300w PREP --data-300vw RAW300VW --vw-readme README
-        [--vw-exclude EXCLUDE.json] [--val-fraction 0.1] [--val-videos 5] [--seed 0] [--final]
+        [--vw-extra DIR | --vw-exclude EXCLUDE.json] [--val-fraction 0.1] [--val-videos 5] [--seed 0] [--final]
+
+--vw-extra is extra.zip unpacked (vw_exclude.py reads and checks it); --vw-exclude is its JSON.
 
 It splits by identity (flowkpt.splits, with the ReadMe check and the exclusions), then lays out:
 
@@ -49,6 +51,7 @@ for p in (HERE, START):
         sys.path.insert(0, p)
 
 import testsets  # noqa: E402
+import vw_exclude  # noqa: E402
 from flowkpt import splits  # noqa: E402
 
 
@@ -121,6 +124,7 @@ def place(scratch: str, data_300w: str, data_300vw: str, vw_readme: str = "", vw
     os.makedirs(os.path.join(hidden, "scores"))
     rec = {"sha256": shas, "items": {"train": len(tr["items"]), "val": len(va["items"]), "test": len(te["items"]),
                                       "gate": len(gate["items"]), "final": len(fin["items"])},
+           "300vw_excluded_frames": summary.get("300vw_excluded_frames"),
            "linked_files": len(files), "train_videos": sorted(videos), "inputs": counts,
            "agents": {"DATA_300W": dst_roots["300w"], "DATA_300VW": dst_roots["300vw"], "AOS_CH14_MANIFESTS": mdir}}
     splits.write_json(os.path.join(hidden, "PLACE.json"), rec)
@@ -136,17 +140,23 @@ def main(argv=None) -> int:
     ap.add_argument("--data-300vw", required=True)
     ap.add_argument("--vw-readme", required=True)
     ap.add_argument("--vw-exclude", default="")
+    ap.add_argument("--vw-extra", default="", help="extra.zip unpacked: the excluded test frames, per video")
     ap.add_argument("--val-fraction", type=float, default=0.1)
     ap.add_argument("--val-videos", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--final", action="store_true")
     ap.add_argument("--copy", action="store_true")
     a = ap.parse_args(argv)
+    if a.vw_exclude and a.vw_extra:
+        ap.error("give --vw-extra or --vw-exclude, not both")
     exclude = None
-    if a.vw_exclude:
-        with open(a.vw_exclude) as f:
-            exclude = json.load(f)
     try:
+        if a.vw_extra:
+            exclude = vw_exclude.read_extra(a.vw_extra, a.data_300vw)["videos"]
+        elif a.vw_exclude:
+            with open(a.vw_exclude) as f:
+                exclude = json.load(f)
+            exclude = exclude.get("videos", exclude)
         rec = place(a.scratch, a.data_300w, a.data_300vw, a.vw_readme, exclude, a.val_fraction, a.val_videos, a.seed,
                     a.final, a.copy)
     except (splits.SplitError, FileExistsError, OSError, ValueError) as e:

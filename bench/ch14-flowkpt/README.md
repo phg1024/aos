@@ -53,6 +53,20 @@ PyTorch 2.7.1+cu128 built for sm_75.
 `f9e44c814b77203eaa57a6bdbbd535f21ede1415`. The user approved the weights on 2026-12-04. The PyPI packages
 need their own approval.
 
+## The order on the node (Eval)
+
+All are Ray jobs submitted with `node/submit.sh <name> <mode>`, after `node/sync.sh`.
+1. `build flowkpt`: the PyPI wheels (approved 2026-12-04).
+2. `build dino`: the DINOv2 weights.
+3. `unpack`: the archives in `<S>/data/raw`, each checked against `AOS_CH14_RAW_SUMS` (sha256sum format,
+   default `<S>/data/raw/SHA256SUMS`), into `<S>/data/{private,staging,300VW,300VW-extra}`. Nothing is
+   ever overwritten.
+4. `sizing`: on `start/`. It can run before prep; 300-W is small next to 300-VW.
+5. `prep`: `hidden/prep_300w.py`. It runs the IBUG check and builds `<S>/data/300W-prep`. Book reads its
+   report before place.
+6. `place`: `hidden/place.py`. It builds the agents' linked data tree and `<S>/hidden` (S2), with
+   extra.zip's exclusions.
+
 ## Sizing (what Eval runs)
 
 These are Ray jobs, submitted from the Mac. Each one checks the quiet windows; `sizing` also needs the data

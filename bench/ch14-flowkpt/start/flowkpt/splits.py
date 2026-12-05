@@ -312,6 +312,7 @@ def main(argv=None) -> int:
         if a.vw_exclude:
             with open(a.vw_exclude) as f:
                 exclude = json.load(f)
+            exclude = exclude.get("videos", exclude)  # vw_exclude.py's output, or the bare dict
         tr, va, te, summary = build(a.data_300w, a.data_300vw, a.val_fraction, a.val_videos, a.seed,
                                     a.allow_missing_videos, a.vw_readme, exclude)
     except SplitError as e:

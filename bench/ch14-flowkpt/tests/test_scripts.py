@@ -85,8 +85,8 @@ class ScriptTest(unittest.TestCase):
     def test_prep_runs_the_converter_on_a_python_with_scipy(self):
         r = self.job("p1", "prep", AOS_CH14_BASE_PYTHON="/x/envs/tet/bin/python", AOS_CH14_W3D="/raw/w3d")
         self.assertEqual(r.returncode, 0, r.stderr)
-        for part in ("/x/envs/tet/bin/python -I", "hidden/prep_300w.py", "--w3d /raw/w3d", "/data/raw/ibug",
-                     "/data/raw/300W ", "/data/300W-prep", "/runs/prep/p1.json"):
+        for part in ("/x/envs/tet/bin/python -I", "hidden/prep_300w.py", "--w3d /raw/w3d", "/data/staging/ibug",
+                     "/data/private/300W ", "/data/300W-prep", "/runs/prep/p1.json"):
             self.assertIn(part, r.stdout)
         r = self.submit("p1", "prep", AOS_CH14_BASE_PYTHON="/x/envs/tet/bin/python")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -99,13 +99,29 @@ class ScriptTest(unittest.TestCase):
         r = self.job("pl1", "place", "--final", AOS_CH14_VW_EXCLUDE="/x/exclude.json")
         self.assertEqual(r.returncode, 0, r.stderr)
         for part in ("/envs/flowkpt/bin/python -I", "hidden/place.py --scratch", "/data/300W-prep",
-                     "/data/raw/300VW_Dataset_2015_12_14/ReadMe.txt", "--vw-exclude /x/exclude.json", "--final"):
+                     "/data/300VW/300VW_Dataset_2015_12_14/ReadMe.txt", "--vw-exclude /x/exclude.json", "--final"):
             self.assertIn(part, r.stdout)
         self.assertEqual(self.job("pl1", "place", "--everything").returncode, 2)
         r = self.submit("pl1", "place")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("--entrypoint-memory 8589934592", r.stdout)
         self.assertIn("job.sh pl1 place", r.stdout)
+
+    def test_unpack_and_the_default_roots(self):
+        r = self.job("u1", "unpack")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for part in ("python3 -I", "node/unpack.py --raw", "/data/raw --sums", "/data/raw/SHA256SUMS --data"):
+            self.assertIn(part, r.stdout)
+        r = self.submit("u1", "unpack", AOS_CH14_RAW_SUMS="/x/sums.txt")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("AOS_CH14_RAW_SUMS=/x/sums.txt", r.stdout)
+        self.assertNotIn("num-gpus", r.stdout)
+        r = self.job("pl2", "place")
+        self.assertIn("--vw-extra", r.stdout)
+        self.assertIn("/data/300VW-extra", r.stdout)
+        r = self.job("s1b", "sizing")
+        self.assertIn("/data/300W-prep", r.stdout)
+        self.assertIn("/data/300VW/300VW_Dataset_2015_12_14", r.stdout)
 
     def test_submit_sizing_takes_the_card(self):
         r = self.submit("s1a", "sizing")

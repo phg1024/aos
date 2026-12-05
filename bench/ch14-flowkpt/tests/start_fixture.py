@@ -95,13 +95,14 @@ def build_manifests(root: str, d300w: str, d300vw: str, **kw):
 
 
 def readme(root: str) -> str:
-    """A ReadMe.txt in the layout of 300-VW's (headings, then the ids), with the official lists."""
+    """300-VW's ReadMe.txt as the archive has it (Book read it on the node): CRLF, one line per category."""
     from flowkpt import splits
-    lines = ["300 Videos in the Wild (300-VW) dataset", ""]
-    for n, (name, ids) in enumerate(splits.VW_TEST.items(), 1):
-        lines += [f"Category {n}: {len(ids)} clips", ", ".join(ids), ""]
-    lines += ["The remaining 50 clips form the training set."]
+    lines = ["This folder contains the video data and annotations prepared for the 300VW challenge.", "",
+             "the composition of this dataset is as follows:", ""]
+    for n, ids in enumerate(splits.VW_TEST.values(), 1):
+        lines += [f"Category {n} test clips: " + ", ".join(ids), ""]
+    lines += ["", "The remaining 50 clips form the training set, which is not further divided into categories."]
     path = os.path.join(root, "ReadMe.txt")
-    with open(path, "w") as f:
-        f.write("\n".join(lines) + "\n")
+    with open(path, "wb") as f:
+        f.write(("\r\n".join(lines) + "\r\n").encode())
     return path
