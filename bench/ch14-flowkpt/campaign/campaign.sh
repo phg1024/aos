@@ -22,7 +22,10 @@
 #      what the budget files say plus the running trainruns' elapsed seconds;
 #   4. the scope stopped, so nothing of the round outlives it; then the hidden gate (campaign/gate.py), which
 #      writes the public verdict to NAME/public/verdicts/ and the scores to <S>/hidden/campaigns/NAME/;
-#   5. ledger end: GPU seconds from the budget files, the injection, aos's exit (arm B's evaluator's pass);
+#      While aos runs, cardwatch.py samples the card every 5 s from outside every scope: what the round's processes
+#      really ran on it, and any that no trainrun started (AOS_CH14_CARDWATCH=off only for tests without a card);
+#   5. ledger end: GPU seconds from the budget files (claimed) and the sampler (observed; a breach refuses the
+#      round), the injection, aos's exit (arm B's evaluator's pass);
 #      a new best is copied, from the gate's read-only archive, to NAME/best/ (predictor/ and checkpoint);
 #   6. NAME/public/ledger.md rewritten. Agents read NAME/public and NAME/best, never the hidden directory.
 # Exit status: 0 the job's rounds ran or the campaign stopped; 5 setup refused; 8 a quiet window is in the way.
@@ -160,6 +163,14 @@ for (( job_round = 1; job_round <= rounds; job_round++ )); do
     --time-budget "${budget}s" --strict-time-budget "$goal" > "$r/run.log" 2>&1 9>&- &
   aos_pid=$!
   key=
+  watch_pid= watch_arg=()
+  if [[ ${AOS_CH14_CARDWATCH:-on} != off ]]; then
+    python3 -I -B "$here/cardwatch.py" --uuid "$AOS_CH14_UUID" --round-dir "$r" --root-pid "$aos_pid" \
+      --trainrun "$ch14/trusted/trainrun.py" --scope-unit "$([[ ${#scope[@]} -gt 0 ]] && echo "$unit")" \
+      --interval "${AOS_CH14_CARDWATCH_INTERVAL:-5}" --out "$r/cardwatch.json" > "$r/cardwatch.log" 2>&1 9>&- &
+    watch_pid=$!
+    watch_arg=(--cardwatch "$r/cardwatch.json")
+  fi
   inj_pid=
   if [[ $inject == 1 ]]; then
     threshold=$(python3 -c "import sys; print(float(sys.argv[1]) * float(sys.argv[2]))" "$round_gpu" "$fault_fraction")
@@ -167,6 +178,7 @@ for (( job_round = 1; job_round <= rounds; job_round++ )); do
     inj_pid=$!
   fi
   wait "$aos_pid"; aos_exit=$?
+  [[ -n $watch_pid ]] && { kill -TERM "$watch_pid" 2> /dev/null; wait "$watch_pid" 2> /dev/null; }
   [[ -n $inj_pid ]] && { kill "$inj_pid" 2> /dev/null; wait "$inj_pid" 2> /dev/null; }
   [[ ${#scope[@]} -gt 0 ]] && systemctl --user stop "$unit.scope" > /dev/null 2>&1
   say "round $n: aos exited $aos_exit after $(( $(date +%s) - began )) s"
@@ -191,7 +203,7 @@ print(t)' "$r/budget/gpu.jsonl" "$r/budget-eval/gpu.jsonl")
   aos_arg=()
   [[ $arm == B ]] && aos_arg=(--aos-exit "$aos_exit")
   result=$(ledger end "$camp" "$n" "$attempt" --verdict "$verdict" --scores "$scores" --best "$hidden_c/best.json" \
-    --gpu-seconds "$gpu" ${injected[@]+"${injected[@]}"} ${aos_arg[@]+"${aos_arg[@]}"}) || exit 5
+    --gpu-seconds "$gpu" ${injected[@]+"${injected[@]}"} ${aos_arg[@]+"${aos_arg[@]}"} ${watch_arg[@]+"${watch_arg[@]}"}) || exit 5
   say "round $n: $result"
   if [[ $result == *'"new_best": true'* ]]; then
     rm -rf "$camp/best.new" && mkdir -p "$camp/best.new" &&

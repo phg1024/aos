@@ -117,7 +117,7 @@ class DriverTest(unittest.TestCase):
                  AOS_CH14_AGENT_BUDGET_SECONDS="60", AOS_CH14_CAMPAIGN_GPU_SECONDS="1000",
                  AOS_CH14_PYTHON=sys.executable, AOS_CH14_BASE_ENV="/s/envs/tet", AOS_CH14_GATE=self.gate,
                  AOS_FAKE_SCRIPT=self.script, AOS_FAKE_GATE=self.verdicts, AOS_CH14_NOW="2026-12-05T12:00:00-08:00",
-                 AOS_CH14_INJECT_POLL="0.2")
+                 AOS_CH14_INJECT_POLL="0.2", AOS_CH14_CARDWATCH="off")
         e.update(env)
         return subprocess.run(["bash", DRIVER, name, rounds], env=e, capture_output=True, text=True, timeout=120)
 

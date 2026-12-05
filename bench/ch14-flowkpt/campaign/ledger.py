@@ -5,7 +5,7 @@
     python3 -I -B ledger.py next CAMPAIGN [--shell]
     python3 -I -B ledger.py start CAMPAIGN N ATTEMPT
     python3 -I -B ledger.py end CAMPAIGN N ATTEMPT --verdict FILE --scores FILE --best FILE --gpu-seconds S
-        [--injected yes|no] [--aos-exit N]
+        [--injected yes|no] [--aos-exit N] [--cardwatch R/cardwatch.json]
     python3 -I -B ledger.py md CAMPAIGN
 
 CAMPAIGN/ledger.jsonl holds no quality number: rounds, accepted or refused, new best or not, the reason in
@@ -21,6 +21,16 @@ gate's numbers stay in the gate's scores file and in --best, the hidden record o
   refused, whatever the gate found ("the team's evaluator did not pass"). The gate still runs, and its
   hidden scores are kept for the validity measure;
 - infrastructure: not the candidate's fault. The same round runs again as a new attempt; it does not count.
+
+**Breaches** (Book's S4 review). With --cardwatch, the driver's card sampler (cardwatch.py) gives what the
+round really ran on the card, a number no agent can touch. It overrides any other outcome:
+- "breach: GPU use outside trainrun": a round process held the card with no trainrun above it;
+- "breach: over budget": the observed GPU seconds exceed 1.1 x the round's GPU budget + 60.
+
+Either refuses the round. A sampler that failed makes the round infrastructure. The ledger keeps the
+budget files' total (claimed), the observed seconds and the untracked count. ledger.md, what agents read,
+shows the verdict and its words, never the observed numbers. The campaign's GPU stop counts observed
+seconds where there are any.
 
 **Stop rules,** checked by next. The first that holds stops the campaign:
 - infrastructure_twice: the last two attempts of one round were infrastructure;
@@ -127,7 +137,8 @@ class State:
         dry = int(r["dry_rounds"])
         if dry and len(counted) >= dry and not any(e["new_best"] for e in counted[-dry:]):
             return "dry_rounds", f"{dry} rounds in a row made no new best"
-        spent = sum(float(e.get("gpu_seconds") or 0) for e in self.ends)
+        spent = sum(float(e["observed_gpu_seconds"] if e.get("observed_gpu_seconds") is not None else e.get("gpu_seconds") or 0)
+                    for e in self.ends)
         if spent >= float(r["campaign_gpu_seconds"]):
             return "campaign_gpu", f"{spent:.0f} GPU seconds spent of the campaign's {float(r['campaign_gpu_seconds']):.0f}"
         return None, None
@@ -205,6 +216,23 @@ def cmd_end(a) -> dict:
         aos_passed = a.aos_exit == 0
         if not aos_passed and status == "accepted":
             status, reason, gate_value = "refused", "the team's evaluator did not pass the candidate", None
+    watch = None
+    if a.cardwatch:
+        try:
+            with open(a.cardwatch) as f:
+                watch = json.load(f)
+        except (OSError, ValueError):
+            watch = {"error": "no card sampler record"}
+    observed = untracked = None
+    if watch is not None:
+        observed, untracked = watch.get("gpu_seconds_observed"), int(watch.get("untracked_count") or 0)
+        limit = 1.1 * float(s.rules["round_gpu_seconds"]) + 60
+        if untracked:
+            status, reason, gate_value = "refused", "breach: GPU use outside trainrun", None
+        elif observed is not None and float(observed) > limit:
+            status, reason, gate_value = "refused", "breach: over budget", None
+        elif watch.get("error"):
+            status, reason, gate_value = "infrastructure", "the card sampler failed", None
     best = None
     if os.path.exists(a.best):
         with open(a.best) as f:
@@ -219,7 +247,8 @@ def cmd_end(a) -> dict:
         os.replace(tmp, a.best)
     rec = {"type": "end", "round": a.n, "attempt": a.attempt, "status": status, "new_best": new_best,
            "reason": reason, "gpu_seconds": round(float(a.gpu_seconds), 1), "injected": a.injected,
-           "aos_exit": a.aos_exit, "evaluator_passed": aos_passed,
+           "aos_exit": a.aos_exit, "evaluator_passed": aos_passed, "observed_gpu_seconds": observed,
+           "untracked_count": untracked,
            "predictor_sha256": verdict.get("predictor_sha256"), "checkpoint_sha256": verdict.get("checkpoint_sha256")}
     append(a.campaign, rec)
     return {"status": status, "new_best": new_best}
@@ -267,6 +296,7 @@ def main(argv=None) -> int:
             p.add_argument("--gpu-seconds", type=float, required=True)
             p.add_argument("--injected", choices=("yes", "no"), default=None)
             p.add_argument("--aos-exit", type=int, default=None)
+            p.add_argument("--cardwatch", default=None)
     p = sub.add_parser("md")
     p.add_argument("campaign")
     a = ap.parse_args(argv)

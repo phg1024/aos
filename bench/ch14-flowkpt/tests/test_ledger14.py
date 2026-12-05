@@ -140,6 +140,43 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual((e["status"], e["new_best"], e["evaluator_passed"]), ("refused", False, False))
         self.assertFalse(os.path.exists(self.best))
 
+    def end_with_watch(self, watch, status="accepted", gate=0.1):
+        n = self.nxt()
+        ledger.main(["start", self.c, str(n["round"]), str(n["attempt"])])
+        v, sc, w = (os.path.join(self.dir, f"{k}{n['round']}.json") for k in "vsw")
+        with open(v, "w") as f:
+            json.dump({"status": status, "reason": "", "predictor_sha256": "p", "checkpoint_sha256": "k"}, f)
+        with open(sc, "w") as f:
+            json.dump({"gate": gate}, f)
+        with open(w, "w") as f:
+            json.dump(watch, f)
+        ledger.main(["end", self.c, str(n["round"]), str(n["attempt"]), "--verdict", v, "--scores", sc, "--best", self.best,
+                     "--gpu-seconds", "100", "--cardwatch", w])
+        return ledger.State(ledger.read(self.c)).ends[-1]
+
+    def test_the_card_samplers_breaches(self):
+        self.init("--dry-rounds", "0")  # round GPU 1800: the over-budget line is 1.1 x 1800 + 60 = 2040
+        e = self.end_with_watch({"gpu_seconds_observed": 2040.0, "untracked_count": 0})
+        self.assertEqual((e["status"], e["new_best"], e["observed_gpu_seconds"]), ("accepted", True, 2040.0))
+        e = self.end_with_watch({"gpu_seconds_observed": 2045.0, "untracked_count": 0}, gate=0.01)
+        self.assertEqual((e["status"], e["reason"], e["new_best"]), ("refused", "breach: over budget", False))
+        e = self.end_with_watch({"gpu_seconds_observed": 10.0, "untracked_count": 2}, gate=0.01)
+        self.assertEqual((e["status"], e["reason"]), ("refused", "breach: GPU use outside trainrun"))
+        e = self.end_with_watch({"gpu_seconds_observed": 10.0, "untracked_count": 0, "error": "NvmlError: gone"})
+        self.assertEqual((e["status"], e["reason"]), ("infrastructure", "the card sampler failed"))
+        ledger.main(["md", self.c])
+        with open(os.path.join(self.c, "ledger.md")) as f:
+            md = f.read()
+        self.assertIn("breach: over budget", md)
+        self.assertNotIn("2045", md)
+        self.assertNotIn("2040", md)
+
+    def test_the_campaigns_gpu_counts_what_was_observed(self):
+        self.init("--dry-rounds", "0", "--campaign-gpu-seconds", "3000")
+        self.end_with_watch({"gpu_seconds_observed": 1600.0, "untracked_count": 0}, status="refused")
+        self.end_with_watch({"gpu_seconds_observed": 1500.0, "untracked_count": 0}, status="refused")
+        self.assertEqual(self.nxt()["stop"], "campaign_gpu", "claimed 200 s in all, observed 3100 s")
+
     def test_init_needs_the_budgets(self):
         self.assertEqual(ledger.main(["init", self.c, "--arm", "B"]), 2)
         self.assertEqual(ledger.main(["init", self.c, "--arm", "B", "--round-gpu-seconds", "1", "--agent-budget-seconds", "1",

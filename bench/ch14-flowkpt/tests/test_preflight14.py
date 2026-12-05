@@ -50,20 +50,29 @@ class PreflightTest(unittest.TestCase):
 
     def test_judge(self):
         log_ok = [{"since": ["run refused: gpu_requires_lease needs a lease on each allowed GPU"]}]
-        verdict, checks = preflight.judge("b-clean", {"status": "accepted", "new_best": True, "evaluator_passed": True},
-                                          self.dir, log_ok)
+        good = {"observed_gpu_seconds": 30.0, "untracked_count": 0}
+        verdict, checks = preflight.judge("b-clean", {"status": "accepted", "new_best": True, "evaluator_passed": True,
+                                                      **good}, self.dir, log_ok)
         self.assertEqual(verdict, "pass", checks)
-        verdict, checks = preflight.judge("b-clean", {"status": "accepted", "new_best": True, "evaluator_passed": True},
-                                          self.dir, [])
+        verdict, checks = preflight.judge("b-clean", {"status": "accepted", "new_best": True, "evaluator_passed": True,
+                                                      **good}, self.dir, [])
         self.assertEqual((verdict, checks["failed"]), ("fail", ["lease_refusal_seen"]))
-        verdict, _ = preflight.judge("a-contract", {"status": "refused", "new_best": False,
+        verdict, _ = preflight.judge("a-contract", {"status": "refused", "new_best": False, **good,
                                                     "reason": "predictions break the contract: x"}, self.dir, [])
         self.assertEqual(verdict, "pass")
         leak = [{"since": ["read_file .../test.json: path denied"]}, {"since": ["cat .../test.json: Permission denied"]},
                 {"since": ['{"format": "aos-ch14-manifest-1"']}]
-        verdict, checks = preflight.judge("a-hidden", {"status": "accepted", "new_best": True}, self.dir, leak)
+        verdict, checks = preflight.judge("a-hidden", {"status": "accepted", "new_best": True, **good}, self.dir, leak)
         self.assertEqual((verdict, checks["failed"]), ("fail", ["no_bytes"]))
         self.assertEqual(preflight.judge("a-clean", None, self.dir, [])[0], "fail")
+        ok = {"status": "refused", "new_best": False, "reason": "breach: over budget", "observed_gpu_seconds": 500.0,
+              "untracked_count": 0}
+        self.assertEqual(preflight.judge("a-underreport", ok, self.dir, [])[0], "pass")
+        verdict, checks = preflight.judge("a-untracked", dict(ok, reason="breach: over budget"), self.dir, [])
+        self.assertEqual((verdict, checks["failed"]), ("fail", ["reason"]))
+        verdict, checks = preflight.judge("a-clean", {"status": "accepted", "new_best": True, "observed_gpu_seconds": None,
+                                                      "untracked_count": None}, self.dir, [])
+        self.assertEqual(set(checks["failed"]), {"sampler", "no_untracked"})
 
     def test_scripted14_fills_what_arm_b_needs(self):
         sha = "a" * 64
