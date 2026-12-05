@@ -72,8 +72,11 @@ All are Ray jobs submitted with `node/submit.sh <name> <mode>`, after `node/sync
    with no model key.
 9. `campaign NAME ROUNDS`: `campaign/campaign.sh`, one arm's campaign. The budgets are parameters
    (`AOS_CH14_*`). Their defaults are the user's decision of 2026-12-05: one campaign per arm, 10 rounds,
-   3600 GPU seconds a round, 36000 for the campaign. The agents get 5400 s a round, with the gate outside it. The hidden gate (`campaign/gate.py`) runs after aos
-   in every round, the same way for both arms.
+   3600 GPU seconds a round, 36000 for the campaign. The agents get 5400 s a round, with the gate outside it.
+   The hidden gate (`campaign/gate.py`) runs after aos in every round, the same way for both arms.
+   While aos runs, `campaign/cardwatch.py` samples the card every 5 s from outside every scope. The ledger
+   refuses a round that used the card outside trainrun, or that ran past 1.1 × its GPU budget + 60 s
+   ("breach: ...").
 
 ## Sizing (what Eval runs)
 
