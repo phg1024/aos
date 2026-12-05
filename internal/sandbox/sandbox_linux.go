@@ -296,6 +296,12 @@ func restrict(p Policy) error {
 			return err
 		}
 	}
+	if p.SharedMemory {
+		// sem_open and shm_open create, map and unlink files here.
+		if err := add(SharedMemoryDir, handled); err != nil {
+			return err
+		}
+	}
 	for _, path := range append([]string{p.Temp}, p.Write...) {
 		if err := add(path, handled); err != nil {
 			return err

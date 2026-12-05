@@ -10,13 +10,14 @@ import (
 // what it may only delegate.
 func Union(a, b Set) Set {
 	union := Set{
-		ReadPaths:     unionStrings(a.ReadPaths, b.ReadPaths),
-		WritePaths:    unionStrings(a.WritePaths, b.WritePaths),
-		Tools:         unionStrings(a.Tools, b.Tools),
-		AllowNetwork:  a.AllowNetwork || b.AllowNetwork,
-		NetworkAllow:  unionStrings(a.NetworkAllow, b.NetworkAllow),
-		UnconfinedRun: a.UnconfinedRun || b.UnconfinedRun,
-		AllowGPU:      unionStrings(a.AllowGPU, b.AllowGPU),
+		ReadPaths:         unionStrings(a.ReadPaths, b.ReadPaths),
+		WritePaths:        unionStrings(a.WritePaths, b.WritePaths),
+		Tools:             unionStrings(a.Tools, b.Tools),
+		AllowNetwork:      a.AllowNetwork || b.AllowNetwork,
+		NetworkAllow:      unionStrings(a.NetworkAllow, b.NetworkAllow),
+		UnconfinedRun:     a.UnconfinedRun || b.UnconfinedRun,
+		AllowGPU:          unionStrings(a.AllowGPU, b.AllowGPU),
+		AllowSharedMemory: a.AllowSharedMemory || b.AllowSharedMemory,
 		// A restriction, not authority: either set's keeps it, so what a
 		// child derives from the union cannot drop it.
 		GPURequiresLease: a.GPURequiresLease || b.GPURequiresLease,
@@ -66,6 +67,9 @@ func Excess(grantable, requested Set) []string {
 	}
 	if requested.AllowNetwork && !grantable.AllowNetwork {
 		excess = append(excess, "network")
+	}
+	if requested.AllowSharedMemory && !grantable.AllowSharedMemory {
+		excess = append(excess, "shared memory")
 	}
 	for _, host := range requested.NetworkAllow {
 		if !slices.Contains(grantable.NetworkAllow, host) {

@@ -23,6 +23,28 @@ const probeArg = "__aos_test_probe"
 
 var probes = map[string]func(args []string) error{
 	"unix": func(args []string) error { return dialUnix(syscall.SOCK_STREAM, args[0]) },
+	// unixloop listens on a stream Unix socket named in a directory and connects to
+	// it, as Python's resource sharer and torch's shm manager do in the scratch
+	// directory. It works from inside the directory, since a path past 104 bytes
+	// will not fit an address.
+	"unixloop": func(args []string) error {
+		if err := os.Chdir(args[0]); err != nil {
+			return err
+		}
+		fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+		if err != nil {
+			return fmt.Errorf("socket: %w", err)
+		}
+		defer syscall.Close(fd)
+		defer os.Remove("loop.sock")
+		if err := syscall.Bind(fd, &syscall.SockaddrUnix{Name: "loop.sock"}); err != nil {
+			return fmt.Errorf("bind: %w", err)
+		}
+		if err := syscall.Listen(fd, 1); err != nil {
+			return fmt.Errorf("listen: %w", err)
+		}
+		return dialUnix(syscall.SOCK_STREAM, "loop.sock")
+	},
 	"udp": func(args []string) error {
 		fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0)
 		if err != nil {
@@ -229,5 +251,28 @@ func TestSignalsStayInside(t *testing.T) {
 	out, err := r.shell(r.policy, "sleep 30 & child=$!; kill -TERM $child; wait $child; echo status $?")
 	if err != nil || !strings.HasSuffix(out, "status 143") {
 		t.Errorf("a signal to its own child: %q %v", out, err)
+	}
+}
+
+// Shared memory gives a stream Unix socket in the scratch directory, where a
+// DataLoader's workers hand tensors over; without it there is none. On macOS
+// another directory's listener stays out of reach; Linux cannot tell paths
+// apart (filter.go), and the test only reports what it saw there.
+func TestSharedMemoryOpensUnixSocketsInScratch(t *testing.T) {
+	r := newConfined(t)
+	shm := r.policy
+	shm.SharedMemory = true
+	if v := r.probe(r.policy, "unixloop", r.policy.Temp); v == "open" {
+		t.Errorf("a Unix socket in scratch without shared memory: %s", v)
+	}
+	if v := r.probe(shm, "unixloop", r.policy.Temp); v != "open" {
+		t.Errorf("a Unix socket in scratch with shared memory: %s", v)
+	}
+	outside := filepath.Join(shortDir(t), "stream")
+	listen(t, "unix", outside)
+	v := r.probe(shm, "unix", outside)
+	t.Logf("shared memory: another directory's listener: %s", v)
+	if runtime.GOOS == "darwin" && v == "open" {
+		t.Errorf("another directory's listener with shared memory: %s", v)
 	}
 }

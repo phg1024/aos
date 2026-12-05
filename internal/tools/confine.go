@@ -104,14 +104,15 @@ func (r *Runtime) runPolicy(req Request) (sandbox.Policy, error) {
 		hidden = append(hidden, capability.ResolvePath(path))
 	}
 	return sandbox.Policy{
-		Read:        read,
-		Write:       write,
-		ReadOnly:    readOnly,
-		Hidden:      hidden,
-		Network:     req.CapabilitySet.AllowNetwork,
-		Devices:     devices,
-		VisibleGPUs: req.CapabilitySet.AllowGPU,
-		Temp:        temp,
+		Read:         read,
+		Write:        write,
+		ReadOnly:     readOnly,
+		Hidden:       hidden,
+		Network:      req.CapabilitySet.AllowNetwork,
+		SharedMemory: req.CapabilitySet.AllowSharedMemory,
+		Devices:      devices,
+		VisibleGPUs:  req.CapabilitySet.AllowGPU,
+		Temp:         temp,
 	}, nil
 }
 

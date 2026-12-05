@@ -214,3 +214,18 @@ func TestFileToolsReachTheProcessesOwnScratch(t *testing.T) {
 		t.Fatalf("the scratch root itself, outside any process's directory: %v", err)
 	}
 }
+
+// allow_shm reaches the sandbox policy, and only when the set has it (a DataLoader with workers needs
+// /dev/shm for its semaphores on Linux; preflight p3).
+func TestAllowSharedMemoryReachesThePolicy(t *testing.T) {
+	r := NewRuntime()
+	r.ScratchRoot = t.TempDir()
+	policy, err := r.runPolicy(Request{PID: "pid-1", CapabilitySet: capability.Set{Tools: []string{"run"}}})
+	if err != nil || policy.SharedMemory {
+		t.Fatalf("no grant: %+v, %v", policy, err)
+	}
+	policy, err = r.runPolicy(Request{PID: "pid-2", CapabilitySet: capability.Set{Tools: []string{"run"}, AllowSharedMemory: true}})
+	if err != nil || !policy.SharedMemory {
+		t.Fatalf("allow_shm: %+v, %v", policy, err)
+	}
+}

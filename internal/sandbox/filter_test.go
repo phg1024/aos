@@ -109,6 +109,39 @@ func TestSocketFilterDecides(t *testing.T) {
 	}
 }
 
+// Shared memory adds stream Unix sockets, and nothing else, to what a policy gets.
+func TestSharedMemoryAddsStreamUnixSockets(t *testing.T) {
+	const sockCloexec, sockNonblock = 0o2000000, 0o4000
+	for goarch, arch := range filterArches {
+		for _, base := range []Policy{{}, {Network: true}, {Devices: []string{"/dev/nvidia0"}}} {
+			with := base
+			with.SharedMemory = true
+			without, err := socketFilter(goarch, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			program, err := socketFilter(goarch, with)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, number := range []uint32{arch.socket, arch.socketpair, sysIoUringSetup, 1000} {
+				for _, family := range []uint64{afUnix, afInet, afInet6, 16} {
+					for _, kind := range []uint64{sockStream, sockDgram, sockSeqpacket, 3, sockStream | sockCloexec, sockStream | sockNonblock} {
+						want := interpret(t, without, arch.audit, number, family, kind)
+						if number == arch.socket && family == afUnix && kind&sockTypeMask == sockStream {
+							want = seccompRetAllow
+						}
+						if got := interpret(t, program, arch.audit, number, family, kind); got != want {
+							t.Errorf("%s, %+v with shared memory: syscall %d, family %d, type %#x: %#x, want %#x",
+								goarch, base, number, family, kind, got, want)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 // Another architecture's numbers mean something else, and x86-64 takes 32-bit calls
 // too: socket, socketcall and an ordinary read all stop.
 func TestSocketFilterRefusesAForeignArchitecture(t *testing.T) {

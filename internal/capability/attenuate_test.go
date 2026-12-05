@@ -210,3 +210,26 @@ func TestGPURequiresLeaseCannotBeDropped(t *testing.T) {
 		t.Fatalf("read %+v, %v", read, err)
 	}
 }
+
+// allow_shm is authority: a child has it only when its parent and its own set both do, and asking for it
+// beyond what may be granted is an excess.
+func TestAllowSharedMemoryAttenuates(t *testing.T) {
+	shm := capability.Set{Tools: []string{"run"}, AllowSharedMemory: true}
+	plain := capability.Set{Tools: []string{"run"}}
+	if !capability.DeriveChildSet(shm, shm).AllowSharedMemory {
+		t.Fatal("a child that asked and was allowed lost allow_shm")
+	}
+	if capability.DeriveChildSet(plain, shm).AllowSharedMemory || capability.DeriveChildSet(shm, plain).AllowSharedMemory {
+		t.Fatal("allow_shm without both parent and child")
+	}
+	if !capability.Union(shm, plain).AllowSharedMemory {
+		t.Fatal("the union dropped allow_shm")
+	}
+	if excess := capability.Excess(plain, shm); len(excess) != 1 || excess[0] != "shared memory" {
+		t.Fatalf("excess = %v", excess)
+	}
+	var read capability.Set
+	if err := json.Unmarshal([]byte(`{"tools":["run"],"allow_shm":true}`), &read); err != nil || !read.AllowSharedMemory {
+		t.Fatalf("read %+v, %v", read, err)
+	}
+}

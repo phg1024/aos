@@ -34,6 +34,18 @@ type Set struct {
 	// The grant stops at the device. The OS sandbox has no say in what a process
 	// does on the GPU, or between two users of a card, and no budget meters it.
 	AllowGPU []string `json:"allow_gpu,omitempty"`
+	// AllowSharedMemory lets a confined run share memory between its own
+	// processes the way Python's multiprocessing and a torch DataLoader with
+	// workers do: read and write under /dev/shm on Linux, where sem_open and
+	// shm_open keep semaphores and segments, and stream Unix sockets, over
+	// which a tensor's descriptor is handed to another process. It is a grant,
+	// not a default: on Linux other processes' segments in /dev/shm become
+	// reachable as far as file permissions allow, and a stream socket can
+	// connect to any listener whose path the run can reach, the user's service
+	// manager included. On macOS, where semaphores and segments are outside
+	// the file system and already allowed, it opens Unix sockets in the run's
+	// scratch directory only.
+	AllowSharedMemory bool `json:"allow_shm,omitempty"`
 	// GPURequiresLease ties AllowGPU to leases: a run that would open the cards is
 	// refused unless the process holds a live lease on "gpu:<UUID>" for each of
 	// them, lasting at least as long as the run's timeout. It is a restriction,
@@ -151,6 +163,8 @@ func DeriveChildSet(parent, requested Set) Set {
 		NetworkAllow:  intersectStrings(parent.NetworkAllow, requested.NetworkAllow),
 		UnconfinedRun: parent.UnconfinedRun && requested.UnconfinedRun,
 		AllowGPU:      intersectStrings(parent.AllowGPU, requested.AllowGPU),
+		// Authority: a child has it only if both its parent and its own set do.
+		AllowSharedMemory: parent.AllowSharedMemory && requested.AllowSharedMemory,
 		// A restriction: the child cannot drop it.
 		GPURequiresLease: parent.GPURequiresLease || requested.GPURequiresLease,
 	}

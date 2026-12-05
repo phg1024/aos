@@ -116,6 +116,12 @@ func Profile(p Policy) string {
 	fmt.Fprintf(&b, "(deny process-exec file-read-data (literal %s))\n", quote(launchctl))
 	if p.Network {
 		b.WriteString("(allow network*)\n(allow system-socket)\n")
+	} else if p.SharedMemory {
+		// torch's shm manager, behind a DataLoader's workers, listens on a Unix
+		// socket in the scratch directory and its clients connect there. Only
+		// sockets in that directory: others' listeners stay out of reach.
+		fmt.Fprintf(&b, "(allow network-bind (local unix-socket (subpath %s)))\n", quote(p.Temp))
+		fmt.Fprintf(&b, "(allow network-outbound (remote unix-socket (subpath %s)))\n", quote(p.Temp))
 	}
 	return b.String()
 }
