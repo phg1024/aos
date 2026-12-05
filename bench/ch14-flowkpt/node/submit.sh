@@ -1,0 +1,64 @@
+#!/bin/zsh
+# Submits one Chapter 14 S1 job to Ray, from the Mac, as Chapter 13's phase0/submit.sh does. Usage:
+#   submit.sh <name> build flowkpt    the env (a CPU job; downloads from PyPI: the user approves first)
+#   submit.sh <name> build dino       DINOv2-base at the pinned revision (a CPU job; downloads from Hugging Face)
+#   submit.sh <name> sizing           sizing.py on the card (data and the build first)
+# Needs AOS_RAY, AOS_RAY_ADDRESS, AOS_RAY_RESOURCES (vram_mib 8500 and one host_* of 0.001, as Chapter 13)
+# and AOS_CH14_SCRATCH; build flowkpt also AOS_CH14_BASE_PYTHON (the tet env's python on the node);
+# sizing also AOS_GPU_NAME. The submission id is ch14-s1-<mode>-<name>. sizing takes the whole card (one GPU,
+# 8 CPUs, AOS_RAY_RESOURCES and AOS_RAY_MEMORY bytes, default 16 GiB); build takes 4 CPUs and the host
+# resource only. A job whose span, started now, would cross a quiet window is refused (exit 3).
+# Nothing passed is a key; every value is one plain word.
+set -e
+name=${1:?name}; mode=${2:?build or sizing}; shift 2
+: ${AOS_RAY:?the ray command}; : ${AOS_RAY_ADDRESS:?}; : ${AOS_RAY_RESOURCES:?entrypoint resources are required}
+: ${AOS_CH14_SCRATCH:?}
+here=${0:A:h}
+repo=${here:h:h:h}
+memory=${AOS_RAY_MEMORY:-17179869184}
+kill_after=60 margin=120
+sizing_limit=${AOS_CH14_SIZING_SECONDS:-5400} build_limit=${AOS_CH14_BUILD_SECONDS:-3600} vram=${AOS_CH14_VRAM_MIB:-9000}
+[[ $name =~ '^[a-z0-9][a-z0-9-]{0,40}$' ]] || { echo "submit: bad name: $name" >&2; exit 2; }
+[[ $AOS_CH14_SCRATCH =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: AOS_CH14_SCRATCH must be a plain absolute path" >&2; exit 2; }
+for value in $memory $sizing_limit $build_limit $vram; do
+  [[ $value =~ '^[1-9][0-9]*$' ]] || { echo "submit: not a whole number: $value" >&2; exit 2; }
+done
+host_only=$(python3 -I -c '
+import json, sys
+r = json.loads(sys.argv[1])
+hosts = [k for k in r if k.startswith("host_")]
+if not (r.get("vram_mib") == 8500 and len(r) == 2 and len(hosts) == 1 and r[hosts[0]] == 0.001):
+    sys.exit(1)
+print(json.dumps({hosts[0]: 0.001}, separators=(",", ":")))' $AOS_RAY_RESOURCES 2>/dev/null) ||
+  { echo "submit: AOS_RAY_RESOURCES must be vram_mib 8500 and one host_* of 0.001: $AOS_RAY_RESOURCES" >&2; exit 2; }
+entry=(env AOS_CH14_SCRATCH=$AOS_CH14_SCRATCH)
+case $mode in
+  build)
+    [[ $# == 1 && $1 == (flowkpt|dino) ]] || { echo "submit: build flowkpt or build dino" >&2; exit 2; }
+    if [[ $1 == flowkpt ]]; then
+      [[ ${AOS_CH14_BASE_PYTHON:-} =~ '^/[A-Za-z0-9._/-]+$' ]] ||
+        { echo "submit: build flowkpt needs AOS_CH14_BASE_PYTHON, the tet env's python on the node" >&2; exit 2; }
+      entry+=(AOS_CH14_BASE_PYTHON=$AOS_CH14_BASE_PYTHON)
+    fi
+    span=$(( build_limit + kill_after + margin ))
+    resources=(--entrypoint-num-cpus 4 --entrypoint-resources $host_only)
+    memory=4294967296
+    entry+=(AOS_CH14_BUILD_SECONDS=$build_limit) ;;
+  sizing)
+    (( $# == 0 )) || { echo "submit: sizing takes no arguments" >&2; exit 2; }
+    [[ ${AOS_GPU_NAME:-} =~ '^[A-Za-z0-9._-]+$' ]] || { echo "submit: sizing needs AOS_GPU_NAME, one plain word" >&2; exit 2; }
+    span=$(( sizing_limit + 30 + kill_after + margin ))
+    resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES)
+    entry+=(AOS_GPU_NAME=$AOS_GPU_NAME AOS_CH14_SIZING_SECONDS=$sizing_limit AOS_CH14_VRAM_MIB=$vram) ;;
+  *) echo "submit: mode is build or sizing" >&2; exit 2 ;;
+esac
+planned=$(python3 -I $repo/bench/tet-campaign/node/windows.py --seconds $span ${AOS_CH14_NOW:+--now} ${AOS_CH14_NOW:-} 2>&1) ||
+  { echo "submit: a $span s job fits between no two quiet windows" >&2; exit 3; }
+if [[ ${planned##*$'\n'} != 0 ]]; then
+  echo "submit: a $span s job started now would cross a quiet window; ${${planned%$'\n'*}#windows: }" >&2
+  exit 3
+fi
+entry+=($AOS_CH14_SCRATCH/code/bench/ch14-flowkpt/node/job.sh $name $mode $@)
+exec $AOS_RAY job submit --address $AOS_RAY_ADDRESS --submission-id ch14-s1-$mode-$name --no-wait \
+  --metadata-json "{\"name\":\"$name\",\"owner\":\"aos\",\"chapter\":\"14\",\"step\":\"S1\",\"mode\":\"$mode\"}" \
+  $resources --entrypoint-memory $memory -- $entry

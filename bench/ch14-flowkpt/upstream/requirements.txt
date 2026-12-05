@@ -1,0 +1,10 @@
+torch
+transformers
+numpy
+Pillow
+opencv-python
+tensorboard
+tqdm
+hydra-core
+omegaconf
+loguru

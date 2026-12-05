@@ -1,0 +1,132 @@
+"""Tests for the node scripts: job.sh, submit.sh and build_env.sh in their dry runs, with stub tools."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = os.path.dirname(os.path.dirname(ROOT))
+CLEAN = {k: v for k, v in os.environ.items()
+         if not k.startswith(("AOS_", "ANTHROPIC_", "OPENAI_", "CUDA_", "HF_"))}
+QUIET_OK = "2026-12-04T12:00:00-08:00"   # far from both windows
+NEAR_WINDOW = "2026-12-04T05:30:00-08:00"  # 06:00-07:00 is 30 minutes away
+
+
+def stub(path: str, body: str) -> None:
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\n" + body + "\n")
+    os.chmod(path, 0o755)
+
+
+class ScriptTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.scratch = os.path.join(self.dir, "s")
+        os.makedirs(self.scratch)
+        os.symlink(REPO, os.path.join(self.scratch, "code"))
+        self.bin = os.path.join(self.dir, "bin")
+        os.makedirs(self.bin)
+        stub(os.path.join(self.bin, "nvidia-smi"), 'echo "GPU-0123abcd-0000, NVIDIA GeForce RTX 2080 Ti"')
+        stub(os.path.join(self.bin, "ray"), 'echo ray "$@"')
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def env(self, **kw):
+        e = dict(CLEAN, PATH=self.bin + ":" + CLEAN["PATH"], AOS_CH14_SCRATCH=self.scratch)
+        e.update(kw)
+        return e
+
+    def job(self, *args, **kw):
+        env = self.env(AOS_CH14_DRY_RUN="1", CUDA_VISIBLE_DEVICES="0", AOS_GPU_NAME="NVIDIA_GeForce_RTX_2080_Ti",
+                       AOS_CH14_NOW=QUIET_OK)
+        env.update(kw)
+        return subprocess.run(["bash", os.path.join(ROOT, "node", "job.sh"), *args], env=env,
+                              capture_output=True, text=True)
+
+    def submit(self, *args, **kw):
+        env = self.env(AOS_RAY=os.path.join(self.bin, "ray"), AOS_RAY_ADDRESS="http://ray.invalid:8265",
+                       AOS_RAY_RESOURCES='{"vram_mib":8500,"host_x":0.001}', AOS_GPU_NAME="NVIDIA_GeForce_RTX_2080_Ti",
+                       AOS_CH14_NOW=QUIET_OK)
+        env.update(kw)
+        return subprocess.run(["zsh", os.path.join(ROOT, "node", "submit.sh"), *args], env=env,
+                              capture_output=True, text=True)
+
+    def test_sizing_runs_under_the_cap_on_the_card_by_uuid(self):
+        r = self.job("s1a", "sizing")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        for part in ("CUDA_VISIBLE_DEVICES=GPU-0123abcd-0000", "HF_HUB_OFFLINE=1", "cardrun.py --uuid GPU-0123abcd-0000",
+                     "--limit-mib 9000", "--timeout 5400", "sizing.py --out", "--vram-limit-mib 9000",
+                     "--deadline 5340", "/runs/sizing/s1a/report.json", "/envs/flowkpt/bin/python"):
+            self.assertIn(part, out)
+        self.assertFalse(os.path.exists(os.path.join(self.scratch, "runs")), "a dry run makes no run directory")
+
+    def test_sizing_refuses_another_card_a_window_and_a_used_name(self):
+        self.assertEqual(self.job("s1a", "sizing", AOS_GPU_NAME="Tesla_T4").returncode, 2)
+        self.assertEqual(self.job("s1a", "sizing", CUDA_VISIBLE_DEVICES="0,1").returncode, 2)
+        self.assertEqual(self.job("s1a", "sizing", AOS_CH14_NOW=NEAR_WINDOW).returncode, 3)
+        os.makedirs(os.path.join(self.scratch, "runs", "sizing", "s1a"))
+        self.assertEqual(self.job("s1a", "sizing").returncode, 2)
+        self.assertEqual(self.job("Bad_Name", "sizing").returncode, 2)
+
+    def test_build_runs_build_env_under_timeout(self):
+        r = self.job("b1", "build", "dino")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("timeout --signal=TERM --kill-after=60 3600", r.stdout)
+        self.assertIn("env/build_env.sh dino", r.stdout)
+        self.assertEqual(self.job("b1", "build", "everything").returncode, 2)
+
+    def test_submit_sizing_takes_the_card(self):
+        r = self.submit("s1a", "sizing")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for part in ("--submission-id ch14-s1-sizing-s1a", "--entrypoint-num-gpus 1", "--entrypoint-num-cpus 8",
+                     "--entrypoint-memory 17179869184", "AOS_GPU_NAME=NVIDIA_GeForce_RTX_2080_Ti",
+                     "/code/bench/ch14-flowkpt/node/job.sh s1a sizing"):
+            self.assertIn(part, r.stdout)
+
+    def test_submit_build_is_a_cpu_job(self):
+        r = self.submit("b1", "build", "flowkpt", AOS_CH14_BASE_PYTHON="/x/envs/tet/bin/python")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("num-gpus", r.stdout)
+        self.assertIn('--entrypoint-resources {"host_x":0.001}', r.stdout)
+        self.assertIn("AOS_CH14_BASE_PYTHON=/x/envs/tet/bin/python", r.stdout)
+        self.assertEqual(self.submit("b1", "build", "flowkpt").returncode, 2, "needs the base python")
+
+    def test_submit_refusals(self):
+        self.assertEqual(self.submit("s1a", "sizing", AOS_CH14_NOW=NEAR_WINDOW).returncode, 3)
+        self.assertEqual(self.submit("s1a", "sizing", AOS_RAY_RESOURCES='{"vram_mib":4000,"host_x":0.001}').returncode, 2)
+        self.assertEqual(self.submit("s1a", "sizing", "extra").returncode, 2)
+        self.assertEqual(self.submit("s1a", "train").returncode, 2)
+
+    def test_build_env_dry_runs(self):
+        env = self.env(AOS_ENV_DRY_RUN="1", AOS_CH14_BASE_PYTHON="/x/envs/tet/bin/python")
+        script = os.path.join(ROOT, "env", "build_env.sh")
+        r = subprocess.run(["bash", script, "flowkpt"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("/x/envs/tet/bin/python -m venv --system-site-packages", r.stdout)
+        self.assertIn("transformers==4.53.2", r.stdout)
+        self.assertIn("constraints: torch==2.7.1+cu128", r.stdout)
+        r = subprocess.run(["bash", script, "dino"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("f9e44c814b77203eaa57a6bdbbd535f21ede1415", r.stdout)
+        self.assertIn("HF_HUB_OFFLINE=1", r.stdout)
+        r = subprocess.run(["bash", script, "lpips"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+
+    def test_entrypoints_are_executable_in_git(self):
+        for rel in ("node/job.sh", "node/submit.sh", "node/sync.sh", "env/build_env.sh"):
+            path = os.path.join(ROOT, rel)
+            self.assertTrue(os.stat(path).st_mode & stat.S_IXUSR, rel)
+            ls = subprocess.run(["git", "-C", ROOT, "ls-files", "-s", rel], capture_output=True, text=True).stdout
+            if ls:  # once committed, the index must say 100755
+                self.assertTrue(ls.startswith("100755"), rel)
+
+
+if __name__ == "__main__":
+    unittest.main()

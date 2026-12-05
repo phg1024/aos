@@ -1,0 +1,10 @@
+defaults:
+  - model: flow_matching
+  - training: default
+  - _self_
+
+log_dir: ${hydra:runtime.output_dir}
+
+hydra:
+  run:
+    dir: runs/${now:%Y-%m-%d}/${now:%H-%M-%S}

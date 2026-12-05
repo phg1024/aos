@@ -1,0 +1,71 @@
+#!/bin/bash
+# The Ray entrypoint for Chapter 14's S1 jobs on the node. submit.sh submits it; never run by hand on the host.
+#
+#   job.sh <name> build flowkpt|dino   env/build_env.sh in a CPU job (it downloads: the user approves first)
+#   job.sh <name> sizing               sizing/sizing.py on the card, under sizing/cardrun.py's NVML cap
+#
+# Code is <scratch>/code (node/sync.sh puts the commit there, laid out as in the repository).
+# sizing needs AOS_GPU_NAME (the card's name, spaces as underscores) and the env and weights built; its run
+# directory is <scratch>/runs/sizing/<name>, which must not exist. Data: AOS_CH14_DATA_300W and
+# AOS_CH14_DATA_300VW, by default <scratch>/data/300W and <scratch>/data/300VW (DATA_300W is a tree of
+# images with .pts beside them; DATA_300VW holds one directory per video, with vid.avi and annot/*.pts).
+# Limits: AOS_CH14_SIZING_SECONDS (default 5400) and AOS_CH14_VRAM_MIB (default 9000).
+# Before starting it checks the quiet windows again (the job may have queued). AOS_CH14_DRY_RUN=1 prints
+# the command instead of running it. Exit status: cardrun.py's for sizing, build_env.sh's for build,
+# 2 usage, 3 a quiet window would be crossed.
+set -u
+name=${1:?name}; mode=${2:?build or sizing}; shift 2
+: "${AOS_CH14_SCRATCH:?}"
+S=$AOS_CH14_SCRATCH
+code=$S/code
+ch14=$code/bench/ch14-flowkpt
+kill_after=60
+[[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "job: bad name: $name" >&2; exit 2; }
+
+window() {  # window SECONDS: 0 when work of that span can start now
+  local wait
+  wait=$(python3 -I "$code/bench/tet-campaign/node/windows.py" --seconds "$1" ${AOS_CH14_NOW:+--now "$AOS_CH14_NOW"}) ||
+    { echo "job: a $1 s span fits between no two quiet windows" >&2; exit 3; }
+  [[ $wait == 0 ]] || { echo "job: a $1 s span started now would cross a quiet window (wait $wait s)" >&2; exit 3; }
+}
+
+case $mode in
+  build)
+    [[ ${1:-} == flowkpt || ${1:-} == dino ]] || { echo "job: build flowkpt or dino" >&2; exit 2; }
+    limit=${AOS_CH14_BUILD_SECONDS:-3600}
+    window $((limit + kill_after))
+    cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$ch14/env/build_env.sh" "$@")
+    ;;
+  sizing)
+    (( $# == 0 )) || { echo "job: sizing takes no arguments" >&2; exit 2; }
+    : "${AOS_GPU_NAME:?AOS_GPU_NAME is the name of the card}"
+    limit=${AOS_CH14_SIZING_SECONDS:-5400}
+    vram=${AOS_CH14_VRAM_MIB:-9000}
+    [[ $limit =~ ^[1-9][0-9]*$ && $vram =~ ^[1-9][0-9]*$ ]] || { echo "job: limits must be whole numbers" >&2; exit 2; }
+    window $((limit + 30 + kill_after))
+    run=$S/runs/sizing/$name
+    [[ -e $run ]] && { echo "job: $run exists" >&2; exit 2; }
+    py=$S/envs/flowkpt/bin/python
+    [[ -n ${AOS_CH14_DRY_RUN:-} || (-x $py && -s $S/hf/dino.json) ]] ||
+      { echo "job: build the flowkpt env and the dino weights first" >&2; exit 2; }
+    # Ray gives the job one card by index; the cap and the foreign check go by its UUID.
+    dev=${CUDA_VISIBLE_DEVICES:?Ray sets CUDA_VISIBLE_DEVICES}
+    [[ $dev =~ ^[0-9]+$ ]] || { echo "job: expected one card index, got $dev" >&2; exit 2; }
+    line=$(nvidia-smi --query-gpu=uuid,name --format=csv,noheader -i "$dev") || { echo "job: nvidia-smi failed" >&2; exit 2; }
+    uuid=${line%%,*}
+    gpu_name=${line#*, }
+    [[ ${gpu_name// /_} == "$AOS_GPU_NAME" ]] || { echo "job: card is $gpu_name, expected $AOS_GPU_NAME" >&2; exit 2; }
+    [[ $uuid =~ ^GPU-[0-9a-f-]+$ ]] || { echo "job: bad card UUID: $uuid" >&2; exit 2; }
+    [[ -n ${AOS_CH14_DRY_RUN:-} ]] || mkdir -p "$run"
+    cmd=(env CUDA_VISIBLE_DEVICES="$uuid" HF_HOME="$S/hf" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+      AOS_CH14_RUN="$run" OMP_NUM_THREADS=4
+      python3 -I "$ch14/sizing/cardrun.py" --uuid "$uuid" --limit-mib "$vram" --timeout "$limit"
+      --kill-after 30 --out "$run" --
+      "$py" -I "$ch14/sizing/sizing.py" --out "$run/report.json" --cache-dir "$run/cache"
+      --data-300w "${AOS_CH14_DATA_300W:-$S/data/300W}" --data-300vw "${AOS_CH14_DATA_300VW:-$S/data/300VW}"
+      --vram-limit-mib "$vram" --deadline $((limit - 60)) --workers 8)
+    ;;
+  *) echo "job: mode is build or sizing" >&2; exit 2 ;;
+esac
+if [[ -n ${AOS_CH14_DRY_RUN:-} ]]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
+exec "${cmd[@]}"

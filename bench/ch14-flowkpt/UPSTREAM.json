@@ -1,0 +1,21 @@
+{
+  "repository": "https://github.com/phg1024/generative-facial-keypoints",
+  "commit": "129094483c75361eb0766f61ae56aec818066aea",
+  "commit_date": "2026-10-07T05:46:47Z",
+  "fetched": "2026-12-04, GitHub's tarball of the commit (gh api .../tarball/<commit>), with the user's approval",
+  "tarball_sha256": "4e9de2ac5d5026f341ee92311d9dfb26b932c39e999b841b51974c94508f9709",
+  "files": {
+    ".gitignore": "9d9d30bb22d034921b8065abeb955e9011d5308bb35c74704c7d265949643ea5",
+    "README.md": "e3149672c0f2b07b3fb97972270c83dc3b097d6ff3a8507a8a8488a978c91f14",
+    "conf/config.yaml": "04dc099af71e25a287038ea4608d2b60d84721c8af404c2405eef2a98a2d2b1c",
+    "conf/model/diffusion.yaml": "e4f2899760eb7758e0eda2a192537be6f3e1c62326fb2b13e50108f8d4675dd3",
+    "conf/model/flow_matching.yaml": "ec669b443431db4874fb87ecc4401a1d3b0e8a982e4c9b288de2998b30ea4ef7",
+    "conf/training/default.yaml": "ce2f5257ad4e71790123420c86963f0bc9fcd724dbcd9d5ffe8c3c4fc4c93249",
+    "requirements.txt": "fa41bcbc014dac842d345409c45478d5999f2fab464bb81b5def5cc37ea11590",
+    "src/dataset.py": "4de6fe623c2a5bb394fd44533eca16ee652cc45628cf3fdabc82ee8259bef549",
+    "src/diffusion.py": "f549983d2e385814dbc3f144032458bd931e4a32b771cf05ef278ac0a1cca457",
+    "src/feature_extractor.py": "79261b639fb96d8592749fd9d4d2af23f04999233658694f4de5e640b7481b95",
+    "src/flow_matching.py": "003a62093f015930896a5b76d5ebaf4c5436221235df8332feb59bcb29af281d",
+    "src/train.py": "7284c0004fd77db2d30d902023cc9968b919ceab801b8f16b7a540c0a40815ae"
+  }
+}
