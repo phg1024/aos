@@ -4,6 +4,7 @@
 #   submit.sh <name> build dino       DINOv2-base at the pinned revision (a CPU job; downloads from Hugging Face)
 #   submit.sh <name> sizing           sizing.py on the card (data and the build first)
 #   submit.sh <name> prep             hidden/prep_300w.py, a CPU job: the IBUG check and the 300-W tree
+#   submit.sh <name> place [--final]  hidden/place.py, a CPU job: splits, the agents' data tree, the hidden tree
 # Needs AOS_RAY, AOS_RAY_ADDRESS, AOS_RAY_RESOURCES (vram_mib 8500 and one host_* of 0.001, as Chapter 13)
 # and AOS_CH14_SCRATCH; build flowkpt also AOS_CH14_BASE_PYTHON (the tet env's python on the node);
 # sizing also AOS_GPU_NAME. The submission id is ch14-s1-<mode>-<name>. sizing takes the whole card (one GPU,
@@ -61,7 +62,17 @@ case $mode in
       [[ ${(P)var} =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: $var must be a plain absolute path" >&2; exit 2; }
       entry+=($var=${(P)var})
     done ;;
-  *) echo "submit: mode is build, sizing or prep" >&2; exit 2 ;;
+  place)
+    [[ $# == 0 || ( $# == 1 && $1 == --final ) ]] || { echo "submit: place takes only --final" >&2; exit 2; }
+    span=$(( 7200 + kill_after + margin ))
+    resources=(--entrypoint-num-cpus 4 --entrypoint-resources $host_only)
+    memory=8589934592
+    for var in AOS_CH14_300W AOS_CH14_300VW_RAW AOS_CH14_VW_EXCLUDE; do
+      [[ -z ${(P)var:-} ]] && continue
+      [[ ${(P)var} =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: $var must be a plain absolute path" >&2; exit 2; }
+      entry+=($var=${(P)var})
+    done ;;
+  *) echo "submit: mode is build, sizing, prep or place" >&2; exit 2 ;;
 esac
 planned=$(python3 -I $repo/bench/tet-campaign/node/windows.py --seconds $span ${AOS_CH14_NOW:+--now} ${AOS_CH14_NOW:-} 2>&1) ||
   { echo "submit: a $span s job fits between no two quiet windows" >&2; exit 3; }

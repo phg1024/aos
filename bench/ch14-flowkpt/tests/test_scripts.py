@@ -95,6 +95,18 @@ class ScriptTest(unittest.TestCase):
         self.assertIn("job.sh p1 prep", r.stdout)
         self.assertEqual(self.submit("p1", "prep", AOS_CH14_W3D="relative/path").returncode, 2)
 
+    def test_place(self):
+        r = self.job("pl1", "place", "--final", AOS_CH14_VW_EXCLUDE="/x/exclude.json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for part in ("/envs/flowkpt/bin/python -I", "hidden/place.py --scratch", "/data/300W-prep",
+                     "/data/raw/300VW_Dataset_2015_12_14/ReadMe.txt", "--vw-exclude /x/exclude.json", "--final"):
+            self.assertIn(part, r.stdout)
+        self.assertEqual(self.job("pl1", "place", "--everything").returncode, 2)
+        r = self.submit("pl1", "place")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--entrypoint-memory 8589934592", r.stdout)
+        self.assertIn("job.sh pl1 place", r.stdout)
+
     def test_submit_sizing_takes_the_card(self):
         r = self.submit("s1a", "sizing")
         self.assertEqual(r.returncode, 0, r.stderr)
