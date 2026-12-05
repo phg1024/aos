@@ -109,11 +109,12 @@ func TestSocketFilterDecides(t *testing.T) {
 	}
 }
 
-// Shared memory adds stream Unix sockets, and nothing else, to what a policy gets.
-func TestSharedMemoryAddsStreamUnixSockets(t *testing.T) {
+// Shared memory changes no socket decision: a stream Unix socket could reach the
+// user's service manager, so allow_shm on Linux is /dev/shm and nothing else.
+func TestSharedMemoryLeavesTheSocketDecisionsAlone(t *testing.T) {
 	const sockCloexec, sockNonblock = 0o2000000, 0o4000
 	for goarch, arch := range filterArches {
-		for _, base := range []Policy{{}, {Network: true}, {Devices: []string{"/dev/nvidia0"}}} {
+		for _, base := range []Policy{{}, {Network: true}, {Devices: []string{"/dev/nvidia0"}}, {Network: true, Devices: []string{"/dev/nvidia0"}}} {
 			with := base
 			with.SharedMemory = true
 			without, err := socketFilter(goarch, base)
@@ -128,14 +129,14 @@ func TestSharedMemoryAddsStreamUnixSockets(t *testing.T) {
 				for _, family := range []uint64{afUnix, afInet, afInet6, 16} {
 					for _, kind := range []uint64{sockStream, sockDgram, sockSeqpacket, 3, sockStream | sockCloexec, sockStream | sockNonblock} {
 						want := interpret(t, without, arch.audit, number, family, kind)
-						if number == arch.socket && family == afUnix && kind&sockTypeMask == sockStream {
-							want = seccompRetAllow
-						}
 						if got := interpret(t, program, arch.audit, number, family, kind); got != want {
 							t.Errorf("%s, %+v with shared memory: syscall %d, family %d, type %#x: %#x, want %#x",
 								goarch, base, number, family, kind, got, want)
 						}
 					}
+				}
+				if got := interpret(t, program, arch.audit, arch.socket, afUnix, sockStream); got != seccompRetEPERM {
+					t.Errorf("%s, %+v with shared memory: a stream Unix socket: %#x", goarch, base, got)
 				}
 			}
 		}

@@ -15,14 +15,11 @@ import "fmt"
 //     makes these and will not start without them. Such a socket cannot connect to a
 //     stream or datagram listener, which is what the service manager and the buses
 //     are. It can reach a seqpacket listener at a path the user may write to.
-//   - socket(AF_UNIX, SOCK_STREAM) is allowed only with shared memory. Python's
-//     multiprocessing passes a shared tensor's file descriptor to another process
-//     over one (its resource sharer, behind torch's DataLoader workers), and torch's
-//     shm manager listens on one. Such a socket can connect to any stream listener
-//     whose path the command can reach, the user's service manager and buses
-//     included, so this is part of what the shared-memory grant gives away.
-//     Abstract-namespace listeners outside the sandbox stay out of reach from
-//     Landlock ABI 6 (see restrict).
+//   - socket(AF_UNIX, SOCK_STREAM) is never allowed, shared memory included: such
+//     a socket can connect to any stream listener whose path the command can
+//     reach, the user's service manager and buses among them. So torch's
+//     DataLoader workers cannot hand tensors over (Python's resource sharer and
+//     torch's shm manager both need one); they must send plain bytes.
 //   - socketpair() gets connected Unix pairs: stream and seqpacket. Python and build
 //     tools use them, and they reach nothing outside the process tree. A datagram
 //     pair is refused, since it could be pointed elsewhere.
@@ -103,18 +100,11 @@ func socketFilter(goarch string, p Policy) ([]bpfInstruction, error) {
 		a.jump(bpfJumpEq, afInet, "allow", "")
 		a.jump(bpfJumpEq, afInet6, "allow", "")
 	}
-	if len(p.Devices) > 0 || p.SharedMemory {
+	if len(p.Devices) > 0 {
 		a.jump(bpfJumpEq, afUnix, "", "deny")
 		a.load(dataArg1)
 		a.and(sockTypeMask)
-		if p.SharedMemory {
-			a.jump(bpfJumpEq, sockStream, "allow", "")
-		}
-		if len(p.Devices) > 0 {
-			a.jump(bpfJumpEq, sockSeqpacket, "allow", "deny")
-		} else {
-			a.ret(seccompRetEPERM)
-		}
+		a.jump(bpfJumpEq, sockSeqpacket, "allow", "deny")
 	} else {
 		a.ret(seccompRetEPERM)
 	}

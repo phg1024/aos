@@ -33,8 +33,8 @@ type Policy struct {
 	// Network allows outbound and inbound connections and name lookups.
 	Network bool
 	// SharedMemory is capability.AllowSharedMemory: on Linux, /dev/shm read
-	// and write and stream Unix sockets (filter.go); on macOS, Unix sockets in
-	// Temp.
+	// and write only (the socket filter is unchanged); on macOS, Unix sockets
+	// in Temp.
 	SharedMemory bool
 	// Devices are device files the command may open read-write and drive by
 	// ioctl, on Linux. Any of them also makes /proc writable, which is what CUDA

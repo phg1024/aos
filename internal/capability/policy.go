@@ -34,17 +34,16 @@ type Set struct {
 	// The grant stops at the device. The OS sandbox has no say in what a process
 	// does on the GPU, or between two users of a card, and no budget meters it.
 	AllowGPU []string `json:"allow_gpu,omitempty"`
-	// AllowSharedMemory lets a confined run share memory between its own
-	// processes the way Python's multiprocessing and a torch DataLoader with
-	// workers do: read and write under /dev/shm on Linux, where sem_open and
-	// shm_open keep semaphores and segments, and stream Unix sockets, over
-	// which a tensor's descriptor is handed to another process. It is a grant,
-	// not a default: on Linux other processes' segments in /dev/shm become
-	// reachable as far as file permissions allow, and a stream socket can
-	// connect to any listener whose path the run can reach, the user's service
-	// manager included. On macOS, where semaphores and segments are outside
-	// the file system and already allowed, it opens Unix sockets in the run's
-	// scratch directory only.
+	// AllowSharedMemory lets a confined run keep POSIX semaphores and shared
+	// memory, which Python's multiprocessing queues and locks (a DataLoader's
+	// workers) need: on Linux, read and write under /dev/shm, where sem_open
+	// and shm_open keep them, and nothing else. Other processes' segments
+	// there become reachable as far as file permissions allow, so it is a
+	// grant, not a default. It gives no Unix socket on Linux: torch's tensor
+	// sharing between processes needs one under either strategy, so workers
+	// must send plain bytes. On macOS, where semaphores and segments are
+	// outside the file system and already allowed, it opens Unix sockets in
+	// the run's scratch directory only (a test host's convenience).
 	AllowSharedMemory bool `json:"allow_shm,omitempty"`
 	// GPURequiresLease ties AllowGPU to leases: a run that would open the cards is
 	// refused unless the process holds a live lease on "gpu:<UUID>" for each of

@@ -254,25 +254,23 @@ func TestSignalsStayInside(t *testing.T) {
 	}
 }
 
-// Shared memory gives a stream Unix socket in the scratch directory, where a
-// DataLoader's workers hand tensors over; without it there is none. On macOS
-// another directory's listener stays out of reach; Linux cannot tell paths
-// apart (filter.go), and the test only reports what it saw there.
-func TestSharedMemoryOpensUnixSocketsInScratch(t *testing.T) {
+// Shared memory: on macOS, a stream Unix socket in the scratch directory (torch's
+// shm manager listens there) and none elsewhere; on Linux, no stream Unix socket
+// at all (filter.go). Without it, none anywhere.
+func TestSharedMemoryAndUnixSockets(t *testing.T) {
 	r := newConfined(t)
 	shm := r.policy
 	shm.SharedMemory = true
 	if v := r.probe(r.policy, "unixloop", r.policy.Temp); v == "open" {
 		t.Errorf("a Unix socket in scratch without shared memory: %s", v)
 	}
-	if v := r.probe(shm, "unixloop", r.policy.Temp); v != "open" {
-		t.Errorf("a Unix socket in scratch with shared memory: %s", v)
+	v := r.probe(shm, "unixloop", r.policy.Temp)
+	if (v == "open") != (runtime.GOOS == "darwin") {
+		t.Errorf("a Unix socket in scratch with shared memory on %s: %s", runtime.GOOS, v)
 	}
 	outside := filepath.Join(shortDir(t), "stream")
 	listen(t, "unix", outside)
-	v := r.probe(shm, "unix", outside)
-	t.Logf("shared memory: another directory's listener: %s", v)
-	if runtime.GOOS == "darwin" && v == "open" {
+	if v := r.probe(shm, "unix", outside); v == "open" {
 		t.Errorf("another directory's listener with shared memory: %s", v)
 	}
 }
