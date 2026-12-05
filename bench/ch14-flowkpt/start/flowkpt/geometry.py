@@ -23,8 +23,9 @@ import numpy as np
 from PIL import Image
 
 
-def read_pts(path: str) -> np.ndarray:
-    """An ibug .pts file's points, (N, 2) float32. A header's n_points, if present, must match."""
+def read_pts(path: str, dtype=np.float32) -> np.ndarray:
+    """An ibug .pts file's points, (N, 2), float32 unless dtype says otherwise. A header's n_points, if present,
+    must match."""
     with open(path) as f:
         lines = f.read().splitlines()
     declared, points, inside = None, [], False
@@ -43,7 +44,7 @@ def read_pts(path: str) -> np.ndarray:
         raise ValueError(f"{path}: no point block")
     if declared is not None and declared != len(points):
         raise ValueError(f"{path}: n_points {declared}, found {len(points)}")
-    return np.asarray(points, dtype=np.float32).reshape(-1, 2)
+    return np.asarray(points, dtype=dtype).reshape(-1, 2)
 
 
 def fixed_margins(m: float) -> np.ndarray:

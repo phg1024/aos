@@ -20,9 +20,17 @@ How the manifests split the data:
 - **300-W, the data we have** (decision of 2026-12-04):
   - The node's 300-W is 300W-3D (AFW, HELEN, LFPW, IBUG as .jpg plus .mat pt2d), ibug.zip (the original
     IBUG .jpg plus .pts) and the private 600 (300w.zip).
-  - `hidden/prep_300w.py` converts it once into the tree `splits.py` reads. It first checks pt2d against
-    the original IBUG .pts, and stops beyond 1e-3 px.
-  - The test copies of IBUG keep the original images and .pts.
+  - `hidden/prep_300w.py` converts it once into the tree `splits.py` reads.
+  - **300-W train (AFW, HELEN, LFPW train) and LFPW test are 300W-3D's 450 × 450 resampled crops**, not
+    the original images. Their pt2d is the original 300-W annotation mapped into that crop.
+  - On the 135 IBUG images, the original .pts equals s·pt2d + t, one isotropic scale and shift per
+    image, to a residual of about 1e-12 px (Book, on the node). prep_300w.py fits that similarity and
+    stops past 1e-3 px.
+  - pt2d goes with 300W-3D's own jpg, so each pair is self-consistent, and NME does not change with scale.
+  - The eval crop (the box with a 0.2 margin) can reach past the 450 × 450 frame. There it pads with black
+    where the original image had context. PREP.json's eval_crop_300w3d reports how often and how much,
+    per set. The convention is unchanged.
+  - IBUG test (challenging) uses the original images and .pts from ibug.zip.
   - LFPW's split comes from its names (image_train_*, image_test_*).
   - **HELEN's test membership is not in 300W-3D, and no list was downloaded, so all of HELEN is training
     data.** A helen/testset folder is refused.
