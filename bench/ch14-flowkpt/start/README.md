@@ -26,8 +26,8 @@ path, so `-m flowkpt.splits` needs this directory on `PYTHONPATH`, or `cd` into 
 ## Conventions every run shares
 
 - **Splits are by identity.** 300-VW is split by whole video; the official categories 1–3 are the test.
-  300-W train and validation come from AFW, HELEN train and LFPW train. Common, challenging and private
-  are the test.
+  300-W train and validation come from AFW, HELEN (all of it; see CHANGES.md) and LFPW train. Common
+  (LFPW test), challenging (IBUG) and private (indoor/outdoor) are the test.
 - **Crops** come from the ground-truth landmarks: their box, a margin on each side, squared and resized
   to 224.
   - Training draws the margins at random per (seed, epoch, sample), each from 0.1 to 0.3.

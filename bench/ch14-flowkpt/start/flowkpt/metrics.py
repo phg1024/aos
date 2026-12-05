@@ -6,8 +6,11 @@ distance, computed in the original image's pixels. A failure is an item with NME
 (0.08). AUC is the area under the cumulative error curve up to the threshold, divided by the threshold;
 for a finite set that is the mean of max(0, 1 - NME / threshold).
 
-Sets are reported one by one, and as the unions the field reports (UNIONS): 300-W common, challenging and
-full, the private indoor/outdoor set, and each 300-VW category.
+Sets are reported one by one, and as unions (UNIONS):
+- "300w/test" is common plus challenging. Here "common" is LFPW's 224 test images, not the field's 554,
+  since HELEN's test membership is not in the data we have (see splits.py).
+- "300w/private" is the indoor/outdoor set.
+Each 300-VW category is reported as a set.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import numpy as np
 
 LEFT_OUTER, RIGHT_OUTER = 36, 45
 UNIONS = {
-    "300w/full": ("300w/common", "300w/challenging"),
+    "300w/test": ("300w/common", "300w/challenging"),
     "300w/private": ("300w/private_indoor", "300w/private_outdoor"),
 }
 

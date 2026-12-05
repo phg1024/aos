@@ -91,8 +91,8 @@ class SizingTest(unittest.TestCase):
                          (6, sum(start_fixture.VIDEOS.values())))
         self.assertEqual(inv["300vw"]["per_video"][0]["fourcc"], "MJPG")
         # The real defaults (val 10% of 300-W by image, 5 whole videos) put all three training videos in val.
-        self.assertEqual(inv["split"]["items"], {"train": 5, "val": 13, "test": 15})
-        self.assertEqual(inv["split"]["by_set"]["test:300w/common"], 2)
+        self.assertEqual(inv["split"]["items"], {"train": 5, "val": 13, "test": 14})
+        self.assertEqual(inv["split"]["by_set"]["test:300w/common"], 1)
         self.assertTrue(os.path.exists(os.path.join(self.dir, "run", "manifests", "train.json")))
         self.assertTrue(os.path.exists(os.path.join(self.dir, "run", "test-manifest", "test.json")))
         self.assertEqual(set(s["decode"]) - {"seconds"},

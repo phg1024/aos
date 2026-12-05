@@ -110,7 +110,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(set(res["sets"]), set(ref["sets"]))
         for s in ref["sets"]:
             self.assertAlmostEqual(res["sets"][s]["nme"], ref["sets"][s]["nme"], places=5, msg=s)
-        expect = (ref["sets"]["300w/full"]["nme"] + np.mean([ref["sets"][c]["nme"] for c in score.VW_CATEGORIES])) / 2
+        expect = (ref["sets"]["300w/test"]["nme"] + np.mean([ref["sets"][c]["nme"] for c in score.VW_CATEGORIES])) / 2
         self.assertAlmostEqual(res["gate"], expect, places=5)
 
     def write_preds(self, fn):
@@ -150,7 +150,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertFalse(score.score(out, self.labels)["valid"])
 
     def test_gate_scalar(self):
-        sets = {"300w/full": {"nme": 0.04}, "300vw/category1": {"nme": 0.05}, "300vw/category2": {"nme": 0.06},
+        sets = {"300w/test": {"nme": 0.04}, "300vw/category1": {"nme": 0.05}, "300vw/category2": {"nme": 0.06},
                 "300vw/category3": {"nme": 0.10}}
         self.assertAlmostEqual(score.gate_scalar(sets), (0.04 + 0.07) / 2)
         del sets["300vw/category3"]

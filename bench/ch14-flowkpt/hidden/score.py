@@ -6,11 +6,11 @@ OUT/<set>.npy holds the candidate's float (N, 68, 2) landmarks in crop pixels, i
 INPUTS/<set>.keys.json (testsets.py). For each set in LABELS, score.py:
 - maps them through the inverse crop to the original image's pixels;
 - computes NME by the outer eye corners there (flowkpt.metrics), with the failure rate above 0.08 and AUC;
-- reports the per-set numbers and the unions (300-W full and private).
+- reports the per-set numbers and the unions (300-W test and private).
 
 **With --gate**, it also reports the gate scalar:
 
-    gate = ( NME(300w/full) + mean(NME(300vw/category1), NME(300vw/category2), NME(300vw/category3)) ) / 2
+    gate = ( NME(300w/test) + mean(NME(300vw/category1), NME(300vw/category2), NME(300vw/category3)) ) / 2
 
 The failure rate and AUC are reported but not gated.
 
@@ -39,11 +39,11 @@ VW_CATEGORIES = ("300vw/category1", "300vw/category2", "300vw/category3")
 
 
 def gate_scalar(sets: dict) -> float:
-    missing = [s for s in ("300w/full",) + VW_CATEGORIES if s not in sets]
+    missing = [s for s in ("300w/test",) + VW_CATEGORIES if s not in sets]
     if missing:
         raise ValueError(f"the gate needs {missing}")
     vw = float(np.mean([sets[c]["nme"] for c in VW_CATEGORIES]))
-    return (sets["300w/full"]["nme"] + vw) / 2
+    return (sets["300w/test"]["nme"] + vw) / 2
 
 
 def score(predictions: str, labels: str, gate: bool = False, threshold: float = 0.08) -> dict:

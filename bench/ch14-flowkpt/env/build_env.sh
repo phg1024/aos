@@ -93,12 +93,12 @@ fi
 run "$py" -I -m pip check
 # Nothing the base provides may be replaced in the overlay: PyTorch and numpy must still load from the base.
 run "$py" -I -c '
-import sys, numpy, torch, PIL
-for m in (numpy, torch, PIL):
+import sys, numpy, torch, PIL, scipy
+for m in (numpy, torch, PIL, scipy):
     if sys.prefix in m.__file__:
         sys.exit(m.__name__ + " was installed into the overlay: " + m.__file__)
 import cv2, transformers, hydra, omegaconf, loguru, tensorboard, huggingface_hub
-print({m.__name__: m.__version__ for m in (torch, numpy, PIL, cv2, transformers, hydra, omegaconf, huggingface_hub)})
+print({m.__name__: m.__version__ for m in (torch, numpy, PIL, scipy, cv2, transformers, hydra, omegaconf, huggingface_hub)})
 '
 if [[ $dry != 1 ]]; then
   "$py" -I -m pip freeze --local --all > "$locks/pip.lock" || exit 1

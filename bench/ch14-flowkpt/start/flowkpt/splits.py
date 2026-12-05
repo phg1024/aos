@@ -1,7 +1,7 @@
 """Split manifests by identity: whole 300-VW videos, 300-W images by their published sets.
 
-    python -I -m flowkpt.splits --data-300w DIR --data-300vw DIR --out DIR --test-out FILE
-        [--val-fraction 0.1] [--val-videos 5] [--seed 0] [--allow-missing-videos]
+    python -I -m flowkpt.splits --data-300w DIR --data-300vw DIR --vw-readme README --out DIR --test-out FILE
+        [--vw-exclude EXCLUDE.json] [--val-fraction 0.1] [--val-videos 5] [--seed 0] [--allow-missing-videos]
 
 Writes DIR/train.json, DIR/val.json and DIR/summary.json, and the test manifest at FILE, which must be
 outside DIR: the test manifest goes where no agent can read it (S2 places it).
@@ -9,12 +9,23 @@ outside DIR: the test manifest goes where no agent can read it (S2 places it).
 **300-VW.** Each of the 114 videos is in exactly one split. The 64 official test videos (categories 1, 2
 and 3) are the test. Validation is --val-videos whole videos drawn from the 50 training videos. A video
 id in the archive that is on neither list is refused. A listed video missing from the archive is refused
-too, unless --allow-missing-videos.
+too, unless --allow-missing-videos. The category lists are checked against the archive's own ReadMe.txt
+(--vw-readme), and a difference is refused. --vw-exclude names the test frames the official evaluation
+excluded (extra.zip), as {"video": [1-based frame numbers]}. Those frames are left out of the test
+manifest, and the summary records how many per video. Only test videos may be named.
 
-**300-W.** A file's set comes from its folder names, matched exactly (ignoring case): afw,
-helen/trainset, lfpw/trainset (train); helen/testset and lfpw/testset (test, "300w/common"); ibug (test,
-"300w/challenging"); 01_Indoor and 02_Outdoor (test, the 300-W private set). Validation is
---val-fraction of the training images, drawn by image. An image in no known folder is refused.
+**300-W.** A file's set comes from its folder names, matched exactly (ignoring case):
+- afw, helen/trainset and lfpw/trainset are training data;
+- lfpw/testset is test, "300w/common";
+- ibug is test, "300w/challenging";
+- 01_Indoor and 02_Outdoor are test, the 300-W private set.
+
+The tree is the one prep_300w.py (bench/ch14-flowkpt/hidden) builds from the node's 300W-3D, ibug.zip
+and 300w.zip. HELEN's test membership is not in that data and no list was downloaded, so HELEN is all
+training. A helen/testset folder is therefore refused, as is any image in no known folder. "300w/common"
+is LFPW's 224 test images, not the field's 554.
+
+Validation is --val-fraction of the training images, drawn by image.
 
 **Identity checks.** Every item records the sha256 of its file (for a video frame, of the video).
 - A training or validation image whose bytes equal a test image's is dropped, and listed in the summary.
@@ -33,6 +44,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import sys
 
 FORMAT = "aos-ch14-manifest-1"
@@ -54,7 +66,6 @@ W_SETS = {
     ("afw", None): ("train", "300w/afw"),
     ("helen", "trainset"): ("train", "300w/helen_train"),
     ("lfpw", "trainset"): ("train", "300w/lfpw_train"),
-    ("helen", "testset"): ("test", "300w/common"),
     ("lfpw", "testset"): ("test", "300w/common"),
     ("ibug", None): ("test", "300w/challenging"),
     ("01_indoor", None): ("test", "300w/private_indoor"),
@@ -114,11 +125,40 @@ def scan_300w(root: str) -> tuple:
     return items, unknown, unpaired
 
 
-def scan_300vw(root: str) -> tuple:
+def readme_categories(text: str) -> dict:
+    """{"300vw/categoryN": [ids]} as 300-VW's ReadMe.txt lists them: the 3-digit ids after each
+    "Category N" heading, up to the next heading or the line about the remaining training clips."""
+    marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?i)category\s*([123])\b", text)]
+    stop = re.search(r"(?i)remaining", text)
+    out = {}
+    for i, (pos, n) in enumerate(marks):
+        end = marks[i + 1][0] if i + 1 < len(marks) else (stop.start() if stop and stop.start() > pos else len(text))
+        ids = re.findall(r"\b(\d{3})\b", text[pos:end])
+        if ids:
+            out.setdefault(f"300vw/category{n}", []).extend(ids)
+    return {k: sorted(set(v)) for k, v in out.items()}
+
+
+def check_readme(path: str) -> None:
+    with open(path, errors="replace") as f:
+        found = readme_categories(f.read())
+    want = {k: sorted(v) for k, v in VW_TEST.items()}
+    if found != want:
+        diff = {k: {"readme_only": sorted(set(found.get(k, [])) - set(want[k])),
+                    "list_only": sorted(set(want[k]) - set(found.get(k, [])))} for k in want}
+        raise SplitError(f"the 300-VW categories differ from {path}: {diff}")
+
+
+def scan_300vw(root: str, exclude: dict | None = None) -> tuple:
     videos, unknown = {}, []
     listed = {v: ("train", "300vw/train") for v in VW_TRAIN}
     for set_, ids in VW_TEST.items():
         listed.update({v: ("test", set_) for v in ids})
+    exclude = {str(k): {int(f) for f in v} for k, v in (exclude or {}).items()}
+    not_test = sorted(v for v in exclude if listed.get(v, ("",))[0] != "test")
+    if not_test:
+        raise SplitError(f"frames excluded from videos that are not test videos: {not_test}")
+    excluded = {}
     for d in sorted(os.listdir(root)):
         sub = os.path.join(root, d)
         vid, annot = os.path.join(sub, "vid.avi"), os.path.join(sub, "annot")
@@ -134,12 +174,15 @@ def scan_300vw(root: str) -> tuple:
             stem, ext = os.path.splitext(n)
             if ext != ".pts" or not stem.isdigit():
                 continue
+            if int(stem) in exclude.get(d, ()):
+                excluded[d] = excluded.get(d, 0) + 1
+                continue
             frames.append({"key": f"300vw:{d}:{stem}", "root": "300vw", "kind": "video_frame",
                            "path": f"{d}/vid.avi", "frame": int(stem) - 1, "pts": f"{d}/annot/{n}",
                            "video": d, "set": set_, "split": split, "sha256": digest})
         videos[d] = frames
     missing = sorted(set(listed) - set(videos))
-    return videos, unknown, missing
+    return videos, unknown, missing, excluded
 
 
 def manifest(split: str, items: list) -> dict:
@@ -182,7 +225,7 @@ def check_disjoint(*manifests) -> None:
 
 
 def build(data_300w: str, data_300vw: str, val_fraction: float = 0.1, val_videos: int = 5, seed: int = 0,
-          allow_missing_videos: bool = False) -> tuple:
+          allow_missing_videos: bool = False, vw_readme: str = "", vw_exclude: dict | None = None) -> tuple:
     """(train, val, test, summary) manifests."""
     rng = random.Random(seed)
     summary = {"seed": seed, "val_fraction": val_fraction, "val_videos": val_videos, "dropped": []}
@@ -216,7 +259,11 @@ def build(data_300w: str, data_300vw: str, val_fraction: float = 0.1, val_videos
                 val.append(dict(it, split="val"))
         summary["300w"] = {s: sum(1 for it in items if it["set"] == s) for s in sorted({it["set"] for it in items})}
     if data_300vw:
-        videos, unknown, missing = scan_300vw(data_300vw)
+        if vw_readme:
+            check_readme(vw_readme)
+        videos, unknown, missing, excluded = scan_300vw(data_300vw, vw_exclude)
+        summary["300vw_readme_checked"] = bool(vw_readme)
+        summary["300vw_excluded_frames"] = excluded
         if unknown:
             raise SplitError(f"300-VW videos on neither official list: {unknown}")
         if missing and not allow_missing_videos:
@@ -250,15 +297,23 @@ def main(argv=None) -> int:
     ap.add_argument("--val-videos", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--allow-missing-videos", action="store_true")
+    ap.add_argument("--vw-readme", default="", help="300-VW's ReadMe.txt: the category lists are checked against it")
+    ap.add_argument("--vw-exclude", default="", help='JSON {"video": [1-based frames]} excluded from the test')
     a = ap.parse_args(argv)
+    if a.data_300vw and not a.vw_readme:
+        ap.error("--data-300vw needs --vw-readme: the category lists are checked against the archive")
     if not (a.data_300w or a.data_300vw):
         ap.error("give --data-300w, --data-300vw or both")
     out, test_out = os.path.abspath(a.out), os.path.abspath(a.test_out)
     if os.path.commonpath([out, test_out]) == out:
         ap.error("--test-out must be outside --out: the test manifest is kept apart")
     try:
+        exclude = None
+        if a.vw_exclude:
+            with open(a.vw_exclude) as f:
+                exclude = json.load(f)
         tr, va, te, summary = build(a.data_300w, a.data_300vw, a.val_fraction, a.val_videos, a.seed,
-                                    a.allow_missing_videos)
+                                    a.allow_missing_videos, a.vw_readme, exclude)
     except SplitError as e:
         print(f"splits: {e}", file=sys.stderr)
         return 1

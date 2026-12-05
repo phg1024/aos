@@ -159,7 +159,7 @@ class EvaluateTest(Base):
         np.testing.assert_allclose([i[2] for i in a["items"]], [i[2] for i in b["items"]], rtol=1e-6)
         self.assertEqual(set(a["sets"]) - {"all"}, {"300vw/category1", "300vw/category2", "300vw/category3",
                                                    "300w/challenging", "300w/common", "300w/private_indoor",
-                                                   "300w/private_outdoor", "300w/full", "300w/private"})
+                                                   "300w/private_outdoor", "300w/test", "300w/private"})
 
     def test_cli_takes_the_test_manifest_as_an_argument(self):
         out = os.path.join(self.dir, "hidden", "scores.json")

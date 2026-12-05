@@ -6,7 +6,7 @@
 
 **select** turns the full test manifest (flowkpt.splits --test-out) into two:
 - **gate.json** is what every round is judged on:
-  - 300-W common and challenging (the field's "full" set, 689 images);
+  - 300-W common (LFPW test, 224) and challenging (IBUG, 135): "300w/test", 359 images;
   - every 10th annotated frame of each 300-VW test video (the frames whose 0-based position in the
     video's sorted annotation list is a multiple of 10).
 - **final.json** is Book's final grade: every test item, including the 300-W private set (indoor/outdoor)

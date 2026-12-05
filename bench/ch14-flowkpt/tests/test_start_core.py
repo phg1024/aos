@@ -114,8 +114,8 @@ class MetricsTest(unittest.TestCase):
         out = metrics.by_set([0.01, 0.03, 0.05, 0.2],
                              ["300w/common", "300w/common", "300w/challenging", "300vw/category1"])
         self.assertAlmostEqual(out["300w/common"]["nme"], 0.02)
-        self.assertEqual(out["300w/full"]["n"], 3)
-        self.assertAlmostEqual(out["300w/full"]["nme"], 0.03)
+        self.assertEqual(out["300w/test"]["n"], 3)
+        self.assertAlmostEqual(out["300w/test"]["nme"], 0.03)
         self.assertNotIn("300w/private", out)
         self.assertEqual(out["all"]["n"], 4)
 
@@ -196,13 +196,51 @@ class SplitsTest(unittest.TestCase):
         with self.assertRaisesRegex(splits.SplitError, "no known set"):
             splits.build(self.w, "")
 
+    def test_the_readme_check(self):
+        good = fx.readme(self.dir)
+        tr, va, te, summary = splits.build(self.w, self.vw, val_videos=1, allow_missing_videos=True, vw_readme=good)
+        self.assertTrue(summary["300vw_readme_checked"])
+        with open(good) as f:
+            text = f.read()
+        self.assertEqual(splits.readme_categories(text), {k: sorted(v) for k, v in splits.VW_TEST.items()})
+        swapped = os.path.join(self.dir, "swapped.txt")
+        with open(swapped, "w") as f:
+            f.write(text.replace("114", "TMP").replace("203", "114").replace("TMP", "203"))
+        with self.assertRaisesRegex(splits.SplitError, "categories differ"):
+            splits.build(self.w, self.vw, val_videos=1, allow_missing_videos=True, vw_readme=swapped)
+
+    def test_excluded_test_frames_leave_the_test(self):
+        tr, va, te, summary = splits.build(self.w, self.vw, val_videos=1, allow_missing_videos=True,
+                                           vw_exclude={"114": [1, 3], "410": [2]})
+        keys = {it["key"] for it in te["items"]}
+        self.assertNotIn("300vw:114:000001", keys)
+        self.assertNotIn("300vw:114:000003", keys)
+        self.assertIn("300vw:114:000002", keys)
+        self.assertNotIn("300vw:410:000002", keys)
+        self.assertEqual(summary["300vw_excluded_frames"], {"114": 2, "410": 1})
+        with self.assertRaisesRegex(splits.SplitError, "not test videos"):
+            splits.build(self.w, self.vw, val_videos=1, allow_missing_videos=True, vw_exclude={"001": [1]})
+
+    def test_helen_testset_is_refused(self):
+        d = os.path.join(self.w, fx.W_PARENT, "helen", "testset")
+        os.makedirs(d)
+        src = os.path.join(self.w, fx.W_PARENT, "afw", "afw_1")
+        shutil.copy(src + ".png", os.path.join(d, "h.png"))
+        shutil.copy(src + ".pts", os.path.join(d, "h.pts"))
+        with self.assertRaisesRegex(splits.SplitError, "no known set"):
+            splits.build(self.w, "")
+
     def test_cli_keeps_the_test_manifest_apart(self):
         out = os.path.join(self.dir, "m")
         with self.assertRaises(SystemExit):
             splits.main(["--data-300vw", self.vw, "--out", out, "--test-out", os.path.join(out, "test.json"),
                          "--allow-missing-videos"])
+        with self.assertRaises(SystemExit):  # 300-VW without the ReadMe to check the categories against
+            splits.main(["--data-300vw", self.vw, "--out", out, "--test-out", os.path.join(self.dir, "t.json"),
+                         "--allow-missing-videos"])
         rc = splits.main(["--data-300w", self.w, "--data-300vw", self.vw, "--out", out, "--test-out",
-                          os.path.join(self.dir, "hidden", "test.json"), "--allow-missing-videos", "--val-videos", "1"])
+                          os.path.join(self.dir, "hidden", "test.json"), "--allow-missing-videos", "--val-videos", "1",
+                          "--vw-readme", fx.readme(self.dir)])
         self.assertEqual(rc, 0)
         self.assertEqual(sorted(os.listdir(out)), ["summary.json", "train.json", "val.json"])
         m = splits.load(os.path.join(self.dir, "hidden", "test.json"))

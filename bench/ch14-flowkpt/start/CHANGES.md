@@ -14,9 +14,23 @@ checkpointed and run. Line numbers below are upstream's.
 How the manifests split the data:
 - **300-VW** is split by whole video, on the official lists. The 64 test videos (categories 1–3) are the
   test. Validation is 5 whole training videos.
-- **300-W train and validation** come from AFW, HELEN train and LFPW train, with validation drawn by image.
-- **300-W test** is common (HELEN and LFPW test) and challenging (iBUG), plus the private
-  indoor/outdoor set if present.
+- **300-W train and validation** come from AFW, HELEN and LFPW train, with validation drawn by image.
+- **300-W test** is "300w/common" (LFPW test) and "300w/challenging" (iBUG), and their union
+  "300w/test". The private indoor/outdoor set is reported separately.
+- **300-W, the data we have** (decision of 2026-12-04):
+  - The node's 300-W is 300W-3D (AFW, HELEN, LFPW, IBUG as .jpg plus .mat pt2d), ibug.zip (the original
+    IBUG .jpg plus .pts) and the private 600 (300w.zip).
+  - `hidden/prep_300w.py` converts it once into the tree `splits.py` reads. It first checks pt2d against
+    the original IBUG .pts, and stops beyond 1e-3 px.
+  - The test copies of IBUG keep the original images and .pts.
+  - LFPW's split comes from its names (image_train_*, image_test_*).
+  - **HELEN's test membership is not in 300W-3D, and no list was downloaded, so all of HELEN is training
+    data.** A helen/testset folder is refused.
+  - So "300w/common" here is LFPW's 224 test images, not the field's 554 (HELEN's 330 plus LFPW's 224).
+    "300w/test" is 359 images, not the field's 689 "full" set.
+- **300-VW checks.** The category lists are checked against the archive's ReadMe.txt (`--vw-readme`).
+  The test frames the official evaluation excluded (extra.zip, `--vw-exclude`) are left out of the test,
+  counted per video.
 
 Integrity checks:
 - Every item records its file's sha256 (for a frame, the video's). Any image whose bytes equal a test
@@ -31,7 +45,7 @@ Integrity checks:
 
 | Upstream | Start |
 | --- | --- |
-| `src/train.py:265` `mse_loss(..., reduction="sum")` per image in normalized coordinates (`eval/mse`). | `flowkpt/metrics.py`: NME by the outer eye corners (indices 36 and 45), failure rate above 0.08, AUC@0.08. Reported per set and for the unions the field reports (300-W full and private). |
+| `src/train.py:265` `mse_loss(..., reduction="sum")` per image in normalized coordinates (`eval/mse`). | `flowkpt/metrics.py`: NME by the outer eye corners (indices 36 and 45), failure rate above 0.08, AUC@0.08. Reported per set and for the unions "300w/test" (common + challenging) and "300w/private". |
 | `src/train.py:236-242` `max_eval_images = 1000`: evaluation stops after the first 1000 images. | `flowkpt/evaluate.py` scores every item. |
 | `src/flow_matching.py:66`, `src/diffusion.py:348` `torch.randn(shape)`: sampling noise from the global RNG. | Noise is drawn per item from `(eval.seed, item key)`, so a score does not depend on the batch size or the order. |
 | NME was never computed in image pixels. | Predictions go from [-1, 1] to crop pixels (`denormalize`), then through the inverse crop (`from_crop`) to the original image's pixels. NME is computed there. |

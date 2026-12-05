@@ -20,7 +20,7 @@ fakes.install()
 from flowkpt.config import Config  # noqa: E402
 
 # 300-W under the dlib bundle's folder name, which must not be mistaken for ibug.
-W_LAYOUT = {"afw": 3, "helen/trainset": 2, "helen/testset": 1, "lfpw/trainset": 2, "lfpw/testset": 1,
+W_LAYOUT = {"afw": 3, "helen/trainset": 2, "lfpw/trainset": 2, "lfpw/testset": 1,
             "ibug": 1, "300W/01_Indoor": 1, "300W/02_Outdoor": 1}
 W_PARENT = "ibug_300W_large_face_landmark_dataset"
 VIDEOS = {"001": 4, "002": 4, "003": 4, "114": 3, "203": 3, "410": 3}
@@ -92,3 +92,16 @@ def build_manifests(root: str, d300w: str, d300vw: str, **kw):
     os.makedirs(os.path.join(root, "hidden"), exist_ok=True)
     splits.write_json(os.path.join(root, "hidden", "test.json"), te)
     return tr, va, te, summary
+
+
+def readme(root: str) -> str:
+    """A ReadMe.txt in the layout of 300-VW's (headings, then the ids), with the official lists."""
+    from flowkpt import splits
+    lines = ["300 Videos in the Wild (300-VW) dataset", ""]
+    for n, (name, ids) in enumerate(splits.VW_TEST.items(), 1):
+        lines += [f"Category {n}: {len(ids)} clips", ", ".join(ids), ""]
+    lines += ["The remaining 50 clips form the training set."]
+    path = os.path.join(root, "ReadMe.txt")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    return path
