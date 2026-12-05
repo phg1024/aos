@@ -24,6 +24,7 @@ stays in node scratch and reports/tet-campaign/hqref/, never in reference/.
 | `bake.py` | numpy/torch, CPU: a per-vertex density model baked to per-tet density (volume mean of exp(l), exact; or sigma at the centroid), tetloop's format |
 | `camgap.py` | numpy: where the test and held-out cameras sit against the fitted ones, and whether a snapshot-to-snapshot per-view PSNR change follows that |
 | `insidegap.py` | numpy: per camera-gap third, a set's pooled inside and edges PSNR from errsplit.json rows, against a reference set (does a truncated SH win on far views?) |
+| `booktiles.py`, `booktiles.sh` | Book's tiles of Part 2 on the HQ reference (photo, reference, candidates, own-prepare bakes, diffs, gsplat): the pilot sheet.py's render path, one PNG per column, index.json for Book only |
 | `calibrate.py` | stage 1's node check: the CUDA image against tetref's, its gradients against tetref's float64 autograd, a training step's time against tetref's |
 
 ## Running it on the node (eval)
