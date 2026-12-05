@@ -3,12 +3,17 @@
 #
 #   job.sh <name> build flowkpt|dino   env/build_env.sh in a CPU job (it downloads: the user approves first)
 #   job.sh <name> sizing               sizing/sizing.py on the card, under sizing/cardrun.py's NVML cap
+#   job.sh <name> prep                 hidden/prep_300w.py in a CPU job: the IBUG check, then the 300-W tree
 #
 # Code is <scratch>/code (node/sync.sh puts the commit there, laid out as in the repository).
 # sizing needs AOS_GPU_NAME (the card's name, spaces as underscores) and the env and weights built; its run
 # directory is <scratch>/runs/sizing/<name>, which must not exist. Data: AOS_CH14_DATA_300W and
 # AOS_CH14_DATA_300VW, by default <scratch>/data/300W and <scratch>/data/300VW (DATA_300W is a tree of
 # images with .pts beside them; DATA_300VW holds one directory per video, with vid.avi and annot/*.pts).
+# prep reads AOS_CH14_W3D, AOS_CH14_IBUG and AOS_CH14_PRIVATE (default <scratch>/data/raw/300W-3D, .../ibug,
+# .../300W) and writes AOS_CH14_300W (default <scratch>/data/300W-prep), with its report at
+# <scratch>/runs/prep/<name>.json. It needs only numpy, scipy and Pillow, so it runs on the flowkpt env if
+# that is built, otherwise on AOS_CH14_BASE_PYTHON (the tet env's python).
 # Limits: AOS_CH14_SIZING_SECONDS (default 5400) and AOS_CH14_VRAM_MIB (default 9000).
 # Before starting it checks the quiet windows again (the job may have queued). AOS_CH14_DRY_RUN=1 prints
 # the command instead of running it. Exit status: cardrun.py's for sizing, build_env.sh's for build,
@@ -65,7 +70,21 @@ case $mode in
       --data-300w "${AOS_CH14_DATA_300W:-$S/data/300W}" --data-300vw "${AOS_CH14_DATA_300VW:-$S/data/300VW}"
       --vram-limit-mib "$vram" --deadline $((limit - 60)) --workers 8)
     ;;
-  *) echo "job: mode is build or sizing" >&2; exit 2 ;;
+  prep)
+    (( $# == 0 )) || { echo "job: prep takes no arguments" >&2; exit 2; }
+    limit=${AOS_CH14_PREP_SECONDS:-1800}
+    window $((limit + kill_after))
+    py=$S/envs/flowkpt/bin/python
+    [[ -x $py ]] || py=${AOS_CH14_BASE_PYTHON:-}
+    [[ -n ${AOS_CH14_DRY_RUN:-} || -x $py ]] || { echo "job: prep needs the flowkpt env or AOS_CH14_BASE_PYTHON" >&2; exit 2; }
+    report=$S/runs/prep/$name.json
+    [[ -e $report ]] && { echo "job: $report exists" >&2; exit 2; }
+    [[ -n ${AOS_CH14_DRY_RUN:-} ]] || mkdir -p "$S/runs/prep"
+    cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -I "$ch14/hidden/prep_300w.py"
+      --w3d "${AOS_CH14_W3D:-$S/data/raw/300W-3D}" --ibug "${AOS_CH14_IBUG:-$S/data/raw/ibug}"
+      --private "${AOS_CH14_PRIVATE:-$S/data/raw/300W}" --out "${AOS_CH14_300W:-$S/data/300W-prep}" --report "$report")
+    ;;
+  *) echo "job: mode is build, sizing or prep" >&2; exit 2 ;;
 esac
 if [[ -n ${AOS_CH14_DRY_RUN:-} ]]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
 exec "${cmd[@]}"

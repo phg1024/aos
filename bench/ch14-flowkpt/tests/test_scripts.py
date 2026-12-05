@@ -82,6 +82,19 @@ class ScriptTest(unittest.TestCase):
         self.assertIn("env/build_env.sh dino", r.stdout)
         self.assertEqual(self.job("b1", "build", "everything").returncode, 2)
 
+    def test_prep_runs_the_converter_on_a_python_with_scipy(self):
+        r = self.job("p1", "prep", AOS_CH14_BASE_PYTHON="/x/envs/tet/bin/python", AOS_CH14_W3D="/raw/w3d")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for part in ("/x/envs/tet/bin/python -I", "hidden/prep_300w.py", "--w3d /raw/w3d", "/data/raw/ibug",
+                     "/data/raw/300W ", "/data/300W-prep", "/runs/prep/p1.json"):
+            self.assertIn(part, r.stdout)
+        r = self.submit("p1", "prep", AOS_CH14_BASE_PYTHON="/x/envs/tet/bin/python")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("num-gpus", r.stdout)
+        self.assertIn("AOS_CH14_BASE_PYTHON=/x/envs/tet/bin/python", r.stdout)
+        self.assertIn("job.sh p1 prep", r.stdout)
+        self.assertEqual(self.submit("p1", "prep", AOS_CH14_W3D="relative/path").returncode, 2)
+
     def test_submit_sizing_takes_the_card(self):
         r = self.submit("s1a", "sizing")
         self.assertEqual(r.returncode, 0, r.stderr)

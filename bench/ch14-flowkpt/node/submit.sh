@@ -3,6 +3,7 @@
 #   submit.sh <name> build flowkpt    the env (a CPU job; downloads from PyPI: the user approves first)
 #   submit.sh <name> build dino       DINOv2-base at the pinned revision (a CPU job; downloads from Hugging Face)
 #   submit.sh <name> sizing           sizing.py on the card (data and the build first)
+#   submit.sh <name> prep             hidden/prep_300w.py, a CPU job: the IBUG check and the 300-W tree
 # Needs AOS_RAY, AOS_RAY_ADDRESS, AOS_RAY_RESOURCES (vram_mib 8500 and one host_* of 0.001, as Chapter 13)
 # and AOS_CH14_SCRATCH; build flowkpt also AOS_CH14_BASE_PYTHON (the tet env's python on the node);
 # sizing also AOS_GPU_NAME. The submission id is ch14-s1-<mode>-<name>. sizing takes the whole card (one GPU,
@@ -50,7 +51,17 @@ case $mode in
     span=$(( sizing_limit + 30 + kill_after + margin ))
     resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES)
     entry+=(AOS_GPU_NAME=$AOS_GPU_NAME AOS_CH14_SIZING_SECONDS=$sizing_limit AOS_CH14_VRAM_MIB=$vram) ;;
-  *) echo "submit: mode is build or sizing" >&2; exit 2 ;;
+  prep)
+    (( $# == 0 )) || { echo "submit: prep takes no arguments" >&2; exit 2; }
+    span=$(( 1800 + kill_after + margin ))
+    resources=(--entrypoint-num-cpus 2 --entrypoint-resources $host_only)
+    memory=4294967296
+    for var in AOS_CH14_BASE_PYTHON AOS_CH14_W3D AOS_CH14_IBUG AOS_CH14_PRIVATE AOS_CH14_300W; do
+      [[ -z ${(P)var:-} ]] && continue
+      [[ ${(P)var} =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: $var must be a plain absolute path" >&2; exit 2; }
+      entry+=($var=${(P)var})
+    done ;;
+  *) echo "submit: mode is build, sizing or prep" >&2; exit 2 ;;
 esac
 planned=$(python3 -I $repo/bench/tet-campaign/node/windows.py --seconds $span ${AOS_CH14_NOW:+--now} ${AOS_CH14_NOW:-} 2>&1) ||
   { echo "submit: a $span s job fits between no two quiet windows" >&2; exit 3; }
