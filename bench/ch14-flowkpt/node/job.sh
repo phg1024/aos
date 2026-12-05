@@ -4,6 +4,7 @@
 #   job.sh <name> build flowkpt|dino   env/build_env.sh in a CPU job (it downloads: the user approves first)
 #   job.sh <name> sizing               sizing/sizing.py on the card, under sizing/cardrun.py's NVML cap
 #   job.sh <name> campaign NAME ROUNDS campaign/campaign.sh for one arm's campaign (live or scripted), with the card resolved
+#   job.sh <name> preflight SET [CASE ...]  campaign/preflight.py: scripted rounds of both arms on the card (no key)
 #   job.sh <name> unpack               node/unpack.py in a CPU job: the sha-checked archives into <scratch>/data
 #   job.sh <name> prep                 hidden/prep_300w.py in a CPU job: the IBUG check, then the 300-W tree
 #   job.sh <name> frames               hidden/place_frames.py --extract in a CPU job: every annotated 300-VW frame
@@ -141,6 +142,16 @@ case $mode in
     # The driver checks each round's span against the windows itself; here the whole job's first round only.
     cmd=(env AOS_CH14_UUID="$uuid" bash "$ch14/campaign/campaign.sh" "$1" "$2")
     ;;
+  preflight)
+    (( $# >= 1 )) || { echo "job: preflight takes a set name and optionally cases" >&2; exit 2; }
+    : "${AOS_GPU_NAME:?AOS_GPU_NAME is part of the name of the card}"
+    : "${AOS_BIN:?AOS_BIN is the aos binary}"
+    resolve_card
+    set_name=$1; shift
+    cases=(); for c in "$@"; do cases+=(--case "$c"); done
+    cmd=(env AOS_CH14_UUID="$uuid" python3 -I -B "$ch14/campaign/preflight.py" --scratch "$S" --set "$set_name"
+      --out "$S/runs/preflight/$set_name" ${cases[@]+"${cases[@]}"})
+    ;;
   unpack)
     (( $# == 0 )) || { echo "job: unpack takes no arguments" >&2; exit 2; }
     limit=${AOS_CH14_UNPACK_SECONDS:-3600}
@@ -148,7 +159,7 @@ case $mode in
     cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" python3 -I -B "$ch14/node/unpack.py"
       --raw "$S/data/raw" --sums "${AOS_CH14_RAW_SUMS:-$ch14/node/raw.sha256}" --data "$S/data")
     ;;
-  *) echo "job: mode is build, sizing, prep, place, unpack, frames or campaign" >&2; exit 2 ;;
+  *) echo "job: mode is build, sizing, prep, place, unpack, frames, campaign or preflight" >&2; exit 2 ;;
 esac
 if [[ -n ${AOS_CH14_DRY_RUN:-} ]]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
 exec "${cmd[@]}"

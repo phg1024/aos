@@ -67,6 +67,12 @@ All are Ray jobs submitted with `node/submit.sh <name> <mode>`, after `node/sync
 5. `place`: `hidden/place.py`. It builds the agents' linked data tree and `<S>/hidden` (S2), with
    extra.zip's exclusions.
 6. `sizing`: on `start/`.
+7. `frames`: the jpg frames, linked into the agents' and the hidden trees, and the gate's inputs cut from them.
+8. `preflight SET`: `campaign/preflight.py`, scripted rounds of both arms through the driver on the card,
+   with no model key.
+9. `campaign NAME ROUNDS`: `campaign/campaign.sh`, one arm's campaign. The round and campaign budgets are
+   parameters (`AOS_CH14_*`) until the user sets them. The hidden gate (`campaign/gate.py`) runs after aos
+   in every round, the same way for both arms.
 
 ## Sizing (what Eval runs)
 

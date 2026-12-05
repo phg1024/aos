@@ -164,6 +164,17 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("KEY_FILE", r.stdout)
 
+    def test_preflight(self):
+        r = self.job("p1", "preflight", "s1", "a-clean", "b-clean", AOS_BIN="/x/aos")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for part in ("AOS_CH14_UUID=GPU-0123abcd-0000", "campaign/preflight.py --scratch", "--set s1",
+                     "/runs/preflight/s1", "--case a-clean --case b-clean"):
+            self.assertIn(part, r.stdout)
+        r = self.submit("p1", "preflight", "s1", AOS_BIN="/x/aos")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("job.sh p1 preflight s1", r.stdout)
+        self.assertEqual(self.submit("p1", "preflight", "s1").returncode, 2, "needs AOS_BIN")
+
     def test_submit_sizing_takes_the_card(self):
         r = self.submit("s1a", "sizing")
         self.assertEqual(r.returncode, 0, r.stderr)

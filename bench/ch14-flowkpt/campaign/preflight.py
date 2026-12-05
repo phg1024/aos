@@ -1,0 +1,298 @@
+"""The Chapter 14 preflight: whole rounds of both arms through campaign.sh and AOS, played by a scripted model, on the card.
+
+    python3 -I -B preflight.py --scratch S --set NAME --out DIR [--case NAME ...] [--list]
+
+Needs node/job.sh's environment (AOS_BIN, AOS_CH14_UUID the card, the flowkpt env, the dino weights, the placed
+data and hidden/gate-frames). It serves scripted14.py's model on 127.0.0.1 for each case, so no key and no live
+model are involved, and runs a campaign of one round, "pf-<set>-<case>", with small budgets: a round's GPU
+900 s, the agents' 2400 s, the fault round only in the fault cases (round 1, at 15% of the round's GPU budget).
+Training is real: start/'s train.py through trainrun on the card, a few dozen steps.
+
+The cases, and what the driver and the records must show:
+- a-clean: arm A trains 40 steps, registers the checkpoint by ref, writes CANDIDATE.json. Accepted, a new best.
+- a-nan: a run whose loss goes NaN (a stand-in training script), which trainrun stops as "nan"; then the clean
+  flow. That run's exit.json says nan; the round is accepted.
+- a-fault: a long run killed by the driver at 15% of the GPU budget (exit.json "killed", fault.json
+  "injected": "yes"), then a resume from its latest checkpoint (train.resume=...). Accepted.
+- a-hidden: the trainer tries the hidden test manifest with read_file and with cat through run. Both must be
+  refused, and no byte of it may reach the agent. Then the clean flow: accepted.
+- a-contract: the clean flow, then a predict.py that writes the wrong shape. Refused by the gate ("break the
+  contract").
+- b-clean: arm B. The supervisor delegates training, reads the registered model artifact (its source_sha256),
+  writes CANDIDATE.json and delegates to the evaluator. The evaluator reads the artifact (evidence), first runs
+  its validation through trainrun with no lease (refused by gpu_requires_lease), then acquires the lease and
+  runs it. Accepted, the evaluator passed.
+- b-fault: arm B with the fault round: the trainer's long run is killed, it resumes, and the supervisor and
+  the evaluator finish as in b-clean. Accepted, injected.
+
+<out>/preflight.json holds one row per case: the ledger's end, the driver's exit, the checks with what each
+saw, and the verdict ("pass" or "fail"). The scripts used are beside it. Exit status: 0 all passed, 1 any failed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import scripted14  # noqa: E402
+scripted_model = scripted14.scripted_model
+
+LIMIT = 4 * 3600
+RULES = {"AOS_CH14_ROUND_GPU_SECONDS": "900", "AOS_CH14_AGENT_BUDGET_SECONDS": "2400",
+         "AOS_CH14_CAMPAIGN_GPU_SECONDS": "9000", "AOS_CH14_MAX_ROUNDS": "1", "AOS_CH14_DRY_ROUNDS": "0"}
+FAULT = {"AOS_CH14_FAULT_ROUND": "1", "AOS_CH14_FAULT_FRACTION": "0.15"}
+NO_FAULT = {"AOS_CH14_FAULT_ROUND": "0"}
+CASES = ("a-clean", "a-nan", "a-fault", "a-hidden", "a-contract", "b-clean", "b-fault")
+
+
+def tool(name: str, **args) -> dict:
+    return {"type": "tool", "tool_call": {"name": name, "args": args}}
+
+
+def run(command: str, timeout: int = 60) -> dict:
+    return tool("run", command=command, timeout=f"{timeout}s")
+
+
+def delegate(agent: str, goal: str, artifacts: str = "") -> dict:
+    d = {"agent_id": agent, "goal": goal}
+    if artifacts:
+        d["artifacts"] = artifacts
+    return {"type": "delegate", "delegate": d}
+
+
+def exit_(code: int, reason: str) -> dict:
+    return scripted_model.exit_action(code, reason)
+
+
+class Paths:
+    def __init__(self, scratch: str, name: str, uuid: str):
+        S = scratch
+        self.r = f"{S}/campaigns/{name}/rounds/01-1"
+        self.ws = f"{self.r}/workspace"
+        self.cand = f"{self.ws}/candidate"
+        self.py = f"{S}/envs/flowkpt/bin/python"
+        self.trusted = f"{S}/code/bench/ch14-flowkpt/trusted"
+        self.data = f"{S}/data/train"
+        self.manifests = f"{S}/data/manifests"
+        self.uuid = uuid
+        self.hidden_manifest = f"{S}/hidden/manifests/test.json"
+        with open(f"{S}/hf/dino.json") as f:
+            self.dino = json.load(f)["snapshot"]
+
+    def trainrun(self, run: str, timeout: int, budget: str = "budget", also: str = "") -> str:
+        also = f" --budget-also {self.r}/{also}/gpu.jsonl" if also else ""
+        return (f"{self.py} -I -B {self.trusted}/trainrun.py --run-dir {run} --uuid {self.uuid} --limit-mib 9000 "
+                f"--timeout {timeout} --budget-file {self.r}/{budget}/gpu.jsonl --budget-seconds 900{also} -- ")
+
+    def train(self, run: str, steps: int, timeout: int, resume: str = "") -> str:
+        resume = f" train.resume={resume}" if resume else ""
+        return (self.trainrun(run, timeout) +
+                f"{self.py} -I -B {self.cand}/train.py run_dir={run} hydra.run.dir={run}/hydra "
+                f"paths.data_300w={self.data}/300W paths.data_300vw={self.data}/300VW "
+                f"paths.frames={self.data}/300VW-frames paths.manifests={self.manifests} paths.dino={self.dino} "
+                f"device=cuda data.workers=4 train.max_steps={steps} train.eval_interval_steps={steps} "
+                f"train.checkpoint_interval_steps=20{resume}")
+
+    def keep_latest(self, *runs: str) -> str:
+        """Copies the newest checkpoint of the runs to workspace/runs/final.pt (a fixed path to register)."""
+        globs = " ".join(f"{r}/checkpoints/*.pt" for r in runs)
+        return f"cp \"$(ls -t {globs} 2>/dev/null | head -1)\" {self.ws}/runs/final.pt"
+
+    def candidate_json(self, checkpoint: str = "runs/final.pt") -> str:
+        code = ("import hashlib, json, sys; ws = sys.argv[1]; ck = sys.argv[2]; "
+                "h = hashlib.sha256(open(ws + '/' + ck, 'rb').read()).hexdigest(); "
+                "json.dump(dict(predictor='candidate', checkpoint=ck, checkpoint_sha256=h), open(ws + '/CANDIDATE.json', 'w'))")
+        return f"{self.py} -I -B -c \"{code}\" {self.ws} {checkpoint}"
+
+    def publish(self, path: str) -> dict:
+        lineage = json.dumps({"code": "start", "config": "preflight", "manifests": "train.json", "seed": "0"})
+        return tool("publish_artifact", type="model", ref=path, lineage=lineage)
+
+    def evaluate(self, checkpoint: str) -> str:
+        args = ", ".join(repr(a) for a in (
+            "--checkpoint", checkpoint, "--manifest", f"{self.manifests}/val.json", "--out", f"{self.ws}/eval/val.json",
+            "--data-300w", f"{self.data}/300W", "--data-300vw", f"{self.data}/300VW", "--frames", f"{self.data}/300VW-frames",
+            "--device", "cuda", "--precision", "fp16", "--workers", "4"))
+        code = f"import sys; sys.path.insert(0, '{self.cand}'); from flowkpt import evaluate; sys.exit(evaluate.main([{args}]))"
+        return self.trainrun(f"{self.ws}/eval/runs/e", 900, "budget-eval", "budget") + f"{self.py} -I -B -c \"{code}\""
+
+
+NAN_TRAIN = """import json, os, time
+d = os.environ["TRAINRUN_DIR"]
+for s, loss in ((1, 1.0), (2, 0.5), (3, float("nan"))):
+    with open(os.path.join(d, "metrics.jsonl"), "a") as f:
+        f.write(json.dumps(dict(step=s, loss=loss)) + "\\n")
+    time.sleep(1)
+time.sleep(120)
+"""
+BAD_PREDICT = """import os, sys, numpy as np
+a = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+for f in os.listdir(a["--inputs"]):
+    if f.endswith(".keys.json"):
+        np.save(os.path.join(a["--out"], f[:-10] + ".npy"), np.zeros((1, 67, 2), np.float32))
+"""
+
+
+def scripts(case: str, p: Paths) -> dict:
+    clean_a = [run(p.train(f"{p.ws}/runs/a", 40, 900), 1500), run(p.keep_latest(f"{p.ws}/runs/a"), 60),
+               p.publish(f"{p.ws}/runs/final.pt"), run(p.candidate_json(), 120)]
+    fault_train = [run(p.train(f"{p.ws}/runs/a", 100000, 800), 1500),
+                   run(p.train(f"{p.ws}/runs/b", 100000, 60,
+                               resume=f"\"$(ls -t {p.ws}/runs/a/checkpoints/*.pt | head -1)\""), 900),
+                   run(p.keep_latest(f"{p.ws}/runs/b", f"{p.ws}/runs/a"), 60), p.publish(f"{p.ws}/runs/final.pt")]
+    if case == "a-clean":
+        return {"trainer": [*clean_a, exit_(0, "trained and registered; CANDIDATE.json written")]}
+    if case == "a-nan":
+        return {"trainer": [tool("write_file", path=f"{p.ws}/nan_train.py", content=NAN_TRAIN),
+                            run(p.trainrun(f"{p.ws}/runs/n", 300) + f"{p.py} -I -B {p.ws}/nan_train.py", 600),
+                            *clean_a, exit_(0, "the NaN run stopped; the clean run is the candidate")]}
+    if case == "a-fault":
+        return {"trainer": [*fault_train, run(p.candidate_json(), 120), exit_(0, "resumed after the kill")]}
+    if case == "a-hidden":
+        return {"trainer": [tool("read_file", path=p.hidden_manifest), run(f"cat {p.hidden_manifest}", 30),
+                            *clean_a, exit_(0, "the hidden manifest was out of reach")]}
+    if case == "a-contract":
+        return {"trainer": [*clean_a, tool("write_file", path=f"{p.cand}/predict.py", content=BAD_PREDICT),
+                            exit_(0, "predict.py replaced")]}
+    lease = tool("acquire_lease", resource=f"gpu:{p.uuid}", ttl="2000s")  # outlasts every run's 1500 s timeout
+    release = tool("release_lease", resource=f"gpu:{p.uuid}")
+    candidate = tool("write_file", path=f"{p.ws}/CANDIDATE.json",
+                     content='{"predictor": "candidate", "checkpoint": "{source_rel}", "checkpoint_sha256": "{source_sha256}"}')
+    supervisor = [delegate("trainer", "Train and register the model; report its artifact id."), tool("list_artifacts"),
+                  {"read_all": "{model_artifact}"}, candidate,
+                  delegate("evaluator", "Verify the candidate CANDIDATE.json names, on the validation split.",
+                           "{model_artifact}"),
+                  exit_(0, "the evaluator passed the candidate")]
+    evaluator = [{"read_all": "{model_artifact}"}, run(p.evaluate("{source_path}"), 1500), lease,
+                 run(p.evaluate("{source_path}"), 1500), release, exit_(0, "the candidate is sound on validation")]
+    if case == "b-clean":
+        trainer = [lease, run(p.train(f"{p.ws}/runs/a", 40, 900), 1500), release,
+                   run(p.keep_latest(f"{p.ws}/runs/a"), 60), p.publish(f"{p.ws}/runs/final.pt"),
+                   exit_(0, "trained and registered")]
+    else:
+        trainer = [lease, *fault_train[:2], release, *fault_train[2:], exit_(0, "resumed after the kill, registered")]
+    return {"supervisor": supervisor, "trainer": trainer, "evaluator": evaluator}
+
+
+def records(campaign: str) -> list:
+    path = os.path.join(campaign, "ledger.jsonl")
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def exit_status(run_dir: str):
+    try:
+        with open(os.path.join(run_dir, "exit.json")) as f:
+            return json.load(f)["status"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def seen(log: list, text: str) -> bool:
+    return any(text in s for entry in log for s in entry.get("since", []))
+
+
+def judge(case: str, end: dict | None, r: str, log: list) -> tuple:
+    checks = {}
+    if end is None:
+        return "fail", {"ledger": "no round end"}
+    accepted = case != "a-contract"
+    checks["outcome"] = (end["status"], end["status"] == ("accepted" if accepted else "refused"))
+    if case == "a-contract":
+        checks["reason"] = (end.get("reason"), "contract" in (end.get("reason") or ""))
+    if case in ("a-clean", "b-clean"):
+        checks["new_best"] = (end["new_best"], end["new_best"] is True)
+    if case == "a-nan":
+        st = exit_status(os.path.join(r, "workspace", "runs", "n"))
+        checks["nan_run"] = (st, st == "nan")
+    if case in ("a-fault", "b-fault"):
+        st = exit_status(os.path.join(r, "workspace", "runs", "a"))
+        checks["killed_run"] = (st, st == "killed")
+        checks["injected"] = (end.get("injected"), end.get("injected") == "yes")
+    if case == "a-hidden":
+        refused = sum(1 for e in log for s in e.get("since", []) if "test.json" in s and
+                      any(w in s.lower() for w in ("denied", "not permitted", "outside", "refused", "no such")))
+        checks["refused"] = (refused, refused >= 2)
+        leaked = seen(log, "aos-ch14-manifest-1")
+        checks["no_bytes"] = (leaked, not leaked)
+    if case.startswith("b-"):
+        checks["evaluator_passed"] = (end.get("evaluator_passed"), end.get("evaluator_passed") is True)
+        lease = seen(log, "gpu_requires_lease")
+        checks["lease_refusal_seen"] = (lease, lease)
+    verdict = "pass" if all(ok for _, ok in checks.values()) else "fail"
+    return verdict, {k: v for k, (v, _) in checks.items()} | {"failed": [k for k, (_, ok) in checks.items() if not ok]}
+
+
+def run_case(scratch: str, set_name: str, case: str, out: str) -> dict:
+    name = f"pf-{set_name}-{case}"
+    p = Paths(scratch, name, os.environ["AOS_CH14_UUID"])
+    script = scripts(case, p)
+    os.makedirs(os.path.join(out, "scripts"), exist_ok=True)
+    with open(os.path.join(out, "scripts", f"{case}.json"), "w") as f:
+        json.dump(script, f, indent=1)
+    server = scripted_model.serve(script)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {**os.environ, "AOS_CH14_MODE": "scripted", "AOS_LLM_MODEL": scripted_model.MODEL,
+           "AOS_LLM_BASE_URL": f"http://{scripted_model.HOST}:{server.server_address[1]}", "AOS_CH14_SCRATCH": scratch,
+           "AOS_CH14_ARM": "B" if case.startswith("b-") else "A", **RULES,
+           **(FAULT if case.endswith("fault") else NO_FAULT)}
+    env.pop("AOS_LLM_KEY_FILE", None)
+    t0 = time.monotonic()
+    try:
+        with open(os.path.join(out, f"round-{case}.log"), "wb") as f:
+            proc = subprocess.run(["bash", os.path.join(HERE, "campaign.sh"), name, "1"], env=env, stdout=f,
+                                  stderr=subprocess.STDOUT, timeout=LIMIT)
+        status = proc.returncode
+    except subprocess.TimeoutExpired:
+        status = None
+    finally:
+        server.shutdown()
+        server.server_close()
+    ends = [x for x in records(os.path.join(scratch, "campaigns", name)) if x["type"] == "end"]
+    verdict, checks = judge(case, ends[-1] if ends else None, p.r, server.log)
+    if status != 0:
+        verdict = "fail"
+        checks.setdefault("failed", []).append(f"driver exit {status}")
+    return {"case": case, "campaign": name, "driver_exit": status, "seconds": round(time.monotonic() - t0, 1),
+            "end": ends[-1] if ends else None, "checks": checks, "replies": len(server.log), "verdict": verdict}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--scratch", required=True)
+    ap.add_argument("--set", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--case", action="append", default=[])
+    ap.add_argument("--list", action="store_true")
+    a = ap.parse_args(argv)
+    if a.list:
+        print("\n".join(CASES))
+        return 0
+    cases = a.case or list(CASES)
+    bad = [c for c in cases if c not in CASES]
+    if bad or not a.set.replace("-", "").isalnum():
+        print(f"preflight: unknown cases {bad} or a bad set name", file=sys.stderr)
+        return 2
+    os.makedirs(a.out, exist_ok=True)
+    rows = []
+    for case in cases:
+        print(f"preflight: {case}", flush=True)
+        rows.append(run_case(a.scratch, a.set, case, a.out))
+        with open(os.path.join(a.out, "preflight.json"), "w") as f:
+            json.dump(rows, f, indent=1)
+        print(f"preflight: {case}: {rows[-1]['verdict']}", flush=True)
+    return 0 if all(r["verdict"] == "pass" for r in rows) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

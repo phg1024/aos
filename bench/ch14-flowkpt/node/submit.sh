@@ -7,6 +7,7 @@
 #                                     AOS_LLM_MODEL and AOS_LLM_KEY_FILE (the key's file path, never the key), or
 #                                     AOS_CH14_MODE=scripted; AOS_CH14_AGENT_BUDGET_SECONDS (the window span); and, for a
 #                                     new campaign, AOS_CH14_ARM and the budgets campaign.sh lists. All are passed on.
+#   submit.sh <name> preflight SET [CASE ...]   campaign/preflight.py on the card: scripted rounds of both arms, with AOS_BIN
 #   submit.sh <name> frames           hidden/place_frames.py --extract, a CPU job: jpg frames, linked into the trees
 #   submit.sh <name> unpack           node/unpack.py, a CPU job: the sha-checked archives into <scratch>/data
 #   submit.sh <name> prep             hidden/prep_300w.py, a CPU job: the IBUG check and the 300-W tree
@@ -103,6 +104,15 @@ case $mode in
     done
     span=$(( AOS_CH14_AGENT_BUDGET_SECONDS + 300 + kill_after + 3600 + 600 + margin ))
     resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES) ;;
+  preflight)
+    (( $# >= 1 )) || { echo "submit: preflight takes a set name and optionally cases" >&2; exit 2; }
+    for c in $@; do [[ $c =~ '^[a-z0-9][a-z0-9-]{0,40}$' ]] || { echo "submit: bad preflight argument: $c" >&2; exit 2; }; done
+    [[ ${AOS_GPU_NAME:-} =~ '^[A-Za-z0-9._-]+$' ]] || { echo "submit: preflight needs AOS_GPU_NAME" >&2; exit 2; }
+    [[ ${AOS_BIN:-} =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: preflight needs AOS_BIN, a plain absolute path" >&2; exit 2; }
+    entry+=(AOS_GPU_NAME=$AOS_GPU_NAME AOS_BIN=$AOS_BIN)
+    # Seven scripted rounds of up to an hour each, run one after another; campaign.sh checks each round's window.
+    span=$(( 2400 + 300 + kill_after + 3600 + 600 + margin ))
+    resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES) ;;
   frames)
     (( $# == 0 )) || { echo "submit: frames takes no arguments" >&2; exit 2; }
     span=$(( 7200 + kill_after + margin ))
@@ -122,7 +132,7 @@ case $mode in
       [[ $AOS_CH14_RAW_SUMS =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: AOS_CH14_RAW_SUMS must be a plain absolute path" >&2; exit 2; }
       entry+=(AOS_CH14_RAW_SUMS=$AOS_CH14_RAW_SUMS)
     fi ;;
-  *) echo "submit: mode is build, sizing, prep, place, unpack, frames or campaign" >&2; exit 2 ;;
+  *) echo "submit: mode is build, sizing, prep, place, unpack, frames, campaign or preflight" >&2; exit 2 ;;
 esac
 planned=$(python3 -I $repo/bench/tet-campaign/node/windows.py --seconds $span ${AOS_CH14_NOW:+--now} ${AOS_CH14_NOW:-} 2>&1) ||
   { echo "submit: a $span s job fits between no two quiet windows" >&2; exit 3; }
