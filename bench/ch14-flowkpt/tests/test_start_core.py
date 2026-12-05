@@ -285,7 +285,7 @@ class ConfigTest(unittest.TestCase):
             for n in names:
                 if n.endswith((".py", ".yaml", ".md")):
                     with open(os.path.join(dirpath, n)) as f:
-                        text = f.read()
+                        text = f.read().replace("<S>/", "<S>")  # the scratch placeholder in the docs is no machine path
                     for b in bad:
                         self.assertNotIn(b, text, os.path.join(dirpath, n))
 

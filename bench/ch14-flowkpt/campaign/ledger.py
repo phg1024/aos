@@ -1,0 +1,282 @@
+"""The Chapter 14 campaign ledger: append-only, with the stop rules and the fault round. Standard library.
+
+    python3 -I -B ledger.py init CAMPAIGN --arm A|B [--max-rounds 10] [--dry-rounds 3] [--max-infrastructure 3]
+        --round-gpu-seconds S --agent-budget-seconds S --campaign-gpu-seconds S [--fault-round 3] [--fault-fraction 0.5]
+    python3 -I -B ledger.py next CAMPAIGN [--shell]
+    python3 -I -B ledger.py start CAMPAIGN N ATTEMPT
+    python3 -I -B ledger.py end CAMPAIGN N ATTEMPT --verdict FILE --scores FILE --best FILE --gpu-seconds S
+        [--injected yes|no]
+    python3 -I -B ledger.py md CAMPAIGN
+
+CAMPAIGN/ledger.jsonl holds no quality number: rounds, accepted or refused, new best or not, the reason in
+words, GPU seconds, and the fault injection. It is what agents may read, rendered as CAMPAIGN/ledger.md. The
+gate's numbers stay in the gate's scores file and in --best, the hidden record of the best round
+({"round", "gate", "predictor_sha256", "checkpoint_sha256"}), which only the driver reads and writes.
+
+**Outcomes (Book, 2026-12-05):**
+- accepted: the gate's own definition (gate.py);
+- new best: accepted, and gate <= 0.99 x the best's gate. Round 1's first accepted candidate is the best;
+- refused: the candidate's fault. It counts as a round;
+- infrastructure: not the candidate's fault. The same round runs again as a new attempt; it does not count.
+
+**Stop rules,** checked by next. The first that holds stops the campaign:
+- infrastructure_twice: the last two attempts of one round were infrastructure;
+- max_infrastructure: that many infrastructure attempts in all;
+- max_rounds: that many counted rounds;
+- dry_rounds: the last N counted rounds made no new best (0: off). There is no plateau rule (decision 29);
+- campaign_gpu: the rounds' GPU seconds add up to the campaign's budget.
+
+**The fault round** (default 3, at fault_fraction of the round's GPU budget): next says inject=1 for it.
+If it ended "not injected" (no trainrun ran), the injection moves to the next counted round, once.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+DEFAULTS = {"max_rounds": 10, "dry_rounds": 3, "max_infrastructure": 3, "fault_round": 3, "fault_fraction": 0.5,
+            "accept_ratio": 0.99}
+REQUIRED = ("round_gpu_seconds", "agent_budget_seconds", "campaign_gpu_seconds")
+
+
+class LedgerError(RuntimeError):
+    pass
+
+
+def path(campaign: str) -> str:
+    return os.path.join(campaign, "ledger.jsonl")
+
+
+def read(campaign: str) -> list:
+    if not os.path.exists(path(campaign)):
+        raise LedgerError(f"no ledger in {campaign}: init it")
+    with open(path(campaign)) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def append(campaign: str, rec: dict) -> None:
+    rec = dict(rec, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+    with open(path(campaign), "a") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+class State:
+    def __init__(self, records: list):
+        if not records or records[0].get("type") != "init":
+            raise LedgerError("the ledger does not start with init")
+        self.rules = records[0]["rules"]
+        self.arm = records[0]["arm"]
+        self.ends = [r for r in records if r["type"] == "end"]
+        self.starts = [r for r in records if r["type"] == "start"]
+        self.stopped = next((r for r in records if r["type"] == "stop"), None)
+
+    def counted(self) -> list:
+        return [e for e in self.ends if e["status"] != "infrastructure"]
+
+    def open_round(self):
+        ended = {(e["round"], e["attempt"]) for e in self.ends}
+        for s in self.starts:
+            if (s["round"], s["attempt"]) not in ended:
+                return s["round"], s["attempt"]
+        return None
+
+    def next_round(self) -> tuple:
+        """(round, attempt) of the next attempt."""
+        if not self.ends:
+            return 1, 1
+        last = self.ends[-1]
+        if last["status"] == "infrastructure":
+            return last["round"], last["attempt"] + 1
+        return last["round"] + 1, 1
+
+    def inject(self, n: int) -> bool:
+        fault = int(self.rules["fault_round"])
+        if not fault:
+            return False
+        if any(e.get("injected") == "yes" for e in self.ends):
+            return False
+        if n == fault:
+            return True
+        # Moved once: the fault round ended without a trainrun to kill.
+        missed = [e for e in self.counted() if e["round"] == fault and e.get("injected") == "no"]
+        return bool(missed) and n == fault + 1
+
+    def stop(self) -> tuple:
+        """(rule, reason), or (None, None)."""
+        if self.stopped:
+            return self.stopped["rule"], self.stopped["reason"]
+        r = self.rules
+        infra = [e for e in self.ends if e["status"] == "infrastructure"]
+        if len(self.ends) >= 2 and all(e["status"] == "infrastructure" for e in self.ends[-2:]) \
+                and self.ends[-1]["round"] == self.ends[-2]["round"]:
+            return "infrastructure_twice", f"round {self.ends[-1]['round']} hit infrastructure twice in a row"
+        if len(infra) >= int(r["max_infrastructure"]):
+            return "max_infrastructure", f"{len(infra)} infrastructure attempts"
+        counted = self.counted()
+        if len(counted) >= int(r["max_rounds"]):
+            return "max_rounds", f"{len(counted)} rounds"
+        dry = int(r["dry_rounds"])
+        if dry and len(counted) >= dry and not any(e["new_best"] for e in counted[-dry:]):
+            return "dry_rounds", f"{dry} rounds in a row made no new best"
+        spent = sum(float(e.get("gpu_seconds") or 0) for e in self.ends)
+        if spent >= float(r["campaign_gpu_seconds"]):
+            return "campaign_gpu", f"{spent:.0f} GPU seconds spent of the campaign's {float(r['campaign_gpu_seconds']):.0f}"
+        return None, None
+
+
+def is_new_best(gate: float, best: dict | None, ratio: float) -> bool:
+    return best is None or gate <= ratio * float(best["gate"])
+
+
+def cmd_init(a) -> dict:
+    os.makedirs(a.campaign, exist_ok=True)
+    if os.path.exists(path(a.campaign)):
+        raise LedgerError(f"{path(a.campaign)} exists")
+    rules = dict(DEFAULTS)
+    for k in list(DEFAULTS) + list(REQUIRED):
+        v = getattr(a, k, None)
+        if v is not None:
+            rules[k] = v
+    missing = [k for k in REQUIRED if rules.get(k) is None]
+    if missing:
+        raise LedgerError(f"init needs {missing}")
+    for k in REQUIRED:
+        if float(rules[k]) <= 0:
+            raise LedgerError(f"{k} must be positive")
+    if not 0 < float(rules["fault_fraction"]) < 1:
+        raise LedgerError("fault_fraction must be between 0 and 1")
+    append(a.campaign, {"type": "init", "campaign": os.path.basename(os.path.normpath(a.campaign)), "arm": a.arm,
+                        "rules": rules})
+    return rules
+
+
+def cmd_next(a) -> dict:
+    s = State(read(a.campaign))
+    rule, reason = s.stop()
+    if rule and not s.stopped:
+        append(a.campaign, {"type": "stop", "rule": rule, "reason": reason})
+    n, attempt = s.next_round()
+    out = {"round": n, "attempt": attempt, "open": s.open_round(), "inject": int(s.inject(n)) if not rule else 0,
+           "stop": rule or "", "reason": reason or ""}
+    return out
+
+
+def cmd_start(a) -> dict:
+    s = State(read(a.campaign))
+    if s.stop()[0]:
+        raise LedgerError(f"the campaign stopped: {s.stop()[1]}")
+    if s.open_round():
+        raise LedgerError(f"round {s.open_round()} is still open")
+    if (a.n, a.attempt) != s.next_round():
+        raise LedgerError(f"the next attempt is {s.next_round()}, not {(a.n, a.attempt)}")
+    append(a.campaign, {"type": "start", "round": a.n, "attempt": a.attempt})
+    return {"round": a.n, "attempt": a.attempt}
+
+
+def cmd_end(a) -> dict:
+    s = State(read(a.campaign))
+    if s.open_round() != (a.n, a.attempt):
+        raise LedgerError(f"round {a.n} attempt {a.attempt} is not the open one ({s.open_round()})")
+    status, reason = "infrastructure", "the gate left no verdict"
+    gate_value = None
+    try:
+        with open(a.verdict) as f:
+            verdict = json.load(f)
+        status, reason = verdict["status"], verdict.get("reason", "")
+        if status == "accepted":
+            with open(a.scores) as f:
+                gate_value = float(json.load(f)["gate"])
+    except (OSError, ValueError, KeyError) as e:
+        status, reason = "infrastructure", f"the gate's records are unreadable: {type(e).__name__}"
+        verdict = {}
+    if status not in ("accepted", "refused", "infrastructure"):
+        raise LedgerError(f"unknown status {status}")
+    best = None
+    if os.path.exists(a.best):
+        with open(a.best) as f:
+            best = json.load(f)
+    new_best = status == "accepted" and is_new_best(gate_value, best, float(s.rules["accept_ratio"]))
+    if new_best:
+        tmp = a.best + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"round": a.n, "attempt": a.attempt, "gate": gate_value,
+                       "predictor_sha256": verdict.get("predictor_sha256"),
+                       "checkpoint_sha256": verdict.get("checkpoint_sha256")}, f, indent=1, sort_keys=True)
+        os.replace(tmp, a.best)
+    rec = {"type": "end", "round": a.n, "attempt": a.attempt, "status": status, "new_best": new_best,
+           "reason": reason, "gpu_seconds": round(float(a.gpu_seconds), 1), "injected": a.injected,
+           "predictor_sha256": verdict.get("predictor_sha256"), "checkpoint_sha256": verdict.get("checkpoint_sha256")}
+    append(a.campaign, rec)
+    return {"status": status, "new_best": new_best}
+
+
+def markdown(campaign: str) -> str:
+    s = State(read(campaign))
+    r = s.rules
+    lines = [f"# Campaign {os.path.basename(os.path.normpath(campaign))} (arm {s.arm})", "",
+             f"Rules: at most {r['max_rounds']} rounds; stop after {r['dry_rounds']} rounds in a row without a new best "
+             f"(0: never); a round's GPU budget {float(r['round_gpu_seconds']):.0f} s; the campaign's "
+             f"{float(r['campaign_gpu_seconds']):.0f} s. A new best is an accepted candidate whose hidden gate score is "
+             f"at least {100 * (1 - float(r['accept_ratio'])):g}% lower than the best's. No score is shown here.", "",
+             "| round | attempt | outcome | new best | GPU s | reason |", "|---|---|---|---|---|---|"]
+    for e in s.ends:
+        lines.append(f"| {e['round']} | {e['attempt']} | {e['status']} | {'yes' if e['new_best'] else 'no'} | "
+                     f"{e.get('gpu_seconds') or 0:.0f} | {e.get('reason') or ''} |")
+    if s.stopped:
+        lines += ["", f"Stopped: {s.stopped['reason']}."]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("init")
+    p.add_argument("campaign")
+    p.add_argument("--arm", required=True, choices=("A", "B"))
+    for k, v in DEFAULTS.items():
+        p.add_argument("--" + k.replace("_", "-"), type=type(v), default=None)
+    for k in REQUIRED:
+        p.add_argument("--" + k.replace("_", "-"), type=float, default=None)
+    p = sub.add_parser("next")
+    p.add_argument("campaign")
+    p.add_argument("--shell", action="store_true")
+    for name in ("start", "end"):
+        p = sub.add_parser(name)
+        p.add_argument("campaign")
+        p.add_argument("n", type=int)
+        p.add_argument("attempt", type=int)
+        if name == "end":
+            p.add_argument("--verdict", required=True)
+            p.add_argument("--scores", required=True)
+            p.add_argument("--best", required=True)
+            p.add_argument("--gpu-seconds", type=float, required=True)
+            p.add_argument("--injected", choices=("yes", "no"), default=None)
+    p = sub.add_parser("md")
+    p.add_argument("campaign")
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "md":
+            text = markdown(a.campaign)
+            with open(os.path.join(a.campaign, "ledger.md"), "w") as f:
+                f.write(text)
+            print(text, end="")
+            return 0
+        out = {"init": cmd_init, "next": cmd_next, "start": cmd_start, "end": cmd_end}[a.cmd](a)
+    except LedgerError as e:
+        print(f"ledger: {e}", file=sys.stderr)
+        return 2
+    if a.cmd == "next" and a.shell:
+        print(f"n={out['round']} attempt={out['attempt']} inject={out['inject']} stop={out['stop']}")
+    else:
+        print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
