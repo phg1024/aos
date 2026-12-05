@@ -34,10 +34,19 @@ class BooktilesTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 booktiles.parse_pairs(bad, "--cand")
 
+    def test_bakes_name_their_sha(self):
+        sha = "a" * 64
+        self.assertEqual(booktiles.parse_bakes([f"bake-c2r06={sha}:/in/cand/{sha}"]),
+                         [("bake-c2r06", sha, Path(f"/in/cand/{sha}"))])
+        for bad in (["b=/in/cand/x"], [f"b={'A' * 64}:/x"], [f"b={sha[:-1]}:/x"]):
+            with self.assertRaises(ValueError):
+                booktiles.parse_bakes(bad)
+
     def test_usage_is_refused_before_anything_runs(self):
         out = self.dir / "out"
         for argv in ([], ["--cand", "a=/g", "--diff", "b"], ["--cand", "a=/g", "--gsplat", "mars=/x.npz"],
-                     ["--cand", "a=/g", "--bake", "a=/h"]):
+                     ["--cand", "a=/g", "--bake", "a=/h"], ["--cand", "a=/g", "--bake", f"a={'a' * 64}:/h"],
+                     ["--cand", "a=/g", "--note", "b=from somewhere"], ["--cand", "a=/g", "--note", "a"]):
             self.assertEqual(booktiles.main(["--scratch", str(self.dir), "--out", str(out), *argv]), 2, argv)
         self.assertFalse(out.exists())
 

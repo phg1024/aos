@@ -2,7 +2,9 @@
 
     python3 -I booktiles.py --scratch S --out DIR [--views 0,50,100]
         --cand LABEL=GATE_DIR [--cand ...]        a candidate on the artifact its gate kept
-        [--bake LABEL=GATE_DIR ...]              a candidate whose gate kept no artifact: its own prepare, run here
+        [--bake LABEL=SHA256:CANDIDATE_DIR ...]  a candidate with no gate build or artifact: checked against
+                                                 SHA256, built and prepared here
+        [--note LABEL=TEXT ...]                  where a column's candidate came from, recorded in index.json
         [--diff LABEL ...]                       |LABEL's render - reference render| x 10 as a heat map
         [--gsplat SCENE=TEST_NPZ ...]            Phase 0's gsplat renders (hqref/gsplat_renders.py's test.npz)
 
@@ -28,8 +30,13 @@ the parent times each view of the second pass. Nothing of a candidate runs in th
   build/.
   - A --cand's artifact is the one its prepare-<scene>.json kept. prepare.prepared checks the binding, the
     hash and the format, as renderqual does.
-  - A --bake's artifact comes from prepare.prepare_scene, run here on the reference model with the freeze's
-    prepare_seconds. That is the candidate's own prepare, confined, and its artifact is checked and written
+- **A --bake is a candidate tree with no gate behind it.** p2hq-c2's rounds 1 and 6 were refused before
+  their gates ran, so a post-hoc input copy of the tree is used.
+  - Its tree hash must equal SHA256, the candidate sha its manifest entry names.
+  - It is built here by build.build, the gate's build check, which is what regate.py runs: the gate's
+    confinement and fixed flags. The build goes into DIR/builds/<LABEL>.
+  - Its artifact then comes from prepare.prepare_scene, run here on the reference model with the freeze's
+    prepare_seconds. That is the candidate's own prepare, confined; its artifact is checked and written
     afresh under DIR/work-<scene>.
 
 **DIR/index.json** records, for each tile, its file and sha256 and its source: candidate sha256, build tree
@@ -65,6 +72,18 @@ def parse_pairs(specs: list, what: str) -> list:
     labels = [l for l, _ in out]
     if len(set(labels)) != len(labels):
         raise ValueError(f"{what}: a label appears twice")
+    return out
+
+
+def parse_bakes(specs: list) -> list:
+    """[(label, sha256, candidate dir)] from LABEL=SHA256:DIR."""
+    import re
+    out = []
+    for label, rest in parse_pairs(specs, "--bake"):
+        m = re.fullmatch(r"([0-9a-f]{64}):(.+)", str(rest))
+        if not m:
+            raise ValueError(f"--bake {label}: expected LABEL=SHA256:CANDIDATE_DIR")
+        out.append((label, m.group(1), Path(m.group(2))))
     return out
 
 
@@ -115,6 +134,7 @@ def main(argv=None) -> int:
     ap.add_argument("--bake", action="append", default=[])
     ap.add_argument("--diff", action="append", default=[])
     ap.add_argument("--gsplat", action="append", default=[])
+    ap.add_argument("--note", action="append", default=[])
     ap.add_argument("--scenes", default=",".join(SCENES))
     args = ap.parse_args(argv)
     X = Path(args.scratch)
@@ -122,11 +142,19 @@ def main(argv=None) -> int:
     sys.path.insert(0, str(ref_dir))
     try:
         cands = [{"label": l, "gate": g, "bake": False} for l, g in parse_pairs(args.cand, "--cand")]
-        cands += [{"label": l, "gate": g, "bake": True} for l, g in parse_pairs(args.bake, "--bake")]
+        cands += [{"label": l, "sha256": h, "candidate": d, "bake": True} for l, h, d in parse_bakes(args.bake)]
+        notes = {}
+        for spec in args.note:
+            label, _, text = spec.partition("=")
+            if not text:
+                raise ValueError(f"--note {spec!r}: expected LABEL=TEXT")
+            notes[label] = text
         gsplat = dict(parse_pairs(args.gsplat, "--gsplat"))
         labels = [c["label"] for c in cands]
         if len(set(labels)) != len(labels) or not cands:
             raise ValueError("give at least one --cand or --bake, each label once")
+        if set(notes) - set(labels):
+            raise ValueError(f"--note for an unknown label: {sorted(set(notes) - set(labels))}")
         for d in args.diff:
             if d not in labels:
                 raise ValueError(f"--diff {d}: not a --cand or --bake label")
@@ -139,6 +167,7 @@ def main(argv=None) -> int:
         return 2
     import numpy as np
 
+    import build
     import childrun
     import landlock
     import prepare
@@ -148,20 +177,40 @@ def main(argv=None) -> int:
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=False)
+    index = {"failed": []}
     for c in cands:
-        c["candidate"], c["build"] = c["gate"] / "archive" / "candidate", c["gate"] / "build"
+        if not c["bake"]:
+            c["candidate"], c["build"] = c["gate"] / "archive" / "candidate", c["gate"] / "build"
+            c["candidate_sha256"] = refcommon.tree_hash(c["candidate"])
+            c["build_tree_sha256"] = refcommon.tree_hash(c["build"])
+            continue
+        # A bake: the tree must be the candidate its manifest names, then the gate's build check builds it.
         c["candidate_sha256"] = refcommon.tree_hash(c["candidate"])
+        if c["candidate_sha256"] != c["sha256"]:
+            index["failed"].append(f"{c['label']}: {c['candidate']} hashes to {c['candidate_sha256']}, not {c['sha256']}")
+            c["broken"] = True
+            continue
+        report = build.build(c["candidate"], out / "builds" / c["label"])
+        c["build_report"] = {k: report.get(k) for k in ("passed", "reason", "candidate_sha256", "build_sha256",
+                                                          "seconds", "landlock_abi", "flags")}
+        if not report.get("passed"):
+            index["failed"].append(f"{c['label']}: the build failed: {report.get('reason')}")
+            c["broken"] = True
+            continue
+        c["build"] = out / "builds" / c["label"]
         c["build_tree_sha256"] = refcommon.tree_hash(c["build"])
     frozen = X / "frozen"
     _, values = renderqual.freeze_scenes(frozen)
     nvml = renderqual.open_nvml("cuda")
     gpu = renderqual.gpu_of("cuda")
     python = sys.executable
-    index = {"format": FORMAT, "views": views, "diff_gain": DIFF_GAIN, "freeze_sha256": values.get("sha256"),
+    index = {**index, "format": FORMAT, "views": views, "diff_gain": DIFF_GAIN, "freeze_sha256": values.get("sha256"),
              "columns": ["photo", "reference", *labels, *[f"diff-{d}" for d in args.diff], "gsplat"],
-             "candidates": [{k: c[k] for k in ("label", "bake", "candidate_sha256", "build_tree_sha256")} | {"gate": str(c["gate"])}
-                            for c in cands],
-             "scenes": {}, "failed": []}
+             "candidates": [{"label": c["label"], "own_build_and_prepare": c["bake"],
+                             "candidate_sha256": c.get("candidate_sha256"), "build_tree_sha256": c.get("build_tree_sha256"),
+                             "source": str(c["candidate"] if c["bake"] else c["gate"]), "note": notes.get(c["label"]),
+                             **({"build": c.get("build_report")} if c["bake"] else {})} for c in cands],
+             "scenes": {}}
 
     def write_index():
         (out / "index.json").write_text(json.dumps(index, indent=1, sort_keys=True) + "\n")
@@ -211,6 +260,8 @@ def main(argv=None) -> int:
         limit = prepare.max_bytes(values, scene)
         for c in cands:
             label = c["label"]
+            if c.get("broken"):
+                continue
             try:
                 if c["bake"]:
                     prep = prepare.prepare_scene(scene, mesh.resolve(), model.resolve(), c["build"].resolve(),
