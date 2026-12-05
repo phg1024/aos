@@ -42,7 +42,11 @@ def memcap_stub(lists):
                                  tree=lambda root: {root})
 
 
-LANDLOCK = types.SimpleNamespace(confine=lambda read, out, gpu: (lambda: None))
+def _confine(read, out, gpu):
+    return lambda: None
+
+
+LANDLOCK = types.SimpleNamespace(confine=_confine, rules=lambda *a, **k: [], OUTPUT=0)
 
 
 class GateTest(unittest.TestCase):
@@ -129,13 +133,59 @@ class GateTest(unittest.TestCase):
         self.assertEqual(res["status"], "refused")
         self.assertIn("leaves the workspace", public["reason"])
 
+    def test_the_predict_child_may_use_dev_shm(self):
+        calls = {}
+        fake = types.SimpleNamespace(OUTPUT=7, rules=lambda *a, **k: [("/r", 1)])
+
+        def confine(read, out, gpu):
+            calls["rules"] = fake.rules(read, out, gpu)
+            return lambda: None
+        fake.confine = confine
+        gate.confine_with_shm(fake, ["/r"], "/o", "GPU-x")
+        self.assertEqual(calls["rules"], [("/r", 1), ("/dev/shm", 7)])
+        self.assertEqual(fake.rules(), [("/r", 1)], "the grant is for that call only")
+        # Ch 13's confine() takes its grants from the module's rules() when called, which is what this relies on.
+        import inspect
+        import landlock
+        self.assertIn("granted = rules(read, out, gpu, version", inspect.getsource(landlock.confine))
+
+    def test_the_predict_child_gets_a_short_tmpdir_its_workers_can_use(self):
+        """A DataLoader's workers listen on Unix sockets in TMPDIR (torch's shm manager here, Python's resource
+        sharer on Linux). OUT/pred, this test's included, can be too long for a socket's path: the child's TMPDIR
+        is a short directory of its own, granted, and removed afterwards."""
+        seen = {}
+
+        def confine(read, out, gpu):
+            seen["rules"] = fake.rules(read, out, gpu)
+            return lambda: None
+        fake = types.SimpleNamespace(OUTPUT=7, rules=lambda *a, **k: [], confine=confine)
+        probe = ("import os, sys, torch\n"
+                 "if __name__ == '__main__':  # macOS spawns the workers, which import this file again\n"
+                 "    t = os.environ['TMPDIR']\n"
+                 "    open(os.path.join(sys.argv[sys.argv.index('--out') + 1], 'tmp.txt'), 'w').write(t)\n"
+                 "    ds = torch.utils.data.TensorDataset(torch.arange(8.0))\n"
+                 "    n = sum(len(b[0]) for b in torch.utils.data.DataLoader(ds, batch_size=2, num_workers=2))\n"
+                 "    sys.exit(5 if n == 8 else 6)\n")
+        r = self.round("tmpdir", predict_py=probe)
+        res, _, _ = self.gate(r, landlock=fake)
+        with open(os.path.join(r, "gate", "predict.stderr")) as f:
+            self.assertEqual(res["reason"], "predict exited 5", f.read()[-2000:])
+        with open(os.path.join(r, "gate", "pred", "tmp.txt")) as f:
+            tmp = f.read()
+        self.assertTrue(tmp.startswith(os.path.join(gate.SHORT_TMP, "ch14-gate.")), tmp)
+        self.assertLessEqual(len(tmp) + len("/torch-shm-dir-XXXXXX/manager.sock"), 103)
+        self.assertIn((tmp, 7), seen["rules"])
+        self.assertIn(("/dev/shm", 7), seen["rules"])
+        self.assertFalse(os.path.exists(tmp), "removed after predict")
+
     def test_infrastructure(self):
         res, _, _ = self.gate(self.round("busy"), lists=([(999999, 1 << 20)],))
         self.assertEqual(res["status"], "infrastructure")
 
         def no_landlock(read, out, gpu):
             raise RuntimeError("Landlock ABI too old")
-        res, public, _ = self.gate(self.round("nolandlock"), landlock=types.SimpleNamespace(confine=no_landlock))
+        res, public, _ = self.gate(self.round("nolandlock"),
+                                   landlock=types.SimpleNamespace(confine=no_landlock, rules=lambda *a, **k: [], OUTPUT=0))
         self.assertEqual(res["status"], "infrastructure")
         self.assertIn("Landlock", public["reason"])
 

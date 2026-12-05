@@ -132,6 +132,8 @@ Work in {WS}: the candidate in {CAND}, your runs in {RUNS}, your notes where you
                 "tools": [*READ_TOOLS, "write_file", "edit_file", "run", "publish_artifact", "list_artifacts",
                           "read_artifact", "checkpoint"],
                 "allow_gpu": [GPU],
+                # A DataLoader with workers keeps its semaphores in /dev/shm (preflight p3).
+                "allow_shm": True,
                 "max_run_seconds": gpu_seconds + 600,
             },
         }],
@@ -161,7 +163,7 @@ Your part: check the data and the splits the trainer will use (counts, landmark 
 Your part: read failed or stopped runs ({RUNS}/*/exit.json, their logs and metrics) and the evaluator's notes, find the cause, and propose what to change, in {WS}/analysis/. You cannot run anything on the card or restart a run, and you do not change the budget."""
     reads_all = [WS, BUDGET_DIR, EVAL_BUDGET_DIR, CODE, MEMCAP, ENV, BASE_ENV, DINO, DATA, MANIFESTS, BEST, PUBLIC]
     base_mounts = [*ro(*TOOLCHAIN, *DATA_MOUNTS, ("best", BEST), ("public", PUBLIC))]
-    gpu_role = {"allow_gpu": [GPU], "gpu_requires_lease": True, "max_run_seconds": gpu_seconds + 600}
+    gpu_role = {"allow_gpu": [GPU], "gpu_requires_lease": True, "allow_shm": True, "max_run_seconds": gpu_seconds + 600}
     return {
         "name": "flowkpt-round-b",
         "description": "Chapter 14, arm B: a supervisor, a data auditor, a training worker, an evaluator (the AOS "
@@ -188,7 +190,7 @@ Your part: read failed or stopped runs ({RUNS}/*/exit.json, their logs and metri
             {"id": "auditor", "max_steps": 60, "system_prompt": auditor,
              "mounts": [mount("workspace", WS), *base_mounts],
              "capabilities": {"read_paths": [WS, CODE, MEMCAP, ENV, BASE_ENV, DATA, MANIFESTS], "write_paths": [f"{WS}/audit"],
-                              "tools": [*READ_TOOLS, "write_file", "run"],
+                              "tools": [*READ_TOOLS, "write_file", "run"], "allow_shm": True,
                               # No more than the supervisor may grant (gpu_seconds + 600), whatever the budget.
                               "max_run_seconds": min(1800, gpu_seconds + 600)}},
             {"id": "trainer", "max_steps": 150, "system_prompt": trainer,

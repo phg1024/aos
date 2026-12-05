@@ -40,6 +40,13 @@ class WorkflowTest(unittest.TestCase):
         for cpu_role in ("auditor", "analyst", "supervisor"):
             self.assertNotIn("allow_gpu", roles[cpu_role]["capabilities"], cpu_role)
         self.assertNotIn("run", roles["analyst"]["capabilities"]["tools"])
+        # Every role that may run a DataLoader with workers has /dev/shm (preflight p3); the others do not.
+        self.assertTrue(a["agents"][0]["capabilities"]["allow_shm"])
+        for role in ("trainer", "evaluator", "auditor"):
+            self.assertTrue(roles[role]["capabilities"].get("allow_shm"), role)
+        for role in ("supervisor", "analyst"):
+            self.assertNotIn("allow_shm", roles[role]["capabilities"], role)
+        self.assertTrue(roles["supervisor"]["delegable"]["allow_shm"])
         # No agent mounts the hidden test, the raw data or the driver's code; of the campaign's code only trusted/.
         for spec in (a, b):
             self.assertNotIn("gate-frames", json.dumps(spec))

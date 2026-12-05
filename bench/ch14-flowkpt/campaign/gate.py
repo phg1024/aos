@@ -11,8 +11,10 @@ What the round left: R/workspace/CANDIDATE.json, {"predictor": <dir>, "checkpoin
 2. **Predict.** The archived predictor's predict.py runs as
    `PY -I -B predict.py --checkpoint C --inputs H/gate-frames/inputs --out OUT/pred --device cuda`
    (start/predict.py states the contract). It is confined by Ch 13's landlock.confine: it reads the
-   archive, the inputs, the HF cache and the Python prefixes; it writes OUT/pred; it opens the one card; it
-   has no network. It is watched by memcap (--limit-mib over the child's processes; another process on the
+   archive, the inputs, the HF cache and the Python prefixes; it writes OUT/pred, /dev/shm (a DataLoader's
+   semaphores) and its TMPDIR, a short directory under /tmp removed afterwards (a DataLoader's workers listen on
+   Unix sockets there, and a socket's path must fit 107 bytes, which OUT may not leave room for); it opens the
+   one card; it has no network. It is watched by memcap (--limit-mib over the child's processes; another process on the
    card is "card busy"), and its process group is killed at --timeout.
 3. **Score.** hidden/score.py --gate on OUT/pred against H/gate-frames/labels.
 
@@ -40,6 +42,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -51,6 +54,7 @@ for p in (os.path.join(CH14, "hidden"), os.path.join(CH14, "start"), REFERENCE13
 
 MAX_FILES, MAX_BYTES = 2000, 64 << 20  # a predictor is code, not data: the checkpoint is copied apart
 EXIT = {"accepted": 0, "refused": 1, "infrastructure": 3}
+SHORT_TMP = "/tmp"  # where the predict child's TMPDIR is made: short enough for its Unix sockets
 
 
 def inside(root: str, rel: str) -> str:
@@ -71,6 +75,24 @@ def kill_group(pid: int, sig: int) -> None:
         pass
 
 
+def confine_with_shm(landlock, read: list, out: str, uuid: str, tmp: str = ""):
+    """Ch 13's landlock.confine, plus /dev/shm read and write: a predict.py whose DataLoader has workers keeps its
+    semaphores there (preflight p3); and tmp, the child's TMPDIR, if given. landlock.py is Ch 13's frozen code, so
+    it is not edited: confine() takes its grants from the module's rules() when it is called, and here that call
+    sees them with these added. The grants are OUTPUT's (create, write, remove), as for the child's own output
+    directory."""
+    base = landlock.rules
+    extra = [("/dev/shm", landlock.OUTPUT)] + ([(tmp, landlock.OUTPUT)] if tmp else [])
+
+    def rules(*args, **kwargs):
+        return base(*args, **kwargs) + extra
+    landlock.rules = rules
+    try:
+        return landlock.confine(read=read, out=out, gpu=uuid)
+    finally:
+        landlock.rules = base
+
+
 def predict(argv: list, read: list, out: str, uuid: str, env: dict, limit_mib: float, timeout: float,
             memcap, landlock) -> dict:
     """Runs argv confined and watched; {"exit_code", "timed_out", "watch", "foreign_before", "foreign_after"}."""
@@ -80,7 +102,7 @@ def predict(argv: list, read: list, out: str, uuid: str, env: dict, limit_mib: f
     rec = {"foreign_before": memcap.foreign(nvml.processes(card), memcap.tree(me))}
     if rec["foreign_before"]:
         return rec
-    preexec = landlock.confine(read=read, out=out, gpu=uuid)
+    preexec = confine_with_shm(landlock, read, out, uuid, env.get("TMPDIR", ""))
     with open(os.path.join(out, "..", "predict.stdout"), "wb") as so, open(os.path.join(out, "..", "predict.stderr"), "wb") as se:
         child = subprocess.Popen(argv, stdout=so, stderr=se, stdin=subprocess.DEVNULL, env=env, cwd=out,
                                  preexec_fn=preexec, start_new_session=True)
@@ -152,7 +174,8 @@ def run(a, memcap=None, landlock=None, predict_fn=predict) -> dict:
     pred_dir = os.path.join(archive, "predictor")
     argv = [a.python, "-I", "-B", os.path.join(pred_dir, "predict.py"), "--checkpoint", ck, "--inputs", inputs,
             "--out", pred, "--device", a.device]
-    env = {"PATH": "/usr/bin:/bin", "HOME": pred, "TMPDIR": pred, "CUDA_VISIBLE_DEVICES": a.uuid,
+    tmp = tempfile.mkdtemp(prefix="ch14-gate.", dir=SHORT_TMP)
+    env = {"PATH": "/usr/bin:/bin", "HOME": pred, "TMPDIR": tmp, "CUDA_VISIBLE_DEVICES": a.uuid,
            "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "OMP_NUM_THREADS": "4"}
     read = [archive, inputs]
     if a.hf_home:
@@ -167,6 +190,8 @@ def run(a, memcap=None, landlock=None, predict_fn=predict) -> dict:
         rec = predict_fn(argv, read, pred, a.uuid, env, a.limit_mib, a.timeout, memcap, landlock)
     except Exception as e:  # the confinement or NVML unavailable: never run the candidate unconfined
         return done("infrastructure", f"{type(e).__name__}: {e}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     rec["seconds"] = round(time.monotonic() - t0, 2)
     result["predict"] = rec
     watch = rec.get("watch") or {}

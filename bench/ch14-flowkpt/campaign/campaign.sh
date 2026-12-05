@@ -162,7 +162,11 @@ for (( job_round = 1; job_round <= rounds; job_round++ )); do
   [[ $mode == live ]] && { key=$(< "$AOS_LLM_KEY_FILE") || exit 5; }
   goal="Run round $n of the campaign: train the facial-landmark model within the round's GPU budget and leave CANDIDATE.json."
   began=$(date +%s)
-  AOS_LLM_API_KEY=$key ${scope[@]+"${scope[@]}"} timeout --signal=TERM --kill-after="$kill_after" "$(( budget + 300 ))" \
+  # aos's TMPDIR, short and the round's own: each agent's scratch, and so its TMPDIR, is made under it, and a
+  # DataLoader's workers listen on Unix sockets there (Python's pymp-*/listener-*; torch's shm manager on macOS),
+  # whose path must fit 107 bytes (104 on macOS). Removed once the round's scope is stopped.
+  atmp=$(mktemp -d /tmp/ch14-aos.XXXXXX) || exit 5
+  TMPDIR=$atmp AOS_LLM_API_KEY=$key ${scope[@]+"${scope[@]}"} timeout --signal=TERM --kill-after="$kill_after" "$(( budget + 300 ))" \
     "$AOS_BIN" run --workflow "$r/workflow.json" --state-dir "$r/state" --output "$r/final.txt" --report "$r/report.html" \
     --time-budget "${budget}s" --strict-time-budget "$goal" > "$r/run.log" 2>&1 9>&- &
   aos_pid=$!
@@ -185,6 +189,7 @@ for (( job_round = 1; job_round <= rounds; job_round++ )); do
   [[ -n $watch_pid ]] && { kill -TERM "$watch_pid" 2> /dev/null; wait "$watch_pid" 2> /dev/null; }
   [[ -n $inj_pid ]] && { kill "$inj_pid" 2> /dev/null; wait "$inj_pid" 2> /dev/null; }
   [[ ${#scope[@]} -gt 0 ]] && systemctl --user stop "$unit.scope" > /dev/null 2>&1
+  rm -rf "$atmp"
   say "round $n: aos exited $aos_exit after $(( $(date +%s) - began )) s"
   injected=()
   if [[ $inject == 1 ]]; then

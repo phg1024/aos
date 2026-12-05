@@ -26,6 +26,7 @@ import json, os, signal, subprocess, sys, time
 wf = sys.argv[sys.argv.index("--workflow") + 1]
 r = os.path.dirname(wf)
 json.load(open(wf))
+open(os.path.join(r, "tmpdir.txt"), "w").write(os.environ["TMPDIR"] if os.path.isdir(os.environ["TMPDIR"]) else "")
 plays = json.load(open(os.environ["AOS_FAKE_SCRIPT"]))
 play = plays.get(os.path.basename(r), {})
 ws = os.path.join(r, "workspace")
@@ -146,6 +147,21 @@ class DriverTest(unittest.TestCase):
             self.assertEqual(json.load(f)["round"], 1)
         with open(os.path.join(camp, "rounds", "01-1", "pruned.json")) as f:
             self.assertEqual(json.load(f)["keep_last"], 3)
+
+    def test_aos_runs_with_a_short_tmpdir_of_the_rounds_own(self):
+        """Each agent's scratch is made under aos's TMPDIR, and a DataLoader's workers listen on Unix sockets
+        there: a path must fit 107 bytes. The round's TMPDIR is short, its own, and gone once the round ends."""
+        self.write({}, {"01-1": {"status": "accepted", "gate": 0.1}, "02-1": {"status": "accepted", "gate": 0.2}})
+        r = self.drive(rounds="2", TMPDIR=os.path.join(self.dir, "a-long-temporary-directory-for-the-driver" * 2))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        seen = []
+        for rd in ("01-1", "02-1"):
+            with open(os.path.join(self.s, "campaigns", "c1", "rounds", rd, "tmpdir.txt")) as f:
+                seen.append(f.read())
+        for t in seen:
+            self.assertRegex(t, r"^/tmp/ch14-aos\.[A-Za-z0-9]{6}$")
+            self.assertFalse(os.path.exists(t), "removed when the round ends")
+        self.assertNotEqual(seen[0], seen[1])
 
     def test_arm_b_needs_the_evaluators_pass(self):
         self.write({"01-1": {"exit": 1}}, {"01-1": {"status": "accepted", "gate": 0.1}})
