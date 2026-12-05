@@ -1,36 +1,40 @@
-"""Chapter 14 sizing: what the pinned source costs on the node's card, to size a round.
+"""Chapter 14 sizing: what the agents' starting source (start/) costs on the node's card, to size a round.
 
     python -I sizing.py --out report.json [--data-300w DIR] [--data-300vw DIR] [options]
 
-It runs the source as published (upstream/src: its datasets, collate, DiT, flow matching and DINOv2
-encoder), measures, and writes one JSON report, rewritten after every section so a kill leaves what
-was measured. Sections, in order; each records "seconds" and either its numbers or "error":
+It runs start/'s own code (flowkpt: splits, data, encoder, models, processes, precision, cache, frames).
+It measures, and writes one JSON report, rewritten after every section, so a kill leaves what was
+measured. Each section records "seconds" and either its numbers or "error". The sections, in order:
 
-    env        PyTorch, CUDA, the card, whether PyTorch calls bf16 supported (Turing has no bf16 tensor cores)
-    inventory  what the data directories hold: 300-W images and .pts by folder, 300-VW videos and frames
-    decode     a sample's load+crop cost: 300-W random, 300-VW random (open, seek, read, as the source
-               does per sample) and 300-VW sequential
-    loader     the source's DataLoader (shuffle, collate, --workers): samples per second, no card
+    env        PyTorch, CUDA, the card, and whether bf16 is native (Turing has no bf16 tensor cores)
+    inventory  what the data directories hold (300-W by folder, every 300-VW video), then the identity
+               split (flowkpt.splits) into <out dir>/manifests, with the test manifest beside it
+    decode     a sample's load+crop cost:
+               - 300-W;
+               - 300-VW random (open, seek, read: start's default, as in the source);
+               - 300-VW sequential;
+               - pre-extracted frames as png and as jpg: write cost, bytes, read+crop cost
+    loader     the training DataLoader (--workers), in samples per second, with no card
     encoder    DINOv2 on a batch, per precision: ms per batch and peak memory
-    step       one training step per precision, synthetic batch: the source's step (DINO in no_grad,
-               then the DiT's flow-matching loss, backward, Adam) and the cached step (the DiT alone on
-               stored features)
-    sample     the 25-step Euler sampler on a batch, per precision (what evaluation costs)
-    cache      DINO features for --cache-samples real samples written to a memmap (fp16), then training
-               read from it cold (the file's pages dropped with fadvise) and warm, per precision
-    epoch      the source's own path (real loader, DINO, step) for up to --epoch-seconds: steps per
-               second and how much of the time went to waiting on data
+    step       one training step per precision, on a synthetic batch:
+               - full: DINO under no_grad, then the loss, backward, Adam;
+               - cached: the model alone, on stored features
+    sample     the sampler on a batch, per precision (what evaluation costs)
+    cache      flowkpt.cache on --cache-samples validation items (fp16 features), then training read from it
+               cold (pages dropped with fadvise) and warm, per precision
+    epoch      start's own training path (real loader, DINO, step) for up to --epoch-seconds: steps per
+               second, and how much of the time went to waiting for data
     projection what those give for a full epoch, a full cache and 300-VW frame strides
 
-Precisions: fp32; fp16 (autocast, with a GradScaler for training, which the source lacks); bf16
-(autocast, no scaler: the source's own choice). No loss, error or other quality number is recorded:
-only whether every loss was finite.
+The precisions are flowkpt.precision's: fp32; fp16 (autocast, with a GradScaler); bf16 (autocast, no
+scaler). No loss, error or other quality number is recorded, only whether every loss was finite.
 
-The parent (cardrun.py) holds the NVML memory cap; --vram-limit-mib also caps PyTorch's allocator, so
-an over-large section fails here with "oom" instead of being killed. --deadline (seconds from start)
-stops new sections early enough for the report to be written before the parent's timeout.
+The parent (cardrun.py) holds the NVML memory cap. --vram-limit-mib also caps PyTorch's allocator, so an
+over-large section fails here as "oom" instead of being killed. --deadline (seconds from start) stops
+starting sections early enough for the report to be written before the parent's timeout.
 
-For tests: --device cpu, --encoder stub (a patch-embedding conv, no download) and --tiny (a small DiT).
+For tests: --device cpu, --encoder stub (a patch conv, no download), --tiny (a small DiT) and
+--image-size 56.
 """
 
 from __future__ import annotations
@@ -48,43 +52,16 @@ import numpy as np
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-UPSTREAM_SRC = os.path.normpath(os.path.join(HERE, "..", "upstream", "src"))
-FORMAT = "aos-ch14-sizing-1"
-PRECISIONS = ("fp32", "fp16", "bf16")
-GRID = 16          # DINOv2-base at 224 x 224 with patch 14
-FEATURE_DIM = 768  # DINOv2-base
-IMAGE = 224
+START = os.path.normpath(os.path.join(HERE, "..", "start"))
+if START not in sys.path:
+    sys.path.insert(0, START)
+
+from flowkpt import cache as fcache  # noqa: E402
+from flowkpt import data, encoder, frames, geometry, models, precision, processes, splits  # noqa: E402
+from flowkpt.config import PRECISIONS, Config  # noqa: E402
+
+FORMAT = "aos-ch14-sizing-2"
 SECTIONS = ("env", "inventory", "decode", "loader", "encoder", "step", "sample", "cache", "epoch", "projection")
-
-
-def upstream():
-    """The source's modules, imported from upstream/src as published."""
-    if UPSTREAM_SRC not in sys.path:
-        sys.path.insert(0, UPSTREAM_SRC)
-    import dataset
-    import diffusion
-    import flow_matching
-    import train
-    return dataset, diffusion, flow_matching, train
-
-
-class StubEncoder(torch.nn.Module):
-    """A stand-in for DINOv2 in tests: the same (B, C, 16, 16) output from a 14-pixel patch conv."""
-
-    def __init__(self, dim: int = 32, device: str = "cpu"):
-        super().__init__()
-        self.device = device
-        self.conv = torch.nn.Conv2d(3, dim, kernel_size=14, stride=14).to(device)
-
-    def forward_images(self, x):
-        with torch.no_grad():
-            return self.conv(x)
-
-
-def autocast(device: str, precision: str):
-    if precision == "fp32":
-        return torch.autocast(device_type=device, enabled=False)
-    return torch.autocast(device_type=device, dtype=torch.float16 if precision == "fp16" else torch.bfloat16)
 
 
 def sync(device: str) -> None:
@@ -126,15 +103,36 @@ def timed(device: str, fn, steps: int, warmup: int) -> dict:
     return out
 
 
+def drop_cache(path: str) -> str:
+    """Drop the file's clean pages from the page cache (no root needed), so the next read is cold."""
+    if not hasattr(os, "posix_fadvise"):
+        return "unsupported"
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+    return "fadvise"
+
+
 class Sizing:
     def __init__(self, args):
         self.a = args
         self.device = args.device
+        self.dir = os.path.dirname(os.path.abspath(args.out))
         self.report = {"format": FORMAT, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                       "args": {k: v for k, v in vars(args).items()}, "sections": {}}
+                       "args": dict(vars(args)), "sections": {}}
         self.t0 = time.monotonic()
-        self.ds = None
-        self.encoder_ = None
+        self.cfg = Config.from_dict({
+            "paths": {"data_300w": args.data_300w or "", "data_300vw": args.data_300vw or "",
+                      "dino": "stub" if args.encoder == "stub" else args.dino,
+                      "feature_cache": os.path.join(args.cache_dir, "features")},
+            "data": {"image_size": args.image_size, "workers": args.workers},
+            "train": {"batch_size": args.batch}, "eval": {"batch_size": args.batch},
+            "device": args.device, "seed": 0}, env={})
+        self.manifests = None
+        self.enc = None
 
     # -- plumbing ---------------------------------------------------------------------------------
     def write(self) -> None:
@@ -174,48 +172,64 @@ class Sizing:
     def precisions(self) -> list:
         return [p for p in self.a.precisions.split(",") if p]
 
-    def datasets(self):
-        """The source's train and validation split, built the source's way from DATA_300W and DATA_300VW."""
-        if self.ds is None:
-            dataset, _, _, _ = upstream()
-            os.environ["DATA_300W"] = self.a.data_300w or os.path.join(self.a.scratch_missing, "300W")
-            os.environ["DATA_300VW"] = self.a.data_300vw or os.path.join(self.a.scratch_missing, "300VW")
-            self.ds = dataset.FacialKeypointDataset(val_split=0.1)
-        return self.ds
+    def splits(self) -> dict:
+        """The identity split, built once (by inventory, or here when inventory was not run)."""
+        if self.manifests is None:
+            if not any(d and os.path.isdir(d) for d in (self.a.data_300w, self.a.data_300vw)):
+                raise FileNotFoundError("neither --data-300w nor --data-300vw is a directory")
+            tr, va, te, summary = splits.build(self.a.data_300w or "", self.a.data_300vw or "",
+                                               allow_missing_videos=True)
+            mdir = os.path.join(self.dir, "manifests")
+            os.makedirs(mdir, exist_ok=True)
+            os.makedirs(os.path.join(self.dir, "test-manifest"), exist_ok=True)
+            summary["sha256"] = {"train": splits.write_json(os.path.join(mdir, "train.json"), tr),
+                                 "val": splits.write_json(os.path.join(mdir, "val.json"), va),
+                                 "test": splits.write_json(os.path.join(self.dir, "test-manifest", "test.json"), te)}
+            self.manifests = {"train": tr, "val": va, "test": te, "summary": summary}
+        return self.manifests
 
     def get_encoder(self):
-        if self.encoder_ is None:
-            if self.a.encoder == "stub":
-                self.encoder_ = StubEncoder(device=self.device)
-            else:
-                upstream()
-                from feature_extractor import DinoFeatureExtractor
-                self.encoder_ = DinoFeatureExtractor(model_name=self.a.dino, device=self.device)
-        return self.encoder_
+        if self.enc is None:
+            self.enc = encoder.build(self.cfg, self.device)
+        return self.enc
 
     def feature_dim(self) -> int:
-        return 32 if self.a.encoder == "stub" else FEATURE_DIM
+        return self.get_encoder().dim if self.a.encoder == "dino" else encoder.StubEncoder().dim
+
+    def grid(self) -> int:
+        return self.a.image_size // 14
 
     def model(self, feature_dim: int):
-        _, diffusion, flow_matching, _ = upstream()
-        kw = dict(hidden_dim=32, num_layers=1, num_heads=2) if self.a.tiny else {}
-        dit = diffusion.DiT(num_keypoints=self.a.keypoints, feature_dim=feature_dim, **kw).to(self.device)
-        return dit, flow_matching.FlowMatchingProcess(model=dit, device=self.device)
+        if self.a.tiny:
+            dit = models.DiT(num_keypoints=68, feature_dim=feature_dim, hidden_dim=32, num_layers=1,
+                             num_heads=2).to(self.device)
+            return dit, processes.FlowMatchingProcess(dit, device=self.device)
+        return processes.build(self.cfg, 68, feature_dim, self.device)
 
     def images(self, b: int):
-        g = torch.Generator().manual_seed(1)
-        return torch.rand(b, 3, IMAGE, IMAGE, generator=g).to(self.device)
+        return torch.rand(b, 3, self.a.image_size, self.a.image_size, generator=torch.Generator().manual_seed(1)).to(self.device)
 
     def keypoints(self, b: int):
-        g = torch.Generator().manual_seed(2)
-        return (torch.rand(b, self.a.keypoints, 2, generator=g) * 2 - 1).to(self.device)
+        return (torch.rand(b, 68, 2, generator=torch.Generator().manual_seed(2)) * 2 - 1).to(self.device)
+
+    def step_once(self, process, opt, scaler, feats, kp, p):
+        with precision.autocast(self.device, p):
+            loss = processes.training_loss(self.cfg, process, kp, feats, self.device)
+        opt.zero_grad()
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+        else:
+            loss.backward()
+            opt.step()
+        return loss.detach()
 
     # -- sections ---------------------------------------------------------------------------------
     def env(self) -> dict:
         out = {"python": platform.python_version(), "torch": torch.__version__, "numpy": np.__version__,
                "cuda": torch.version.cuda, "cudnn": torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else None,
-               "cpus": os.cpu_count(), "device": self.device,
-               "visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES")}
+               "cpus": os.cpu_count(), "device": self.device, "visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES")}
         try:
             out["host_ram_gib"] = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30, 1)
         except (ValueError, OSError):
@@ -235,28 +249,20 @@ class Sizing:
         return out
 
     def inventory(self) -> dict:
-        dataset, _, _, _ = upstream()
-        base = dataset.BaseKeypointDataset()
         out = {}
         root = self.a.data_300w
         if root and os.path.isdir(root):
-            folders, missing_pts, npts = {}, 0, {}
+            folders, missing_pts = {}, 0
             for dirpath, _, names in os.walk(root):
                 for n in names:
-                    if os.path.splitext(n)[1].lower() not in (".png", ".jpg", ".jpeg"):
+                    if os.path.splitext(n)[1].lower() not in splits.IMAGE_EXTS:
                         continue
-                    rel = os.path.relpath(dirpath, root).split(os.sep)
-                    key = "/".join(rel[:2]) if rel != ["."] else "."
-                    folders[key] = folders.get(key, 0) + 1
-                    pts = os.path.splitext(os.path.join(dirpath, n))[0] + ".pts"
-                    if not os.path.exists(pts):
+                    rel = os.path.relpath(dirpath, root).replace(os.sep, "/")
+                    folders[rel] = folders.get(rel, 0) + 1
+                    if not os.path.exists(os.path.join(dirpath, os.path.splitext(n)[0] + ".pts")):
                         missing_pts += 1
-                    else:
-                        k = str(len(base._read_pts(pts)))
-                        npts[k] = npts.get(k, 0) + 1
             out["300w"] = {"images": sum(folders.values()), "by_folder": dict(sorted(folders.items())),
-                           "images_without_pts": missing_pts, "points_per_pts": npts,
-                           "upstream_glob_note": "the source globs *.png, *.jpg, *.jpeg case-sensitively"}
+                           "images_without_pts": missing_pts}
         root = self.a.data_300vw
         if root and os.path.isdir(root):
             import cv2
@@ -274,8 +280,7 @@ class Sizing:
                     fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
                     row.update(frames=int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), fps=round(cap.get(cv2.CAP_PROP_FPS), 3),
                                width=int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), height=int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
-                               fourcc="".join(chr((fourcc >> 8 * i) & 0xFF) for i in range(4)),
-                               bytes=os.path.getsize(vid))
+                               fourcc="".join(chr((fourcc >> 8 * i) & 0xFF) for i in range(4)), bytes=os.path.getsize(vid))
                     cap.release()
                 videos.append(row)
             usable = [v for v in videos if v["vid"] and v["annot"]]
@@ -284,67 +289,96 @@ class Sizing:
                             "video_frames": sum(v.get("frames", 0) for v in usable), "per_video": videos}
         if not out:
             raise FileNotFoundError("neither --data-300w nor --data-300vw is a directory")
-        train, val = self.datasets()
-        out["source_split"] = {"train": len(train), "val": len(val)}
+        try:
+            m = self.splits()
+            s = m["summary"]
+            by_set = {}
+            for split in ("train", "val", "test"):
+                for it in m[split]["items"]:
+                    k = f"{split}:{it['set']}"
+                    by_set[k] = by_set.get(k, 0) + 1
+            out["split"] = {"items": s["items"], "by_set": dict(sorted(by_set.items())), "dropped": s["dropped"],
+                            "300vw_missing": s.get("300vw_missing"), "sha256": s["sha256"]}
+        except splits.SplitError as e:
+            out["split"] = {"error": str(e)}
         return out
 
     def decode(self) -> dict:
-        dataset, _, _, _ = upstream()
+        m = self.splits()
         rng = random.Random(3)
-        np.random.seed(3)
+        roots = data.roots(self.cfg)
+        size = self.a.image_size
+        items = m["train"]["items"] + m["val"]["items"]
         out = {}
-        n = self.a.decode_samples
-        for key, cls, root in (("300w", dataset.Keypoint300W, self.a.data_300w),
-                               ("300vw_random", dataset.Keypoint300VW, self.a.data_300vw)):
-            if not (root and os.path.isdir(root)):
-                continue
-            ds = cls(root)
-            if len(ds) == 0:
-                continue
+
+        def cost(kind, frames_root=""):
+            pool = [it for it in items if it["kind"] == kind]
+            if not pool:
+                return None
             ms = []
-            for i in (rng.randrange(len(ds)) for _ in range(n)):
+            for it in (rng.choice(pool) for _ in range(self.a.decode_samples)):
                 t = time.perf_counter()
-                ds[i]
+                kp = data.load_keypoints(it, roots)
+                img = data.load_image(it, roots, frames_root)
+                geometry.crop_image(img, geometry.crop_box(kp, geometry.fixed_margins(0.2)), size)
                 ms.append((time.perf_counter() - t) * 1000)
-            out[key] = stats(ms)
-        if self.a.data_300vw and os.path.isdir(self.a.data_300vw):
+            return stats(ms)
+        for key, kind in (("300w", "image"), ("300vw_random", "video_frame")):
+            r = cost(kind)
+            if r:
+                out[key] = r
+        vids = sorted({it["video"] for it in items if it["kind"] == "video_frame"})[:2]
+        if vids:
             import cv2
-            ds = dataset.Keypoint300VW(self.a.data_300vw)
-            vids = sorted({s[0] for s in ds.samples})[:3]
-            ms, frames = [], 0
+            ms = []
             for v in vids:
-                cap = cv2.VideoCapture(v)
+                cap = cv2.VideoCapture(os.path.join(self.a.data_300vw, v, "vid.avi"))
                 for _ in range(self.a.decode_samples):
                     t = time.perf_counter()
-                    ok, _frame = cap.read()
+                    ok, _f = cap.read()
                     if not ok:
                         break
                     ms.append((time.perf_counter() - t) * 1000)
-                    frames += 1
                 cap.release()
-            if ms:
-                out["300vw_sequential"] = dict(stats(ms), videos=len(vids))
+            out["300vw_sequential"] = dict(stats(ms), videos=len(vids))
+            sub = {"items": [it for it in items if it.get("video") in vids]}
+            for fmt in ("png", "jpg"):
+                root = os.path.join(self.a.cache_dir, "frames-" + fmt)
+                t = time.perf_counter()
+                s = frames.extract([sub], self.a.data_300vw, root, fmt=fmt)
+                dt = time.perf_counter() - t
+                n = sum(v["written"] for v in s["videos"].values())
+                size_b = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(root) for f in fs
+                             if f.endswith("." + fmt))
+                pool = sub["items"]
+                ms = []
+                for it in (rng.choice(pool) for _ in range(self.a.decode_samples)):
+                    t1 = time.perf_counter()
+                    kp = data.load_keypoints(it, roots)
+                    img = data.load_image(it, roots, root)
+                    geometry.crop_image(img, geometry.crop_box(kp, geometry.fixed_margins(0.2)), size)
+                    ms.append((time.perf_counter() - t1) * 1000)
+                out["frames_" + fmt] = dict(stats(ms), extract_ms_per_frame=round(dt * 1000 / max(n, 1), 3),
+                                            bytes_per_frame=round(size_b / max(n, 1)), frames=n)
         if not out:
             raise FileNotFoundError("no data to decode")
         return out
 
     def loader(self) -> dict:
-        _, _, _, train = upstream()
-        tr, _ = self.datasets()
-        torch.manual_seed(4)
-        dl = torch.utils.data.DataLoader(tr, batch_size=self.a.batch, shuffle=True, collate_fn=train.collate_fn,
-                                         num_workers=self.a.workers, persistent_workers=False)
+        m = self.splits()
+        ds = data.KeypointData(m["train"], self.cfg, train=True)
+        dl = torch.utils.data.DataLoader(ds, batch_sampler=data.batches(len(ds), self.a.batch, 0, 0, True),
+                                         num_workers=self.a.workers, generator=torch.Generator().manual_seed(0))
         it = iter(dl)
         t = time.perf_counter()
-        next(it)  # the workers' start-up and first batch
+        next(it)
         first = time.perf_counter() - t
         t, n = time.perf_counter(), 0
         for _ in range(self.a.loader_batches):
             try:
-                images, _kp = next(it)
+                n += next(it)["image"].shape[0]
             except StopIteration:
                 break
-            n += images.shape[0]
         dt = time.perf_counter() - t
         del it
         return {"workers": self.a.workers, "batch": self.a.batch, "first_batch_s": round(first, 3), "samples": n,
@@ -354,59 +388,43 @@ class Sizing:
     def encoder(self) -> dict:
         enc = self.get_encoder()
         x = self.images(self.a.batch)
-        out = {}
+        out = {"batch": self.a.batch}
         for p in self.precisions():
             reset_peak(self.device)
 
             def f():
-                with torch.no_grad(), autocast(self.device, p):
-                    enc.forward_images(x)
+                with torch.no_grad(), precision.autocast(self.device, p):
+                    enc(x)
             out[p] = dict(timed(self.device, f, self.a.steps, self.a.warmup), **peak(self.device))
-        out["batch"] = self.a.batch
         return out
 
-    def step_once(self, process, opt, scaler, feats, kp, p):
-        t = torch.rand((kp.shape[0],), device=self.device)
-        with autocast(self.device, p):
-            loss = process.loss(kp, t, feats)
-        opt.zero_grad()
-        if scaler is not None:
-            scaler.scale(loss).backward()
-            scaler.step(opt)
-            scaler.update()
-        else:
-            loss.backward()
-            opt.step()
-        return loss.detach()
-
-    def train_rate(self, p: str, cached: bool, feats=None) -> dict:
+    def train_rate(self, p: str, cached: bool, feats) -> dict:
         torch.manual_seed(5)
         enc = None if cached else self.get_encoder()
         dit, process = self.model(self.feature_dim())
         dit.train()
         opt = torch.optim.Adam(dit.parameters(), lr=1e-4)
-        scaler = torch.amp.GradScaler(self.device) if p == "fp16" else None
+        scaler = precision.scaler(self.device, p)
         x, kp = self.images(self.a.batch), self.keypoints(self.a.batch)
-        losses = []
+        finite = []
 
         def f():
             if cached:
                 fe = feats.float()
             else:
-                with torch.no_grad(), autocast(self.device, p):
-                    fe = enc.forward_images(x)
-            losses.append(self.step_once(process, opt, scaler, fe, kp, p))
+                with torch.no_grad(), precision.autocast(self.device, p):
+                    fe = enc(x)
+            finite.append(self.step_once(process, opt, scaler, fe, kp, p))
         reset_peak(self.device)
         out = timed(self.device, f, self.a.steps, self.a.warmup)
         out.update(peak(self.device))
-        out["all_losses_finite"] = bool(torch.isfinite(torch.stack(losses)).all())
+        out["all_losses_finite"] = bool(torch.isfinite(torch.stack(finite)).all())
         out["params_m"] = round(sum(q.numel() for q in dit.parameters()) / 1e6, 3)
-        del dit, process, opt
         return out
 
     def step(self) -> dict:
         out = {"batch": self.a.batch, "full": {}, "cached": {}}
-        feats = torch.randn(self.a.batch, self.feature_dim(), GRID, GRID, device=self.device).half()
+        feats = torch.randn(self.a.batch, self.feature_dim(), self.grid(), self.grid(), device=self.device).half()
         for p in self.precisions():
             for kind in ("full", "cached"):
                 try:
@@ -419,71 +437,52 @@ class Sizing:
     def sample(self) -> dict:
         dit, process = self.model(self.feature_dim())
         dit.eval()
-        feats = torch.randn(self.a.batch, self.feature_dim(), GRID, GRID, device=self.device)
-        shape = (self.a.batch, self.a.keypoints, 2)
-        out = {"batch": self.a.batch, "steps": self.a.euler_steps}
+        feats = torch.randn(self.a.batch, self.feature_dim(), self.grid(), self.grid(), device=self.device)
+        shape = (self.a.batch, 68, 2)
+        out = {"batch": self.a.batch, "steps": self.cfg.model.inference_steps}
+        noise = torch.randn(shape)
         for p in self.precisions():
             def f():
-                with torch.no_grad(), autocast(self.device, p):
-                    process.sample(feats, shape, steps=self.a.euler_steps)
+                with torch.no_grad(), precision.autocast(self.device, p):
+                    processes.predict(self.cfg, process, feats, shape, noise.to(self.device))
             reset_peak(self.device)
             out[p] = dict(timed(self.device, f, max(3, self.a.steps // 5), 1), **peak(self.device))
         return out
 
     def cache(self) -> dict:
-        _, _, _, train = upstream()
-        tr, _ = self.datasets()
-        enc = self.get_encoder()
-        n = min(self.a.cache_samples, len(tr))
+        m = self.splits()
+        pool = m["val"]["items"] or m["train"]["items"]
+        n = min(self.a.cache_samples, len(pool))
         if n < self.a.batch:
-            raise ValueError(f"only {n} samples to cache")
-        os.makedirs(self.a.cache_dir, exist_ok=True)
-        fpath = os.path.join(self.a.cache_dir, "features.f16")
-        kpath = os.path.join(self.a.cache_dir, "keypoints.f32")
-        d = self.feature_dim()
-        feats = np.lib.format.open_memmap(fpath + ".npy", mode="w+", dtype=np.float16, shape=(n, d, GRID, GRID))
-        kps = np.lib.format.open_memmap(kpath + ".npy", mode="w+", dtype=np.float32, shape=(n, self.a.keypoints, 2))
-        torch.manual_seed(6)
-        np.random.seed(6)
-        sub = torch.utils.data.Subset(tr, list(range(n)))
-        dl = torch.utils.data.DataLoader(sub, batch_size=self.a.batch, shuffle=False, collate_fn=train.collate_fn,
-                                         num_workers=self.a.workers)
-        prec = self.a.cache_precision
-        t, i = time.perf_counter(), 0
-        for images, kp in dl:
-            with torch.no_grad(), autocast(self.device, prec):
-                fe = enc.forward_images(images.to(self.device))
-            b = images.shape[0]
-            feats[i:i + b] = fe.half().cpu().numpy()
-            kps[i:i + b] = kp.numpy()
-            i += b
-        feats.flush()
-        kps.flush()
+            raise ValueError(f"only {n} items to cache")
+        sub = {"items": pool[:n], "sha256": f"sizing{n:010d}"}
+        enc = self.get_encoder()
+        t = time.perf_counter()
+        (d,) = fcache.build(self.cfg, sub, False, enc, self.device, batch_size=self.a.batch,
+                            precision=self.a.cache_precision)
         build = time.perf_counter() - t
-        del feats, kps
-        per_sample = d * GRID * GRID * 2 + self.a.keypoints * 2 * 4
-        out = {"samples": n, "precision": prec, "build_s": round(build, 2),
+        fpath = os.path.join(d, "features.npy")
+        feats = np.load(fpath, mmap_mode="r")
+        per_sample = int(np.prod(feats.shape[1:])) * 2 + 68 * 2 * 4 + 3 * 8 + 68 * 2 * 8
+        out = {"samples": n, "precision": self.a.cache_precision, "build_s": round(build, 2),
                "build_samples_per_s": round(n / build, 2), "bytes_per_sample": per_sample,
-               "file_mib": round(os.path.getsize(fpath + ".npy") / 2**20, 1), "train": {}}
+               "file_mib": round(os.path.getsize(fpath) / 2**20, 1), "train": {}}
         for p in self.precisions():
             for state in ("cold", "warm"):
                 if state == "cold":
-                    out["cold_drop"] = drop_cache(fpath + ".npy")
-                out["train"].setdefault(p, {})[state] = self.train_from_cache(fpath + ".npy", kpath + ".npy", p)
-        if not self.a.keep_cache:
-            os.remove(fpath + ".npy")
-            os.remove(kpath + ".npy")
+                    out["cold_drop"] = drop_cache(fpath)
+                out["train"].setdefault(p, {})[state] = self.train_from_cache(d, p)
         return out
 
-    def train_from_cache(self, fpath: str, kpath: str, p: str) -> dict:
-        feats = np.load(fpath, mmap_mode="r")
-        kps = np.load(kpath, mmap_mode="r")
+    def train_from_cache(self, d: str, p: str) -> dict:
+        feats = np.load(os.path.join(d, "features.npy"), mmap_mode="r")
+        kps = np.load(os.path.join(d, "keypoints.npy"), mmap_mode="r")
         n = feats.shape[0]
         dit, process = self.model(feats.shape[1])
         opt = torch.optim.Adam(dit.parameters(), lr=1e-4)
-        scaler = torch.amp.GradScaler(self.device) if p == "fp16" else None
+        scaler = precision.scaler(self.device, p)
         rng = np.random.default_rng(7)
-        read_ms, losses = [], []
+        read_ms, finite = [], []
 
         def f():
             idx = np.sort(rng.choice(n, size=self.a.batch, replace=False))
@@ -491,42 +490,43 @@ class Sizing:
             fe = torch.from_numpy(np.ascontiguousarray(feats[idx]))
             kp = torch.from_numpy(np.ascontiguousarray(kps[idx]))
             read_ms.append((time.perf_counter() - t) * 1000)
-            losses.append(self.step_once(process, opt, scaler, fe.to(self.device).float(), kp.to(self.device), p))
+            finite.append(self.step_once(process, opt, scaler, fe.to(self.device).float(), kp.to(self.device), p))
         out = timed(self.device, f, self.a.steps, 0)
         out["read"] = stats(read_ms)
-        out["all_losses_finite"] = bool(torch.isfinite(torch.stack(losses)).all())
+        out["all_losses_finite"] = bool(torch.isfinite(torch.stack(finite)).all())
         return out
 
     def epoch(self) -> dict:
         if self.a.epoch_seconds <= 0:
             return {"skipped": "--epoch-seconds 0"}
-        _, _, _, train = upstream()
-        tr, _ = self.datasets()
+        m = self.splits()
+        ds = data.KeypointData(m["train"], self.cfg, train=True)
         enc = self.get_encoder()
         dit, process = self.model(self.feature_dim())
         opt = torch.optim.Adam(dit.parameters(), lr=1e-4)
         p = self.a.epoch_precision
-        scaler = torch.amp.GradScaler(self.device) if p == "fp16" else None
+        scaler = precision.scaler(self.device, p)
         torch.manual_seed(8)
-        dl = torch.utils.data.DataLoader(tr, batch_size=self.a.batch, shuffle=True, collate_fn=train.collate_fn,
-                                         num_workers=self.a.workers)
+        order = data.batches(len(ds), self.a.batch, 0, 0, True)
+        dl = torch.utils.data.DataLoader(ds, batch_sampler=order, num_workers=self.a.workers,
+                                         generator=torch.Generator().manual_seed(0))
         limit = min(self.a.epoch_seconds, max(0.0, self.left() - self.a.reserve))
-        steps, samples, wait, losses_finite = 0, 0, 0.0, True
+        steps, samples, wait, finite = 0, 0, 0.0, True
         t0 = time.perf_counter()
         it = iter(dl)
         while True:
             t = time.perf_counter()
             try:
-                images, kp = next(it)
+                batch = next(it)
             except StopIteration:
                 break
             wait += time.perf_counter() - t
-            images, kp = images.to(self.device), kp.to(self.device)
-            with torch.no_grad(), autocast(self.device, p):
-                fe = enc.forward_images(images)
+            images, kp = batch["image"].to(self.device), batch["keypoints"].to(self.device)
+            with torch.no_grad(), precision.autocast(self.device, p):
+                fe = enc(images)
             loss = self.step_once(process, opt, scaler, fe, kp, p)
             if steps % 50 == 0:
-                losses_finite &= bool(torch.isfinite(loss))
+                finite &= bool(torch.isfinite(loss))
             steps += 1
             samples += images.shape[0]
             if time.perf_counter() - t0 >= limit:
@@ -534,64 +534,49 @@ class Sizing:
         sync(self.device)
         dt = time.perf_counter() - t0
         del it
-        total_steps = len(dl)
         rate = steps / dt if dt > 0 else None
         return {"precision": p, "workers": self.a.workers, "steps": steps, "samples": samples, "s": round(dt, 2),
-                "steps_per_s": round(rate, 3) if rate else None, "complete": steps >= total_steps,
-                "epoch_steps": total_steps, "data_wait_fraction": round(wait / dt, 3) if dt > 0 else None,
-                "projected_epoch_s": round(total_steps / rate, 1) if rate else None,
-                "sampled_losses_finite": losses_finite}
+                "steps_per_s": round(rate, 3) if rate else None, "complete": steps >= len(order),
+                "epoch_steps": len(order), "data_wait_fraction": round(wait / dt, 3) if dt > 0 else None,
+                "projected_epoch_s": round(len(order) / rate, 1) if rate else None,
+                "sampled_losses_finite": finite}
 
     def projection(self) -> dict:
+        m = self.splits()
         s = self.report["sections"]
-        inv = s.get("inventory", {})
-        n300w = inv.get("300w", {}).get("images", 0) - inv.get("300w", {}).get("images_without_pts", 0)
-        n300vw = inv.get("300vw", {}).get("annotated_frames", 0)
-        total = n300w + n300vw
-        if not total:
-            raise ValueError("no inventory to project from")
-        steps_per_epoch = math.ceil(total * 0.9 / self.a.batch)
-        out = {"samples": total, "300w": n300w, "300vw": n300vw, "train_steps_per_epoch": steps_per_epoch}
+        train = m["train"]["items"]
+        n_w = sum(1 for it in train if it["kind"] == "image")
+        n_vw = sum(1 for it in train if it["kind"] == "video_frame")
+        out = {"train": len(train), "train_300w": n_w, "train_300vw": n_vw, "val": len(m["val"]["items"]),
+               "test": len(m["test"]["items"]), "train_steps_per_epoch": math.ceil(len(train) / self.a.batch)}
         cache = s.get("cache", {})
         step = s.get("step", {})
         best_cached = min((v["mean_ms"] for v in step.get("cached", {}).values() if "mean_ms" in v), default=None)
         best_full = min((v["mean_ms"] for v in step.get("full", {}).values() if "mean_ms" in v), default=None)
         ep = s.get("epoch", {})
         if ep.get("projected_epoch_s"):
-            out["epoch_s_source_path"] = ep["projected_epoch_s"]
+            out["epoch_s_start_path"] = ep["projected_epoch_s"]
         elif best_full:
-            out["epoch_s_source_path_gpu_only"] = round(steps_per_epoch * best_full / 1000, 1)
+            out["epoch_s_start_path_gpu_only"] = round(out["train_steps_per_epoch"] * best_full / 1000, 1)
         cold = [v["cold"]["mean_ms"] for v in cache.get("train", {}).values() if "mean_ms" in v.get("cold", {})]
         step_ms = min(cold) if cold else best_cached
-        bps = cache.get("bytes_per_sample")
-        rate = cache.get("build_samples_per_s")
-        strides = []
+        bps, rate = cache.get("bytes_per_sample"), cache.get("build_samples_per_s")
+        fr = s.get("decode", {}).get("frames_jpg", {})
+        rows = []
         for k in (1, 2, 5, 10):
-            m = n300w + math.ceil(n300vw / k)
-            row = {"300vw_stride": k, "samples": m}
+            n = n_w + math.ceil(n_vw / k)
+            row = {"300vw_stride": k, "train_items": n}
             if bps:
-                row["cache_gib"] = round(m * bps / 2**30, 2)
+                row["cache_gib"] = round(n * bps / 2**30, 2)
             if rate:
-                row["cache_build_s"] = round(m / rate, 1)
+                row["cache_build_s"] = round(n / rate, 1)
             if step_ms:
-                row["cached_epoch_s"] = round(math.ceil(m * 0.9 / self.a.batch) * step_ms / 1000, 1)
-            strides.append(row)
-        out["strides"] = strides
+                row["cached_epoch_s"] = round(math.ceil(n / self.a.batch) * step_ms / 1000, 1)
+            if fr.get("bytes_per_frame"):
+                row["frames_jpg_gib"] = round(math.ceil(n_vw / k) * fr["bytes_per_frame"] / 2**30, 2)
+            rows.append(row)
+        out["strides"] = rows
         return out
-
-
-def drop_cache(path: str) -> str:
-    """Drop the file's clean pages from the page cache (no root needed), so the next read is cold."""
-    if not hasattr(os, "posix_fadvise"):
-        return "unsupported"
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    finally:
-        os.close(fd)
-    return "fadvise"
-
 
 
 def parse(argv=None):
@@ -600,24 +585,22 @@ def parse(argv=None):
     ap.add_argument("--data-300w")
     ap.add_argument("--data-300vw")
     ap.add_argument("--dino", default="facebook/dinov2-base",
-                    help="what DinoFeatureExtractor loads: the hub name (offline cache) or a snapshot directory")
+                    help="what the encoder loads: the hub name (offline cache) or a snapshot directory")
     ap.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
     ap.add_argument("--encoder", default="dino", choices=("dino", "stub"))
     ap.add_argument("--tiny", action="store_true")
+    ap.add_argument("--image-size", type=int, default=224)
     ap.add_argument("--sections", default="", help="comma-separated subset of " + ",".join(SECTIONS))
     ap.add_argument("--precisions", default=",".join(PRECISIONS))
     ap.add_argument("--batch", type=int, default=32)
-    ap.add_argument("--keypoints", type=int, default=68)
     ap.add_argument("--steps", type=int, default=50, help="timed calls per measurement")
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--loader-batches", type=int, default=100)
     ap.add_argument("--decode-samples", type=int, default=200)
-    ap.add_argument("--euler-steps", type=int, default=25)
     ap.add_argument("--cache-samples", type=int, default=4096)
     ap.add_argument("--cache-dir", default="")
     ap.add_argument("--cache-precision", default="fp16", choices=PRECISIONS)
-    ap.add_argument("--keep-cache", action="store_true")
     ap.add_argument("--epoch-seconds", type=float, default=1800)
     ap.add_argument("--epoch-precision", default="bf16", choices=PRECISIONS)
     ap.add_argument("--vram-limit-mib", type=float, default=0)
@@ -630,11 +613,10 @@ def parse(argv=None):
     for s in filter(None, a.sections.split(",")):
         if s not in SECTIONS:
             ap.error(f"unknown section {s}")
+    if a.image_size % 14:
+        ap.error("--image-size must be a multiple of 14 (the encoder's patch)")
     if not a.cache_dir:
         a.cache_dir = os.path.join(os.path.dirname(os.path.abspath(a.out)), "cache")
-    # The source falls back to data/300W and data/300VW under the working directory; a missing one
-    # stays missing here, so the defaults never pick up a stray copy.
-    a.scratch_missing = os.path.join(os.path.dirname(os.path.abspath(a.out)), ".no-data")
     return a
 
 

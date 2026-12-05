@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -24,12 +25,14 @@ import fakes  # noqa: E402
 
 fakes.install()
 
+import start_fixture  # noqa: E402
+
 import cardrun  # noqa: E402
 import sizing  # noqa: E402
 
 TINY = ["--device", "cpu", "--encoder", "stub", "--tiny", "--precisions", "fp32,fp16,bf16", "--batch", "4",
         "--steps", "2", "--warmup", "1", "--workers", "0", "--loader-batches", "2", "--decode-samples", "3",
-        "--cache-samples", "8", "--epoch-seconds", "2"]
+        "--cache-samples", "8", "--epoch-seconds", "2", "--image-size", "56"]
 
 
 class SnapshotTest(unittest.TestCase):
@@ -60,7 +63,7 @@ class SnapshotTest(unittest.TestCase):
 class SizingTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
-        self.d300w, self.d300vw = fakes.make_data(self.dir)
+        self.d300w, self.d300vw = start_fixture.make(self.dir)
         self.out = os.path.join(self.dir, "run", "report.json")
         os.makedirs(os.path.dirname(self.out))
 
@@ -75,7 +78,7 @@ class SizingTest(unittest.TestCase):
         with open(self.out) as f:
             return rc, json.load(f)
 
-    def test_every_section_runs_on_the_source_with_tiny_data(self):
+    def test_every_section_runs_on_start_with_tiny_data(self):
         rc, rep = self.size()
         errors = {k: v for k, v in rep["sections"].items() if "error" in v}
         self.assertEqual(errors, {})
@@ -83,13 +86,18 @@ class SizingTest(unittest.TestCase):
         s = rep["sections"]
         self.assertEqual(set(s), set(sizing.SECTIONS))
         inv = s["inventory"]
-        self.assertEqual(inv["300w"]["images"], 3)
-        self.assertEqual(inv["300w"]["by_folder"], {"01_Indoor": 2, "02_Outdoor": 1})
-        self.assertEqual(inv["300w"]["points_per_pts"], {"68": 3})
-        self.assertEqual((inv["300vw"]["videos"], inv["300vw"]["annotated_frames"]), (2, 12))
+        self.assertEqual(inv["300w"]["images"], sum(start_fixture.W_LAYOUT.values()) + 1)
+        self.assertEqual((inv["300vw"]["videos"], inv["300vw"]["annotated_frames"]),
+                         (6, sum(start_fixture.VIDEOS.values())))
         self.assertEqual(inv["300vw"]["per_video"][0]["fourcc"], "MJPG")
-        self.assertEqual(inv["source_split"], {"train": 14, "val": 1})
-        self.assertEqual(set(s["decode"]) - {"seconds"}, {"300w", "300vw_random", "300vw_sequential"})
+        # The real defaults (val 10% of 300-W by image, 5 whole videos) put all three training videos in val.
+        self.assertEqual(inv["split"]["items"], {"train": 5, "val": 13, "test": 15})
+        self.assertEqual(inv["split"]["by_set"]["test:300w/common"], 2)
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "run", "manifests", "train.json")))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "run", "test-manifest", "test.json")))
+        self.assertEqual(set(s["decode"]) - {"seconds"},
+                         {"300w", "300vw_random", "300vw_sequential", "frames_png", "frames_jpg"})
+        self.assertGreater(s["decode"]["frames_png"]["bytes_per_frame"], 0)
         for p in ("fp32", "fp16", "bf16"):
             self.assertIn("mean_ms", s["encoder"][p])
             for kind in ("full", "cached"):
@@ -98,14 +106,12 @@ class SizingTest(unittest.TestCase):
             for state in ("cold", "warm"):
                 self.assertIn("read", s["cache"]["train"][p][state])
         self.assertEqual(s["cache"]["samples"], 8)
-        self.assertEqual(s["cache"]["bytes_per_sample"], 32 * 16 * 16 * 2 + 68 * 2 * 4)
-        self.assertFalse(os.path.exists(os.path.join(self.dir, "run", "cache", "features.f16.npy")))
         self.assertGreater(s["epoch"]["steps"], 0)
-        self.assertEqual(s["epoch"]["epoch_steps"], 4)
+        self.assertEqual(s["epoch"]["epoch_steps"], 2)
         proj = s["projection"]
-        self.assertEqual((proj["samples"], proj["train_steps_per_epoch"]), (15, 4))
+        self.assertEqual((proj["train"], proj["train_steps_per_epoch"]), (5, 2))
         self.assertEqual([r["300vw_stride"] for r in proj["strides"]], [1, 2, 5, 10])
-        self.assertEqual(proj["strides"][1]["samples"], 3 + 6)
+        self.assertEqual(proj["strides"][1]["train_items"], proj["train_300w"] + math.ceil(proj["train_300vw"] / 2))
 
     def test_no_loss_value_is_recorded(self):
         _, rep = self.size("--sections", "step,cache,epoch")
@@ -134,7 +140,7 @@ class SizingTest(unittest.TestCase):
         self.assertIn("finished", rep)
 
     def test_bad_arguments_are_refused(self):
-        for argv in (["--precisions", "fp8"], ["--sections", "everything"]):
+        for argv in (["--precisions", "fp8"], ["--sections", "everything"], ["--image-size", "100"]):
             with self.assertRaises(SystemExit):
                 sizing.parse(["--out", self.out] + argv)
 

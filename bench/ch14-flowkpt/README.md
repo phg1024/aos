@@ -1,8 +1,8 @@
 # Chapter 14: flow-matching facial landmarks (S1: pinned source and sizing)
 
 The chapter trains the flow-matching landmark model from `phg1024/generative-facial-keypoints` on the node's
-2080 Ti, with AOS agents. This directory is step S1: the source pinned, an environment for it, and a sizing
-run that tells Book what a round costs. Nothing here has run on the card yet.
+2080 Ti, with AOS agents. This directory holds S1: the source pinned (`upstream/`), the cleaned version the agents start from
+(`start/`, S1b), an environment, and a sizing run on `start/` that tells Book what a round costs. Nothing here has run on the card yet.
 
 ## Layout
 
@@ -12,7 +12,8 @@ run that tells Book what a round costs. Nothing here has run on the card yet.
 | `UPSTREAM.json` | Repository, commit, the tarball's sha256 and each file's sha256. |
 | `env/versions.env` | Pins: the overlay's packages and the DINOv2 revision. |
 | `env/build_env.sh` | Builds the env (`flowkpt`) and fetches the weights (`dino`), in a CPU Ray job. |
-| `sizing/sizing.py` | The measurements, on the source's own code. |
+| `start/` | The agents' starting point: upstream's models, objectives and hyperparameters, with identity splits, NME, fixed eval crops, precision options, full checkpoints and an exact resume. `start/CHANGES.md` maps each fix to upstream's lines. |
+| `sizing/sizing.py` | The measurements, on `start/`'s own code. |
 | `sizing/cardrun.py` | Runs sizing under Chapter 13's NVML memory cap and "card busy" check. |
 | `node/sync.sh`, `node/submit.sh`, `node/job.sh` | Sync to the node, submit to Ray, the Ray entrypoint. Modelled on Chapter 13's phase0 scripts. |
 | `tests/` | Unit tests on the Mac: CPU only, with stand-ins for the source's imports the Mac env lacks. |
@@ -73,46 +74,25 @@ Chapter 13.
 - **Outputs.** The report is `<scratch>/runs/sizing/<name>/report.json`. `cardrun.json` records the outcome:
   ok, failed, card busy, memcap or timeout.
 
-`report.json` has these sections:
-- `env`: the card, PyTorch, CUDA, and whether bf16 is supported natively or only emulated.
-- `inventory`: what the NAS copy actually holds:
-  - 300-W images by folder, missing `.pts` and points per file;
-  - every 300-VW video's frames, fps, size and codec;
-  - the source's own split sizes.
-- `decode`: ms per sample for a 300-W load and crop, a 300-VW random frame (open, seek, read, as the source
-  does for every sample) and 300-VW sequential frames.
-- `loader`: the source's DataLoader with 8 workers, in samples per second.
-- `encoder`: DINOv2 at batch 32 in fp32, fp16 and bf16: ms and peak memory.
-- `step`: one training step at batch 32, per precision.
-  - **full** is the source's step: DINO, then DiT loss, backward, Adam.
-  - **cached** is the DiT alone, on stored features.
-  - fp16 uses a GradScaler, which the source lacks; bf16 has none, as in the source.
-- `sample`: the 25-step Euler sampler, which is what evaluation costs.
-- `cache`: DINO features for 4096 real samples written as fp16. Training then reads them back, cold
-  (pages dropped with `posix_fadvise`) and warm.
-- `epoch`: the source's own path, the real loader with DINO, for up to 30 minutes. It records steps per
-  second and the fraction of the time spent waiting for data.
-- `projection`:
-  - the full epoch's time;
-  - the cache's size and build time;
-  - the cached epoch's time, for 300-VW at frame strides 1, 2, 5 and 10.
+`report.json` has the sections listed in `sizing/sizing.py`'s docstring.
+- `inventory` also builds the identity split (`flowkpt.splits`) into the run directory, so it shows at
+  once whether the NAS copy has every 300-W set and all 114 videos.
+- `decode` compares decoding a 300-VW frame per sample with pre-extracted png and jpg frames.
+- `step`, `encoder` and `sample` time fp32, fp16 and bf16.
+- `cache` builds a real `flowkpt.cache` and trains from it, cold and warm.
+- `epoch` runs `start/`'s training path for up to 30 minutes.
+- `projection` turns those into epoch, cache and frame-storage costs at 300-VW strides 1, 2, 5 and 10.
 
 No loss or error value is recorded, only whether every loss was finite.
 
-## What sizing has to settle for the round design
+## What sizing has to settle
 
-- **Caching the frozen DINO features** makes a step the DiT alone, but it conflicts with the source as it
-  stands. The source draws a new random crop margin (0.1 to 0.3 per side) every time it loads a sample, so
-  the encoder's input differs on every epoch.
-  - A cache fixes one crop per sample, or a few stored augmentations. That is a change to the training
-    recipe, and the agents could make it themselves.
-  - The full fp16 cache is 393 KB per sample. 300-VW's frames are most of the data, so the frame stride
-    decides whether the cache fits on disk (`projection.strides`).
-- **300-VW decode.** The source opens the video and seeks for every sample. If `decode.300vw_random` is
-  slow, the loader starves the card (`epoch.data_wait_fraction`). A decoded-frame cache, or sequential
-  reads, would be the fix.
-- **bf16 on Turing.** `env.bf16_supported_native` and `step.full.bf16` against `step.full.fp16` show what the
-  source's bf16 autocast costs on this card.
+- **The default precision.** `start/` defaults to fp32, provisionally. Compare `step.full` across fp32,
+  fp16 and bf16, with `env.bf16_supported_native`.
+- **Whether to cache the features** (`data.feature_cache`), and how many training crop variants
+  (`data.cache_variants`): `cache` and `projection.strides`.
+- **Whether to pre-extract the frames** (`data.frames`), and as png or jpg: `decode` and
+  `epoch.data_wait_fraction`.
 
 ## Tests
 
