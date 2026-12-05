@@ -307,6 +307,11 @@ def main(argv=None) -> int:
     if bad or not a.set.replace("-", "").isalnum():
         print(f"preflight: unknown cases {bad} or a bad set name", file=sys.stderr)
         return 2
+    # A set name is used once: its campaigns are the record of that run (p1's failure stays as it is).
+    used = [c for c in cases if os.path.exists(os.path.join(a.scratch, "campaigns", f"pf-{a.set}-{c}"))]
+    if used or os.path.exists(os.path.join(a.out, "preflight.json")):
+        print(f"preflight: set {a.set} was run before ({used or a.out}); use a new set name", file=sys.stderr)
+        return 2
     os.makedirs(a.out, exist_ok=True)
     rows = []
     for case in cases:

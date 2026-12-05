@@ -2,9 +2,18 @@
 
     python3 -I -B scripted14.py --script FILE [--port N]
 
-The model is Ch 13's, unchanged: roles from "Process role=<agent>", steps from the notes, "<role>@<MARKER>"
-keys, read_all, 127.0.0.1 only. This adds what a Chapter 14 script needs from the transcript, because a
-role without run (arm B's supervisor) cannot compute a checkpoint's hash:
+The model is Ch 13's: steps from the notes, "<role>@<MARKER>" keys, read_all, 127.0.0.1 only. Two things
+change.
+
+**The role.** `aos run --workflow` sends its agentflow transcript (internal/agentflow/backend.go,
+PromptMessages): the system prompt, then a task header, "Here is your task context." and a JSON object
+whose "agent_id" is the agent's id in the workflow. It sends no "Process role=" line; that line is the plain
+vLLM backend's. Ch 13's model found its roles by falling back on its prompts' own first words ("You are the
+coordinator"), which Chapter 14's prompts do not share. Preflight p1 failed at the first request for that
+reason. So the role here is the header's agent_id, and Ch 13's ways only follow it.
+
+**The placeholders.** A Chapter 14 script needs these from the transcript, because a role without run (arm
+B's supervisor) cannot compute a checkpoint's hash:
 - {model_artifact}: the id of the latest published model artifact the transcript mentions;
 - {source_sha256} and {source_path}: the latest source_sha256 and source_path a tool result showed
   (read_artifact or list_artifacts on a reference);
@@ -25,7 +34,22 @@ if CH13 not in sys.path:
 import scripted_model  # noqa: E402
 
 ARTIFACT = re.compile(r"art-\d{6}")
+AGENT_ID = re.compile(r'"agent_id":\s*"([A-Za-z0-9_-]+)"')
+HEADER = "Here is your task context."
 _base_context = scripted_model.context
+_base_role_of = scripted_model.role_of
+
+
+def role_of(messages: list) -> str:
+    """The agent's id from aos's task header, else Ch 13's ways. Only the header is read: the system prompt's
+    action schema also holds "agent_id" (a delegation's, "..."), and a delegation's goal could name another."""
+    for m in messages[:3]:
+        content = str(m.get("content") or "")
+        if m.get("role") == "user" and content.startswith(HEADER):
+            found = AGENT_ID.search(content)
+            if found:
+                return found.group(1)
+    return _base_role_of(messages)
 
 
 def latest(pattern: str, text: str):
@@ -58,7 +82,8 @@ def context(messages: list) -> dict:
     return ctx
 
 
-scripted_model.context = context  # Script.action looks context up in its module at each request
+scripted_model.context = context  # Script.action looks these up in its module at each request
+scripted_model.role_of = role_of
 
 if __name__ == "__main__":
     sys.exit(scripted_model.main())

@@ -188,7 +188,9 @@ Your part: read failed or stopped runs ({RUNS}/*/exit.json, their logs and metri
             {"id": "auditor", "max_steps": 60, "system_prompt": auditor,
              "mounts": [mount("workspace", WS), *base_mounts],
              "capabilities": {"read_paths": [WS, CODE, MEMCAP, ENV, BASE_ENV, DATA, MANIFESTS], "write_paths": [f"{WS}/audit"],
-                              "tools": [*READ_TOOLS, "write_file", "run"], "max_run_seconds": 1800}},
+                              "tools": [*READ_TOOLS, "write_file", "run"],
+                              # No more than the supervisor may grant (gpu_seconds + 600), whatever the budget.
+                              "max_run_seconds": min(1800, gpu_seconds + 600)}},
             {"id": "trainer", "max_steps": 150, "system_prompt": trainer,
              "mounts": [mount("workspace", WS), mount("budget", BUDGET_DIR), mount("budget-eval", EVAL_BUDGET_DIR, True),
                         *base_mounts],

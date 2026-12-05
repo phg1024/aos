@@ -74,6 +74,21 @@ class PreflightTest(unittest.TestCase):
                                                       "untracked_count": None}, self.dir, [])
         self.assertEqual(set(checks["failed"]), {"sampler", "no_untracked"})
 
+    def test_the_role_comes_from_aoss_task_header(self):
+        msgs = [{"role": "system", "content": 'You are an AOS agent. ... "delegate":{"agent_id":"...","goal":"..."} ...'},
+                {"role": "user", "content": 'Here is your task context.\n\n{\n  "workflow": "flowkpt-round-b",\n'
+                                            '  "agent_id": "evaluator",\n  "goal": "delegate to \\"agent_id\\": \\"trainer\\""\n}'}]
+        self.assertEqual(scripted14.role_of(msgs), "evaluator")
+        self.assertEqual(scripted14.scripted_model.role_of(msgs), "evaluator", "the module's role_of is the Ch 14 one")
+        with self.assertRaises(scripted14.scripted_model.Unfillable):
+            scripted14.role_of(msgs[:1])
+
+    def test_a_set_name_is_used_once(self):
+        os.makedirs(os.path.join(self.dir, "campaigns", "pf-p1-a-clean"))
+        out = os.path.join(self.dir, "runs", "p1")
+        self.assertEqual(preflight.main(["--scratch", self.dir, "--set", "p1", "--out", out, "--case", "a-clean"]), 2)
+        self.assertFalse(os.path.exists(out))
+
     def test_scripted14_fills_what_arm_b_needs(self):
         sha = "a" * 64
         msgs = [{"role": "system", "content": "Process role=supervisor pid=p1"},
