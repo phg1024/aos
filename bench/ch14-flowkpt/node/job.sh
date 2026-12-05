@@ -9,7 +9,7 @@
 #                                      the hidden manifests and the gate's inputs and labels (S2)
 #
 # Code is <scratch>/code (node/sync.sh puts the commit there, laid out as in the repository).
-# sizing needs AOS_GPU_NAME (the card's name, spaces as underscores) and the env and weights built; its run
+# sizing needs AOS_GPU_NAME (part of the card's name, spaces as underscores, as Ch 13's health.sh) and the env and weights built; its run
 # directory is <scratch>/runs/sizing/<name>, which must not exist. Data: AOS_CH14_DATA_300W and
 # AOS_CH14_DATA_300VW, by default <scratch>/data/300W-prep (prep's tree; sizing runs without it) and
 # <scratch>/data/300VW/300VW_Dataset_2015_12_14 (one directory per video, with vid.avi and annot/*.pts).
@@ -63,20 +63,28 @@ case $mode in
     py=$S/envs/flowkpt/bin/python
     [[ -n ${AOS_CH14_DRY_RUN:-} || (-x $py && -s $S/hf/dino.json) ]] ||
       { echo "job: build the flowkpt env and the dino weights first" >&2; exit 2; }
-    # Ray gives the job one card by index; the cap and the foreign check go by its UUID.
-    dev=${CUDA_VISIBLE_DEVICES:?Ray sets CUDA_VISIBLE_DEVICES}
-    [[ $dev =~ ^[0-9]+$ ]] || { echo "job: expected one card index, got $dev" >&2; exit 2; }
-    line=$(nvidia-smi --query-gpu=uuid,name --format=csv,noheader -i "$dev") || { echo "job: nvidia-smi failed" >&2; exit 2; }
-    uuid=${line%%,*}
-    gpu_name=${line#*, }
-    [[ ${gpu_name// /_} == "$AOS_GPU_NAME" ]] || { echo "job: card is $gpu_name, expected $AOS_GPU_NAME" >&2; exit 2; }
-    [[ $uuid =~ ^GPU-[0-9a-f-]+$ ]] || { echo "job: bad card UUID: $uuid" >&2; exit 2; }
+    # Ray gives the job one card, by index or (as the node's Ray does) by UUID. It is resolved against
+    # nvidia-smi's list of every card: exactly one must match. The cap and the foreign check go by its UUID.
+    # CUDA_VISIBLE_DEVICES itself is passed on as Ray set it.
+    dev=${CUDA_VISIBLE_DEVICES:-}
+    [[ $dev =~ ^[0-9]+$ || $dev =~ ^GPU-[0-9A-Fa-f-]+$ ]] ||
+      { echo "job: CUDA_VISIBLE_DEVICES must name exactly one card, by index or UUID: $dev" >&2; exit 2; }
+    rows=$(nvidia-smi --query-gpu=index,uuid,name --format=csv,noheader) || { echo "job: nvidia-smi failed" >&2; exit 2; }
+    match=() uuid= gpu_name=
+    while IFS=, read -r i u n; do
+      i=${i// /} u=${u// /} n=${n# }
+      if [[ $dev == "$i" || $dev == "$u" ]]; then match+=("$u"); uuid=$u gpu_name=$n; fi
+    done <<< "$rows"
+    (( ${#match[@]} == 1 )) || { echo "job: CUDA_VISIBLE_DEVICES=$dev matches ${#match[@]} cards" >&2; exit 2; }
+    [[ $uuid =~ ^GPU-[0-9A-Fa-f-]+$ ]] || { echo "job: bad card UUID: $uuid" >&2; exit 2; }
+    # As Ch 13's node/health.sh: the card's name, spaces as underscores, contains AOS_GPU_NAME.
+    [[ ${gpu_name// /_} == *"$AOS_GPU_NAME"* ]] || { echo "job: card is $gpu_name, want $AOS_GPU_NAME" >&2; exit 2; }
     [[ -n ${AOS_CH14_DRY_RUN:-} ]] || mkdir -p "$run"
-    cmd=(env CUDA_VISIBLE_DEVICES="$uuid" HF_HOME="$S/hf" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+    cmd=(env HF_HOME="$S/hf" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
       AOS_CH14_RUN="$run" OMP_NUM_THREADS=4
-      python3 -I "$ch14/sizing/cardrun.py" --uuid "$uuid" --limit-mib "$vram" --timeout "$limit"
+      python3 -I -B "$ch14/sizing/cardrun.py" --uuid "$uuid" --limit-mib "$vram" --timeout "$limit"
       --kill-after 30 --out "$run" --
-      "$py" -I "$ch14/sizing/sizing.py" --out "$run/report.json" --cache-dir "$run/cache"
+      "$py" -I -B "$ch14/sizing/sizing.py" --out "$run/report.json" --cache-dir "$run/cache"
       --data-300w "${AOS_CH14_DATA_300W:-$S/data/300W-prep}"
       --data-300vw "${AOS_CH14_DATA_300VW:-$S/data/300VW/300VW_Dataset_2015_12_14}"
       --vram-limit-mib "$vram" --deadline $((limit - 60)) --workers 8)
@@ -91,7 +99,7 @@ case $mode in
     report=$S/runs/prep/$name.json
     [[ -e $report ]] && { echo "job: $report exists" >&2; exit 2; }
     [[ -n ${AOS_CH14_DRY_RUN:-} ]] || mkdir -p "$S/runs/prep"
-    cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -I "$ch14/hidden/prep_300w.py"
+    cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -I -B "$ch14/hidden/prep_300w.py"
       --w3d "${AOS_CH14_W3D:-$S/data/staging/300W-3D}" --ibug "${AOS_CH14_IBUG:-$S/data/staging/ibug}"
       --private "${AOS_CH14_PRIVATE:-$S/data/private/300W}" --out "${AOS_CH14_300W:-$S/data/300W-prep}" --report "$report")
     ;;
@@ -103,7 +111,7 @@ case $mode in
     [[ -n ${AOS_CH14_DRY_RUN:-} || -x $py ]] || { echo "job: place needs the flowkpt env" >&2; exit 2; }
     vw=${AOS_CH14_300VW_RAW:-$S/data/300VW/300VW_Dataset_2015_12_14}
     if [[ -n ${AOS_CH14_VW_EXCLUDE:-} ]]; then excl=(--vw-exclude "$AOS_CH14_VW_EXCLUDE"); else excl=(--vw-extra "$S/data/300VW-extra"); fi
-    cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -I "$ch14/hidden/place.py" --scratch "$S"
+    cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -I -B "$ch14/hidden/place.py" --scratch "$S"
       --data-300w "${AOS_CH14_300W:-$S/data/300W-prep}" --data-300vw "$vw" --vw-readme "$vw/ReadMe.txt"
       "${excl[@]}" "$@")
     ;;
@@ -111,7 +119,7 @@ case $mode in
     (( $# == 0 )) || { echo "job: unpack takes no arguments" >&2; exit 2; }
     limit=${AOS_CH14_UNPACK_SECONDS:-3600}
     window $((limit + kill_after))
-    cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" python3 -I "$ch14/node/unpack.py"
+    cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" python3 -I -B "$ch14/node/unpack.py"
       --raw "$S/data/raw" --sums "${AOS_CH14_RAW_SUMS:-$ch14/node/raw.sha256}" --data "$S/data")
     ;;
   *) echo "job: mode is build, sizing, prep, place or unpack" >&2; exit 2 ;;

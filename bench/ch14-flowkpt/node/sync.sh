@@ -21,6 +21,7 @@ mkdir $export_dir/code
 tar -x -C $export_dir/code -f $export_dir/head.tar
 print -r -- "{\"commit\": \"$commit\", \"dirty\": false}" > $export_dir/code/COMMIT
 ssh $AOS_CH14_HOST "mkdir -p ${(q)AOS_CH14_SCRATCH}/code"
-# By content (-c): git archive stamps every file with the commit's time.
-rsync -a -c --delete --exclude __pycache__ $export_dir/code/ "$AOS_CH14_HOST:${(q)AOS_CH14_SCRATCH}/code/"
+# By content (-c): git archive stamps every file with the commit's time. --delete-excluded also removes
+# __pycache__ left on the node by an earlier run (the jobs run python with -B, so none is written now).
+rsync -a -c --delete --delete-excluded --exclude __pycache__ $export_dir/code/ "$AOS_CH14_HOST:${(q)AOS_CH14_SCRATCH}/code/"
 echo "synced $commit"

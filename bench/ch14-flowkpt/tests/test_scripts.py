@@ -31,7 +31,8 @@ class ScriptTest(unittest.TestCase):
         os.symlink(REPO, os.path.join(self.scratch, "code"))
         self.bin = os.path.join(self.dir, "bin")
         os.makedirs(self.bin)
-        stub(os.path.join(self.bin, "nvidia-smi"), 'echo "GPU-0123abcd-0000, NVIDIA GeForce RTX 2080 Ti"')
+        stub(os.path.join(self.bin, "nvidia-smi"), 'printf "%s\\n" "0, GPU-0123abcd-0000, NVIDIA GeForce RTX 2080 Ti" '
+             '"1, GPU-99999999-0000, NVIDIA GeForce RTX 3080"')
         stub(os.path.join(self.bin, "ray"), 'echo ray "$@"')
 
     def tearDown(self):
@@ -61,11 +62,22 @@ class ScriptTest(unittest.TestCase):
         r = self.job("s1a", "sizing")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout
-        for part in ("CUDA_VISIBLE_DEVICES=GPU-0123abcd-0000", "HF_HUB_OFFLINE=1", "cardrun.py --uuid GPU-0123abcd-0000",
+        self.assertNotIn("CUDA_VISIBLE_DEVICES", out, "Ray's CUDA_VISIBLE_DEVICES passes through unchanged")
+        for part in ("HF_HUB_OFFLINE=1", "cardrun.py --uuid GPU-0123abcd-0000", "python3 -I -B",
                      "--limit-mib 9000", "--timeout 5400", "sizing.py --out", "--vram-limit-mib 9000",
                      "--deadline 5340", "/runs/sizing/s1a/report.json", "/envs/flowkpt/bin/python"):
             self.assertIn(part, out)
         self.assertFalse(os.path.exists(os.path.join(self.scratch, "runs")), "a dry run makes no run directory")
+
+    def test_the_card_by_uuid_or_index_and_its_name_by_substring(self):
+        for dev in ("GPU-0123abcd-0000", "0"):
+            r = self.job("s1a", "sizing", CUDA_VISIBLE_DEVICES=dev, AOS_GPU_NAME="RTX_2080_Ti")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("--uuid GPU-0123abcd-0000", r.stdout)
+        r = self.job("s1a", "sizing", CUDA_VISIBLE_DEVICES="GPU-99999999-0000")
+        self.assertEqual(r.returncode, 2, "the 3080 is not the card asked for")
+        for dev in ("GPU-0123abcd-0000,GPU-99999999-0000", "GPU-ffffffff-0000", "7", ""):
+            self.assertEqual(self.job("s1a", "sizing", CUDA_VISIBLE_DEVICES=dev).returncode, 2, dev)
 
     def test_sizing_refuses_another_card_a_window_and_a_used_name(self):
         self.assertEqual(self.job("s1a", "sizing", AOS_GPU_NAME="Tesla_T4").returncode, 2)
