@@ -69,9 +69,11 @@ def make(root: str, size=(64, 48)) -> tuple:
 def config(root: str, d300w: str, d300vw: str, **over) -> Config:
     d = {"paths": {"data_300w": d300w, "data_300vw": d300vw, "manifests": os.path.join(root, "manifests"),
                    "dino": "stub", "feature_cache": os.path.join(root, "cache"), "frames": ""},
-         "data": {"image_size": 56, "workers": 0},
-         "train": {"batch_size": 4, "max_steps": 6, "eval_interval_steps": 3, "checkpoint_interval_steps": 3},
-         "eval": {"batch_size": 4},
+         "data": {"image_size": 56, "workers": 0, "frames": False},
+         # fp32 on the Mac's CPU, where fp16 autocast is slow; the fp16 path has its own tests.
+         "train": {"batch_size": 4, "max_steps": 6, "eval_interval_steps": 3, "checkpoint_interval_steps": 3,
+                   "precision": "fp32"},
+         "eval": {"batch_size": 4, "precision": "fp32"},
          "device": "cpu", "run_dir": os.path.join(root, "run")}
     for k, v in over.items():
         if isinstance(v, dict):

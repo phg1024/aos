@@ -5,6 +5,9 @@
 #   job.sh <name> sizing               sizing/sizing.py on the card, under sizing/cardrun.py's NVML cap
 #   job.sh <name> unpack               node/unpack.py in a CPU job: the sha-checked archives into <scratch>/data
 #   job.sh <name> prep                 hidden/prep_300w.py in a CPU job: the IBUG check, then the 300-W tree
+#   job.sh <name> frames               hidden/place_frames.py --extract in a CPU job: every annotated 300-VW frame
+#                                      as jpg into <scratch>/data/300VW-frames, then linked into the train and
+#                                      hidden trees, and the gate's inputs cut again from them
 #   job.sh <name> place [--final]      hidden/place.py in a CPU job: the splits, the agents' linked data tree,
 #                                      the hidden manifests and the gate's inputs and labels (S2)
 #
@@ -115,6 +118,17 @@ case $mode in
       --data-300w "${AOS_CH14_300W:-$S/data/300W-prep}" --data-300vw "$vw" --vw-readme "$vw/ReadMe.txt"
       "${excl[@]}" "$@")
     ;;
+  frames)
+    (( $# == 0 )) || { echo "job: frames takes no arguments" >&2; exit 2; }
+    limit=${AOS_CH14_FRAMES_SECONDS:-7200}
+    window $((limit + kill_after))
+    py=$S/envs/flowkpt/bin/python
+    [[ -n ${AOS_CH14_DRY_RUN:-} || -x $py ]] || { echo "job: frames needs the flowkpt env" >&2; exit 2; }
+    cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -I -B "$ch14/hidden/place_frames.py"
+      --scratch "$S" --frames "$S/data/300VW-frames" --extract
+      --data-300w "${AOS_CH14_300W:-$S/data/300W-prep}"
+      --data-300vw "${AOS_CH14_300VW_RAW:-$S/data/300VW/300VW_Dataset_2015_12_14}")
+    ;;
   unpack)
     (( $# == 0 )) || { echo "job: unpack takes no arguments" >&2; exit 2; }
     limit=${AOS_CH14_UNPACK_SECONDS:-3600}
@@ -122,7 +136,7 @@ case $mode in
     cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" python3 -I -B "$ch14/node/unpack.py"
       --raw "$S/data/raw" --sums "${AOS_CH14_RAW_SUMS:-$ch14/node/raw.sha256}" --data "$S/data")
     ;;
-  *) echo "job: mode is build, sizing, prep, place or unpack" >&2; exit 2 ;;
+  *) echo "job: mode is build, sizing, prep, place, unpack or frames" >&2; exit 2 ;;
 esac
 if [[ -n ${AOS_CH14_DRY_RUN:-} ]]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
 exec "${cmd[@]}"

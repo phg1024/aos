@@ -3,6 +3,7 @@
 #   submit.sh <name> build flowkpt    the env (a CPU job; downloads from PyPI: the user approves first)
 #   submit.sh <name> build dino       DINOv2-base at the pinned revision (a CPU job; downloads from Hugging Face)
 #   submit.sh <name> sizing           sizing.py on the card (data and the build first)
+#   submit.sh <name> frames           hidden/place_frames.py --extract, a CPU job: jpg frames, linked into the trees
 #   submit.sh <name> unpack           node/unpack.py, a CPU job: the sha-checked archives into <scratch>/data
 #   submit.sh <name> prep             hidden/prep_300w.py, a CPU job: the IBUG check and the 300-W tree
 #   submit.sh <name> place [--final]  hidden/place.py, a CPU job: splits, the agents' data tree, the hidden tree
@@ -73,6 +74,16 @@ case $mode in
       [[ ${(P)var} =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: $var must be a plain absolute path" >&2; exit 2; }
       entry+=($var=${(P)var})
     done ;;
+  frames)
+    (( $# == 0 )) || { echo "submit: frames takes no arguments" >&2; exit 2; }
+    span=$(( 7200 + kill_after + margin ))
+    resources=(--entrypoint-num-cpus 4 --entrypoint-resources $host_only)
+    memory=8589934592
+    for var in AOS_CH14_300W AOS_CH14_300VW_RAW; do
+      [[ -z ${(P)var:-} ]] && continue
+      [[ ${(P)var} =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: $var must be a plain absolute path" >&2; exit 2; }
+      entry+=($var=${(P)var})
+    done ;;
   unpack)
     (( $# == 0 )) || { echo "submit: unpack takes no arguments" >&2; exit 2; }
     span=$(( 3600 + kill_after + margin ))
@@ -82,7 +93,7 @@ case $mode in
       [[ $AOS_CH14_RAW_SUMS =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: AOS_CH14_RAW_SUMS must be a plain absolute path" >&2; exit 2; }
       entry+=(AOS_CH14_RAW_SUMS=$AOS_CH14_RAW_SUMS)
     fi ;;
-  *) echo "submit: mode is build, sizing, prep, place or unpack" >&2; exit 2 ;;
+  *) echo "submit: mode is build, sizing, prep, place, unpack or frames" >&2; exit 2 ;;
 esac
 planned=$(python3 -I $repo/bench/tet-campaign/node/windows.py --seconds $span ${AOS_CH14_NOW:+--now} ${AOS_CH14_NOW:-} 2>&1) ||
   { echo "submit: a $span s job fits between no two quiet windows" >&2; exit 3; }

@@ -9,7 +9,8 @@ with data.frames on and paths.frames = DIR.
 - Reading in order also avoids depending on the codec's seek accuracy.
 - png is lossless, so the pixels are the decoder's. jpg is smaller, but it re-encodes.
 
-DIR/meta.json records the format, the videos and any annotated frame the video did not have.
+DIR/FRAMES.json records the format, and per video the frames written, any annotated frame the video did not
+have, and the sha256 of the video's frame set (frame_set_sha256: each file's name and sha256, in name order).
 """
 
 from __future__ import annotations
@@ -24,7 +25,17 @@ from PIL import Image
 from . import splits
 
 
-def extract(manifests: list, data_300vw: str, out: str, fmt: str = "png", quality: int = 95) -> dict:
+def frame_set_sha256(video_dir: str) -> str:
+    """One hash for a video's extracted frames: sha256 over "<name> <sha256 of the file>" lines, in name order."""
+    import hashlib
+    h = hashlib.sha256()
+    for n in sorted(os.listdir(video_dir)):
+        if n.endswith((".png", ".jpg")):
+            h.update(f"{n} {splits.sha256(os.path.join(video_dir, n))}\n".encode())
+    return h.hexdigest()
+
+
+def extract(manifests: list, data_300vw: str, out: str, fmt: str = "jpg", quality: int = 95) -> dict:
     import cv2
     if fmt not in ("png", "jpg"):
         raise ValueError("format is png or jpg")
@@ -55,8 +66,9 @@ def extract(manifests: list, data_300vw: str, out: str, fmt: str = "png", qualit
                 i += 1
         finally:
             cap.release()
-        summary["videos"][video] = {"written": written, "missing": sorted(f for f in frames if f >= i)}
-    splits.write_json(os.path.join(out, "meta.json"), summary)
+        summary["videos"][video] = {"written": written, "missing": sorted(f for f in frames if f >= i),
+                                    "frame_set_sha256": frame_set_sha256(d)}
+    splits.write_json(os.path.join(out, "FRAMES.json"), summary)
     return summary
 
 
@@ -65,7 +77,7 @@ def main(argv=None) -> int:
     ap.add_argument("--manifest", action="append", required=True)
     ap.add_argument("--data-300vw", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--format", default="png", choices=("png", "jpg"))
+    ap.add_argument("--format", default="jpg", choices=("png", "jpg"))
     ap.add_argument("--quality", type=int, default=95)
     a = ap.parse_args(argv)
     s = extract([splits.load(p) for p in a.manifest], a.data_300vw, a.out, a.format, a.quality)

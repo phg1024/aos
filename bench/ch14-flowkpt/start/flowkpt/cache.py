@@ -145,8 +145,10 @@ def main(argv=None) -> int:
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--frames", default="", help="pre-extracted 300-VW frames (frames.py); decoded from video if empty")
     a = ap.parse_args(argv)
-    cfg = Config.from_dict({"paths": {"feature_cache": a.out}, "data": {"workers": a.workers}, "seed": a.seed,
+    cfg = Config.from_dict({"paths": {"feature_cache": a.out, "frames": a.frames},
+                            "data": {"workers": a.workers, "frames": bool(a.frames)}, "seed": a.seed,
                             "device": a.device})
     from . import encoder as encoder_mod
     device = torch.device(a.device)

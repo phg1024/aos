@@ -128,7 +128,7 @@ class Sizing:
             "paths": {"data_300w": args.data_300w or "", "data_300vw": args.data_300vw or "",
                       "dino": "stub" if args.encoder == "stub" else args.dino,
                       "feature_cache": os.path.join(args.cache_dir, "features")},
-            "data": {"image_size": args.image_size, "workers": args.workers},
+            "data": {"image_size": args.image_size, "workers": args.workers, "frames": False},
             "train": {"batch_size": args.batch}, "eval": {"batch_size": args.batch},
             "device": args.device, "seed": 0}, env={})
         self.manifests = None

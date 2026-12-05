@@ -82,10 +82,13 @@ Integrity checks:
 
 | Upstream | Start |
 | --- | --- |
-| `src/train.py:171,184,190` `torch.autocast(device_type="cuda", dtype=torch.bfloat16)`, hard-coded, with no GradScaler. | `train.precision` is fp32, fp16 (autocast plus a GradScaler) or bf16 (autocast, no scaler), in `flowkpt/precision.py`. Evaluation has its own `eval.precision`, default fp32. |
+| `src/train.py:171,184,190` `torch.autocast(device_type="cuda", dtype=torch.bfloat16)`, hard-coded, with no GradScaler. | `train.precision` is fp32, fp16 (autocast plus a GradScaler) or bf16 (autocast, no scaler), in `flowkpt/precision.py`. Evaluation has its own `eval.precision`. |
 
-- The default is **fp32, provisionally**. Sizing on the 2080 Ti (no bf16 tensor cores) picks the real
-  default.
+- **The default is fp16, for training and evaluation: a speed default chosen from sizing s1b (Book,
+  2026-12-05), not a recipe change.** The source used bf16.
+  - On the 2080 Ti, bf16 is emulated, not native. Per batch of 32, fp16 against bf16 is: DINO 49 ms
+    against 226, a full training step 75 against 292, the 25-step sampler 202 against 563.
+  - bf16 and fp32 stay as options.
 - Tests: `PrecisionTest` checks the options and that no hard-coded autocast is left.
   `test_resume_for_diffusion_with_dropout_and_fp16` checks the GradScaler state across a resume.
 
@@ -121,12 +124,23 @@ Integrity checks:
   - A resume with changed manifests is refused.
 - `ModelsTest`: the models equal upstream's, parameter for parameter and output for output.
 
-## 7. Speed options (off by default; sizing decides)
+## 7. Speed options (sizing s1b decided: frames on, the feature cache off)
 
 | Upstream | Start |
 | --- | --- |
 | The frozen DINOv2 runs on every training step (`src/train.py:183-185`). | `flowkpt/cache.py` caches features per split: one cache for the fixed-crop validation and test sets, and K variants for training. Variant v is exactly the crops epoch v would draw, and epoch e reads variant e % K (`data.cache_variants`). **The proposed policy:** K = epochs reproduces on-the-fly training; K = 1 freezes one crop. A cache records what built it and refuses another config. |
-| `src/dataset.py:201-206`: open, seek and read the video for every sample. | `flowkpt/frames.py` decodes each video once, in order, and writes the annotated frames as png (lossless) or jpg. `data.frames` reads them instead. |
+| `src/dataset.py:201-206`: open, seek and read the video for every sample. | `flowkpt/frames.py` decodes each video once, in order, and writes the annotated frames as jpg (quality 95; png on request). `data.frames` reads them instead, **and is on by default** (sizing s1b). |
+
+- **Frames.** A random seek-and-decode of a 300-VW frame took 87 ms (p95 189), against 1.7 ms for a jpg
+  (134 KB a frame, 10.7 GB in all). The source's epoch spent 31% of its time waiting for data.
+  - The frames come from a one-time trusted CPU job (`node/submit.sh f1 frames`, `hidden/place_frames.py`)
+    covering every annotated frame. FRAMES.json holds each video's frame-set sha256.
+  - The train and validation videos' frames are linked into the agents' tree: `AOS_CH14_FRAMES` is
+    `<S>/data/train/300VW-frames`. The test videos' frames stay under `<S>/hidden`.
+  - jpg re-encodes, so the gate's inputs are cut again from the same frames (`<S>/hidden/gate-frames`).
+    That way the agents and the gate see the same pixels.
+- **The feature cache stays off by default** (32.7 GB at stride 1). It is the agents' option, and it fixes
+  the training crops.
 
 - Tests: `CacheTest` checks that cached features equal the encoder's on the same crops, that variant v
   equals epoch v, that a mismatch is refused, and training from the cache. `DataTest` checks that the

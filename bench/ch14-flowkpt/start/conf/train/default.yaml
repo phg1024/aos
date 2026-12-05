@@ -5,6 +5,6 @@ eval_interval_steps: 250
 checkpoint_interval_steps: 250
 num_warmup_steps_ratio: 0.05
 max_warmup_steps: 100
-precision: fp32
+precision: fp16
 max_steps: 0
 resume: ""

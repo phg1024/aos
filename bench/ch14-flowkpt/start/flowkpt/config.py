@@ -45,7 +45,9 @@ class Data:
     # Validation and test crops: one fixed margin per side, the shared convention for every arm.
     eval_margin: float = 0.2
     workers: int = 8
-    frames: bool = False          # read 300-VW frames from paths.frames instead of decoding the video
+    # Read 300-VW frames from paths.frames (pre-extracted jpg, frames.py) instead of decoding the video per sample.
+    # On by default since sizing s1b: a seek-and-decode is 87 ms a frame, a jpg 1.7 ms.
+    frames: bool = True
     feature_cache: bool = False   # train and validate on cached DINOv2 features (cache.py)
     cache_variants: int = 1       # cached training crops: epoch e uses variant e % cache_variants
 
@@ -68,9 +70,10 @@ class Train:
     checkpoint_interval_steps: int = 250
     num_warmup_steps_ratio: float = 0.05
     max_warmup_steps: int = 100
-    # fp32, fp16 (autocast with a GradScaler) or bf16 (autocast, no scaler). The source hard-coded bf16;
-    # fp32 is the provisional default until sizing on the 2080 Ti picks one.
-    precision: str = "fp32"
+    # fp32, fp16 (autocast with a GradScaler) or bf16 (autocast, no scaler). The source hard-coded bf16. fp16 is
+    # the default from sizing s1b on the 2080 Ti, where bf16 is emulated: a full step takes 75 ms in fp16 and
+    # 292 ms in bf16.
+    precision: str = "fp16"
     max_steps: int = 0            # 0: epochs decide
     resume: str = ""              # a checkpoint to resume from, exactly
 
@@ -78,7 +81,7 @@ class Train:
 @dataclass
 class Eval:
     batch_size: int = 64
-    precision: str = "fp32"
+    precision: str = "fp16"  # the sampler: 202 ms a batch in fp16, 563 in bf16 (sizing s1b)
     failure_threshold: float = 0.08
     seed: int = 0                 # the sampler's noise is drawn per item from (seed, item key)
 

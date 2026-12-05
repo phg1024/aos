@@ -135,6 +135,17 @@ class ScriptTest(unittest.TestCase):
         self.assertIn("/data/300W-prep", r.stdout)
         self.assertIn("/data/300VW/300VW_Dataset_2015_12_14", r.stdout)
 
+    def test_frames(self):
+        r = self.job("f1", "frames")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for part in ("hidden/place_frames.py --scratch", "/data/300VW-frames --extract", "/data/300W-prep",
+                     "/data/300VW/300VW_Dataset_2015_12_14", "-I -B"):
+            self.assertIn(part, r.stdout)
+        r = self.submit("f1", "frames")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("job.sh f1 frames", r.stdout)
+        self.assertNotIn("num-gpus", r.stdout)
+
     def test_submit_sizing_takes_the_card(self):
         r = self.submit("s1a", "sizing")
         self.assertEqual(r.returncode, 0, r.stderr)

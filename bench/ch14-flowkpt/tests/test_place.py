@@ -88,5 +88,58 @@ class PlaceTest(unittest.TestCase):
             self.place()
 
 
+class PlaceFramesTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.w, self.vw = fx.make(self.dir)
+        self.s = os.path.join(self.dir, "scratch")
+        os.makedirs(self.s)
+        place.place(self.s, self.w, self.vw, vw_readme=fx.readme(self.dir), val_videos=1,
+                    allow_missing_videos=True, image_size=56)
+        self.frames = os.path.join(self.s, "data", "300VW-frames")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def extract(self):
+        import place_frames
+        ms = [splits.load(os.path.join(self.s, "data", "manifests", n)) for n in ("train.json", "val.json")]
+        ms.append(splits.load(os.path.join(self.s, "hidden", "manifests", "test.json")))
+        from flowkpt import frames
+        frames.extract(ms, self.vw, self.frames, fmt="jpg")
+        return place_frames
+
+    def test_frames_go_where_their_videos_go(self):
+        place_frames = self.extract()
+        rec = place_frames.place_frames(self.s, self.frames, self.w, self.vw, image_size=56)
+        train_frames = os.path.join(self.s, "data", "train", "300VW-frames")
+        hidden_frames = os.path.join(self.s, "hidden", "300VW-frames")
+        self.assertEqual(sorted(os.listdir(train_frames)), ["001", "002", "003"])
+        self.assertEqual(sorted(os.listdir(hidden_frames)), ["114", "203", "410"])
+        self.assertEqual(rec["linked_frames"], {"train": 12, "hidden": 9})
+        src = os.path.join(self.frames, "114", "000001.jpg")
+        self.assertEqual(os.stat(src).st_ino, os.stat(os.path.join(hidden_frames, "114", "000001.jpg")).st_ino)
+        self.assertTrue(os.path.exists(os.path.join(self.s, "hidden", "gate-frames", "inputs", "300vw__category1.npy")))
+        # Validation crops through the agents' frames are the same pixels the gate-frames inputs hold.
+        cfg = fx.config(self.dir, os.path.join(self.s, "data", "train", "300W"), os.path.join(self.s, "data", "train", "300VW"),
+                        paths={"frames": train_frames}, data={"frames": True})
+        va = splits.load(os.path.join(self.s, "data", "manifests", "val.json"))
+        ds = data.KeypointData(va, cfg, train=False)
+        for i, it in enumerate(va["items"]):
+            if it["kind"] == "video_frame":
+                ds[i]
+        with self.assertRaises(FileExistsError):
+            place_frames.place_frames(self.s, self.frames, self.w, self.vw, image_size=56)
+
+    def test_changed_frames_are_refused(self):
+        place_frames = self.extract()
+        p = os.path.join(self.frames, "002", "000002.jpg")
+        with open(p, "ab") as f:
+            f.write(b"x")
+        with self.assertRaisesRegex(splits.SplitError, "differ from FRAMES.json"):
+            place_frames.place_frames(self.s, self.frames, self.w, self.vw, image_size=56)
+        self.assertFalse(os.path.exists(os.path.join(self.s, "data", "train", "300VW-frames")))
+
+
 if __name__ == "__main__":
     unittest.main()

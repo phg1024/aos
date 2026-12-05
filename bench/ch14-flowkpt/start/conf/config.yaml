@@ -21,13 +21,13 @@ data:
   train_margin_max: 0.3
   eval_margin: 0.2
   workers: 8
-  frames: false
+  frames: true
   feature_cache: false
   cache_variants: 1
 
 eval:
   batch_size: 64
-  precision: fp32
+  precision: fp16
   failure_threshold: 0.08
   seed: 0
 

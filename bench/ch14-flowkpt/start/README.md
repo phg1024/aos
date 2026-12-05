@@ -34,9 +34,11 @@ path, so `-m flowkpt.splits` needs this directory on `PYTHONPATH`, or `cd` into 
   - Validation and test use a fixed 0.2.
 - **The metric** is NME by the outer eye corners (points 37 and 46), in the original image's pixels,
   per set, with the failure rate above 0.08 and AUC. Validation scores the whole validation split.
-- **Precision** is `train.precision`: fp32, fp16 with a GradScaler, or bf16.
-- **Options, off by default:**
-  - `data.feature_cache`: cached DINOv2 features (`python -m flowkpt.cache`);
-  - `data.frames`: pre-extracted 300-VW frames (`python -m flowkpt.frames`).
+- **Precision** is `train.precision` and `eval.precision`: fp16 by default, with a GradScaler for
+  training. fp32 and bf16 are options. On the 2080 Ti bf16 is emulated and about 4x slower.
+- **Frames.** `data.frames` is on: 300-VW frames are read as pre-extracted jpg from `paths.frames`
+  (`AOS_CH14_FRAMES`), not decoded from the video per sample.
+- **Feature cache.** `data.feature_cache` is off: it holds cached DINOv2 features
+  (`python -m flowkpt.cache`), and it fixes the training crops.
 - **Logs.** `<run>/metrics.jsonl` records each step's loss and each validation's scores.
   `<run>/checkpoints/` holds full checkpoints.
