@@ -54,6 +54,27 @@ class DataTest(Base):
         self.assertEqual(tuple(it["image"].shape), (3, 56, 56))
         self.assertTrue(-1.5 < float(it["keypoints"].min()) and float(it["keypoints"].max()) < 1.5)
 
+    def test_the_loader_gives_the_float_crops_the_items_held(self):
+        """Items carry uint8 crops (a quarter of the bytes through the workers' pipe); a loader batch holds the
+        float32 crops the items held before, value for value, and every other field as default_collate gave."""
+        from flowkpt import loader
+        ds = data.KeypointData(self.tr, self.cfg(), train=True)
+        order = data.batches(len(ds), 3, 0, 0, True)
+        # fork: spawned workers would not have the test env's stand-in cv2 (fakes.install)
+        got = list(loader.dataloader(ds, batch_sampler=order, num_workers=2, multiprocessing_context="fork"))
+        self.assertEqual(len(got), len(order))
+        for batch, idx in zip(got, order):
+            items = [ds[i] for i in idx]
+            self.assertEqual(items[0]["image"].dtype, np.uint8)
+            old = torch.stack([torch.from_numpy(np.asarray(it["image"].transpose(1, 2, 0), dtype=np.float32) / 255.0)
+                               .permute(2, 0, 1).contiguous() for it in items])
+            self.assertEqual(batch["image"].dtype, torch.float32)
+            self.assertTrue(torch.equal(batch["image"], old))
+            want = torch.utils.data.default_collate([{k: v for k, v in it.items() if k != "image"} for it in items])
+            for k, v in want.items():
+                self.assertEqual(batch[k].dtype, v.dtype, k)
+                self.assertTrue(torch.equal(batch[k], v), k)
+
     def test_extracted_frames_match_decoding(self):
         out = os.path.join(self.dir, "frames")
         s = frames.extract([self.tr, self.va, self.te], self.vw, out, fmt="png")
@@ -63,7 +84,7 @@ class DataTest(Base):
         extracted = data.KeypointData(self.te, self.cfg(paths={"frames": out}, data={"frames": True}), train=False)
         for i, item in enumerate(self.te["items"]):
             if item["kind"] == "video_frame":
-                self.assertTrue(torch.equal(decoded[i]["image"], extracted[i]["image"]), item["key"])
+                self.assertTrue(np.array_equal(decoded[i]["image"], extracted[i]["image"]), item["key"])
 
     def test_batches(self):
         a = data.batches(13, 4, seed=0, epoch=0, shuffle=True)
@@ -189,7 +210,7 @@ class CacheTest(Base):
                 live.set_epoch(epoch % 2 if is_train else epoch)
                 for i in (0, len(manifest["items"]) - 1):
                     c, l = cached[i], live[i]
-                    torch.testing.assert_close(c["features"], enc(l["image"][None])[0], atol=2e-3, rtol=2e-3)
+                    torch.testing.assert_close(c["features"], enc(torch.from_numpy(data.image_to_float(l["image"][None])))[0], atol=2e-3, rtol=2e-3)
                     for k in ("keypoints", "box", "orig"):
                         self.assertTrue(torch.equal(c[k], l[k]), k)
         with self.assertRaises(FileExistsError):

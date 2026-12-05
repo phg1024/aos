@@ -16,9 +16,12 @@ by ref, read_artifact's re-hash, the DataLoader's worker processes, checkpoints,
 are all real.
 
 What it found, now held by tests of their own:
-- the DataLoader's workers need Unix sockets as well as /dev/shm: torch's shm manager on macOS, Python's resource
-  sharer on Linux (the seccomp filter allowed no stream Unix socket). allow_shm grants both (internal/sandbox:
-  filter_test, probe_test);
+- the DataLoader's workers need a Unix socket as well as /dev/shm to send tensors, under either torch sharing
+  strategy (torch's shm manager, Python's resource sharer). AOS's Linux filter allows none, and allow_shm keeps
+  it so (internal/sandbox filter_test): one could reach the user's service manager; on macOS it opens none
+  either. start's flowkpt/loader.py has the workers send numpy instead (test_start_loader), so this round's
+  training, with 2 workers, runs with no socket at all. That is macOS's sandbox, not Linux's filter:
+  preflight p4 on the node is the Linux check;
 - a socket's path must fit 104 bytes on macOS and 107 on Linux, and a run's TMPDIR is aos's scratch under aos's
   TMPDIR: campaign.sh gives aos a short TMPDIR of the round's own (test_campaign_driver14), as this test does, and
   the gate gives its predict child one (test_gate).

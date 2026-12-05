@@ -57,6 +57,7 @@ if START not in sys.path:
     sys.path.insert(0, START)
 
 from flowkpt import cache as fcache  # noqa: E402
+from flowkpt import loader as floader  # noqa: E402
 from flowkpt import data, encoder, frames, geometry, models, precision, processes, splits  # noqa: E402
 from flowkpt.config import PRECISIONS, Config  # noqa: E402
 
@@ -367,8 +368,8 @@ class Sizing:
     def loader(self) -> dict:
         m = self.splits()
         ds = data.KeypointData(m["train"], self.cfg, train=True)
-        dl = torch.utils.data.DataLoader(ds, batch_sampler=data.batches(len(ds), self.a.batch, 0, 0, True),
-                                         num_workers=self.a.workers, generator=torch.Generator().manual_seed(0))
+        dl = floader.dataloader(ds, batch_sampler=data.batches(len(ds), self.a.batch, 0, 0, True),
+                                num_workers=self.a.workers, generator=torch.Generator().manual_seed(0))
         it = iter(dl)
         t = time.perf_counter()
         next(it)
@@ -508,8 +509,8 @@ class Sizing:
         scaler = precision.scaler(self.device, p)
         torch.manual_seed(8)
         order = data.batches(len(ds), self.a.batch, 0, 0, True)
-        dl = torch.utils.data.DataLoader(ds, batch_sampler=order, num_workers=self.a.workers,
-                                         generator=torch.Generator().manual_seed(0))
+        dl = floader.dataloader(ds, batch_sampler=order, num_workers=self.a.workers,
+                                generator=torch.Generator().manual_seed(0))
         limit = min(self.a.epoch_seconds, max(0.0, self.left() - self.a.reserve))
         steps, samples, wait, finite = 0, 0, 0.0, True
         t0 = time.perf_counter()

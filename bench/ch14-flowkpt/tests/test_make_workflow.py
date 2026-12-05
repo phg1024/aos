@@ -61,6 +61,8 @@ class WorkflowTest(unittest.TestCase):
 
     def test_the_task_is_the_same_for_both_arms(self):
         a = mw.task(1800, 3600)
+        self.assertIn("The sandbox has no Unix sockets", a)
+        self.assertIn("flowkpt/loader.py", a)
         for needed in ("NME", "points 37 and 46", "0.08", "predict.py --checkpoint C --inputs DIR --out DIR",
                        "never shown", "1% lower", "1800 seconds", "trainrun.py", "publish_artifact type=model ref=",
                        "lineage", "CANDIDATE.json", "60 minutes", "--keep-last 3", "KEEP"):

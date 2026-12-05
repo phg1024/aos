@@ -35,6 +35,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from . import loader as loader_mod
 from . import precision as precision_mod
 from . import splits
 from .config import Config
@@ -68,8 +69,8 @@ def build(cfg, manifest: dict, train: bool, encoder, device, variants: int = 1, 
         os.makedirs(tmp)
         ds = KeypointData(manifest, cfg, train=train)
         ds.set_epoch(v)
-        loader = torch.utils.data.DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=cfg.data.workers,
-                                             generator=torch.Generator().manual_seed(0))
+        loader = loader_mod.dataloader(ds, batch_size=batch_size, shuffle=False, num_workers=cfg.data.workers,
+                                       generator=torch.Generator().manual_seed(0))
         n, k = len(ds), cfg.data.num_keypoints
         feats = None
         kps = np.lib.format.open_memmap(os.path.join(tmp, "keypoints.npy"), "w+", np.float32, (n, k, 2))

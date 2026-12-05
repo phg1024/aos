@@ -85,7 +85,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual([k["key"] for k in keys], [self.test["items"][i]["key"] for i in idx])
         for j, i in enumerate(idx):
             it = ds[i]
-            np.testing.assert_array_equal(imgs[j].astype(np.float32) / 255.0, it["image"].numpy())
+            np.testing.assert_array_equal(imgs[j], it["image"])  # the same uint8 crop the loader sends
             np.testing.assert_array_equal(lab["box"][j], it["box"].numpy())
             np.testing.assert_array_equal(lab["orig"][j], it["orig"].numpy())
             self.assertEqual(keys[j]["seed"], evaluate.item_seed(0, self.test["items"][i]["key"]))

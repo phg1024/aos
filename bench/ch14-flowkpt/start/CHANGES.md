@@ -154,6 +154,24 @@ Integrity checks:
   directory.
 - Placing it where no agent can read it is S2.
 
+## 9. DataLoader workers send numpy (an environment requirement of AOS's sandbox)
+
+- AOS's sandbox has no Unix sockets on Linux: one could reach the user's service manager. torch hands a
+  worker's tensors to the main process over one under either sharing strategy (Python's resource sharer
+  for `file_descriptor`, `torch_shm_manager` for `file_system`), so a worker that sends a tensor fails.
+- Every DataLoader in start/ (`train.py`, `evaluate.py`, `cache.py`) is built by `flowkpt/loader.py`:
+  the workers stack each batch into numpy arrays, which cross as bytes over the worker queue's pipe, and
+  the main process turns them into tensors. The queue's locks use POSIX semaphores in `/dev/shm`, which
+  the sandbox grants (`allow_shm`).
+- Images travel as uint8: `KeypointData` gives each crop as a uint8 array (3, H, W), and the loader scales
+  a batch to float32 in [0, 1] in the main process (`data.image_to_float`), so a training batch is about
+  4.8 MB through the pipe instead of 19 MB. The batches hold the values the float items gave, bit for bit.
+- Changing it, for example a `collate_fn` that returns tensors, makes the workers fail in the sandbox.
+- Tests: `LoaderTest` checks that batches equal `default_collate`'s, with workers, and that a
+  `collate_fn` is refused; `DataTest` that a loader batch holds the float crops the items held;
+  `SandboxBoundaryTest` that, in aos's sandbox under the trainer's grants, workers that send tensors fail
+  and the loader's do not (on the Mac; the node's preflight checks Linux).
+
 ## Not changed
 
 - The models (`flowkpt/models.py` is upstream's `diffusion.py:1-248`, verbatim).

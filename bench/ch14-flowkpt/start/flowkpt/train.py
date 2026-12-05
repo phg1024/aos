@@ -28,6 +28,7 @@ import numpy as np
 import torch
 
 from . import checkpoint, data, evaluate, precision, processes, splits
+from . import loader as loader_mod
 
 
 def seed_all(seed: int) -> None:
@@ -117,8 +118,9 @@ def run(cfg, encoder=None, stop_after_steps: int = 0) -> dict:
         todo = data.batches(len(train_ds), bs, cfg.seed, epoch, shuffle=True)[pos:]
         # The loader's own seed comes from this generator, never from the global RNG, so creating it
         # mid-epoch on a resume draws nothing the uninterrupted run did not.
-        loader = torch.utils.data.DataLoader(train_ds, batch_sampler=todo, num_workers=cfg.data.workers,
-                                             generator=torch.Generator().manual_seed(cfg.seed * 7919 + epoch))
+        # flowkpt.loader: the workers send numpy, since AOS's sandbox has no socket for torch's tensor sharing.
+        loader = loader_mod.dataloader(train_ds, batch_sampler=todo, num_workers=cfg.data.workers,
+                                       generator=torch.Generator().manual_seed(cfg.seed * 7919 + epoch))
         model.train()
         for batch in loader:
             kp = batch["keypoints"].to(device)

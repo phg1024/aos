@@ -26,6 +26,7 @@ import numpy as np
 import torch
 
 from . import checkpoint, geometry, metrics, precision, processes, splits
+from . import loader as loader_mod
 from .config import Config
 from .data import KeypointData
 
@@ -43,8 +44,8 @@ def run(cfg, process, model, encoder, dataset, device, keys=None) -> dict:
     """{"sets": metrics.by_set(...), "n": N, "items": [(key, set, nme)]} over the whole dataset."""
     model.eval()
     items = dataset.items
-    loader = torch.utils.data.DataLoader(dataset, batch_size=cfg.eval.batch_size, shuffle=False,
-                                         num_workers=cfg.data.workers, generator=torch.Generator().manual_seed(0))
+    loader = loader_mod.dataloader(dataset, batch_size=cfg.eval.batch_size, shuffle=False,
+                                   num_workers=cfg.data.workers, generator=torch.Generator().manual_seed(0))
     size = cfg.data.image_size
     values, sets, out_keys = [], [], []
     with torch.no_grad():

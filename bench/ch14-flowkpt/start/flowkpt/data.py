@@ -101,12 +101,20 @@ class KeypointData(Dataset):
         box = geometry.crop_box(kp, self.margins(index, epoch))
         image = geometry.crop_image(load_image(item, self.roots, self.frames), box, size)
         crop_kp = geometry.to_crop(kp, box, size)
-        return {"image": torch.from_numpy(np.asarray(image, dtype=np.float32) / 255.0).permute(2, 0, 1).contiguous(),
+        # uint8 here, in the worker: float in the main process (image_to_float), so a batch crossing the
+        # worker's pipe is a quarter of the bytes (flowkpt.loader).
+        return {"image": np.ascontiguousarray(np.asarray(image, dtype=np.uint8).transpose(2, 0, 1)),
                 "keypoints": torch.from_numpy(geometry.normalize(crop_kp, size).astype(np.float32)),
                 "box": torch.from_numpy(box), "orig": torch.from_numpy(kp.astype(np.float64)), "index": index}
 
     def __getitem__(self, index: int) -> dict:
         return self.crop(index)
+
+
+def image_to_float(image: np.ndarray) -> np.ndarray:
+    """A uint8 crop (3, H, W), or a batch of them, as float32 in [0, 1]: numpy's division, the values the items
+    held when they were float. flowkpt.loader applies it to each batch in the main process."""
+    return np.asarray(image, dtype=np.float32) / 255.0
 
 
 def batches(n: int, batch_size: int, seed: int, epoch: int, shuffle: bool) -> list:
