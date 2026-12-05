@@ -1,0 +1,128 @@
+# start/ against upstream/ (12909448): what changed and why
+
+`upstream/` is the published source, byte for byte. `start/` is what the agents begin from. It has the
+same models, objectives and hyperparameters. The changes fix how data is split, measured, cropped,
+checkpointed and run. Line numbers below are upstream's.
+
+## 1. Splits by identity, not by sample
+
+| Upstream | Start |
+| --- | --- |
+| `src/dataset.py:230-258` `FacialKeypointDataset`: `random_split(full_ds, [train, val], manual_seed(42))`. A random 10% of samples, so frames of one 300-VW video land in both train and val, and nothing is held out as a test. | `flowkpt/splits.py` writes manifests. |
+| `src/dataset.py:125-128`, `177`: a recursive glob of `*.png/*.jpg/*.jpeg`, case-sensitive, every image in one pool whatever its set. | A file's set comes from its 300-W folder (afw, helen/lfpw trainset/testset, ibug, 01_Indoor/02_Outdoor), matched exactly. Extensions are matched ignoring case. An image in no known folder is refused. |
+
+How the manifests split the data:
+- **300-VW** is split by whole video, on the official lists. The 64 test videos (categories 1–3) are the
+  test. Validation is 5 whole training videos.
+- **300-W train and validation** come from AFW, HELEN train and LFPW train, with validation drawn by image.
+- **300-W test** is common (HELEN and LFPW test) and challenging (iBUG), plus the private
+  indoor/outdoor set if present.
+
+Integrity checks:
+- Every item records its file's sha256 (for a frame, the video's). Any image whose bytes equal a test
+  image is dropped from training.
+- `check_disjoint` refuses manifests that share a hash, a video or a key. Training runs it on train and
+  validation at start.
+- The test manifest is written outside the train/val directory (`--test-out`).
+- Tests: `SplitsTest`. It checks whole videos, disjoint hashes, a planted cross-set duplicate, refusals, and
+  that the CLI keeps test apart.
+
+## 2. A standard metric on the whole split
+
+| Upstream | Start |
+| --- | --- |
+| `src/train.py:265` `mse_loss(..., reduction="sum")` per image in normalized coordinates (`eval/mse`). | `flowkpt/metrics.py`: NME by the outer eye corners (indices 36 and 45), failure rate above 0.08, AUC@0.08. Reported per set and for the unions the field reports (300-W full and private). |
+| `src/train.py:236-242` `max_eval_images = 1000`: evaluation stops after the first 1000 images. | `flowkpt/evaluate.py` scores every item. |
+| `src/flow_matching.py:66`, `src/diffusion.py:348` `torch.randn(shape)`: sampling noise from the global RNG. | Noise is drawn per item from `(eval.seed, item key)`, so a score does not depend on the batch size or the order. |
+| NME was never computed in image pixels. | Predictions go from [-1, 1] to crop pixels (`denormalize`), then through the inverse crop (`from_crop`) to the original image's pixels. NME is computed there. |
+
+- The hidden evaluator runs `python -m flowkpt.evaluate --checkpoint C --manifest TEST.json --out S.json`.
+  It writes per-set scores, and per-item scores with `--per-item`.
+- Tests: `MetricsTest`, with hand-built NME, failure rate, AUC, unions and refusals. `EvaluateTest` checks
+  that every item is scored, that the result is the same whatever the batch, and that the CLI takes the
+  manifest as an argument.
+
+## 3. Crops: the ground-truth box, deterministic for evaluation
+
+| Upstream | Start |
+| --- | --- |
+| `src/dataset.py:59-62` `np.random.uniform(0.1, 0.3)` per side, on every load, for training and validation alike, from numpy's global RNG (so the crop depended on the worker). | `flowkpt/data.py`: training draws the four margins from `(seed, epoch, index)`. Validation and test use the fixed `eval_margin` 0.2. |
+| `src/dataset.py:83` `int()` of each edge after squaring. The crop could be a pixel off square, and the 224 × 224 resize then stretched one axis. | `flowkpt/geometry.py` `crop_box`: a whole-pixel square (origin floored, side rounded up), so the resize is isotropic. |
+| `src/dataset.py:110-117`: keypoints moved into the crop, with no inverse. | `to_crop` and its exact inverse `from_crop`. |
+
+- The convention is shared by every arm and stated in `geometry.py`. It is the field's ground-truth box
+  protocol: no detector.
+- Tests: `GeometryTest` checks the round trip, that the box is square and holds every point, the fixed
+  box, and that the image content moves with the keypoints off the image edge. `DataTest` checks that
+  crops depend only on (seed, epoch, index) and that eval crops are fixed.
+
+## 4. Precision is a config option
+
+| Upstream | Start |
+| --- | --- |
+| `src/train.py:171,184,190` `torch.autocast(device_type="cuda", dtype=torch.bfloat16)`, hard-coded, with no GradScaler. | `train.precision` is fp32, fp16 (autocast plus a GradScaler) or bf16 (autocast, no scaler), in `flowkpt/precision.py`. Evaluation has its own `eval.precision`, default fp32. |
+
+- The default is **fp32, provisionally**. Sizing on the 2080 Ti (no bf16 tensor cores) picks the real
+  default.
+- Tests: `PrecisionTest` checks the options and that no hard-coded autocast is left.
+  `test_resume_for_diffusion_with_dropout_and_fp16` checks the GradScaler state across a resume.
+
+## 5. DDIM eta
+
+| Upstream | Start |
+| --- | --- |
+| `src/diffusion.py:333,388` `ddim_sample(..., eta=0.0)` took eta, then set `sigma_t = 0.0` whatever it was. | `flowkpt/processes.py`: `sigma_t = eta·sqrt((1−ā_prev)/(1−ā_t))·sqrt(1−ā_t/ā_prev)`, with noise from a passed generator. eta = 0 is upstream's update, bit for bit. A negative eta is refused. |
+
+- Flow matching stays the default.
+- Left unchanged, as part of the objective: DDIM's last step still goes to timestep 0, and flow matching
+  still feeds the model `long(t·1000)`.
+- Tests: `ProcessesTest`.
+  - eta = 0 equals upstream's `ddim_sample` exactly.
+  - eta = 1 between adjacent steps gives DDPM's posterior variance.
+  - Seeded runs are reproducible.
+  - Flow sampling equals upstream's.
+
+## 6. Structure, config, seeds, checkpoints, an exact resume
+
+| Upstream | Start |
+| --- | --- |
+| `src/train.py`: data, model, loop, evaluation and plotting in one file. `src/diffusion.py`: models and processes together. | `flowkpt/` has data.py, geometry.py, splits.py, models.py (verbatim), processes.py, encoder.py, precision.py, train.py, evaluate.py, metrics.py, checkpoint.py, cache.py and frames.py. |
+| `src/dataset.py:231-232` `os.environ.get("DATA_300W", "data/300W")`: relative fallbacks. `src/train.py:79` Hydra for training only. | `flowkpt/config.py`: one `Config` (paths, data, model, train, eval). Hydra's `conf/` mirrors it, and a test keeps them in step. Paths come from the config or the environment, never the code; a test checks start/ for machine paths. Unknown keys are refused. |
+| No seeds anywhere except the split's 42. | `seed` seeds Python, numpy and torch. The batch order is a permutation from `(seed, epoch)`, and each DataLoader gets its own generator. |
+| `src/train.py:216` `torch.save(model_backbone.state_dict(), ...)`: weights only, and only at eval steps. | `flowkpt/checkpoint.py` saves the model, optimizer, scheduler and GradScaler, the step, the epoch and the batch within it, every RNG, the config, the manifests' sha256 and the upstream commit. Saves are atomic. A resume refuses changed manifests. |
+| `src/feature_extractor.py:19-29`: `except Exception` silently loaded dinov2-base instead of the named model. `:56` assumed a square grid after one class token. | `flowkpt/encoder.py`: loads what `paths.dino` names or fails. It checks for no register tokens and a square grid, and drops the unused image processor. |
+
+- Tests: `TrainTest`.
+  - A run stopped at step 3 (mid-epoch) or step 4 (an epoch's end) and resumed ends with bit-identical
+    weights and optimizer state, and the same per-step losses, as the uninterrupted 6-step run.
+  - Diffusion with dropout and fp16 matches the same way.
+  - A resume with changed manifests is refused.
+- `ModelsTest`: the models equal upstream's, parameter for parameter and output for output.
+
+## 7. Speed options (off by default; sizing decides)
+
+| Upstream | Start |
+| --- | --- |
+| The frozen DINOv2 runs on every training step (`src/train.py:183-185`). | `flowkpt/cache.py` caches features per split: one cache for the fixed-crop validation and test sets, and K variants for training. Variant v is exactly the crops epoch v would draw, and epoch e reads variant e % K (`data.cache_variants`). **The proposed policy:** K = epochs reproduces on-the-fly training; K = 1 freezes one crop. A cache records what built it and refuses another config. |
+| `src/dataset.py:201-206`: open, seek and read the video for every sample. | `flowkpt/frames.py` decodes each video once, in order, and writes the annotated frames as png (lossless) or jpg. `data.frames` reads them instead. |
+
+- Tests: `CacheTest` checks that cached features equal the encoder's on the same crops, that variant v
+  equals epoch v, that a mismatch is refused, and training from the cache. `DataTest` checks that the
+  extracted frames equal the decoded ones.
+
+## 8. Hidden test access
+
+- `flowkpt/evaluate.py` takes the test manifest and data roots as arguments; nothing in start/ knows
+  where the test lives.
+- `flowkpt/splits.py` writes the test manifest only to `--test-out`, which must be outside the train/val
+  directory.
+- Placing it where no agent can read it is S2.
+
+## Not changed
+
+- The models (`flowkpt/models.py` is upstream's `diffusion.py:1-248`, verbatim).
+- The flow-matching and diffusion objectives.
+- Adam, the learning rate and the cosine schedule with warmup.
+- Batch 32, 10 epochs, the 25 Euler steps and the 50 DDIM steps.
+
+These are the agents' to change.

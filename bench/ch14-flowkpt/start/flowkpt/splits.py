@@ -1,0 +1,276 @@
+"""Split manifests by identity: whole 300-VW videos, 300-W images by their published sets.
+
+    python -I -m flowkpt.splits --data-300w DIR --data-300vw DIR --out DIR --test-out FILE
+        [--val-fraction 0.1] [--val-videos 5] [--seed 0] [--allow-missing-videos]
+
+Writes DIR/train.json, DIR/val.json and DIR/summary.json, and the test manifest at FILE, which must be
+outside DIR: the test manifest goes where no agent can read it (S2 places it).
+
+**300-VW.** Each of the 114 videos is in exactly one split. The 64 official test videos (categories 1, 2
+and 3) are the test. Validation is --val-videos whole videos drawn from the 50 training videos. A video
+id in the archive that is on neither list is refused. A listed video missing from the archive is refused
+too, unless --allow-missing-videos.
+
+**300-W.** A file's set comes from its folder names, matched exactly (ignoring case): afw,
+helen/trainset, lfpw/trainset (train); helen/testset and lfpw/testset (test, "300w/common"); ibug (test,
+"300w/challenging"); 01_Indoor and 02_Outdoor (test, the 300-W private set). Validation is
+--val-fraction of the training images, drawn by image. An image in no known folder is refused.
+
+**Identity checks.** Every item records the sha256 of its file (for a video frame, of the video).
+- A training or validation image whose bytes equal a test image's is dropped, and listed in the summary.
+- A validation image equal to a training image is dropped from validation.
+- Video hashes must be disjoint across the splits, or the build is refused.
+`check_disjoint` checks any set of manifests the same way.
+
+Paths in a manifest are relative to their dataset root ("root": "300w" or "300vw"), so a manifest is the
+same on any machine. Its file's sha256 is what a checkpoint records.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import sys
+
+FORMAT = "aos-ch14-manifest-1"
+IMAGE_EXTS = (".png", ".jpg", ".jpeg")
+
+# The official 300-VW split (Shen et al., ICCV-W 2015). Written from the published lists; the builder
+# refuses an archive that does not match them, so a wrong id here shows up as a refusal, not a leak.
+VW_TRAIN = ("001 002 003 004 007 009 010 011 013 015 016 017 018 019 020 022 025 027 028 029 031 033 034 "
+            "035 037 039 041 043 044 046 047 048 049 053 057 059 112 113 115 119 120 123 138 143 144 160 "
+            "204 205 223 225").split()
+VW_TEST = {
+    "300vw/category1": ("114 124 125 126 150 158 401 402 505 506 507 508 509 510 511 514 515 518 519 520 "
+                        "521 522 524 525 537 538 540 541 546 547 548").split(),
+    "300vw/category2": "203 208 211 212 213 214 218 224 403 404 405 406 407 408 409 412 550 551 553".split(),
+    "300vw/category3": "410 411 516 517 526 528 529 530 531 533 557 558 559 562".split(),
+}
+# 300-W folders: (folder, subfolder or None) -> (split, set).
+W_SETS = {
+    ("afw", None): ("train", "300w/afw"),
+    ("helen", "trainset"): ("train", "300w/helen_train"),
+    ("lfpw", "trainset"): ("train", "300w/lfpw_train"),
+    ("helen", "testset"): ("test", "300w/common"),
+    ("lfpw", "testset"): ("test", "300w/common"),
+    ("ibug", None): ("test", "300w/challenging"),
+    ("01_indoor", None): ("test", "300w/private_indoor"),
+    ("02_outdoor", None): ("test", "300w/private_outdoor"),
+}
+W_FOLDERS = {k[0] for k in W_SETS}
+
+
+class SplitError(RuntimeError):
+    pass
+
+
+def sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def classify_300w(rel: str):
+    """(split, set) for a path relative to the 300-W root, or None."""
+    parts = [p.lower() for p in rel.replace(os.sep, "/").split("/")[:-1]]
+    for i, p in enumerate(parts):
+        if p not in W_FOLDERS:
+            continue
+        sub = parts[i + 1] if i + 1 < len(parts) else None
+        if (p, sub) in W_SETS:
+            return W_SETS[(p, sub)]
+        if (p, None) in W_SETS:
+            return W_SETS[(p, None)]
+        return None
+    return None
+
+
+def scan_300w(root: str) -> tuple:
+    items, unknown, unpaired = [], [], []
+    for dirpath, dirs, names in os.walk(root):
+        dirs.sort()
+        for n in sorted(names):
+            if os.path.splitext(n)[1].lower() not in IMAGE_EXTS:
+                continue
+            full = os.path.join(dirpath, n)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            pts = os.path.splitext(full)[0] + ".pts"
+            if not os.path.exists(pts):
+                unpaired.append(rel)
+                continue
+            where = classify_300w(rel)
+            if where is None:
+                unknown.append(rel)
+                continue
+            split, set_ = where
+            items.append({"key": "300w:" + rel, "root": "300w", "kind": "image", "path": rel,
+                          "pts": os.path.relpath(pts, root).replace(os.sep, "/"), "set": set_,
+                          "split": split, "sha256": sha256(full)})
+    return items, unknown, unpaired
+
+
+def scan_300vw(root: str) -> tuple:
+    videos, unknown = {}, []
+    listed = {v: ("train", "300vw/train") for v in VW_TRAIN}
+    for set_, ids in VW_TEST.items():
+        listed.update({v: ("test", set_) for v in ids})
+    for d in sorted(os.listdir(root)):
+        sub = os.path.join(root, d)
+        vid, annot = os.path.join(sub, "vid.avi"), os.path.join(sub, "annot")
+        if not (os.path.isdir(sub) and os.path.isfile(vid) and os.path.isdir(annot)):
+            continue
+        if d not in listed:
+            unknown.append(d)
+            continue
+        split, set_ = listed[d]
+        digest = sha256(vid)
+        frames = []
+        for n in sorted(os.listdir(annot)):
+            stem, ext = os.path.splitext(n)
+            if ext != ".pts" or not stem.isdigit():
+                continue
+            frames.append({"key": f"300vw:{d}:{stem}", "root": "300vw", "kind": "video_frame",
+                           "path": f"{d}/vid.avi", "frame": int(stem) - 1, "pts": f"{d}/annot/{n}",
+                           "video": d, "set": set_, "split": split, "sha256": digest})
+        videos[d] = frames
+    missing = sorted(set(listed) - set(videos))
+    return videos, unknown, missing
+
+
+def manifest(split: str, items: list) -> dict:
+    return {"format": FORMAT, "split": split, "items": items}
+
+
+def write_json(path: str, obj) -> str:
+    """Writes obj and returns the file's sha256."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+    return sha256(path)
+
+
+def load(path: str) -> dict:
+    with open(path) as f:
+        m = json.load(f)
+    if m.get("format") != FORMAT:
+        raise SplitError(f"{path}: not a {FORMAT} manifest")
+    m["sha256"] = sha256(path)
+    return m
+
+
+def check_disjoint(*manifests) -> None:
+    """Refuses manifests that share a file (by sha256), a video or an item key."""
+    seen = {}
+    for m in manifests:
+        split = m["split"]
+        mine = set()
+        for it in m["items"]:
+            for ident in (("sha256", it["sha256"]), ("key", it["key"])) + ((("video", it["video"]),) if "video" in it else ()):
+                mine.add(ident)
+        for ident in mine:
+            other = seen.get(ident)
+            if other is not None and other != split:
+                raise SplitError(f"{split} and {other} share {ident[0]} {ident[1]}")
+            seen[ident] = split
+
+
+def build(data_300w: str, data_300vw: str, val_fraction: float = 0.1, val_videos: int = 5, seed: int = 0,
+          allow_missing_videos: bool = False) -> tuple:
+    """(train, val, test, summary) manifests."""
+    rng = random.Random(seed)
+    summary = {"seed": seed, "val_fraction": val_fraction, "val_videos": val_videos, "dropped": []}
+    train, val, test = [], [], []
+    if data_300w:
+        items, unknown, unpaired = scan_300w(data_300w)
+        if unknown:
+            raise SplitError(f"300-W images in no known set: {unknown[:5]} ({len(unknown)})")
+        summary["300w_images_without_pts"] = unpaired
+        test_hashes = {it["sha256"] for it in items if it["split"] == "test"}
+        test += [it for it in items if it["split"] == "test"]
+        pool = []
+        for it in items:
+            if it["split"] != "train":
+                continue
+            if it["sha256"] in test_hashes:
+                summary["dropped"].append({"key": it["key"], "reason": "same bytes as a test image"})
+                continue
+            pool.append(it)
+        order = list(range(len(pool)))
+        rng.shuffle(order)
+        n_val = int(round(len(pool) * val_fraction))
+        val_idx = set(order[:n_val])
+        train_hashes = {pool[i]["sha256"] for i in range(len(pool)) if i not in val_idx}
+        for i, it in enumerate(pool):
+            if i not in val_idx:
+                train.append(dict(it, split="train"))
+            elif it["sha256"] in train_hashes:
+                summary["dropped"].append({"key": it["key"], "reason": "same bytes as a training image"})
+            else:
+                val.append(dict(it, split="val"))
+        summary["300w"] = {s: sum(1 for it in items if it["set"] == s) for s in sorted({it["set"] for it in items})}
+    if data_300vw:
+        videos, unknown, missing = scan_300vw(data_300vw)
+        if unknown:
+            raise SplitError(f"300-VW videos on neither official list: {unknown}")
+        if missing and not allow_missing_videos:
+            raise SplitError(f"official 300-VW videos missing from the archive: {missing}")
+        summary["300vw_missing"] = missing
+        train_ids = sorted(v for v in videos if v in VW_TRAIN)
+        held = set(rng.sample(train_ids, min(val_videos, len(train_ids))))
+        for v, frames in videos.items():
+            for it in frames:
+                if it["split"] == "test":
+                    test.append(it)
+                elif v in held:
+                    val.append(dict(it, split="val", set="300vw/val"))
+                else:
+                    train.append(it)
+        summary["300vw"] = {"train_videos": [v for v in train_ids if v not in held], "val_videos": sorted(held),
+                            "test_videos": {s: [v for v in ids if v in videos] for s, ids in VW_TEST.items()}}
+    m_train, m_val, m_test = manifest("train", train), manifest("val", val), manifest("test", test)
+    check_disjoint(m_train, m_val, m_test)
+    summary["items"] = {"train": len(train), "val": len(val), "test": len(test)}
+    return m_train, m_val, m_test, summary
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--data-300w", default="")
+    ap.add_argument("--data-300vw", default="")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--test-out", required=True)
+    ap.add_argument("--val-fraction", type=float, default=0.1)
+    ap.add_argument("--val-videos", type=int, default=5)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--allow-missing-videos", action="store_true")
+    a = ap.parse_args(argv)
+    if not (a.data_300w or a.data_300vw):
+        ap.error("give --data-300w, --data-300vw or both")
+    out, test_out = os.path.abspath(a.out), os.path.abspath(a.test_out)
+    if os.path.commonpath([out, test_out]) == out:
+        ap.error("--test-out must be outside --out: the test manifest is kept apart")
+    try:
+        tr, va, te, summary = build(a.data_300w, a.data_300vw, a.val_fraction, a.val_videos, a.seed,
+                                    a.allow_missing_videos)
+    except SplitError as e:
+        print(f"splits: {e}", file=sys.stderr)
+        return 1
+    os.makedirs(out, exist_ok=True)
+    os.makedirs(os.path.dirname(test_out), exist_ok=True)
+    summary["sha256"] = {"train": write_json(os.path.join(out, "train.json"), tr),
+                         "val": write_json(os.path.join(out, "val.json"), va),
+                         "test": write_json(test_out, te)}
+    write_json(os.path.join(out, "summary.json"), summary)
+    print(json.dumps({"items": summary["items"], "sha256": summary["sha256"]}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

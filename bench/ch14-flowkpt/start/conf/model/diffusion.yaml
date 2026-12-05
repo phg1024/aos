@@ -1,0 +1,4 @@
+name: diffusion
+timesteps: 1000
+ddim_steps: 50
+ddim_eta: 0.0

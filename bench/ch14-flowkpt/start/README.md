@@ -1,0 +1,42 @@
+# Facial landmarks by flow matching: the starting point
+
+This is the flow-matching landmark model from `../upstream` (commit 12909448), with its data handling,
+metric, checkpoints and configuration cleaned up. The model, the objective and the hyperparameters are the
+source's. `CHANGES.md` lists every change and the upstream line it replaces.
+
+## Running
+
+1. **Split the data, once.** The test manifest goes somewhere else: `--test-out` must be outside `--out`.
+   ```
+   python -I -m flowkpt.splits --data-300w $DATA_300W --data-300vw $DATA_300VW --out manifests --test-out <elsewhere>/test.json
+   ```
+2. **Train.** Hydra reads `conf/`, and paths come from the environment.
+   ```
+   DATA_300W=... DATA_300VW=... AOS_CH14_MANIFESTS=manifests python -I train.py train.precision=fp16
+   ```
+3. **Score a checkpoint** on a manifest:
+   ```
+   python -I -m flowkpt.evaluate --checkpoint runs/.../checkpoints/step_00002500.pt --manifest M.json --out scores.json
+   ```
+4. **Resume** exactly with `train.resume=<checkpoint>`.
+
+Run the `flowkpt` modules from this directory. The `-I` flag keeps the current directory off the import
+path, so `-m flowkpt.splits` needs this directory on `PYTHONPATH`, or `cd` into it and drop `-I`.
+
+## Conventions every run shares
+
+- **Splits are by identity.** 300-VW is split by whole video; the official categories 1–3 are the test.
+  300-W train and validation come from AFW, HELEN train and LFPW train. Common, challenging and private
+  are the test.
+- **Crops** come from the ground-truth landmarks: their box, a margin on each side, squared and resized
+  to 224.
+  - Training draws the margins at random per (seed, epoch, sample), each from 0.1 to 0.3.
+  - Validation and test use a fixed 0.2.
+- **The metric** is NME by the outer eye corners (points 37 and 46), in the original image's pixels,
+  per set, with the failure rate above 0.08 and AUC. Validation scores the whole validation split.
+- **Precision** is `train.precision`: fp32, fp16 with a GradScaler, or bf16.
+- **Options, off by default:**
+  - `data.feature_cache`: cached DINOv2 features (`python -m flowkpt.cache`);
+  - `data.frames`: pre-extracted 300-VW frames (`python -m flowkpt.frames`).
+- **Logs.** `<run>/metrics.jsonl` records each step's loss and each validation's scores.
+  `<run>/checkpoints/` holds full checkpoints.

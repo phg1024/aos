@@ -1,0 +1,40 @@
+# Hydra config for train.py. Every field is flowkpt.config.Config's; a test keeps the two in step.
+# Paths left empty come from the environment (DATA_300W, DATA_300VW, AOS_CH14_MANIFESTS, AOS_CH14_FRAMES,
+# AOS_CH14_FEATURE_CACHE, AOS_CH14_DINO). No machine path belongs here.
+defaults:
+  - model: flow_matching
+  - train: default
+  - _self_
+
+paths:
+  data_300w: ""
+  data_300vw: ""
+  manifests: ""
+  frames: ""
+  feature_cache: ""
+  dino: ""
+
+data:
+  image_size: 224
+  num_keypoints: 68
+  train_margin_min: 0.1
+  train_margin_max: 0.3
+  eval_margin: 0.2
+  workers: 8
+  frames: false
+  feature_cache: false
+  cache_variants: 1
+
+eval:
+  batch_size: 64
+  precision: fp32
+  failure_threshold: 0.08
+  seed: 0
+
+seed: 0
+device: cuda
+run_dir: ""
+
+hydra:
+  run:
+    dir: runs/${now:%Y-%m-%d}/${now:%H-%M-%S}

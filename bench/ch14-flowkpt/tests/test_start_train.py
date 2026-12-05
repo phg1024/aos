@@ -1,0 +1,210 @@
+"""start/: data, frames, training with an exact resume, evaluation and the feature cache. CPU only."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import unittest
+
+import numpy as np
+import torch
+
+import start_fixture as fx
+from flowkpt import cache, checkpoint, data, encoder, evaluate, frames, splits, train
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.w, self.vw = fx.make(self.dir)
+        self.tr, self.va, self.te, _ = fx.build_manifests(self.dir, self.w, self.vw)
+        self.tr = splits.load(os.path.join(self.dir, "manifests", "train.json"))
+        self.va = splits.load(os.path.join(self.dir, "manifests", "val.json"))
+        self.te = splits.load(os.path.join(self.dir, "hidden", "test.json"))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def cfg(self, **over):
+        return fx.config(self.dir, self.w, self.vw, **over)
+
+
+class DataTest(Base):
+    def test_training_crops_depend_on_seed_epoch_and_index_only(self):
+        ds = data.KeypointData(self.tr, self.cfg(), train=True)
+        a = [ds[i]["box"] for i in (0, 1, 2)]
+        b = [ds[i]["box"] for i in (2, 1, 0)][::-1]
+        self.assertTrue(all(torch.equal(x, y) for x, y in zip(a, b)))
+        ds.set_epoch(1)
+        self.assertFalse(torch.equal(ds[0]["box"], a[0]))
+        ds.set_epoch(0)
+        self.assertTrue(torch.equal(ds[0]["box"], a[0]))
+        other = data.KeypointData(self.tr, self.cfg(seed=1), train=True)
+        self.assertFalse(torch.equal(other[0]["box"], a[0]))
+
+    def test_eval_crops_are_fixed(self):
+        ds = data.KeypointData(self.va, self.cfg(), train=False)
+        ds.set_epoch(5)
+        it = ds[0]
+        kp = it["orig"].numpy()
+        np.testing.assert_array_equal(it["box"].numpy(), np.asarray(
+            __import__("flowkpt.geometry", fromlist=["x"]).crop_box(kp, np.full(4, 0.2))))
+        self.assertEqual(tuple(it["image"].shape), (3, 56, 56))
+        self.assertTrue(-1.5 < float(it["keypoints"].min()) and float(it["keypoints"].max()) < 1.5)
+
+    def test_extracted_frames_match_decoding(self):
+        out = os.path.join(self.dir, "frames")
+        s = frames.extract([self.tr, self.va, self.te], self.vw, out, fmt="png")
+        self.assertEqual(sum(v["written"] for v in s["videos"].values()), sum(fx.VIDEOS.values()))
+        self.assertFalse(any(v["missing"] for v in s["videos"].values()))
+        decoded = data.KeypointData(self.te, self.cfg(), train=False)
+        extracted = data.KeypointData(self.te, self.cfg(paths={"frames": out}, data={"frames": True}), train=False)
+        for i, item in enumerate(self.te["items"]):
+            if item["kind"] == "video_frame":
+                self.assertTrue(torch.equal(decoded[i]["image"], extracted[i]["image"]), item["key"])
+
+    def test_batches(self):
+        a = data.batches(13, 4, seed=0, epoch=0, shuffle=True)
+        self.assertEqual([len(b) for b in a], [4, 4, 4, 1])
+        self.assertEqual(sorted(sum(a, [])), list(range(13)))
+        self.assertEqual(a, data.batches(13, 4, seed=0, epoch=0, shuffle=True))
+        self.assertNotEqual(a, data.batches(13, 4, seed=0, epoch=1, shuffle=True))
+
+
+class TrainTest(Base):
+    def lines(self, run_dir):
+        with open(os.path.join(run_dir, "metrics.jsonl")) as f:
+            return [json.loads(x) for x in f]
+
+    def state(self, path):
+        ck = checkpoint.load(path)
+        return ck["model"], ck["optimizer"]["state"], ck["step"]
+
+    def assert_same(self, a, b):
+        ma, oa, sa = self.state(a)
+        mb, ob, sb = self.state(b)
+        self.assertEqual(sa, sb)
+        for k in ma:
+            self.assertTrue(torch.equal(ma[k], mb[k]), k)
+        for i in oa:
+            for k in oa[i]:
+                self.assertTrue(torch.equal(oa[i][k], ob[i][k]), (i, k))
+
+    def resume_matches(self, stop, **over):
+        whole = self.cfg(run_dir=os.path.join(self.dir, f"whole-{stop}"), **over)
+        res = train.run(whole)
+        self.assertEqual(res["step"], 6)
+        part = self.cfg(run_dir=os.path.join(self.dir, f"part-{stop}"), **over)
+        cut = train.run(part, stop_after_steps=stop)
+        self.assertTrue(cut["stopped"])
+        rest = self.cfg(run_dir=os.path.join(self.dir, f"part-{stop}"), **dict(over, train=dict(over.get("train", {}), resume=cut["checkpoint"])))
+        done = train.run(rest)
+        self.assertEqual(done["step"], 6)
+        self.assert_same(res["checkpoint"], done["checkpoint"])
+        loss = lambda d: [(r["step"], r["loss"]) for r in self.lines(d) if "loss" in r]
+        self.assertEqual(loss(whole.run_dir), sorted(set(loss(part.run_dir))))
+
+    def test_a_resume_matches_the_uninterrupted_run(self):
+        # 13 training items at batch 4: 4 batches an epoch, so 6 steps cross an epoch.
+        self.assertEqual(len(self.tr["items"]), 13)
+        with self.subTest("mid-epoch"):
+            self.resume_matches(3)
+        with self.subTest("at the epoch's end"):
+            self.resume_matches(4)
+
+    def test_resume_for_diffusion_with_dropout_and_fp16(self):
+        self.resume_matches(2, model={"name": "diffusion", "timesteps": 50, "ddim_steps": 5},
+                            train={"precision": "fp16", "max_steps": 6})
+
+    def test_validation_scores_the_whole_split_by_set(self):
+        cfg = self.cfg(train={"max_steps": 3, "eval_interval_steps": 3})
+        train.run(cfg)
+        val = [r for r in self.lines(cfg.run_dir) if "val" in r]
+        self.assertEqual(len(val), 1)
+        self.assertEqual(val[0]["val"]["all"]["n"], len(self.va["items"]))
+        self.assertIn("300vw/val", val[0]["val"])
+        self.assertTrue(all(r["finite"] for r in self.lines(cfg.run_dir) if "loss" in r))
+
+    def test_a_resume_refuses_other_manifests(self):
+        cut = train.run(self.cfg(), stop_after_steps=2)
+        path = os.path.join(self.dir, "manifests", "train.json")
+        m = splits.load(path)
+        m.pop("sha256")
+        m["items"] = m["items"][:-1]
+        splits.write_json(path, m)
+        with self.assertRaisesRegex(ValueError, "manifests"):
+            train.run(self.cfg(train={"resume": cut["checkpoint"]}))
+
+
+class EvaluateTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.ck = train.run(self.cfg(train={"max_steps": 2, "eval_interval_steps": 100}))["checkpoint"]
+
+    def scores(self, batch):
+        cfg = self.cfg(eval={"batch_size": batch})
+        enc = encoder.build(cfg, "cpu")
+        from flowkpt import processes
+        model, process = processes.build(cfg, 68, enc.dim, "cpu")
+        model.load_state_dict(checkpoint.load(self.ck)["model"])
+        return evaluate.run(cfg, process, model, enc, data.KeypointData(self.te, cfg, train=False), "cpu")
+
+    def test_every_item_is_scored_whatever_the_batch(self):
+        a, b = self.scores(2), self.scores(5)
+        self.assertEqual(a["n"], len(self.te["items"]))
+        # The per-item noise does not depend on the batch; only float summation order may.
+        self.assertEqual([i[:2] for i in a["items"]], [i[:2] for i in b["items"]])
+        np.testing.assert_allclose([i[2] for i in a["items"]], [i[2] for i in b["items"]], rtol=1e-6)
+        self.assertEqual(set(a["sets"]) - {"all"}, {"300vw/category1", "300vw/category2", "300vw/category3",
+                                                   "300w/challenging", "300w/common", "300w/private_indoor",
+                                                   "300w/private_outdoor", "300w/full", "300w/private"})
+
+    def test_cli_takes_the_test_manifest_as_an_argument(self):
+        out = os.path.join(self.dir, "hidden", "scores.json")
+        per = os.path.join(self.dir, "hidden", "items.json")
+        rc = evaluate.main(["--checkpoint", self.ck, "--manifest", os.path.join(self.dir, "hidden", "test.json"),
+                            "--out", out, "--per-item", per, "--device", "cpu", "--data-300w", self.w,
+                            "--data-300vw", self.vw, "--workers", "0"])
+        self.assertEqual(rc, 0)
+        with open(out) as f:
+            s = json.load(f)
+        self.assertEqual((s["n"], s["manifest_sha256"]), (len(self.te["items"]), self.te["sha256"]))
+        with open(per) as f:
+            self.assertEqual(len(json.load(f)), len(self.te["items"]))
+
+
+class CacheTest(Base):
+    def test_cached_features_are_what_the_encoder_gives(self):
+        cfg = self.cfg(data={"cache_variants": 2})
+        enc = encoder.build(cfg, "cpu")
+        cache.build(cfg, self.va, False, enc, "cpu", batch_size=3)
+        cache.build(cfg, self.tr, True, enc, "cpu", variants=2, batch_size=3)
+        for manifest, is_train in ((self.va, False), (self.tr, True)):
+            cached = cache.CachedFeatures(cfg, manifest, train=is_train)
+            live = data.KeypointData(manifest, cfg, train=is_train)
+            for epoch in (0, 1, 2):
+                cached.set_epoch(epoch)
+                live.set_epoch(epoch % 2 if is_train else epoch)
+                for i in (0, len(manifest["items"]) - 1):
+                    c, l = cached[i], live[i]
+                    torch.testing.assert_close(c["features"], enc(l["image"][None])[0], atol=2e-3, rtol=2e-3)
+                    for k in ("keypoints", "box", "orig"):
+                        self.assertTrue(torch.equal(c[k], l[k]), k)
+        with self.assertRaises(FileExistsError):
+            cache.build(cfg, self.va, False, enc, "cpu")
+        with self.assertRaisesRegex(ValueError, "another config"):
+            cache.CachedFeatures(self.cfg(data={"eval_margin": 0.25}), self.va, train=False)
+
+    def test_training_on_the_cache(self):
+        cfg = self.cfg(data={"feature_cache": True})
+        enc = encoder.build(cfg, "cpu")
+        cache.build(cfg, self.va, False, enc, "cpu")
+        cache.build(cfg, self.tr, True, enc, "cpu")
+        res = train.run(cfg)
+        self.assertEqual(res["step"], 6)
+
+
+if __name__ == "__main__":
+    unittest.main()
