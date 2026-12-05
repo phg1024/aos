@@ -146,6 +146,24 @@ class ScriptTest(unittest.TestCase):
         self.assertIn("job.sh f1 frames", r.stdout)
         self.assertNotIn("num-gpus", r.stdout)
 
+    def test_campaign(self):
+        r = self.job("c1", "campaign", "p1a", "3", CUDA_VISIBLE_DEVICES="GPU-0123abcd-0000")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("AOS_CH14_UUID=GPU-0123abcd-0000", r.stdout)
+        self.assertIn("campaign/campaign.sh p1a 3", r.stdout)
+        self.assertEqual(self.job("c1", "campaign", "p1a").returncode, 2)
+        live = dict(AOS_BIN="/x/aos", AOS_LLM_BASE_URL="http://model.invalid:8000", AOS_LLM_MODEL="m",
+                    AOS_CH14_AGENT_BUDGET_SECONDS="3600", AOS_CH14_ARM="B", AOS_CH14_ROUND_GPU_SECONDS="1800")
+        self.assertEqual(self.submit("c1", "campaign", "p1a", "3", **live).returncode, 2, "live needs the key file")
+        r = self.submit("c1", "campaign", "p1a", "3", AOS_LLM_KEY_FILE="/x/key", **live)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for part in ("--entrypoint-num-gpus 1", "AOS_LLM_KEY_FILE=/x/key", "AOS_CH14_ARM=B", "AOS_CH14_ROUND_GPU_SECONDS=1800",
+                     "job.sh c1 campaign p1a 3"):
+            self.assertIn(part, r.stdout)
+        r = self.submit("c1", "campaign", "p1a", "3", AOS_CH14_MODE="scripted", **live)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("KEY_FILE", r.stdout)
+
     def test_submit_sizing_takes_the_card(self):
         r = self.submit("s1a", "sizing")
         self.assertEqual(r.returncode, 0, r.stderr)

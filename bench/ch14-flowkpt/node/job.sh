@@ -3,6 +3,7 @@
 #
 #   job.sh <name> build flowkpt|dino   env/build_env.sh in a CPU job (it downloads: the user approves first)
 #   job.sh <name> sizing               sizing/sizing.py on the card, under sizing/cardrun.py's NVML cap
+#   job.sh <name> campaign NAME ROUNDS campaign/campaign.sh for one arm's campaign (live or scripted), with the card resolved
 #   job.sh <name> unpack               node/unpack.py in a CPU job: the sha-checked archives into <scratch>/data
 #   job.sh <name> prep                 hidden/prep_300w.py in a CPU job: the IBUG check, then the 300-W tree
 #   job.sh <name> frames               hidden/place_frames.py --extract in a CPU job: every annotated 300-VW frame
@@ -47,6 +48,25 @@ window() {  # window SECONDS: 0 when work of that span can start now
   [[ $wait == 0 ]] || { echo "job: a $1 s span started now would cross a quiet window (wait $wait s)" >&2; exit 3; }
 }
 
+resolve_card() {  # sets uuid and gpu_name
+  # Ray gives the job one card, by index or (as the node's Ray does) by UUID. It is resolved against
+  # nvidia-smi's list of every card: exactly one must match. The cap and the foreign check go by its UUID.
+  # CUDA_VISIBLE_DEVICES itself is passed on as Ray set it.
+  dev=${CUDA_VISIBLE_DEVICES:-}
+  [[ $dev =~ ^[0-9]+$ || $dev =~ ^GPU-[0-9A-Fa-f-]+$ ]] ||
+    { echo "job: CUDA_VISIBLE_DEVICES must name exactly one card, by index or UUID: $dev" >&2; exit 2; }
+  rows=$(nvidia-smi --query-gpu=index,uuid,name --format=csv,noheader) || { echo "job: nvidia-smi failed" >&2; exit 2; }
+  match=() uuid= gpu_name=
+  while IFS=, read -r i u n; do
+    i=${i// /} u=${u// /} n=${n# }
+    if [[ $dev == "$i" || $dev == "$u" ]]; then match+=("$u"); uuid=$u gpu_name=$n; fi
+  done <<< "$rows"
+  (( ${#match[@]} == 1 )) || { echo "job: CUDA_VISIBLE_DEVICES=$dev matches ${#match[@]} cards" >&2; exit 2; }
+  [[ $uuid =~ ^GPU-[0-9A-Fa-f-]+$ ]] || { echo "job: bad card UUID: $uuid" >&2; exit 2; }
+  # As Ch 13's node/health.sh: the card's name, spaces as underscores, contains AOS_GPU_NAME.
+  [[ ${gpu_name// /_} == *"$AOS_GPU_NAME"* ]] || { echo "job: card is $gpu_name, want $AOS_GPU_NAME" >&2; exit 2; }
+}
+
 case $mode in
   build)
     [[ ${1:-} == flowkpt || ${1:-} == dino ]] || { echo "job: build flowkpt or dino" >&2; exit 2; }
@@ -66,22 +86,7 @@ case $mode in
     py=$S/envs/flowkpt/bin/python
     [[ -n ${AOS_CH14_DRY_RUN:-} || (-x $py && -s $S/hf/dino.json) ]] ||
       { echo "job: build the flowkpt env and the dino weights first" >&2; exit 2; }
-    # Ray gives the job one card, by index or (as the node's Ray does) by UUID. It is resolved against
-    # nvidia-smi's list of every card: exactly one must match. The cap and the foreign check go by its UUID.
-    # CUDA_VISIBLE_DEVICES itself is passed on as Ray set it.
-    dev=${CUDA_VISIBLE_DEVICES:-}
-    [[ $dev =~ ^[0-9]+$ || $dev =~ ^GPU-[0-9A-Fa-f-]+$ ]] ||
-      { echo "job: CUDA_VISIBLE_DEVICES must name exactly one card, by index or UUID: $dev" >&2; exit 2; }
-    rows=$(nvidia-smi --query-gpu=index,uuid,name --format=csv,noheader) || { echo "job: nvidia-smi failed" >&2; exit 2; }
-    match=() uuid= gpu_name=
-    while IFS=, read -r i u n; do
-      i=${i// /} u=${u// /} n=${n# }
-      if [[ $dev == "$i" || $dev == "$u" ]]; then match+=("$u"); uuid=$u gpu_name=$n; fi
-    done <<< "$rows"
-    (( ${#match[@]} == 1 )) || { echo "job: CUDA_VISIBLE_DEVICES=$dev matches ${#match[@]} cards" >&2; exit 2; }
-    [[ $uuid =~ ^GPU-[0-9A-Fa-f-]+$ ]] || { echo "job: bad card UUID: $uuid" >&2; exit 2; }
-    # As Ch 13's node/health.sh: the card's name, spaces as underscores, contains AOS_GPU_NAME.
-    [[ ${gpu_name// /_} == *"$AOS_GPU_NAME"* ]] || { echo "job: card is $gpu_name, want $AOS_GPU_NAME" >&2; exit 2; }
+    resolve_card
     [[ -n ${AOS_CH14_DRY_RUN:-} ]] || mkdir -p "$run"
     cmd=(env HF_HOME="$S/hf" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
       AOS_CH14_RUN="$run" OMP_NUM_THREADS=4
@@ -129,6 +134,13 @@ case $mode in
       --data-300w "${AOS_CH14_300W:-$S/data/300W-prep}"
       --data-300vw "${AOS_CH14_300VW_RAW:-$S/data/300VW/300VW_Dataset_2015_12_14}")
     ;;
+  campaign)
+    (( $# == 2 )) || { echo "job: campaign takes a campaign name and a round count" >&2; exit 2; }
+    : "${AOS_GPU_NAME:?AOS_GPU_NAME is part of the name of the card}"
+    resolve_card
+    # The driver checks each round's span against the windows itself; here the whole job's first round only.
+    cmd=(env AOS_CH14_UUID="$uuid" bash "$ch14/campaign/campaign.sh" "$1" "$2")
+    ;;
   unpack)
     (( $# == 0 )) || { echo "job: unpack takes no arguments" >&2; exit 2; }
     limit=${AOS_CH14_UNPACK_SECONDS:-3600}
@@ -136,7 +148,7 @@ case $mode in
     cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" python3 -I -B "$ch14/node/unpack.py"
       --raw "$S/data/raw" --sums "${AOS_CH14_RAW_SUMS:-$ch14/node/raw.sha256}" --data "$S/data")
     ;;
-  *) echo "job: mode is build, sizing, prep, place, unpack or frames" >&2; exit 2 ;;
+  *) echo "job: mode is build, sizing, prep, place, unpack, frames or campaign" >&2; exit 2 ;;
 esac
 if [[ -n ${AOS_CH14_DRY_RUN:-} ]]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
 exec "${cmd[@]}"

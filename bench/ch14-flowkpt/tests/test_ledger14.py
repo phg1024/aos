@@ -121,6 +121,25 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(ledger.main(["init", self.c, "--arm", "A", "--round-gpu-seconds", "1",
                                       "--agent-budget-seconds", "1", "--campaign-gpu-seconds", "1"]), 2)
 
+    def test_arm_b_needs_its_evaluators_pass(self):
+        self.init()
+        with open(path := os.path.join(self.c, "ledger.jsonl")) as f:
+            lines = f.read().splitlines()
+        lines[0] = lines[0].replace('"arm": "A"', '"arm": "B"')
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        ledger.main(["start", self.c, "1", "1"])
+        v, sc = os.path.join(self.dir, "v.json"), os.path.join(self.dir, "s.json")
+        with open(v, "w") as f:
+            json.dump({"status": "accepted", "reason": "", "predictor_sha256": "p", "checkpoint_sha256": "k"}, f)
+        with open(sc, "w") as f:
+            json.dump({"gate": 0.05}, f)
+        ledger.main(["end", self.c, "1", "1", "--verdict", v, "--scores", sc, "--best", self.best, "--gpu-seconds", "10",
+                     "--aos-exit", "1"])
+        e = ledger.State(ledger.read(self.c)).ends[-1]
+        self.assertEqual((e["status"], e["new_best"], e["evaluator_passed"]), ("refused", False, False))
+        self.assertFalse(os.path.exists(self.best))
+
     def test_init_needs_the_budgets(self):
         self.assertEqual(ledger.main(["init", self.c, "--arm", "B"]), 2)
         self.assertEqual(ledger.main(["init", self.c, "--arm", "B", "--round-gpu-seconds", "1", "--agent-budget-seconds", "1",

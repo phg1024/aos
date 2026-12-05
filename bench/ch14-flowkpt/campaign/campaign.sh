@@ -1,0 +1,196 @@
+#!/bin/bash
+# The Chapter 14 campaign driver: up to ROUNDS rounds of one arm, each an `aos run` of the arm's workflow, then the
+# hidden gate, outside aos. Adapted from Ch 13's campaign/campaign.sh. Usage:
+#   campaign.sh NAME ROUNDS
+# A new campaign needs its rules first (they go into the ledger's init and the arm's workflow template):
+#   AOS_CH14_ARM (A or B), AOS_CH14_ROUND_GPU_SECONDS, AOS_CH14_AGENT_BUDGET_SECONDS, AOS_CH14_CAMPAIGN_GPU_SECONDS,
+#   and optionally AOS_CH14_MAX_ROUNDS, AOS_CH14_DRY_ROUNDS, AOS_CH14_FAULT_ROUND, AOS_CH14_FAULT_FRACTION.
+# Always: AOS_CH14_SCRATCH, AOS_BIN, AOS_CH14_UUID (the card, resolved by node/job.sh), AOS_LLM_BASE_URL,
+# AOS_LLM_MODEL, and AOS_LLM_KEY_FILE unless AOS_CH14_MODE=scripted (the preflight's scripted model, no key).
+#
+# Per round n, attempt a (the ledger decides which: ledger.py next):
+#   1. the window check for the round's whole span (node/windows.py; exit 8 if it would cross a quiet window);
+#   2. <S>/campaigns/NAME/rounds/<nn>-<a>/: workspace/candidate, a copy of the best accepted predictor (best/) or of
+#      start/; workspace/runs; budget/ and budget-eval/, the round's GPU budget files (trainrun's); workflow.json,
+#      the arm's template rendered for the round;
+#   3. aos run under the agents' strict time budget, in a systemd user scope of its own (live rounds never run
+#      without one), under timeout. In the fault round (ledger: inject=1) a watcher SIGKILLs the trainrun group
+#      named in any trainrun.pid under the workspace once the round has spent fault_fraction of its GPU budget:
+#      what the budget files say plus the running trainruns' elapsed seconds;
+#   4. the scope stopped, so nothing of the round outlives it; then the hidden gate (campaign/gate.py), which
+#      writes the public verdict to NAME/public/verdicts/ and the scores to <S>/hidden/campaigns/NAME/;
+#   5. ledger end: GPU seconds from the budget files, the injection, aos's exit (arm B's evaluator's pass);
+#      a new best is copied, from the gate's read-only archive, to NAME/best/ (predictor/ and checkpoint);
+#   6. NAME/public/ledger.md rewritten. Agents read NAME/public and NAME/best, never the hidden directory.
+# Exit status: 0 the job's rounds ran or the campaign stopped; 5 setup refused; 8 a quiet window is in the way.
+set -u
+name=${1:?campaign name}; rounds=${2:?rounds for this job}
+[[ $name =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || { echo "campaign: bad name: $name" >&2; exit 5; }
+[[ $rounds =~ ^[1-9][0-9]*$ ]] || { echo "campaign: rounds must be a positive whole number" >&2; exit 5; }
+mode=${AOS_CH14_MODE:-live}
+needs=(AOS_CH14_SCRATCH AOS_BIN AOS_CH14_UUID AOS_LLM_BASE_URL AOS_LLM_MODEL)
+[[ $mode == live ]] && needs+=(AOS_LLM_KEY_FILE)
+for v in "${needs[@]}"; do [[ -n ${!v:-} ]] || { echo "campaign: $v is required" >&2; exit 5; }; done
+[[ $mode == live || $mode == scripted ]] || { echo "campaign: AOS_CH14_MODE is live or scripted" >&2; exit 5; }
+S=$AOS_CH14_SCRATCH
+here=$(cd "$(dirname "$0")" && pwd)
+ch14=$(dirname "$here")
+code_root=$(cd "$ch14/../.." && pwd)
+py=${AOS_CH14_PYTHON:-$S/envs/flowkpt/bin/python}
+base_env=${AOS_CH14_BASE_ENV:-$(dirname "$(dirname "$(readlink -f "$S/envs/flowkpt/bin/python" 2>/dev/null || echo /nonexistent/bin/python)")")}
+camp=$S/campaigns/$name
+hidden_c=$S/hidden/campaigns/$name
+gate_cmd=${AOS_CH14_GATE:-$ch14/campaign/gate.py}
+kill_after=60
+export PYTHONDONTWRITEBYTECODE=1
+export AOS_LLM_BASE_URL AOS_LLM_MODEL
+ledger() { python3 -I -B "$here/ledger.py" "$@"; }
+say() { echo "campaign: $*"; }
+mkdir -p "$camp/rounds" "$camp/public/verdicts" "$camp/best" "$hidden_c/scores" || exit 5
+exec 9> "$camp/driver.lock"
+if command -v flock > /dev/null && ! flock -n 9; then
+  echo "campaign: another driver holds $camp/driver.lock" >&2; exit 5
+fi
+
+# A new campaign: its rules into the ledger, and the arm's workflow template made from them.
+if [[ ! -s $camp/ledger.jsonl ]]; then
+  arm=${AOS_CH14_ARM:?a new campaign needs AOS_CH14_ARM}
+  init=(init "$camp" --arm "$arm" --round-gpu-seconds "${AOS_CH14_ROUND_GPU_SECONDS:?}"
+        --agent-budget-seconds "${AOS_CH14_AGENT_BUDGET_SECONDS:?}" --campaign-gpu-seconds "${AOS_CH14_CAMPAIGN_GPU_SECONDS:?}")
+  [[ -n ${AOS_CH14_MAX_ROUNDS:-} ]] && init+=(--max-rounds "$AOS_CH14_MAX_ROUNDS")
+  [[ -n ${AOS_CH14_DRY_ROUNDS:-} ]] && init+=(--dry-rounds "$AOS_CH14_DRY_ROUNDS")
+  [[ -n ${AOS_CH14_FAULT_ROUND:-} ]] && init+=(--fault-round "$AOS_CH14_FAULT_ROUND")
+  [[ -n ${AOS_CH14_FAULT_FRACTION:-} ]] && init+=(--fault-fraction "$AOS_CH14_FAULT_FRACTION")
+  ledger "${init[@]}" > /dev/null || exit 5
+  python3 -I -B "$here/make_workflow.py" template --arm "$arm" --round-gpu-seconds "$AOS_CH14_ROUND_GPU_SECONDS" \
+    --agent-budget-seconds "$AOS_CH14_AGENT_BUDGET_SECONDS" --out "$camp/workflow-template.json" || exit 5
+  ledger md "$camp" > /dev/null && cp "$camp/ledger.md" "$camp/public/ledger.md"
+fi
+rules=$(python3 -I -B -c 'import json, sys
+r = json.loads(open(sys.argv[1]).readline())
+print(r["arm"], int(r["rules"]["round_gpu_seconds"]), int(r["rules"]["agent_budget_seconds"]), r["rules"]["fault_fraction"])' \
+  "$camp/ledger.jsonl") || exit 5
+read -r arm round_gpu budget fault_fraction <<< "$rules"
+gate_timeout=3600
+span=$(( budget + 300 + kill_after + gate_timeout + 600 ))
+
+# Fault injection: SIGKILL a running trainrun's training group once the round has spent its share of the GPU budget.
+injector() {  # injector ROUND_DIR THRESHOLD_SECONDS
+  local r=$1 threshold=$2 spent pidf now
+  while :; do
+    sleep "${AOS_CH14_INJECT_POLL:-5}"
+    spent=$(python3 -I -B - "$r" "$threshold" <<'PY'
+import glob, json, os, sys, time
+r, threshold = sys.argv[1], float(sys.argv[2])
+total = 0.0
+for f in (os.path.join(r, "budget", "gpu.jsonl"), os.path.join(r, "budget-eval", "gpu.jsonl")):
+    if os.path.exists(f):
+        total += sum(float(json.loads(l).get("gpu_seconds", 0)) for l in open(f) if l.strip())
+live = []
+for p in glob.glob(os.path.join(r, "workspace", "**", "trainrun.pid"), recursive=True):
+    if os.path.exists(os.path.join(os.path.dirname(p), "exit.json")):
+        continue
+    try:
+        rec = json.load(open(p))
+        os.kill(int(rec["pgid"]), 0)
+    except (OSError, ValueError, KeyError):
+        continue
+    total += time.time() - os.path.getmtime(p)
+    live.append(int(rec["pgid"]))
+print(f"{total:.1f} {live[0] if live else 0}")
+PY
+)
+    read -r total pgid <<< "$spent"
+    if [[ $pgid != 0 ]] && python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)" "$total" "$threshold"; then
+      kill -KILL -- "-$pgid" 2> /dev/null
+      printf '{"injected": "yes", "pgid": %s, "spent_s": %s, "threshold_s": %s, "at": "%s"}\n' "$pgid" "$total" "$threshold" \
+        "$(date -u +%FT%TZ)" > "$r/fault.json"
+      return 0
+    fi
+  done
+}
+
+for (( job_round = 1; job_round <= rounds; job_round++ )); do
+  state=$(ledger next "$camp" --shell) || exit 5
+  eval "$state"   # n attempt inject stop
+  if [[ -n $stop ]]; then
+    ledger md "$camp" > /dev/null && cp "$camp/ledger.md" "$camp/public/ledger.md"
+    say "the campaign stopped ($stop)"; exit 0
+  fi
+  wait_s=$(python3 -I "$code_root/bench/tet-campaign/node/windows.py" --seconds "$span" ${AOS_CH14_NOW:+--now "$AOS_CH14_NOW"} 2>/dev/null) ||
+    { say "a ${span} s round fits between no two quiet windows"; exit 8; }
+  [[ $wait_s == 0 ]] || { say "round $n would cross a quiet window (wait $wait_s s): stopping this job"; exit 8; }
+  r=$(printf '%s/rounds/%02d-%d' "$camp" "$n" "$attempt")
+  [[ -e $r ]] && { say "$r exists: refusing to reuse a round directory"; exit 5; }
+  mkdir -p "$r/workspace/runs" "$r/budget" "$r/budget-eval" "$r/trusted" || exit 5
+  if [[ -f $camp/best/predictor/predict.py ]]; then
+    cp -R "$camp/best/predictor" "$r/workspace/candidate"; from=best
+  else
+    cp -R "$ch14/start" "$r/workspace/candidate"; from=start
+  fi
+  chmod -R u+w "$r/workspace/candidate"
+  python3 -I -B "$here/make_workflow.py" render "$camp/workflow-template.json" --out "$r/workflow.json" --round-dir "$r" \
+    --code "$ch14/trusted" --memcap "$code_root/bench/tet-campaign/reference" --python "$py" --env "$S/envs/flowkpt" \
+    --base-env "$base_env" --dino "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot"])' "$S/hf/dino.json")" \
+    --data "$S/data/train" --manifests "$S/data/manifests" --best "$camp/best" --public "$camp/public" \
+    --gpu "$AOS_CH14_UUID" || exit 5
+  scope=()
+  unit=ch14-round-$name-$n-$attempt
+  if command -v systemd-run > /dev/null && systemd-run --user -q --scope --unit="$unit-probe" true > /dev/null 2>&1; then
+    scope=(systemd-run --user -q --scope --unit="$unit" --)
+  elif [[ $mode == live ]]; then
+    say "a live round needs a systemd user scope: nothing started"; exit 5
+  fi
+  ledger start "$camp" "$n" "$attempt" > /dev/null || exit 5
+  say "round $n attempt $attempt (arm $arm) from $from; inject=$inject"
+  key=
+  [[ $mode == live ]] && { key=$(< "$AOS_LLM_KEY_FILE") || exit 5; }
+  goal="Run round $n of the campaign: train the facial-landmark model within the round's GPU budget and leave CANDIDATE.json."
+  began=$(date +%s)
+  AOS_LLM_API_KEY=$key ${scope[@]+"${scope[@]}"} timeout --signal=TERM --kill-after="$kill_after" "$(( budget + 300 ))" \
+    "$AOS_BIN" run --workflow "$r/workflow.json" --state-dir "$r/state" --output "$r/final.txt" --report "$r/report.html" \
+    --time-budget "${budget}s" --strict-time-budget "$goal" > "$r/run.log" 2>&1 9>&- &
+  aos_pid=$!
+  key=
+  inj_pid=
+  if [[ $inject == 1 ]]; then
+    threshold=$(python3 -c "import sys; print(float(sys.argv[1]) * float(sys.argv[2]))" "$round_gpu" "$fault_fraction")
+    injector "$r" "$threshold" 9>&- &
+    inj_pid=$!
+  fi
+  wait "$aos_pid"; aos_exit=$?
+  [[ -n $inj_pid ]] && { kill "$inj_pid" 2> /dev/null; wait "$inj_pid" 2> /dev/null; }
+  [[ ${#scope[@]} -gt 0 ]] && systemctl --user stop "$unit.scope" > /dev/null 2>&1
+  say "round $n: aos exited $aos_exit after $(( $(date +%s) - began )) s"
+  injected=()
+  if [[ $inject == 1 ]]; then
+    if [[ -s $r/fault.json ]]; then injected=(--injected yes); else injected=(--injected no)
+      printf '{"injected": "no"}\n' > "$r/fault.json"; fi
+  fi
+  verdict=$(printf '%s/public/verdicts/%02d-%d.json' "$camp" "$n" "$attempt")
+  scores=$(printf '%s/scores/%02d-%d.json' "$hidden_c" "$n" "$attempt")
+  # The gate needs numpy and torch's world (score.py, flowkpt): the flowkpt env's python, as its predict.
+  "$py" -I -B "$gate_cmd" --round-dir "$r" --hidden "$S/hidden" --out "$r/gate" --verdict "$verdict" --scores "$scores" \
+    --python "$py" --uuid "$AOS_CH14_UUID" --hf-home "$S/hf" > "$r/gate.log" 2>&1
+  gpu=$(python3 -I -B -c 'import json, os, sys
+t = 0.0
+for f in sys.argv[1:]:
+    if os.path.exists(f):
+        t += sum(float(json.loads(l).get("gpu_seconds", 0)) for l in open(f) if l.strip())
+print(t)' "$r/budget/gpu.jsonl" "$r/budget-eval/gpu.jsonl")
+  aos_arg=()
+  [[ $arm == B ]] && aos_arg=(--aos-exit "$aos_exit")
+  result=$(ledger end "$camp" "$n" "$attempt" --verdict "$verdict" --scores "$scores" --best "$hidden_c/best.json" \
+    --gpu-seconds "$gpu" ${injected[@]+"${injected[@]}"} ${aos_arg[@]+"${aos_arg[@]}"}) || exit 5
+  say "round $n: $result"
+  if [[ $result == *'"new_best": true'* ]]; then
+    rm -rf "$camp/best.new" && mkdir -p "$camp/best.new" &&
+      cp -R "$r/gate/archive/predictor" "$camp/best.new/predictor" && cp "$r/gate/archive/checkpoint" "$camp/best.new/checkpoint" &&
+      chmod -R a-w "$camp/best.new/predictor" "$camp/best.new/checkpoint" || exit 5
+    rm -rf "$camp/best.old"; mv "$camp/best" "$camp/best.old" && mv "$camp/best.new" "$camp/best" || exit 5
+    chmod -R u+w "$camp/best.old" 2> /dev/null; rm -rf "$camp/best.old"
+  fi
+  ledger md "$camp" > /dev/null && cp "$camp/ledger.md" "$camp/public/ledger.md"
+done
+say "this job's $rounds rounds are done"
+exit 0

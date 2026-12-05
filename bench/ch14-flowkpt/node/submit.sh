@@ -3,6 +3,10 @@
 #   submit.sh <name> build flowkpt    the env (a CPU job; downloads from PyPI: the user approves first)
 #   submit.sh <name> build dino       DINOv2-base at the pinned revision (a CPU job; downloads from Hugging Face)
 #   submit.sh <name> sizing           sizing.py on the card (data and the build first)
+#   submit.sh <name> campaign NAME ROUNDS   campaign/campaign.sh: one arm's campaign on the card. Needs AOS_BIN, AOS_LLM_BASE_URL,
+#                                     AOS_LLM_MODEL and AOS_LLM_KEY_FILE (the key's file path, never the key), or
+#                                     AOS_CH14_MODE=scripted; AOS_CH14_AGENT_BUDGET_SECONDS (the window span); and, for a
+#                                     new campaign, AOS_CH14_ARM and the budgets campaign.sh lists. All are passed on.
 #   submit.sh <name> frames           hidden/place_frames.py --extract, a CPU job: jpg frames, linked into the trees
 #   submit.sh <name> unpack           node/unpack.py, a CPU job: the sha-checked archives into <scratch>/data
 #   submit.sh <name> prep             hidden/prep_300w.py, a CPU job: the IBUG check and the 300-W tree
@@ -74,6 +78,31 @@ case $mode in
       [[ ${(P)var} =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: $var must be a plain absolute path" >&2; exit 2; }
       entry+=($var=${(P)var})
     done ;;
+  campaign)
+    [[ $# == 2 && $1 =~ '^[a-z0-9][a-z0-9-]{0,40}$' && $2 =~ '^[1-9][0-9]*$' ]] ||
+      { echo "submit: campaign takes a campaign name and a round count" >&2; exit 2; }
+    [[ ${AOS_GPU_NAME:-} =~ '^[A-Za-z0-9._-]+$' ]] || { echo "submit: campaign needs AOS_GPU_NAME, one plain word" >&2; exit 2; }
+    [[ ${AOS_CH14_AGENT_BUDGET_SECONDS:-} =~ '^[1-9][0-9]*$' ]] ||
+      { echo "submit: campaign needs AOS_CH14_AGENT_BUDGET_SECONDS for the round's span" >&2; exit 2; }
+    [[ ${AOS_BIN:-} =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: campaign needs AOS_BIN, a plain absolute path" >&2; exit 2; }
+    [[ ${AOS_LLM_BASE_URL:-} =~ '^https?://[A-Za-z0-9._:/-]+$' ]] || { echo "submit: campaign needs AOS_LLM_BASE_URL" >&2; exit 2; }
+    [[ ${AOS_LLM_MODEL:-} =~ '^[A-Za-z0-9._:/-]+$' ]] || { echo "submit: campaign needs AOS_LLM_MODEL" >&2; exit 2; }
+    if [[ ${AOS_CH14_MODE:-live} == scripted ]]; then
+      entry+=(AOS_CH14_MODE=scripted)
+    else
+      [[ ${AOS_LLM_KEY_FILE:-} =~ '^/[A-Za-z0-9._/-]+$' ]] ||
+        { echo "submit: a live campaign needs AOS_LLM_KEY_FILE, the key's file path (never the key)" >&2; exit 2; }
+      entry+=(AOS_LLM_KEY_FILE=$AOS_LLM_KEY_FILE)
+    fi
+    entry+=(AOS_GPU_NAME=$AOS_GPU_NAME AOS_BIN=$AOS_BIN AOS_LLM_BASE_URL=$AOS_LLM_BASE_URL AOS_LLM_MODEL=$AOS_LLM_MODEL)
+    for var in AOS_CH14_ARM AOS_CH14_ROUND_GPU_SECONDS AOS_CH14_AGENT_BUDGET_SECONDS AOS_CH14_CAMPAIGN_GPU_SECONDS \
+               AOS_CH14_MAX_ROUNDS AOS_CH14_DRY_ROUNDS AOS_CH14_FAULT_ROUND AOS_CH14_FAULT_FRACTION; do
+      [[ -z ${(P)var:-} ]] && continue
+      [[ ${(P)var} =~ '^[A-Za-z0-9.]+$' ]] || { echo "submit: $var must be one plain word" >&2; exit 2; }
+      entry+=($var=${(P)var})
+    done
+    span=$(( AOS_CH14_AGENT_BUDGET_SECONDS + 300 + kill_after + 3600 + 600 + margin ))
+    resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES) ;;
   frames)
     (( $# == 0 )) || { echo "submit: frames takes no arguments" >&2; exit 2; }
     span=$(( 7200 + kill_after + margin ))
@@ -93,7 +122,7 @@ case $mode in
       [[ $AOS_CH14_RAW_SUMS =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: AOS_CH14_RAW_SUMS must be a plain absolute path" >&2; exit 2; }
       entry+=(AOS_CH14_RAW_SUMS=$AOS_CH14_RAW_SUMS)
     fi ;;
-  *) echo "submit: mode is build, sizing, prep, place, unpack or frames" >&2; exit 2 ;;
+  *) echo "submit: mode is build, sizing, prep, place, unpack, frames or campaign" >&2; exit 2 ;;
 esac
 planned=$(python3 -I $repo/bench/tet-campaign/node/windows.py --seconds $span ${AOS_CH14_NOW:+--now} ${AOS_CH14_NOW:-} 2>&1) ||
   { echo "submit: a $span s job fits between no two quiet windows" >&2; exit 3; }

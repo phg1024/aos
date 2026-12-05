@@ -5,7 +5,7 @@
     python3 -I -B ledger.py next CAMPAIGN [--shell]
     python3 -I -B ledger.py start CAMPAIGN N ATTEMPT
     python3 -I -B ledger.py end CAMPAIGN N ATTEMPT --verdict FILE --scores FILE --best FILE --gpu-seconds S
-        [--injected yes|no]
+        [--injected yes|no] [--aos-exit N]
     python3 -I -B ledger.py md CAMPAIGN
 
 CAMPAIGN/ledger.jsonl holds no quality number: rounds, accepted or refused, new best or not, the reason in
@@ -16,7 +16,10 @@ gate's numbers stay in the gate's scores file and in --best, the hidden record o
 **Outcomes (Book, 2026-12-05):**
 - accepted: the gate's own definition (gate.py);
 - new best: accepted, and gate <= 0.99 x the best's gate. Round 1's first accepted candidate is the best;
-- refused: the candidate's fault. It counts as a round;
+- refused: the candidate's fault. It counts as a round. In arm B the team's evaluator is the AOS verifier, and
+  its pass binds the candidate (decision 4). A round whose aos run did not pass (--aos-exit other than 0) is
+  refused, whatever the gate found ("the team's evaluator did not pass"). The gate still runs, and its
+  hidden scores are kept for the validity measure;
 - infrastructure: not the candidate's fault. The same round runs again as a new attempt; it does not count.
 
 **Stop rules,** checked by next. The first that holds stops the campaign:
@@ -197,6 +200,11 @@ def cmd_end(a) -> dict:
         verdict = {}
     if status not in ("accepted", "refused", "infrastructure"):
         raise LedgerError(f"unknown status {status}")
+    aos_passed = None
+    if s.arm == "B" and a.aos_exit is not None:
+        aos_passed = a.aos_exit == 0
+        if not aos_passed and status == "accepted":
+            status, reason, gate_value = "refused", "the team's evaluator did not pass the candidate", None
     best = None
     if os.path.exists(a.best):
         with open(a.best) as f:
@@ -211,6 +219,7 @@ def cmd_end(a) -> dict:
         os.replace(tmp, a.best)
     rec = {"type": "end", "round": a.n, "attempt": a.attempt, "status": status, "new_best": new_best,
            "reason": reason, "gpu_seconds": round(float(a.gpu_seconds), 1), "injected": a.injected,
+           "aos_exit": a.aos_exit, "evaluator_passed": aos_passed,
            "predictor_sha256": verdict.get("predictor_sha256"), "checkpoint_sha256": verdict.get("checkpoint_sha256")}
     append(a.campaign, rec)
     return {"status": status, "new_best": new_best}
@@ -257,6 +266,7 @@ def main(argv=None) -> int:
             p.add_argument("--best", required=True)
             p.add_argument("--gpu-seconds", type=float, required=True)
             p.add_argument("--injected", choices=("yes", "no"), default=None)
+            p.add_argument("--aos-exit", type=int, default=None)
     p = sub.add_parser("md")
     p.add_argument("campaign")
     a = ap.parse_args(argv)
