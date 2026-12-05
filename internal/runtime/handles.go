@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -438,7 +439,14 @@ func (r *AgentRuntime) mayRead(pid, tool, id string, records []artifact.Artifact
 // a tool output, and is cut on a rune: it backs up to a rune's start, and always
 // moves forward, by a whole rune past a limit too small for one. Every read goes
 // through the store's hash check, so a damaged payload is a tool error.
-func (r *AgentRuntime) readArtifact(pid string, args map[string]string) (tools.Result, error) {
+//
+// A reference (a publish by ref) holds no file bytes, only the file's path, size
+// and sha256, so a read checks the file as well: it must still be there, the same
+// size and with the same hash, or the read fails as tampered. Checking reads the
+// file, so the reader needs what a publish by ref needed: read_file, and the file
+// within its read scopes.
+func (r *AgentRuntime) readArtifact(ctx context.Context, process kernel.Process, args map[string]string) (tools.Result, error) {
+	pid := process.PID
 	id := strings.TrimSpace(args["id"])
 	if id == "" {
 		id = strings.TrimSpace(args["artifact_id"])
@@ -472,6 +480,12 @@ func (r *AgentRuntime) readArtifact(pid string, args map[string]string) (tools.R
 	if err := r.Artifacts.ReadJSON(id, &payload); err != nil {
 		return tools.Result{}, fmt.Errorf("read_artifact %s: %w", id, err)
 	}
+	record := records[slices.IndexFunc(records, func(record artifact.Artifact) bool { return record.ID == id })]
+	if record.Metadata[sourceMetadata] == sourceRef {
+		if err := r.checkReference(ctx, process, id, payload.Body); err != nil {
+			return tools.Result{}, err
+		}
+	}
 	text := payload.Body
 	offset = min(offset, len(text))
 	for offset > 0 && offset < len(text) && !utf8.RuneStart(text[offset]) {
@@ -500,24 +514,34 @@ func (r *AgentRuntime) readArtifact(pid string, args map[string]string) (tools.R
 	}
 	if r.NoPublishSource {
 		delete(output, sourceMetadata)
-	} else if at := slices.IndexFunc(records, func(record artifact.Artifact) bool { return record.ID == id }); records[at].Metadata[sourceMetadata] == sourceFile {
-		output[sourceMetadata] = sourceFile
-		output[sourcePathMetadata] = records[at].Metadata[sourcePathMetadata]
-		output[sourceSHA256Metadata] = records[at].Metadata[sourceSHA256Metadata]
+	} else if source := record.Metadata[sourceMetadata]; source == sourceFile || source == sourceRef {
+		output[sourceMetadata] = source
+		output[sourcePathMetadata] = record.Metadata[sourcePathMetadata]
+		output[sourceSHA256Metadata] = record.Metadata[sourceSHA256Metadata]
 	}
 	return tools.Result{Tool: "read_artifact", Summary: "read artifact", Output: output}, nil
 }
 
 // What a published artifact's bytes came from, on its record and in what a reader
 // is told: the file named at the publish, as read then, or what the model typed. The
-// runtime vouches for the bytes, and not for how the file came to hold them.
+// runtime vouches for the bytes, and not for how the file came to hold them. A
+// reference holds no file bytes: its body names a file, with the size and sha256 it
+// had at the publish, and each read checks that the file still has them.
 const (
 	sourceMetadata       = "source"
 	sourcePathMetadata   = "source_path"
 	sourceSHA256Metadata = "source_sha256"
 	sourceFile           = "file"
+	sourceRef            = "ref"
 	sourceTyped          = "typed"
 )
+
+// reference is the body of a publish by ref.
+type reference struct {
+	Ref    string `json:"ref"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
 
 // publicationBody is what a publish stores, and the record's metadata: the body the
 // model typed, or the bytes of a file it names. A file adds no authority: the
@@ -528,10 +552,15 @@ func (r *AgentRuntime) publicationBody(ctx context.Context, process kernel.Proce
 		return call.Args["body"], metadata, nil
 	}
 	path := strings.TrimSpace(call.Args["path"])
+	ref := strings.TrimSpace(call.Args["ref"])
 	body, typed := call.Args["body"]
 	switch {
+	case ref != "" && (path != "" || body != ""):
+		return "", nil, errors.New("publish_artifact takes one of body, path or ref, not several")
+	case ref != "":
+		return r.publicationReference(ctx, process, call, ref, metadata)
 	case path == "" && !typed:
-		return "", nil, errors.New("publish_artifact requires body or path")
+		return "", nil, errors.New("publish_artifact requires body, path or ref")
 	case path == "":
 		return body, metadata, nil
 	case body != "":
@@ -564,6 +593,132 @@ func (r *AgentRuntime) publicationBody(ctx context.Context, process kernel.Proce
 		}
 	}
 	return string(content), metadata, nil
+}
+
+// publicationReference is what a publish by ref stores: not the file's bytes, which
+// may be large and binary, but its path, size and sha256, streamed from the file. The
+// authority is a path's: read_file, and the file within the process's read scopes.
+func (r *AgentRuntime) publicationReference(ctx context.Context, process kernel.Process, call ToolCall, ref string, metadata map[string]string) (string, map[string]string, error) {
+	if !(capability.Evaluator{}).ToolAllowed("read_file", process.CapabilitySet) {
+		r.logDenial(process.PID, call.Name, "read_file", ref, "capability not granted")
+		return "", nil, fmt.Errorf("%w: publish_artifact ref needs read_file", tools.ErrToolDenied)
+	}
+	digest, err := r.Tools.DigestSource(ctx, tools.Request{
+		Tool:          call.Name,
+		Args:          call.Args,
+		CapabilitySet: process.CapabilitySet,
+		Mounts:        process.Mounts,
+		PID:           process.PID,
+	}, ref)
+	if errors.Is(err, tools.ErrPathDenied) {
+		r.logDenial(process.PID, call.Name, "read_file", ref, tools.DenialReason(err))
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	body, err := json.Marshal(reference{Ref: digest.Path, Size: digest.Size, SHA256: digest.SHA256})
+	if err != nil {
+		return "", nil, err
+	}
+	metadata[sourceMetadata] = sourceRef
+	metadata[sourcePathMetadata] = digest.Path
+	metadata[sourceSHA256Metadata] = digest.SHA256
+	if !r.NoPublishProvenance {
+		for key, value := range r.provenance(process, digest.Path) {
+			metadata[key] = value
+		}
+	}
+	return string(body), metadata, nil
+}
+
+// checkReference re-hashes the file a reference names for a read of it. A file
+// that is gone, is no longer a regular file, or has another size or hash makes the
+// read fail as tampered, as a changed payload does. A reader that may not read the
+// file is refused as a read_file call would be.
+func (r *AgentRuntime) checkReference(ctx context.Context, process kernel.Process, id, body string) error {
+	var ref reference
+	if err := json.Unmarshal([]byte(body), &ref); err != nil || ref.Ref == "" {
+		return fmt.Errorf("%w: %s: its body is not a reference", artifact.ErrArtifactTampered, id)
+	}
+	if !(capability.Evaluator{}).ToolAllowed("read_file", process.CapabilitySet) {
+		r.logDenial(process.PID, "read_artifact", "read_file", ref.Ref, "capability not granted")
+		return fmt.Errorf("%w: read_artifact %s needs read_file: it is a reference, and reading it checks the file it names", tools.ErrToolDenied, id)
+	}
+	digest, err := r.Tools.DigestSource(ctx, tools.Request{
+		Tool:          "read_artifact",
+		CapabilitySet: process.CapabilitySet,
+		Mounts:        process.Mounts,
+		PID:           process.PID,
+	}, ref.Ref)
+	switch {
+	case errors.Is(err, tools.ErrPathDenied):
+		r.logDenial(process.PID, "read_artifact", "read_file", ref.Ref, tools.DenialReason(err))
+		return err
+	case errors.Is(err, tools.ErrToolCancelled):
+		return err
+	case err != nil:
+		return fmt.Errorf("%w: %s: the file it names cannot be read: %v", artifact.ErrArtifactTampered, id, err)
+	case digest.Size != ref.Size || digest.SHA256 != ref.SHA256:
+		return fmt.Errorf("%w: %s: %s is now %d bytes with sha256 %s, and was published as %d bytes with sha256 %s", artifact.ErrArtifactTampered, id, ref.Ref, digest.Size, digest.SHA256, ref.Size, ref.SHA256)
+	}
+	return nil
+}
+
+// Bounds on publish_artifact's lineage: how many keys, how long a key, and how long
+// a value may be.
+const (
+	maxLineageKeys     = 20
+	maxLineageKeyBytes = 40
+	maxLineageValue    = 512
+)
+
+// LineagePrefix starts the metadata key of each lineage entry a publish records.
+const LineagePrefix = "lineage."
+
+// lineageMetadata parses publish_artifact's lineage, a JSON object of strings, into
+// the record's metadata keys. A key is 1 to 40 of a-z, 0-9 and _, so it cannot pass
+// for another metadata key. Absent means none.
+func lineageMetadata(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var lineage map[string]string
+	if err := json.Unmarshal([]byte(raw), &lineage); err != nil || lineage == nil {
+		return nil, errors.New(`publish_artifact lineage must be a JSON object of strings, such as {"dataset":"art-000012","step":"1200"}`)
+	}
+	if len(lineage) > maxLineageKeys {
+		return nil, fmt.Errorf("publish_artifact lineage has %d keys, more than %d", len(lineage), maxLineageKeys)
+	}
+	keys := make([]string, 0, len(lineage))
+	for key := range lineage {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	out := make(map[string]string, len(lineage))
+	for _, key := range keys {
+		if !lineageKey(key) {
+			return nil, fmt.Errorf("publish_artifact lineage key %q must be 1 to %d of a-z, 0-9 and _", key, maxLineageKeyBytes)
+		}
+		if len(lineage[key]) > maxLineageValue {
+			return nil, fmt.Errorf("publish_artifact lineage value of %q is %d bytes, more than %d", key, len(lineage[key]), maxLineageValue)
+		}
+		out[LineagePrefix+key] = lineage[key]
+	}
+	return out, nil
+}
+
+// lineageKey reports whether key may name a lineage entry.
+func lineageKey(key string) bool {
+	if key == "" || len(key) > maxLineageKeyBytes {
+		return false
+	}
+	for _, c := range key {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // byteArg parses a numeric tool argument, with fallback when absent. A number too

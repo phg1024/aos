@@ -296,8 +296,9 @@ type AgentRuntime struct {
 	// one put at the action level, beside a tool_call's args or on a send is dropped
 	// unread, as it was. It is for replaying a record made before it.
 	NoDelegateAttach bool
-	// NoPublishSource turns off publish_artifact's path and what read_artifact says of
-	// a body's source, for replaying a record made before them.
+	// NoPublishSource turns off publish_artifact's path, ref, parents and lineage, and
+	// what read_artifact says of a body's source, for replaying a record made before
+	// them.
 	NoPublishSource bool
 	// NoDurationArgs reads acquire_lease's ttl as it was read before tools.DurationArg,
 	// for replaying a record made before it. Run, web_search and web_fetch need no
@@ -2444,6 +2445,7 @@ func (r *AgentRuntime) executeToolCall(ctx context.Context, process kernel.Proce
 			Mounts:        process.Mounts,
 			PID:           process.PID,
 			HashOutputs:   call.Name == "run" && !r.NoPublishProvenance && !r.PublishProvenanceV1,
+			LeaseHeld:     r.leaseHeld,
 		})
 		return nil
 	}
@@ -2471,6 +2473,8 @@ func (r *AgentRuntime) executeToolCall(ctx context.Context, process kernel.Proce
 		r.logDenial(process.PID, call.Name, "network", call.Args["url"], err.Error())
 	case errors.Is(err, tools.ErrRunUnconfined):
 		r.logDenial(process.PID, call.Name, "unconfined_run", "", err.Error())
+	case errors.Is(err, tools.ErrGPULeaseRequired):
+		r.logDenial(process.PID, call.Name, "gpu_requires_lease", "", err.Error())
 	}
 	return result, intent, err
 }
@@ -2701,7 +2705,7 @@ func (r *AgentRuntime) executeRuntimeTool(ctx context.Context, process kernel.Pr
 			},
 		}, nil
 	case "read_artifact":
-		return r.readArtifact(process.PID, call.Args)
+		return r.readArtifact(ctx, process, call.Args)
 	case "search_memory":
 		return r.searchMemory(process.PID, session, call.Args)
 	case "update_memory":
@@ -2782,15 +2786,39 @@ func (r *AgentRuntime) executeRuntimeTool(ctx context.Context, process kernel.Pr
 			r.logDenial(process.PID, call.Name, call.Name, "", "reserved artifact type "+requested)
 			return tools.Result{}, fmt.Errorf("%w: %s", artifact.ErrReservedType, requested)
 		}
+		// Parents and lineage say what the publication came from. A parent is
+		// an artifact the process may read itself, refused as a read of it
+		// would be; the checkpoint stays the first parent. Both are checked
+		// before a file is read for the body.
+		parents := nonEmpty(checkpointID)
+		var lineage map[string]string
+		if !r.NoPublishSource {
+			named := splitHandles(call.Args["parents"])
+			if err := r.checkHandles(process, call.Name, named); err != nil {
+				return tools.Result{}, err
+			}
+			for _, id := range named {
+				if !slices.Contains(parents, id) {
+					parents = append(parents, id)
+				}
+			}
+			var err error
+			if lineage, err = lineageMetadata(call.Args["lineage"]); err != nil {
+				return tools.Result{}, err
+			}
+		}
 		body, metadata, err := r.publicationBody(ctx, process, call)
 		if err != nil {
 			return tools.Result{}, err
+		}
+		for key, value := range lineage {
+			metadata[key] = value
 		}
 		// Agent publications live under their own prefix, so they can never
 		// pass for a checkpoint, verdict or other runtime record.
 		record, err := r.Artifacts.CreateJSON(artifact.PublishedPrefix+requested, process.PID, map[string]string{
 			"body": body,
-		}, nonEmpty(checkpointID), metadata)
+		}, parents, metadata)
 		if err != nil {
 			return tools.Result{}, err
 		}

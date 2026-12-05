@@ -34,6 +34,11 @@ type Set struct {
 	// The grant stops at the device. The OS sandbox has no say in what a process
 	// does on the GPU, or between two users of a card, and no budget meters it.
 	AllowGPU []string `json:"allow_gpu,omitempty"`
+	// GPURequiresLease ties AllowGPU to leases: a run that would open the cards is
+	// refused unless the process holds a live lease on "gpu:<UUID>" for each of
+	// them, lasting at least as long as the run's timeout. It is a restriction,
+	// so a child keeps it whenever its parent has it.
+	GPURequiresLease bool `json:"gpu_requires_lease,omitempty"`
 	// MaxRunSeconds bounds the timeout of a run command; 0 means
 	// DefaultMaxRunSeconds.
 	MaxRunSeconds int `json:"max_run_seconds,omitempty"`
@@ -146,6 +151,8 @@ func DeriveChildSet(parent, requested Set) Set {
 		NetworkAllow:  intersectStrings(parent.NetworkAllow, requested.NetworkAllow),
 		UnconfinedRun: parent.UnconfinedRun && requested.UnconfinedRun,
 		AllowGPU:      intersectStrings(parent.AllowGPU, requested.AllowGPU),
+		// A restriction: the child cannot drop it.
+		GPURequiresLease: parent.GPURequiresLease || requested.GPURequiresLease,
 	}
 	if parent.MaxRunSeconds > 0 || requested.MaxRunSeconds > 0 {
 		derived.MaxRunSeconds = min(effectiveRunSeconds(parent.MaxRunSeconds), effectiveRunSeconds(requested.MaxRunSeconds))

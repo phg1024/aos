@@ -212,7 +212,7 @@ func TestPublishByPathRefuses(t *testing.T) {
 		deniedBy string
 	}{
 		{name: "both", tools: both, args: map[string]string{"path": good, "body": "typed"}, wants: "not both"},
-		{name: "neither", tools: both, args: map[string]string{}, wants: "requires body or path"},
+		{name: "neither", tools: both, args: map[string]string{}, wants: "requires body, path or ref"},
 		{name: "outside the scopes", tools: both, args: map[string]string{"path": secret}, wants: "outside", denied: tools.DeniedOutside, deniedBy: "read_file"},
 		{name: "a link out", tools: both, args: map[string]string{"path": link}, wants: "outside", denied: tools.DeniedOutside, deniedBy: "read_file"},
 		{name: "the state directory", tools: both, args: map[string]string{"path": state}, wants: "protected", denied: tools.DeniedProtected, deniedBy: "read_file"},

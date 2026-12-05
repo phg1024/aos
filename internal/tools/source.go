@@ -2,10 +2,13 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"syscall"
 	"unicode/utf8"
 )
@@ -57,4 +60,59 @@ func (r *Runtime) ReadSource(ctx context.Context, req Request) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %s is not UTF-8 text", ErrBadSource, path)
 	}
 	return content, nil
+}
+
+// SourceDigest is what a publish by reference records of a file in place of its
+// bytes: the path as named, its size and its sha256.
+type SourceDigest struct {
+	Path   string
+	Size   int64
+	SHA256 string
+}
+
+// DigestSource hashes the file at path for a publish by reference, or for a read
+// that checks one. It reaches only what read_file would, under the same check, and
+// takes any regular file of any size: the bytes are streamed through the hash and
+// never held whole, and the store keeps none of them.
+func (r *Runtime) DigestSource(ctx context.Context, req Request, path string) (SourceDigest, error) {
+	if path == "" {
+		return SourceDigest{}, fmt.Errorf("%s requires a path", req.Tool)
+	}
+	path = filepath.Clean(path)
+	if err := r.readDenied(path, req); err != nil {
+		return SourceDigest{}, err
+	}
+	// Non-blocking, so that a FIFO is refused below and not waited on.
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return SourceDigest{}, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return SourceDigest{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return SourceDigest{}, fmt.Errorf("%w: %s is not a regular file", ErrBadSource, path)
+	}
+	hash := sha256.New()
+	size, err := io.Copy(hash, contextReader{ctx: ctx, reader: file})
+	if err != nil {
+		return SourceDigest{}, err
+	}
+	return SourceDigest{Path: path, Size: size, SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
+}
+
+// contextReader stops a long read once its context is done, so a cancelled call
+// does not hash a large file to its end.
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrToolCancelled, err)
+	}
+	return c.reader.Read(p)
 }

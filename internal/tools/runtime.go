@@ -64,6 +64,11 @@ type Request struct {
 	// HashOutputs has a run that ends hash the files it wrote by
 	// redirection (Result.Wrote).
 	HashOutputs bool
+	// LeaseHeld looks up the live lease on a resource, for a run that
+	// GPURequiresLease gates: who holds it ("" for no one) and how long it
+	// has left. The agent runtime answers it from its lease manager. Nil
+	// refuses every gated run.
+	LeaseHeld func(resource string) (owner string, left time.Duration, err error)
 }
 
 type Result struct {
@@ -162,6 +167,8 @@ func RecordedError(text string) error {
 		err.sentinel = ErrNetworkDenied
 	case strings.Contains(text, ErrRunUnconfined.Error()):
 		err.sentinel = ErrRunUnconfined
+	case strings.Contains(text, ErrGPULeaseRequired.Error()):
+		err.sentinel = ErrGPULeaseRequired
 	case strings.HasPrefix(text, ErrToolDenied.Error()):
 		err.sentinel = ErrToolDenied
 	}
@@ -448,6 +455,9 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		clamped := timeout > bound
 		if clamped {
 			timeout = bound
+		}
+		if err := gpuLeaseDenied(req, timeout); err != nil {
+			return Result{}, err
 		}
 		cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()

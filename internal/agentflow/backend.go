@@ -644,7 +644,7 @@ func (b PromptBackend) systemPrompt() string {
 		} else if tool == "spawn_agent" && b.offersDelegateHandles() {
 			builder.WriteString("spawn_agent(agent_id, goal, artifacts?) (artifacts: as on a delegate action)")
 		} else if tool == "publish_artifact" && !b.NoPublishSource {
-			builder.WriteString("publish_artifact(type, body | path) (body: text you type, stored as typed; path: a text file you may read, up to 1 MiB, stored byte for byte with its sha256; a reader is told which it was)")
+			builder.WriteString(`publish_artifact(type, body | path | ref, parents?, lineage?) (body: text you type, stored as typed; path: a text file you may read, up to 1 MiB, stored byte for byte with its sha256; ref: a file you may read of any size or kind, such as a model checkpoint, recorded by path, size and sha256 and not copied, and a read of it fails if the file has changed since; a reader is told which it was; parents: comma-separated IDs of artifacts you may read that this one comes from; lineage: a JSON object of at most 20 strings, under keys of a-z, 0-9 and _, such as {"dataset":"art-000012","step":"1200"})`)
 		} else {
 			builder.WriteString(toolSignature(tool))
 			if b.describesDurations() {

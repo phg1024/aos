@@ -17,6 +17,9 @@ func Union(a, b Set) Set {
 		NetworkAllow:  unionStrings(a.NetworkAllow, b.NetworkAllow),
 		UnconfinedRun: a.UnconfinedRun || b.UnconfinedRun,
 		AllowGPU:      unionStrings(a.AllowGPU, b.AllowGPU),
+		// A restriction, not authority: either set's keeps it, so what a
+		// child derives from the union cannot drop it.
+		GPURequiresLease: a.GPURequiresLease || b.GPURequiresLease,
 	}
 	if a.MaxRunSeconds > 0 || b.MaxRunSeconds > 0 {
 		union.MaxRunSeconds = max(effectiveRunSeconds(a.MaxRunSeconds), effectiveRunSeconds(b.MaxRunSeconds))

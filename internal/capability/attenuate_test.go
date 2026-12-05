@@ -173,3 +173,40 @@ func TestAllowGPUAttenuates(t *testing.T) {
 		t.Fatalf("marshalled: %s", raw)
 	}
 }
+
+// gpu_requires_lease is a restriction: a child keeps it if its parent has it,
+// whatever it asks for, and the union a parent grants from keeps it too. Asking
+// without it is no excess. A set without it reads and writes as before.
+func TestGPURequiresLeaseCannotBeDropped(t *testing.T) {
+	gated := capability.Set{Tools: []string{"run"}, AllowGPU: []string{"GPU-a"}, GPURequiresLease: true}
+	open := capability.Set{Tools: []string{"run"}, AllowGPU: []string{"GPU-a"}}
+	if !capability.DeriveChildSet(gated, open).GPURequiresLease {
+		t.Fatal("a child dropped its parent's gpu_requires_lease")
+	}
+	if !capability.DeriveChildSet(open, gated).GPURequiresLease {
+		t.Fatal("a child that asked for gpu_requires_lease lost it")
+	}
+	if capability.DeriveChildSet(open, open).GPURequiresLease {
+		t.Fatal("gpu_requires_lease appeared from nowhere")
+	}
+	if !capability.Union(gated, capability.Set{}).GPURequiresLease || !capability.Union(capability.Set{}, gated).GPURequiresLease {
+		t.Fatal("the union a parent grants from dropped gpu_requires_lease")
+	}
+	if !capability.DeriveChildSet(capability.Union(gated, open), open).GPURequiresLease {
+		t.Fatal("a child of own plus delegable authority dropped gpu_requires_lease")
+	}
+	if excess := capability.Excess(gated, open); len(excess) != 0 {
+		t.Fatalf("excess = %v", excess)
+	}
+	raw, err := json.Marshal(open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "gpu_requires_lease") {
+		t.Fatalf("a set without the flag writes it: %s", raw)
+	}
+	var read capability.Set
+	if err := json.Unmarshal([]byte(`{"tools":["run"],"allow_gpu":["GPU-a"],"gpu_requires_lease":true}`), &read); err != nil || !read.GPURequiresLease {
+		t.Fatalf("read %+v, %v", read, err)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"aos/internal/capability"
 	"aos/internal/kernel"
@@ -77,6 +78,24 @@ func leaseCovers(process kernel.Process, target string) func(resource string) bo
 		}
 		return inMount && capability.Within(path, target)
 	}
+}
+
+// leaseHeld is the run gate's view of the leases (tools.Request.LeaseHeld): who
+// holds resource's live lease and how long it has left, on the lease clock. It
+// only reads: the gate asks, and acquire_lease is how a process gets one.
+func (r *AgentRuntime) leaseHeld(resource string) (string, time.Duration, error) {
+	if r.Leases == nil {
+		return "", 0, errors.New("lease manager not configured")
+	}
+	held, ok, err := r.Leases.Get(resource)
+	if err != nil || !ok {
+		return "", 0, err
+	}
+	now := time.Now().UTC()
+	if r.Kernel != nil {
+		now = r.Kernel.Now()
+	}
+	return held.OwnerPID, held.ExpiresAt.Sub(now), nil
 }
 
 // logFence records a refused write in the kernel log.

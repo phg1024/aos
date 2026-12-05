@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"aos/internal/capability"
 	"aos/internal/sandbox"
@@ -42,6 +43,44 @@ func (r *Runtime) runCommand(ctx context.Context, req Request, command string) (
 		return nil, "", err
 	}
 	return cmd, "sandbox", nil
+}
+
+// ErrGPULeaseRequired means run was refused: its process's set has
+// gpu_requires_lease, and it does not hold a lease on every card it would open
+// for as long as the run may take.
+var ErrGPULeaseRequired = errors.New("run refused: gpu_requires_lease needs a lease on each allowed GPU")
+
+// GPUResource is the lease resource that stands for the card with this UUID.
+func GPUResource(uuid string) string {
+	return "gpu:" + uuid
+}
+
+// gpuLeaseDenied is why a run that may take timeout may not open its GPUs, or
+// nil. Only a set with GPURequiresLease and AllowGPU is gated, confined or not:
+// such a run needs, for each card in AllowGPU, a live lease on GPUResource held by
+// its own process, with at least timeout left, so the lease outlasts the run.
+func gpuLeaseDenied(req Request, timeout time.Duration) error {
+	if !req.CapabilitySet.GPURequiresLease || len(req.CapabilitySet.AllowGPU) == 0 {
+		return nil
+	}
+	for _, uuid := range req.CapabilitySet.AllowGPU {
+		resource := GPUResource(uuid)
+		if req.LeaseHeld == nil {
+			return fmt.Errorf("%w: no lease manager can say who holds %q", ErrGPULeaseRequired, resource)
+		}
+		owner, left, err := req.LeaseHeld(resource)
+		switch {
+		case err != nil:
+			return fmt.Errorf("%w: reading the lease on %q: %v", ErrGPULeaseRequired, resource, err)
+		case owner == "":
+			return fmt.Errorf("%w: this process holds no lease on %q; acquire_lease it first, with a ttl longer than the run's timeout of %s", ErrGPULeaseRequired, resource, timeout)
+		case owner != req.PID:
+			return fmt.Errorf("%w: %q is held by %s, not this process; wait for its release, then acquire_lease it", ErrGPULeaseRequired, resource, owner)
+		case left < timeout:
+			return fmt.Errorf("%w: this process's lease on %q has %s left, less than the run's timeout of %s; acquire_lease it again with a longer ttl, or shorten the timeout", ErrGPULeaseRequired, resource, left.Round(time.Second), timeout)
+		}
+	}
+	return nil
 }
 
 // runPolicy is what a confined run of req's process may touch: its read
