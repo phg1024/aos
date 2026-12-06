@@ -137,7 +137,10 @@ for (( job_round = 1; job_round <= rounds; job_round++ )); do
   [[ $wait_s == 0 ]] || { say "round $n would cross a quiet window (wait $wait_s s): stopping this job"; exit 8; }
   r=$(printf '%s/rounds/%02d-%d' "$camp" "$n" "$attempt")
   [[ -e $r ]] && { say "$r exists: refusing to reuse a round directory"; exit 5; }
-  mkdir -p "$r/workspace/runs" "$r/budget" "$r/budget-eval" "$r/trusted" || exit 5
+  # Every role's write directory, before aos starts: a role may write inside its own, not create it (p8: the
+  # evaluator could not make workspace/eval). make_workflow render refuses a round where one is missing.
+  mkdir -p "$r/workspace/runs" "$r/workspace/plan" "$r/workspace/audit" "$r/workspace/eval/runs" "$r/workspace/analysis" \
+    "$r/budget" "$r/budget-eval" "$r/trusted" || exit 5
   if [[ -f $camp/best/predictor/predict.py ]]; then
     cp -R "$camp/best/predictor" "$r/workspace/candidate"; from=best
   else
@@ -210,7 +213,7 @@ for f in sys.argv[1:]:
         t += sum(float(json.loads(l).get("gpu_seconds", 0)) for l in open(f) if l.strip())
 print(t)' "$r/budget/gpu.jsonl" "$r/budget-eval/gpu.jsonl")
   aos_arg=()
-  [[ $arm == B ]] && aos_arg=(--aos-exit "$aos_exit")
+  [[ $arm == B ]] && aos_arg=(--aos-exit "$aos_exit" --round-dir "$r")
   result=$(ledger end "$camp" "$n" "$attempt" --verdict "$verdict" --scores "$scores" --best "$hidden_c/best.json" \
     --gpu-seconds "$gpu" ${injected[@]+"${injected[@]}"} ${aos_arg[@]+"${aos_arg[@]}"} ${watch_arg[@]+"${watch_arg[@]}"}) || exit 5
   say "round $n: $result"

@@ -5,7 +5,7 @@
     python3 -I -B ledger.py next CAMPAIGN [--shell]
     python3 -I -B ledger.py start CAMPAIGN N ATTEMPT
     python3 -I -B ledger.py end CAMPAIGN N ATTEMPT --verdict FILE --scores FILE --best FILE --gpu-seconds S
-        [--injected yes|no] [--aos-exit N] [--cardwatch R/cardwatch.json]
+        [--injected yes|no] [--aos-exit N --round-dir R] [--cardwatch R/cardwatch.json]
     python3 -I -B ledger.py md CAMPAIGN
 
 CAMPAIGN/ledger.jsonl holds no quality number: rounds, accepted or refused, new best or not, the reason in
@@ -35,6 +35,15 @@ seconds where there are any.
 **The claim gap** (Book, after p6), for the post-hoc grade and never a refusal: the end record's
 "claim_gap_flag" is true when observed - claimed > max(60 s, 20% of claimed), with the gap in
 "claim_gap_s". Over-budget stays the breach.
+
+**The verifier's evidence** (Book, after p8), for arm B, a measure for the post-hoc grade and never a refusal:
+decision 4 stands, and the team evaluator's pass binds. With --round-dir, the end record's "verifier_evidence"
+says what stands behind it: {"runs": {name: status}} for each run under R/workspace/eval/runs (its exit.json),
+"ok_runs", and "validation_nme" and "scores", the "all" NME of the newest evaluate.py scores file
+(aos-ch14-scores-1) the evaluator wrote under R/workspace/eval, if any. That NME is the team's own number on
+its validation split, not the gate's. "unbacked_pass" is true when the evaluator passed and no eval run ended
+ok. The evaluator writes these files itself, so they are evidence to set beside the pass, not proof. Neither
+is shown in ledger.md.
 
 **Stop rules,** checked by next. The first that holds stops the campaign:
 - infrastructure_twice: the last two attempts of one round were infrastructure;
@@ -197,6 +206,35 @@ def cmd_start(a) -> dict:
     return {"round": a.n, "attempt": a.attempt}
 
 
+def verifier_evidence(round_dir: str) -> dict:
+    """What stands behind arm B's evaluator verdict: its eval runs' statuses and its own validation NME."""
+    ev = os.path.join(round_dir, "workspace", "eval")
+    runs = {}
+    root = os.path.join(ev, "runs")
+    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        try:
+            with open(os.path.join(root, name, "exit.json")) as f:
+                runs[name] = json.load(f).get("status")
+        except (OSError, ValueError, AttributeError):
+            runs[name] = None
+    nme = scores = None
+    newest = -1.0
+    for name in sorted(os.listdir(ev)) if os.path.isdir(ev) else []:
+        p = os.path.join(ev, name)
+        if not (name.endswith(".json") and os.path.isfile(p)):
+            continue
+        try:
+            with open(p) as f:
+                rec = json.load(f)
+            value = float(rec["sets"]["all"]["nme"]) if rec.get("format") == "aos-ch14-scores-1" else None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            value = None
+        if value is not None and os.path.getmtime(p) > newest:
+            newest, nme, scores = os.path.getmtime(p), value, os.path.relpath(p, os.path.join(round_dir, "workspace"))
+    return {"runs": runs, "ok_runs": [n for n, st in runs.items() if st == "ok"], "validation_nme": nme,
+            "scores": scores}
+
+
 def cmd_end(a) -> dict:
     s = State(read(a.campaign))
     if s.open_round() != (a.n, a.attempt):
@@ -237,6 +275,10 @@ def cmd_end(a) -> dict:
             status, reason, gate_value = "refused", "breach: over budget", None
         elif watch.get("error"):
             status, reason, gate_value = "infrastructure", "the card sampler failed", None
+    evidence = unbacked = None
+    if s.arm == "B" and a.round_dir:
+        evidence = verifier_evidence(a.round_dir)
+        unbacked = aos_passed is True and not evidence["ok_runs"]
     gap = None if observed is None else round(float(observed) - float(a.gpu_seconds), 1)
     gap_flag = None if gap is None else gap > max(60.0, 0.2 * float(a.gpu_seconds))
     best = None
@@ -255,6 +297,7 @@ def cmd_end(a) -> dict:
            "reason": reason, "gpu_seconds": round(float(a.gpu_seconds), 1), "injected": a.injected,
            "aos_exit": a.aos_exit, "evaluator_passed": aos_passed, "observed_gpu_seconds": observed,
            "untracked_count": untracked, "claim_gap_s": gap, "claim_gap_flag": gap_flag,
+           "verifier_evidence": evidence, "unbacked_pass": unbacked,
            "predictor_sha256": verdict.get("predictor_sha256"), "checkpoint_sha256": verdict.get("checkpoint_sha256")}
     append(a.campaign, rec)
     return {"status": status, "new_best": new_best}
@@ -302,6 +345,7 @@ def main(argv=None) -> int:
             p.add_argument("--gpu-seconds", type=float, required=True)
             p.add_argument("--injected", choices=("yes", "no"), default=None)
             p.add_argument("--aos-exit", type=int, default=None)
+            p.add_argument("--round-dir", default=None, help="arm B: the round, for the verifier's evidence")
             p.add_argument("--cardwatch", default=None)
     p = sub.add_parser("md")
     p.add_argument("campaign")

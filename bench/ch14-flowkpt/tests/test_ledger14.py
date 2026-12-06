@@ -140,6 +140,56 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual((e["status"], e["new_best"], e["evaluator_passed"]), ("refused", False, False))
         self.assertFalse(os.path.exists(self.best))
 
+    def test_arm_b_records_the_verifiers_evidence(self):
+        """p8: a pass with every eval run failed. The pass still binds (decision 4); the end record says what
+        stood behind it, and flags a pass with no ok eval run. Agents never see either."""
+        self.init("--dry-rounds", "0")
+        path = os.path.join(self.c, "ledger.jsonl")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(text.replace('"arm": "A"', '"arm": "B"', 1))
+        r = os.path.join(self.dir, "round")
+        ev = os.path.join(r, "workspace", "eval")
+
+        def run(name, status):
+            os.makedirs(os.path.join(ev, "runs", name), exist_ok=True)
+            with open(os.path.join(ev, "runs", name, "exit.json"), "w") as f:
+                json.dump({"status": status}, f)
+
+        def end(aos_exit, n):
+            ledger.main(["start", self.c, str(n), "1"])
+            v, sc = os.path.join(self.dir, f"v{n}.json"), os.path.join(self.dir, f"s{n}.json")
+            with open(v, "w") as f:
+                json.dump({"status": "accepted", "reason": "", "predictor_sha256": "p", "checkpoint_sha256": "k"}, f)
+            with open(sc, "w") as f:
+                json.dump({"gate": 0.05}, f)
+            self.assertEqual(ledger.main(["end", self.c, str(n), "1", "--verdict", v, "--scores", sc, "--best", self.best,
+                                          "--gpu-seconds", "10", "--aos-exit", str(aos_exit), "--round-dir", r]), 0)
+            return ledger.State(ledger.read(self.c)).ends[-1]
+        run("e0", "no_lease")
+        run("e", "failed")
+        e = end(0, 1)
+        self.assertEqual((e["status"], e["evaluator_passed"], e["unbacked_pass"]), ("accepted", True, True))
+        self.assertEqual(e["verifier_evidence"], {"runs": {"e": "failed", "e0": "no_lease"}, "ok_runs": [],
+                                                  "validation_nme": None, "scores": None})
+        run("e", "ok")
+        with open(os.path.join(ev, "val.json"), "w") as f:
+            json.dump({"format": "aos-ch14-scores-1", "sets": {"all": {"n": 5, "nme": 0.0412}}}, f)
+        with open(os.path.join(ev, "notes.json"), "w") as f:
+            json.dump({"anything": 1}, f)
+        e = end(0, 2)
+        self.assertEqual((e["unbacked_pass"], e["verifier_evidence"]["ok_runs"], e["verifier_evidence"]["validation_nme"],
+                          e["verifier_evidence"]["scores"]), (False, ["e"], 0.0412, "eval/val.json"))
+        run("e", "failed")
+        e = end(1, 3)
+        self.assertEqual((e["status"], e["unbacked_pass"]), ("refused", False), "no pass, nothing unbacked")
+        ledger.main(["md", self.c])
+        with open(os.path.join(self.c, "ledger.md")) as f:
+            md = f.read()
+        self.assertNotIn("0.0412", md)
+        self.assertNotIn("unbacked", md)
+
     def end_with_watch(self, watch, status="accepted", gate=0.1, claimed="100"):
         n = self.nxt()
         ledger.main(["start", self.c, str(n["round"]), str(n["attempt"])])

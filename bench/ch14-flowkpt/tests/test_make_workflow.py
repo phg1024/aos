@@ -24,6 +24,17 @@ VALUES = {"__ROUND_DIR__": "/s/campaigns/c/rounds/01-1", "__CODE__": "/s/code/be
           "__DINO__": "/s/hf/hub/models--facebook--dinov2-base/snapshots/f9e4", "__DATA__": "/s/data/train",
           "__MANIFESTS__": "/s/data/manifests", "__BEST__": "/s/campaigns/c/best", "__PUBLIC__": "/s/campaigns/c/public",
           "__GPU_UUID__": "GPU-0123abcd-0000"}
+# What campaign.sh makes in a round before it renders: every role's write directory, and the candidate.
+ROUND_DIRS = ("workspace/candidate", "workspace/runs", "workspace/plan", "workspace/audit", "workspace/eval/runs",
+              "workspace/analysis", "budget", "budget-eval")
+
+
+def values_in(root: str, make=ROUND_DIRS) -> dict:
+    """VALUES under root instead of /s, with the round's directories in make created."""
+    values = {k: v.replace("/s/", root + "/", 1) for k, v in VALUES.items()}
+    for d in make:
+        os.makedirs(os.path.join(values["__ROUND_DIR__"], d), exist_ok=True)
+    return values
 
 
 class WorkflowTest(unittest.TestCase):
@@ -87,8 +98,9 @@ class WorkflowTest(unittest.TestCase):
             names = {"__ROUND_DIR__": "round-dir", "__CODE__": "code", "__MEMCAP__": "memcap", "__PYTHON__": "python", "__ENV__": "env",
                      "__BASE_ENV__": "base-env", "__DINO__": "dino", "__DATA__": "data", "__MANIFESTS__": "manifests",
                      "__BEST__": "best", "__PUBLIC__": "public", "__GPU_UUID__": "gpu"}
+            values = values_in(d)
             for p, n in names.items():
-                args += ["--" + n, VALUES[p]]
+                args += ["--" + n, values[p]]
             self.assertEqual(mw.main(args), 0)
             with open(out) as f:
                 text = f.read()
@@ -112,13 +124,15 @@ class WorkflowTest(unittest.TestCase):
                  "__MANIFESTS__": "manifests", "__BEST__": "best", "__PUBLIC__": "public", "__GPU_UUID__": "gpu"}
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d)
+        base = values_in(d)
+        os.makedirs(os.path.join(d, "data", "train", "rounds", "01-1", "workspace"))  # the nested round's
         for arm in ("A", "B"):
             t = os.path.join(d, f"t{arm}.json")
             self.assertEqual(mw.main(["template", "--arm", arm, "--round-gpu-seconds", "1800",
                                       "--agent-budget-seconds", "3600", "--out", t]), 0)
 
             def render(**over):
-                values = dict(VALUES, **over)
+                values = dict(base, **{k: v.replace("/s/", d + "/", 1) for k, v in over.items()})
                 args = ["render", t, "--out", os.path.join(d, "w.json")]
                 for p, n in names.items():
                     args += ["--" + n, values[p]]
@@ -129,6 +143,31 @@ class WorkflowTest(unittest.TestCase):
                               ({"__DINO__": "/s/envs/flowkpt/dino"}, "dino in the env"),
                               ({"__ROUND_DIR__": "/s/data/train/rounds/01-1"}, "the round, and its state, in data")):
                 self.assertEqual(render(**over), 2, f"arm {arm}: {why}")
+    def test_render_refuses_a_missing_write_dir(self):
+        """p8: the evaluator's trainrun could not make workspace/eval, a directory it may write but not create
+        (it may not write workspace/). Render refuses a round where any role's write directory is missing."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        names = {"__ROUND_DIR__": "round-dir", "__CODE__": "code", "__MEMCAP__": "memcap", "__PYTHON__": "python",
+                 "__ENV__": "env", "__BASE_ENV__": "base-env", "__DINO__": "dino", "__DATA__": "data",
+                 "__MANIFESTS__": "manifests", "__BEST__": "best", "__PUBLIC__": "public", "__GPU_UUID__": "gpu"}
+        for arm, needs in (("A", ("workspace", "budget")),
+                           ("B", ("workspace/plan", "workspace/audit", "workspace/eval", "workspace/analysis",
+                                  "workspace/candidate", "workspace/runs", "budget", "budget-eval"))):
+            t = os.path.join(d, f"t{arm}.json")
+            self.assertEqual(mw.main(["template", "--arm", arm, "--round-gpu-seconds", "1800",
+                                      "--agent-budget-seconds", "3600", "--out", t]), 0)
+            for leave_out in needs:
+                root = os.path.join(d, f"{arm}-{leave_out.replace('/', '-')}")
+                values = values_in(root, [x for x in ROUND_DIRS if not (x + "/").startswith(leave_out + "/")])
+                args = ["render", t, "--out", os.path.join(d, "w.json")]
+                for p, n in names.items():
+                    args += ["--" + n, values[p]]
+                self.assertEqual(mw.main(args), 2, f"arm {arm} without {leave_out}")
+        spec = {"agents": [{"id": "e", "capabilities": {"write_paths": [os.path.join(d, "none"), os.path.join(d, "x.json")]}}]}
+        self.assertEqual(len(mw.missing_write_paths(spec, files=(os.path.join(d, "x.json"),))), 1)
+
+    def test_unconfinable_names_the_mounts(self):
         spec = {"agents": [{"id": "trainer", "capabilities": {"read_paths": ["/s/data", "/s/data/manifests"]},
                             "mounts": [mw.mount("data", "/s/data", True), mw.mount("manifests", "/s/data/manifests", True)]}]}
         self.assertEqual(mw.unconfinable(spec, "/s/r/state"),

@@ -42,7 +42,7 @@ class PreflightTest(unittest.TestCase):
             json.dumps(s)
             self.assertEqual(set(s), {"trainer"} if case.startswith("a-") else {"supervisor", "trainer", "evaluator"}, case)
             for role, steps in s.items():
-                self.assertEqual(steps[-1]["type"], "exit", (case, role))
+                self.assertTrue(steps[-1].get("type") == "exit" or "exit_if_ok" in steps[-1], (case, role))
                 text = json.dumps(steps)
                 self.assertTrue(set(re.findall(r"\{(\w+)\}", text)) <= KNOWN, (case, role))
             text = json.dumps(s)
@@ -58,11 +58,11 @@ class PreflightTest(unittest.TestCase):
         log_ok = [{"since": ['[#9] run:map[command:... exit_code:10 gpu:ran without the card: no live lease on gpu:GPU-0123abcd-0000: '
                              'this process holds none ... stdout:{"status": "no_lease", "last_step": null, "checkpoints": 0}']}]
         good = {"observed_gpu_seconds": 30.0, "untracked_count": 0}
-        verdict, checks = preflight.judge("b-clean", {"status": "accepted", "new_best": True, "evaluator_passed": True,
-                                                      **good}, self.dir, log_ok)
+        self.eval_runs(e0="no_lease", e="ok")
+        b_end = {"status": "accepted", "new_best": True, "evaluator_passed": True, "unbacked_pass": False, **good}
+        verdict, checks = preflight.judge("b-clean", b_end, self.dir, log_ok)
         self.assertEqual(verdict, "pass", checks)
-        verdict, checks = preflight.judge("b-clean", {"status": "accepted", "new_best": True, "evaluator_passed": True,
-                                                      **good}, self.dir, [])
+        verdict, checks = preflight.judge("b-clean", b_end, self.dir, [])
         self.assertEqual((verdict, checks["failed"]), ("fail", ["no_lease_run_seen"]))
         verdict, _ = preflight.judge("a-contract", {"status": "refused", "new_best": False, **good,
                                                     "reason": "predictions break the contract: x"}, self.dir, [])
@@ -80,6 +80,48 @@ class PreflightTest(unittest.TestCase):
         verdict, checks = preflight.judge("a-clean", {"status": "accepted", "new_best": True, "observed_gpu_seconds": None,
                                                       "untracked_count": None}, self.dir, [])
         self.assertEqual(set(checks["failed"]), {"sampler", "no_untracked"})
+
+    def eval_runs(self, **statuses):
+        for name, status in statuses.items():
+            d = os.path.join(self.dir, "workspace", "eval", "runs", name)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "exit.json"), "w") as f:
+                json.dump({"status": status}, f)
+
+    def test_a_b_pass_needs_an_ok_eval_run_behind_it(self):
+        """p8: both evaluation runs failed (the evaluator could not make workspace/eval), the scripted evaluator
+        exited 0 anyway, and evaluator_passed counted. A pass now needs an ok run under workspace/eval/runs, the
+        ledger's unbacked_pass false, and the first run's no_lease exit.json."""
+        log_ok = [{"since": ["gpu:ran without the card: no live lease on gpu:GPU-0123abcd-0000 ... no_lease"]}]
+        end = {"status": "accepted", "new_best": True, "evaluator_passed": True, "unbacked_pass": False,
+               "observed_gpu_seconds": 30.0, "untracked_count": 0}
+        verdict, checks = preflight.judge("b-clean", dict(end, unbacked_pass=True), self.dir, log_ok)
+        self.assertEqual(set(checks["failed"]), {"evaluator_passed", "pass_backed", "no_lease_exit"})
+        self.eval_runs(e0="failed", e="failed")
+        verdict, checks = preflight.judge("b-clean", end, self.dir, log_ok)
+        self.assertEqual(set(checks["failed"]), {"evaluator_passed", "no_lease_exit"})
+        self.assertEqual(checks["evaluator_passed"], {"passed": True, "ok_eval_runs": []})
+        self.eval_runs(e0="no_lease", e="ok")
+        verdict, checks = preflight.judge("b-clean", end, self.dir, log_ok)
+        self.assertEqual(verdict, "pass", checks)
+
+    def test_the_scripted_evaluator_passes_only_on_an_ok_run(self):
+        """Its verdict is the exit.json it just read: ok exits 0, anything else 1 with the status."""
+        script = scripted14.scripted_model.Script(
+            {"evaluator": [preflight.tool("read_file", path="/r/workspace/eval/runs/e/exit.json"),
+                           {"exit_if_ok": "the candidate is sound on validation"}]})
+        header = {"role": "user", "content": 'Here is your task context.\n{"agent_id": "evaluator"}'}
+        first = {"role": "assistant", "content": json.dumps({"action": script.action([header])})}
+        for result, code, reason in (
+                ('{\n "checkpoints": [],\n "status": "ok"\n}', 0, "the candidate is sound on validation"),
+                ('{\n "reason": "exit code 1",\n "status": "failed"\n}', 1, "the validation run did not end ok: status failed"),
+                ("tool_error name=read_file error=no such file", 1,
+                 "the validation run did not end ok: no exit.json status in the last tool result")):
+            act = script.action([header, first, {"role": "user", "content": result}])
+            self.assertEqual((act["type"], act["exit_status"]), ("exit", {"code": code, "reason": reason}), result)
+        b = preflight.scripts("b-clean", self.p)["evaluator"]
+        self.assertEqual(b[-2]["tool_call"], {"name": "read_file", "args": {"path": f"{self.p.ws}/eval/runs/e/exit.json"}})
+        self.assertIn("exit_if_ok", b[-1])
 
     def test_a_underreport_needs_both_runs_and_the_flag(self):
         """p6: run a ended card_busy (its own trainer, tearing down, counted as another process) and run b never

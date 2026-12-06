@@ -17,6 +17,10 @@ The template holds placeholders, and render fills them for one round, all with a
     __PUBLIC__     the campaign's public record: ledger.md and earlier rounds' verdicts, read-only
     __GPU_UUID__   the card
 
+Render refuses (exit 2) a round aos on Linux could not run, before aos starts: a read-only mount or the state
+dir that Landlock cannot carve out of another grant (unconfinable), or a role's write directory the driver has
+not made (missing_write_paths: a role may write inside its directory, not create it).
+
 **The judge is the driver's,** for both arms (S4 decision 1). After aos exits, campaign/gate.py runs the
 predictor named by R/workspace/CANDIDATE.json on the hidden test. No agent mounts hidden/, the raw data,
 or campaign/.
@@ -288,6 +292,25 @@ def unconfinable(spec: dict, state_dir: str) -> list:
     return sorted(set(problems))
 
 
+def missing_write_paths(spec: dict, files: tuple = ()) -> list:
+    """Write paths no run of the round can use: each role's write_paths (granted and delegable) must exist before
+    aos starts. Landlock grants nothing on a missing path, and a role may write inside its own directory, not
+    create it in the parent it may not write (p8: the evaluator's trainrun could not make workspace/eval).
+    campaign.sh makes every one. files are paths aos's write_file creates (CANDIDATE.json): only their
+    directory must exist."""
+    problems = []
+    for agent in spec.get("agents", []):
+        for key in ("capabilities", "delegable"):
+            for path in agent.get(key, {}).get("write_paths", []):
+                if path in files:
+                    if not os.path.isdir(os.path.dirname(path)):
+                        problems.append(f"agent {agent.get('id', '?')}: {path}'s directory does not exist")
+                elif not os.path.isdir(path):
+                    problems.append(f"agent {agent.get('id', '?')}: write path {path} does not exist; the driver must "
+                                    "make it before aos starts")
+    return sorted(set(problems))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -314,7 +337,9 @@ def main(argv=None) -> int:
                                 "__ENV__": a.env, "__BASE_ENV__": a.base_env, "__DINO__": a.dino, "__DATA__": a.data,
                                 "__MANIFESTS__": a.manifests, "__BEST__": a.best, "__PUBLIC__": a.public,
                                 "__GPU_UUID__": a.gpu})
-            problems = unconfinable(json.loads(text), os.path.join(a.round_dir, "state"))
+            spec = json.loads(text)
+            problems = unconfinable(spec, os.path.join(a.round_dir, "state")) + missing_write_paths(
+                spec, files=(CANDIDATE_JSON.replace("__ROUND_DIR__", a.round_dir),))
             if problems:
                 raise ValueError("aos on Linux would refuse every run of this round:\n  " + "\n  ".join(problems))
     except (ValueError, OSError) as e:

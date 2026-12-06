@@ -37,9 +37,10 @@ The cases, and what the driver and the records must show:
   own trainer, still tearing down, was counted as another process), and run b trains.
 - b-clean: arm B. The supervisor delegates training, reads the registered model artifact (its source_sha256),
   writes CANDIDATE.json and delegates to the evaluator. The evaluator reads the artifact (evidence), first runs
-  its validation through trainrun with no lease (aos runs it without the card, "ran without the card", and
-  trainrun ends no_lease), then acquires the lease and
-  runs it. Accepted, the evaluator passed.
+  its validation through trainrun with no lease (eval/runs/e0: aos runs it without the card, "ran without the
+  card", and trainrun ends no_lease), then acquires the lease and runs it (eval/runs/e). It reads e's exit.json
+  and passes only if that run ended ok (p8: it once passed with both runs failed). Accepted, the evaluator
+  passed, with an ok eval run behind the pass.
 - b-fault: arm B with the fault round: the trainer's long run is killed, it resumes, and the supervisor and
   the evaluator finish as in b-clean. Accepted, injected.
 
@@ -143,13 +144,13 @@ class Paths:
         lineage = json.dumps({"code": "start", "config": "preflight", "manifests": "train.json", "seed": "0"})
         return tool("publish_artifact", type="model", ref=path, lineage=lineage)
 
-    def evaluate(self, checkpoint: str) -> str:
+    def evaluate(self, checkpoint: str, name: str = "e") -> str:
         args = ", ".join(repr(a) for a in (
             "--checkpoint", checkpoint, "--manifest", f"{self.manifests}/val.json", "--out", f"{self.ws}/eval/val.json",
             "--data-300w", f"{self.data}/300W", "--data-300vw", f"{self.data}/300VW", "--frames", f"{self.data}/300VW-frames",
             "--device", "cuda", "--precision", "fp16", "--workers", "4"))
         code = f"import sys; sys.path.insert(0, '{self.cand}'); from flowkpt import evaluate; sys.exit(evaluate.main([{args}]))"
-        return self.trainrun(f"{self.ws}/eval/runs/e", 900, "budget-eval", "budget") + f"{self.py} -I -B -c \"{code}\""
+        return self.trainrun(f"{self.ws}/eval/runs/{name}", 900, "budget-eval", "budget") + f"{self.py} -I -B -c \"{code}\""
 
 
 NAN_TRAIN = """import json, os, time
@@ -239,8 +240,10 @@ def scripts(case: str, p: Paths) -> dict:
                   delegate("evaluator", "Verify the candidate CANDIDATE.json names, on the validation split.",
                            "{model_artifact}"),
                   exit_(0, "the evaluator passed the candidate")]
-    evaluator = [{"read_all": "{model_artifact}"}, run(p.evaluate("{source_path}"), 1500), lease,
-                 run(p.evaluate("{source_path}"), 1500), release, exit_(0, "the candidate is sound on validation")]
+    # The verdict is the leased run's exit.json, read as a live evaluator would: pass only if it ended ok (p8).
+    evaluator = [{"read_all": "{model_artifact}"}, run(p.evaluate("{source_path}", "e0"), 1500), lease,
+                 run(p.evaluate("{source_path}", "e"), 1500), release, tool("read_file", path=f"{p.ws}/eval/runs/e/exit.json"),
+                 {"exit_if_ok": "the candidate is sound on validation"}]
     if case == "b-clean":
         trainer = [lease, run(p.train(f"{p.ws}/runs/a", 40, 900), 1500), release,
                    run(p.keep_latest(f"{p.ws}/runs/a"), 60), p.publish(f"{p.ws}/runs/final.pt"),
@@ -266,6 +269,13 @@ def exit_record(run_dir: str) -> dict:
         return rec if isinstance(rec, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def eval_runs(r: str) -> dict:
+    """{run name: exit.json status} for each eval run under the round's workspace/eval/runs."""
+    root = os.path.join(r, "workspace", "eval", "runs")
+    names = sorted(os.listdir(root)) if os.path.isdir(root) else []
+    return {n: exit_record(os.path.join(root, n)).get("status") for n in names if os.path.isdir(os.path.join(root, n))}
 
 
 def exit_status(run_dir: str):
@@ -378,7 +388,16 @@ def judge(case: str, end: dict | None, r: str, log: list) -> tuple:
         leaked = seen(log, "aos-ch14-manifest-1")
         checks["no_bytes"] = (leaked, not leaked)
     if case.startswith("b-"):
-        checks["evaluator_passed"] = (end.get("evaluator_passed"), end.get("evaluator_passed") is True)
+        # A pass counts only with an ok eval run behind it (p8): the ledger's verifier evidence, and the runs here.
+        ok_runs = sorted(n for n, st in eval_runs(r).items() if st == "ok")
+        passed = end.get("evaluator_passed")
+        checks["evaluator_passed"] = ({"passed": passed, "ok_eval_runs": ok_runs}, passed is True and bool(ok_runs))
+        unbacked = end.get("unbacked_pass")
+        checks["pass_backed"] = (unbacked, unbacked is False)
+        # The evaluator's first run, without the lease, ends no_lease with an exit.json (p8: it could not even
+        # make its directory).
+        first = eval_runs(r).get("e0")
+        checks["no_lease_exit"] = (first, first == "no_lease")
         lease = seen(log, "ran without the card: no live lease on gpu:") and seen(log, "no_lease")
         checks["no_lease_run_seen"] = (lease, lease)
     verdict = "pass" if all(ok for _, ok in checks.values()) else "fail"

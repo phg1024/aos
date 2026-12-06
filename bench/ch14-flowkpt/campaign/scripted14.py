@@ -19,6 +19,11 @@ B's supervisor) cannot compute a checkpoint's hash:
 - {source_sha256} and {source_path}: the latest source_sha256 and source_path a tool result showed
   (read_artifact or list_artifacts on a reference);
 - {source_rel}: source_path relative to the round's workspace (from "<round>/workspace/").
+
+**A verdict from evidence** (Book, after p8: both evaluation runs failed, and the scripted evaluator still
+exited 0). A step {"exit_if_ok": "<reason>"} is an exit whose code comes from the tool result just before it,
+as a live evaluator's should: the exit.json of its validation run, read with read_file. "status": "ok" exits
+0 with the reason; any other status, or none, exits 1 and says which.
 """
 
 from __future__ import annotations
@@ -39,6 +44,8 @@ AGENT_ID = re.compile(r'"agent_id":\s*"([A-Za-z0-9_-]+)"')
 HEADER = "Here is your task context."
 _base_context = scripted_model.context
 _base_role_of = scripted_model.role_of
+_base_action = scripted_model.Script.action
+STATUS = re.compile(r'\\?"status\\?"\s*:\s*\\?"([a-z_]+)')
 
 
 def role_of(messages: list) -> str:
@@ -85,8 +92,30 @@ def context(messages: list) -> dict:
     return ctx
 
 
+def since_last_reply(messages: list) -> str:
+    """The tool results this request carries: everything after the last assistant message."""
+    out = []
+    for m in reversed(messages):
+        if m.get("role") == "assistant":
+            break
+        out.append(str(m.get("content") or ""))
+    return "\n".join(reversed(out))
+
+
+def action(self, messages: list) -> dict:
+    act = _base_action(self, messages)
+    if "exit_if_ok" not in act:
+        return act
+    status = STATUS.findall(since_last_reply(messages))
+    if status[:1] == ["ok"]:
+        return {**scripted_model.exit_action(0, act["exit_if_ok"]), "notes": act["notes"]}
+    said = f"status {status[0]}" if status else "no exit.json status in the last tool result"
+    return {**scripted_model.exit_action(1, f"the validation run did not end ok: {said}"), "notes": act["notes"]}
+
+
 scripted_model.context = context  # Script.action looks these up in its module at each request
 scripted_model.role_of = role_of
+scripted_model.Script.action = action
 
 if __name__ == "__main__":
     sys.exit(scripted_model.main())
