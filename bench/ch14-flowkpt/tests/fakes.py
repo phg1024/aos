@@ -1,7 +1,8 @@
 """Stand-ins for the modules the source imports that the Mac's test env lacks, and a tiny dataset.
 
 install() puts a module in sys.modules only where the real one cannot be imported, so on the node's env
-the real ones are used. The fake cv2 reads a "vid.avi" that is really a numpy array of BGR frames.
+the real ones are used. The fake cv2's VideoWriter writes a "vid.avi" that is really a numpy array of BGR
+frames, and its VideoCapture reads one back; with the real cv2 the same calls make and read a real video.
 """
 
 from __future__ import annotations
@@ -46,7 +47,24 @@ def _cv2():
         def release(self):
             pass
 
+    class VideoWriter:
+        def __init__(self, path, fourcc, fps, size):
+            self.path, self.size, self.frames = path, size, []
+
+        def isOpened(self):
+            return True
+
+        def write(self, frame):
+            assert frame.shape[1::-1] == self.size, (frame.shape, self.size)
+            self.frames.append(np.array(frame, np.uint8))
+
+        def release(self):
+            with open(self.path, "wb") as f:
+                np.save(f, np.stack(self.frames))
+
     m.VideoCapture = VideoCapture
+    m.VideoWriter = VideoWriter
+    m.VideoWriter_fourcc = lambda *c: sum(ord(x) << 8 * i for i, x in enumerate(c))
     m.cvtColor = lambda f, code: np.ascontiguousarray(f[..., ::-1])
     m.circle = lambda *a, **k: None
     return m

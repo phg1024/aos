@@ -34,6 +34,19 @@ def face(rng, w, h):
     return pts
 
 
+def write_video(path: str, frames: np.ndarray) -> None:
+    """BGR frames as an MJPG .avi, which OpenCV writes and reads without ffmpeg: a real video where the real cv2
+    is installed (the node), fakes' numpy stand-in where it is not (the Mac's test env)."""
+    import cv2
+    h, w = frames.shape[1:3]
+    out = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), 30.0, (w, h))
+    if not out.isOpened():
+        raise RuntimeError(f"cv2 cannot write {path}")
+    for f in frames:
+        out.write(np.ascontiguousarray(f))
+    out.release()
+
+
 def make(root: str, size=(64, 48)) -> tuple:
     """(data_300w, data_300vw). One afw image's bytes are copied into ibug, as a cross-set duplicate."""
     from PIL import Image
@@ -58,8 +71,7 @@ def make(root: str, size=(64, 48)) -> tuple:
     for v, frames in VIDEOS.items():
         vd = os.path.join(d300vw, v)
         os.makedirs(os.path.join(vd, "annot"))
-        with open(os.path.join(vd, "vid.avi"), "wb") as f:
-            np.save(f, rng.integers(0, 255, (frames, h, w, 3), dtype=np.uint8))
+        write_video(os.path.join(vd, "vid.avi"), rng.integers(0, 255, (frames, h, w, 3), dtype=np.uint8))
         for k in range(frames):
             with open(os.path.join(vd, "annot", f"{k + 1:06d}.pts"), "w") as f:
                 f.write(fakes.pts(face(rng, w, h)))
