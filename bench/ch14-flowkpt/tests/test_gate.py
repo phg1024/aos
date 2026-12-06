@@ -289,23 +289,35 @@ sys.exit(7)
 
 
 class LinuxGateSocketTest(unittest.TestCase):
-    """On the node (Linux, Landlock, go): the real confinement, Ch 13's landlock.confine and then aos's helper, built
-    from this tree. A predictor's socket(AF_UNIX, SOCK_STREAM) gets EPERM, so it cannot connect to the listener
-    beside its inputs (or the user's service manager). Skipped elsewhere: the next preflight runs it on the node."""
+    """On the node (Linux, Landlock): the real confinement, Ch 13's landlock.confine and then aos's helper. A
+    predictor's socket(AF_UNIX, SOCK_STREAM) gets EPERM, so it cannot connect to the listener beside its inputs (or
+    the user's service manager). aos is $AOS_BIN when that is set (the node has no Go toolchain: the binary
+    campaign.sh uses), else built from this tree with go. Skipped elsewhere, saying what is missing."""
 
     def setUp(self):
+        if sys.platform != "linux":
+            self.skipTest(f"needs Linux (this is {sys.platform})")
         sys.path.insert(0, os.path.join(REPO, "bench", "tet-campaign", "reference"))
         import landlock
-        if sys.platform != "linux" or landlock.abi() < landlock.MIN_ABI or not shutil.which("go"):
-            self.skipTest("Linux with Landlock and go")
+        if landlock.abi() < landlock.MIN_ABI:
+            self.skipTest(f"needs Landlock ABI >= {landlock.MIN_ABI} (this kernel has {landlock.abi()})")
+        self.aos = os.environ.get("AOS_BIN", "")
+        if self.aos:
+            self.assertTrue(os.path.isfile(self.aos) and os.access(self.aos, os.X_OK),
+                            f"AOS_BIN={self.aos} is not an executable file")
+        elif not shutil.which("go"):
+            self.skipTest("needs an aos binary: AOS_BIN is unset and go is not on PATH to build one")
         self.landlock = landlock
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir, True)
 
     def test_a_predictor_gets_eperm_for_a_unix_socket(self):
-        aos = os.path.join(self.dir, "bin", "aos")
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "OPENAI_", "AOS_"))}
-        subprocess.run(["go", "build", "-buildvcs=false", "-o", aos, "./cmd/aos"], cwd=REPO, check=True, env=env)
+        if self.aos:
+            aos = os.path.realpath(self.aos)
+        else:
+            aos = os.path.join(self.dir, "bin", "aos")
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "OPENAI_", "AOS_"))}
+            subprocess.run(["go", "build", "-buildvcs=false", "-o", aos, "./cmd/aos"], cwd=REPO, check=True, env=env)
         inputs, out = os.path.join(self.dir, "in", "inputs"), os.path.join(self.dir, "gate", "pred")
         os.makedirs(inputs)
         os.makedirs(out)
