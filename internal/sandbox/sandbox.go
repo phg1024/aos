@@ -52,13 +52,46 @@ type Policy struct {
 
 // SocketFilterArg makes any binary that links this package (aos itself) a
 // filter-then-exec helper for a process that is confined by other means but
-// lacks the socket filter: `aos __aos_socket_filter_exec PROGRAM ARGS...`
-// installs the filter of a policy with no grants (no network, no device, no
-// socket at all but connected Unix pairs; filter.go), sets no_new_privs, and
-// execs PROGRAM, which keeps the filter, as do its children. It confines no
-// file: the caller does that itself, before (Ch 14's gate applies Landlock to
-// the child that runs it). It exists on Linux only; elsewhere it exits 126.
+// lacks the socket filter:
+//
+//	aos __aos_socket_filter_exec [--devices PATH[,PATH...]] PROGRAM ARGS...
+//
+// installs the socket filter of a Policy with no grants but those Devices
+// (filter.go), sets no_new_privs, and execs PROGRAM, which keeps the filter, as
+// do its children. With no devices that is no socket() at all, only connected
+// Unix pairs. With devices it is the filter of an allow_gpu run: seqpacket Unix
+// sockets as well, which CUDA cannot start without, and still no stream Unix
+// socket and no network. Each device must be a character device. The helper
+// confines no file: the caller does that itself, before (Ch 14's gate applies
+// Landlock, the card's device files included, to the child that runs it). It
+// exists on Linux only; elsewhere it exits 126.
 const SocketFilterArg = "__aos_socket_filter_exec"
+
+// SocketFilterDevices is the helper's optional first argument, followed by a
+// comma-separated list of device paths.
+const SocketFilterDevices = "--devices"
+
+// socketFilterPolicy reads the helper's arguments: the Policy whose socket
+// filter it installs, and the program to exec with its arguments.
+func socketFilterPolicy(args []string) (Policy, []string, error) {
+	var p Policy
+	if len(args) > 0 && args[0] == SocketFilterDevices {
+		if len(args) < 2 || args[1] == "" {
+			return p, nil, errors.New("--devices needs a comma-separated list of device paths")
+		}
+		for _, device := range strings.Split(args[1], ",") {
+			if !filepath.IsAbs(device) {
+				return p, nil, fmt.Errorf("device %q is not an absolute path", device)
+			}
+			p.Devices = append(p.Devices, device)
+		}
+		args = args[2:]
+	}
+	if len(args) == 0 {
+		return p, nil, errors.New("no program")
+	}
+	return p, args, nil
+}
 
 // SharedMemoryDir is where Linux keeps POSIX shared memory and named
 // semaphores; Policy.SharedMemory grants it.

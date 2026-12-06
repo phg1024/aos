@@ -309,9 +309,39 @@ func TestSocketFilterHelper(t *testing.T) {
 	if v := strings.TrimSpace(string(unfiltered)); v != "open" {
 		t.Fatalf("the same probe without the helper: %s", v)
 	}
-	out, err := exec.Command(self, sandbox.SocketFilterArg, "/nonexistent/program").CombinedOutput()
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != 126 {
-		t.Errorf("an unrunnable program: %v %s", err, out)
+	// With devices, an allow_gpu run's filter: a seqpacket Unix socket, as CUDA
+	// makes, and still no stream Unix socket and no network.
+	seq := filepath.Join(dir, "q")
+	lq, err := net.Listen("unixpacket", seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lq.Close()
+	cardProbe := func(args ...string) string {
+		out, _ := exec.Command(self, append([]string{sandbox.SocketFilterArg, sandbox.SocketFilterDevices, "/dev/null", self, "__aos_test_probe"}, args...)...).CombinedOutput()
+		return strings.TrimSpace(string(out))
+	}
+	if v := cardProbe("unix", listener); !strings.Contains(v, "socket: operation not permitted") {
+		t.Errorf("a stream Unix socket through the helper with devices: %s", v)
+	}
+	if v := cardProbe("tcp", "1"); !strings.Contains(v, "socket: operation not permitted") {
+		t.Errorf("an IPv4 socket through the helper with devices: %s", v)
+	}
+	if v := cardProbe("seqpacket", seq); v != "open" {
+		t.Errorf("a seqpacket Unix socket through the helper with devices: %s", v)
+	}
+	if v := probe("seqpacket", seq); !strings.Contains(v, "operation not permitted") {
+		t.Errorf("a seqpacket Unix socket through the helper without devices: %s", v)
+	}
+	for _, bad := range [][]string{
+		{sandbox.SocketFilterArg, "/nonexistent/program"},
+		{sandbox.SocketFilterArg, sandbox.SocketFilterDevices, dir, self, "__aos_test_probe", "unix", listener},
+		{sandbox.SocketFilterArg, sandbox.SocketFilterDevices, "/nonexistent/dev", self, "__aos_test_probe", "unix", listener},
+	} {
+		out, err := exec.Command(self, bad...).CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 126 || !strings.HasPrefix(string(out), "aos socket filter:") {
+			t.Errorf("%q: %v %s", bad[1:], err, out)
+		}
 	}
 }

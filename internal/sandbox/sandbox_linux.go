@@ -88,19 +88,29 @@ func init() {
 	}
 }
 
-// filterAndExec runs in the SocketFilterArg helper: the default socket filter
-// on this thread, then exec args on it. Any failure exits 126 with nothing run.
+// filterAndExec runs in the SocketFilterArg helper: the socket filter of the
+// policy its arguments give, on this thread, then exec the program on it. Any
+// failure exits 126 with nothing run.
 func filterAndExec(args []string) int {
 	runtime.LockOSThread()
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "aos socket filter: no program")
+	p, args, err := socketFilterPolicy(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "aos socket filter:", err)
 		return 126
+	}
+	// The seqpacket sockets a device grant allows come only with a real device.
+	for _, device := range p.Devices {
+		var st syscall.Stat_t
+		if err := syscall.Stat(device, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFCHR {
+			fmt.Fprintf(os.Stderr, "aos socket filter: %s is not a character device\n", device)
+			return 126
+		}
 	}
 	if _, _, errno := syscall.Syscall6(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0); errno != 0 {
 		fmt.Fprintln(os.Stderr, "aos socket filter: no_new_privs:", errno)
 		return 126
 	}
-	if err := installSocketFilter(Policy{}); err != nil {
+	if err := installSocketFilter(p); err != nil {
 		fmt.Fprintln(os.Stderr, "aos socket filter:", err)
 		return 126
 	}
@@ -109,7 +119,7 @@ func filterAndExec(args []string) int {
 		fmt.Fprintln(os.Stderr, "aos socket filter: close_range:", errno)
 		return 126
 	}
-	err := syscall.Exec(args[0], args, os.Environ())
+	err = syscall.Exec(args[0], args, os.Environ())
 	fmt.Fprintln(os.Stderr, "aos socket filter: exec:", err)
 	return 126
 }

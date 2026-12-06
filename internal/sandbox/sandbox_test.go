@@ -81,3 +81,24 @@ func TestEnvironmentRemovesModelKeys(t *testing.T) {
 		}
 	}
 }
+
+// The helper's arguments: an optional device list, then the program.
+func TestSocketFilterPolicy(t *testing.T) {
+	p, prog, err := socketFilterPolicy([]string{"/bin/true", "x"})
+	if err != nil || len(p.Devices) != 0 || !slices.Equal(prog, []string{"/bin/true", "x"}) {
+		t.Errorf("no devices: %+v %v %v", p, prog, err)
+	}
+	p, prog, err = socketFilterPolicy([]string{SocketFilterDevices, "/dev/nvidiactl,/dev/nvidia-uvm,/dev/nvidia0", "/bin/true"})
+	if err != nil || !slices.Equal(p.Devices, []string{"/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia0"}) || !slices.Equal(prog, []string{"/bin/true"}) {
+		t.Errorf("devices: %+v %v %v", p, prog, err)
+	}
+	if p.Network || len(p.Read)+len(p.Write) != 0 || p.SharedMemory {
+		t.Errorf("devices grant nothing else: %+v", p)
+	}
+	for _, bad := range [][]string{nil, {SocketFilterDevices}, {SocketFilterDevices, ""}, {SocketFilterDevices, "/dev/null"},
+		{SocketFilterDevices, "dev/null", "/bin/true"}, {SocketFilterDevices, "/dev/null,", "/bin/true"}} {
+		if _, _, err := socketFilterPolicy(bad); err == nil {
+			t.Errorf("%q: no error", bad)
+		}
+	}
+}
