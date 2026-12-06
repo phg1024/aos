@@ -51,7 +51,8 @@ def _confine(read, out, gpu):
 LANDLOCK = types.SimpleNamespace(confine=_confine, rules=lambda *a, **k: [], OUTPUT=0)
 
 # aos's socket-filter helper, where there is no seccomp: checks its argument and runs the rest as it is.
-PASS_THROUGH = '#!/bin/sh\n[ "$1" = __aos_socket_filter_exec ] || exit 2\nshift\nexec "$@"\n'
+PASS_THROUGH = ('#!/bin/sh\n[ "$1" = __aos_socket_filter_exec ] || exit 2\nshift\n'
+                'if [ "$1" = --devices ]; then shift 2; fi\nexec "$@"\n')
 # The helper where the filter cannot be installed: its message, exit 126, nothing run.
 NO_FILTER = '#!/bin/sh\necho "aos socket filter: seccomp socket filter: invalid argument" >&2\nexit 126\n'
 REPO = os.path.dirname(os.path.dirname(ROOT))
@@ -209,9 +210,38 @@ class GateTest(unittest.TestCase):
         gate.run(self.args(r), memcap=memcap_stub([[]]), landlock=LANDLOCK, predict_fn=predict_fn)
         self.assertEqual(seen["argv"][:3], [os.path.realpath(self.sockfilter), "__aos_socket_filter_exec", sys.executable])
         self.assertIn(os.path.dirname(os.path.realpath(self.sockfilter)), seen["read"])
-        # The argument is aos's own (internal/sandbox.SocketFilterArg).
+        # The arguments are aos's own (internal/sandbox.SocketFilterArg, SocketFilterDevices).
         with open(os.path.join(REPO, "internal", "sandbox", "sandbox.go")) as f:
-            self.assertIn('const SocketFilterArg = "__aos_socket_filter_exec"', f.read())
+            src = f.read()
+        self.assertIn('const SocketFilterArg = "__aos_socket_filter_exec"', src)
+        self.assertIn('const SocketFilterDevices = "--devices"', src)
+
+    def test_on_the_card_the_filter_is_an_allow_gpu_runs(self):
+        """p5: under the filter of a run with no grants CUDA cannot start (Error 304). On the card the helper gets
+        the card's device files, the ones Landlock grants, and so the filter of an agent's allow_gpu run; a card
+        that is not there is infrastructure, and nothing runs."""
+        seen = {}
+
+        def predict_fn(argv, read, out, uuid, env, limit_mib, timeout, memcap, landlock):
+            seen.update(argv=argv)
+            return {"exit_code": 3, "timed_out": False, "watch": {}, "foreign_before": [], "foreign_after": []}
+        devs = ["/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia1"]
+        card = types.SimpleNamespace(**vars(LANDLOCK), gpu_devices=lambda uuid: devs if uuid == "GPU-x" else 1 / 0)
+        a = self.args(self.round("card"))
+        a.device = "cuda"
+        gate.run(a, memcap=memcap_stub([[]]), landlock=card, predict_fn=predict_fn)
+        self.assertEqual(seen["argv"][:5], [os.path.realpath(self.sockfilter), "__aos_socket_filter_exec", "--devices",
+                                            ",".join(devs), sys.executable])
+        seen.clear()
+        a = self.args(self.round("nocard"))
+        a.device, a.uuid = "cuda", "GPU-gone"
+        res = gate.run(a, memcap=memcap_stub([[]]), landlock=card, predict_fn=predict_fn)
+        self.assertEqual(res["status"], "infrastructure", res)
+        self.assertEqual(seen, {}, "nothing ran")
+        # The test stand-in for aos skips the list as aos does.
+        out = subprocess.run([self.sockfilter, "__aos_socket_filter_exec", "--devices", ",".join(devs), "/bin/echo",
+                              "ran"], capture_output=True, text=True)
+        self.assertEqual(out.stdout, "ran\n")
 
     def test_no_filter_no_run(self):
         res, public, _ = self.gate(self.round("nofilter"), sockfilter="")
@@ -326,18 +356,24 @@ class LinuxGateSocketTest(unittest.TestCase):
         listener.listen(1)
         self.addCleanup(listener.close)
         probe = script(os.path.join(self.dir, "in", "predict.py"), SOCKET_PROBE)
-        argv = [aos, gate.SOCKET_FILTER_ARG, sys.executable, "-I", "-B", probe, "--inputs", inputs, "--out", out]
-        tmp = tempfile.mkdtemp(dir=gate.SHORT_TMP)
-        self.addCleanup(shutil.rmtree, tmp, True)
         nvml = types.SimpleNamespace(Nvml=lambda: types.SimpleNamespace(card=lambda u: u, processes=lambda c: []))
         import memcap as real
         memcap = types.SimpleNamespace(Nvml=nvml.Nvml, foreign=real.foreign, Watch=real.Watch, tree=lambda root: {root})
-        rec = gate.predict(argv, [os.path.dirname(probe), inputs, os.path.dirname(aos)], out, None,
-                           {"PATH": "/usr/bin:/bin", "TMPDIR": tmp}, 9000, 60, memcap, self.landlock)
-        with open(os.path.join(out, "..", "predict.stderr")) as f:
-            err = f.read()
-        self.assertEqual(rec["exit_code"], 5, err)
-        self.assertIn("GATE_SOCKET_REFUSED 1", err)  # EPERM
+        # With no grants, and with a device (the card's filter, an allow_gpu run's: /dev/null stands in for the card).
+        for name, devices in (("no-grants", []), ("devices", ["--devices", "/dev/null"])):
+            with self.subTest(name):
+                pred = os.path.join(out, name)
+                os.makedirs(pred)
+                argv = [aos, gate.SOCKET_FILTER_ARG, *devices, sys.executable, "-I", "-B", probe, "--inputs", inputs,
+                        "--out", pred]
+                tmp = tempfile.mkdtemp(dir=gate.SHORT_TMP)
+                self.addCleanup(shutil.rmtree, tmp, True)
+                rec = gate.predict(argv, [os.path.dirname(probe), inputs, os.path.dirname(aos)], pred, None,
+                                   {"PATH": "/usr/bin:/bin", "TMPDIR": tmp}, 9000, 60, memcap, self.landlock)
+                with open(os.path.join(out, "predict.stderr")) as f:
+                    err = f.read()
+                self.assertEqual(rec["exit_code"], 5, err)
+                self.assertIn("GATE_SOCKET_REFUSED 1", err)  # EPERM
 
 
 if __name__ == "__main__":

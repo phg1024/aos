@@ -217,7 +217,8 @@ class RoundTest(unittest.TestCase):
                                      uuid="GPU-0123abcd-0000", limit_mib=9000, timeout=300, hf_home="", device="cpu")
         args.sockfilter = os.path.join(self.dir, "sockfilter")  # pass-through: macOS has no seccomp
         with open(args.sockfilter, "w") as f:
-            f.write('#!/bin/sh\n[ "$1" = __aos_socket_filter_exec ] || exit 2\nshift\nexec "$@"\n')
+            f.write('#!/bin/sh\n[ "$1" = __aos_socket_filter_exec ] || exit 2\nshift\n'
+                    'if [ "$1" = --devices ]; then shift 2; fi\nexec "$@"\n')
         os.chmod(args.sockfilter, 0o755)
         res = gate.run(args, memcap=stub, landlock=landlock)
         self.assertEqual(res["status"], "accepted", res.get("reason"))

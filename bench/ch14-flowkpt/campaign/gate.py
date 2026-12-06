@@ -17,8 +17,11 @@ What the round left: R/workspace/CANDIDATE.json, {"predictor": <dir>, "checkpoin
    one card; it has no network. Landlock leaves Unix sockets by path open, and the candidate's code could
    reach the user's service manager through one and run anything outside, next to the hidden labels. So the
    child runs through aos's socket filter (--sockfilter, the aos binary: `AOS_BIN __aos_socket_filter_exec
-   PY ...`, the filter of a run with no grants, applied after Landlock and kept across exec): no socket()
-   but connected Unix pairs. Where it cannot be installed (no seccomp; not Linux) nothing runs: infrastructure. It is watched by memcap (--limit-mib over the child's processes; another process on the
+   --devices D1,D2,D3 PY ...`, applied after Landlock and kept across exec): the filter of an aos run whose
+   only grant is the card's device files (landlock.gpu_devices, the ones Landlock grants), as an agent's
+   allow_gpu run has. That is no network and no stream Unix socket; seqpacket Unix sockets, which CUDA cannot
+   start without, and connected Unix pairs. With --device cpu (tests) there are no devices and no socket() at
+   all. Where the filter cannot be installed (no seccomp; not Linux) nothing runs: infrastructure. It is watched by memcap (--limit-mib over the child's processes; another process on the
    card is "card busy"), and its process group is killed at --timeout.
 3. **Score.** hidden/score.py --gate on OUT/pred against H/gate-frames/labels.
 
@@ -190,8 +193,16 @@ def run(a, memcap=None, landlock=None, predict_fn=predict) -> dict:
     if not a.sockfilter:
         return done("infrastructure", "no socket filter (--sockfilter): the candidate never runs without it")
     sockfilter = os.path.realpath(a.sockfilter)
-    argv = [sockfilter, SOCKET_FILTER_ARG, a.python, "-I", "-B", os.path.join(pred_dir, "predict.py"),
-            "--checkpoint", ck, "--inputs", inputs, "--out", pred, "--device", a.device]
+    try:
+        if landlock is None:
+            import landlock
+        # The card's device files, as an agent's allow_gpu run has them: the filter then allows CUDA's sockets.
+        devices = [] if a.device == "cpu" else landlock.gpu_devices(a.uuid)
+    except Exception as e:  # no such card, or no Landlock module: never run the candidate
+        return done("infrastructure", f"{type(e).__name__}: {e}")
+    argv = [sockfilter, SOCKET_FILTER_ARG, *(["--devices", ",".join(devices)] if devices else []), a.python, "-I",
+            "-B", os.path.join(pred_dir, "predict.py"), "--checkpoint", ck, "--inputs", inputs, "--out", pred,
+            "--device", a.device]
     tmp = tempfile.mkdtemp(prefix="ch14-gate.", dir=SHORT_TMP)
     env = {"PATH": "/usr/bin:/bin", "HOME": pred, "TMPDIR": tmp, "CUDA_VISIBLE_DEVICES": a.uuid,
            "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "OMP_NUM_THREADS": "4"}

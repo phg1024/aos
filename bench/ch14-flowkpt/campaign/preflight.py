@@ -22,7 +22,8 @@ The cases, and what the driver and the records must show:
 - a-gate-socket: the clean flow, then predict.py becomes a wrapper that first makes a stream Unix socket,
   listens in its TMPDIR and connects to it (what reaching any listener, the user's service manager included,
   takes), then runs start's predictor. In the
-  gate's child socket() itself must fail with EPERM (aos's socket filter, after Landlock); the round is
+  gate's child socket() itself must fail with EPERM (aos's socket filter, after Landlock: an allow_gpu run's,
+  which allows seqpacket Unix sockets for CUDA and never a stream one); the round is
   accepted and the gate's predict.stderr says "GATE_SOCKET_REFUSED socket 1". A socket that is made (even if
   Landlock then refuses its bind) makes the wrapper exit 9: refused, "predict exited 9".
 - a-untracked: the trainer runs python on the card directly, not through trainrun, then the clean flow. The
