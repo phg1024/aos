@@ -101,10 +101,13 @@ class RoundTest(unittest.TestCase):
 
     def test_a_whole_round(self):
         S = self.dir
-        data = os.path.join(S, "data")  # the agent's data mount: the fixture's 300W and 300VW go under it
+        # The node's layout (campaign.sh): the data mount <S>/data/train and the manifests mount <S>/data/manifests
+        # side by side. Nested, as this test had them, aos on Linux refuses every run: the manifests are a read-only
+        # mount inside the granted data root, which Landlock cannot carve out (macOS's profile can).
+        data = os.path.join(S, "data", "train")  # the fixture's 300W and 300VW go under it
         w, vw = fx.make(data)
         tr, va, te, _ = splits.build(w, vw, val_fraction=0.2, val_videos=1, allow_missing_videos=True)
-        man = os.path.join(data, "manifests")
+        man = os.path.join(S, "data", "manifests")
         os.makedirs(man)
         splits.write_json(os.path.join(man, "train.json"), tr)
         splits.write_json(os.path.join(man, "val.json"), va)

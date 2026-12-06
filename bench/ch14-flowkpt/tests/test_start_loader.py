@@ -80,9 +80,12 @@ class LoaderTest(unittest.TestCase):
 # The loader's timeout turns a batch that never arrives into TENSOR_FAILED. On Linux that is what a refused
 # handover looks like: under the file_descriptor strategy the worker's queue feeder thread pickles the batch,
 # torch's storage reduction calls multiprocessing's DupFd, whose resource sharer opens an AF_UNIX stream
-# listener; aos's filter refuses the socket() with EPERM, the feeder thread prints the error and drops the
-# batch, and the main process waits for it. The suite on the node at 2837255 saw exactly the wait: the tensor
-# probe ran into the run tool's 2 minute timeout and printed nothing, while the numpy probe gave NUMPY_OK 8.
+# listener; aos's filter refuses the socket() with EPERM, the feeder thread drops the batch, and the main
+# process waits for it. The node showed both halves:
+# - at 2837255, the tensor probe ran into the run tool's 2 minute timeout and printed nothing, while the
+#   numpy probe gave NUMPY_OK 8;
+# - at 288ad9d (suite1), the tensor probe exited 3, and its stderr was a PermissionError [Errno 1] raised at
+#   socket() from resource_sharer, Listener, SocketListener: the stream socket was refused, never opened.
 PROBE = """import os, socket, sys
 sys.path.insert(0, sys.argv[2])
 
@@ -112,6 +115,12 @@ def pair(*args, **kwargs):
     return a, b
 
 socket.socket.__init__, socket.socketpair = init, pair
+
+# A queue's feeder thread that cannot pickle an item prints the traceback to stderr and drops the item. On the
+# node those tracebacks (one per worker) filled the run's result, and aos cut it before stdout: one line instead.
+import multiprocessing.queues
+multiprocessing.queues.Queue._on_queue_feeder_error = staticmethod(
+    lambda e, obj: print("FEEDER", os.getpid(), type(e).__name__, str(e)[:200], flush=True))
 try:
     socket.socket(socket.AF_UNIX, socket.SOCK_STREAM).close()
 except OSError:
@@ -202,9 +211,11 @@ class SandboxBoundaryTest(unittest.TestCase):
             self.assertEqual(opened, [], "SECURITY: a stream Unix socket opened inside the sandbox\n" + why)
             tensor = re.search(r"probe\.py tensor .*?(?=\n\[#|\Z)", seen, re.S)
             self.assertTrue(tensor, "no result for the tensor run (did it time out?)\n" + why)
-            # The probe's own attempt, and the workers' (the resource sharer's): other pids, the same refusal.
+            # The probe's own attempt, and the workers' (the resource sharer's): other pids, the same refusal,
+            # and the feeder thread's PermissionError that dropped the batch.
             refused = set(re.findall(r"SOCKET (\d+) AF_UNIX SOCK_STREAM refused 1\b", tensor.group(0)))
             self.assertGreaterEqual(len(refused), 2, why)
+            self.assertRegex(tensor.group(0), r"FEEDER \d+ PermissionError", why)
         self.assertIn("TENSOR_FAILED", seen, why)
         self.assertNotIn("TENSOR_OK", seen, why)
         if sys.platform == "darwin":  # what was refused: the socket to torch_shm_manager
