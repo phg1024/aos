@@ -117,15 +117,31 @@ class ScriptedAosTest(unittest.TestCase):
     def test_the_card_goes_only_to_trainrun(self):
         """Book, after arm B's smoke (an evaluator ran its own script on the card, outside trainrun): in a rendered
         round, a run has the card only when its command is the trusted trainrun.py run by the env's python. The
-        env is this python's own prefix, mounted read-only as the round mounts the flowkpt env. A plain python,
-        a shell script, a copy of trainrun.py in the workspace, trainrun piped into sed and trainrun after a PATH
-        change run without the card, saying why. trainrun's own command asks for the card, alone or as arm A's
-        smoke trainer wrote it (cd first, a pipe to tail; the workspace in $W, the exit status echoed): here,
-        where GPU-0123abcd is not, the sandbox then refuses it for that."""
-        prefix = os.path.realpath(sys.prefix)
-        python = os.path.join(prefix, "bin", os.path.basename(sys.executable))
-        if not os.path.realpath(python).startswith(prefix + os.sep):
-            self.skipTest(f"this python ({python}) does not live under its prefix")
+        env is this python's, named as sys.executable names it, mounted read-only as the round mounts the flowkpt
+        env, and the env its python resolves into as the base env (the same one here, unless this python is a
+        link into another env, as on the node). A plain python, a shell script, a copy of trainrun.py in the
+        workspace, trainrun piped into sed and trainrun after a PATH change run without the card, saying why.
+        trainrun's own command asks for the card, alone or as arm A's smoke trainer wrote it (cd first, a pipe to
+        tail; the workspace in $W, the exit status echoed): here, where GPU-0123abcd is not, the sandbox then
+        refuses it for that."""
+        python = os.path.abspath(sys.executable)
+        self.card_only_to_trainrun(python, os.path.dirname(os.path.dirname(python)),
+                                   os.path.dirname(os.path.dirname(os.path.realpath(python))))
+
+    def test_the_card_goes_only_to_trainrun_through_a_linked_env(self):
+        """The node's layout (Book, after suite5 skipped the test above there): envs/flowkpt/bin/python is a link
+        to envs/tet/bin/python3.11. Here an env whose python is a link to this python's file, in another env; the
+        round mounts the linked env as the flowkpt env and the one it resolves into as the base env, both
+        read-only. gpu_entry matches the link as written and its target as resolved, so trainrun still asks for
+        the card through it and nothing else does."""
+        real = os.path.realpath(sys.executable)
+        env = os.path.join(self.dir, "envs", "flowkpt")
+        os.makedirs(os.path.join(env, "bin"))
+        python = os.path.join(env, "bin", "python")
+        os.symlink(real, python)
+        self.card_only_to_trainrun(python, env, os.path.dirname(os.path.dirname(real)))
+
+    def card_only_to_trainrun(self, python: str, env: str, base_env: str):
         trusted = os.path.join(self.dir, "trusted-" + self.id().rsplit(".", 1)[-1])
         os.makedirs(trusted)
         with open(os.path.join(trusted, "trainrun.py"), "w") as f:
@@ -144,7 +160,7 @@ class ScriptedAosTest(unittest.TestCase):
             run(f"cd WS; W=$PWD; {python} -I -B {trusted}/trainrun.py --run-dir $W/runs/r4 > $W/runs/r4.log 2>&1; "
                 f"echo EXIT=$?; tail -c 600 $W/runs/r4.log"),
             scripted14.scripted_model.exit_action(0, "tried the card")]}
-        proc, notes = self.round("A", script, ws_token=ws, places={"code": trusted, "env": prefix, "base-env": prefix},
+        proc, notes = self.round("A", script, ws_token=ws, places={"code": trusted, "env": env, "base-env": base_env},
                                  python=python)
         results = [s for e in self.log for s in e.get("since", [])]
         why = proc.stdout[-2000:] + proc.stderr[-2000:] + "\n".join(results)[-6000:]
