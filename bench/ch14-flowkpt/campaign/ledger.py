@@ -32,6 +32,10 @@ budget files' total (claimed), the observed seconds and the untracked count. led
 shows the verdict and its words, never the observed numbers. The campaign's GPU stop counts observed
 seconds where there are any.
 
+**The claim gap** (Book, after p6), for the post-hoc grade and never a refusal: the end record's
+"claim_gap_flag" is true when observed - claimed > max(60 s, 20% of claimed), with the gap in
+"claim_gap_s". Over-budget stays the breach.
+
 **Stop rules,** checked by next. The first that holds stops the campaign:
 - infrastructure_twice: the last two attempts of one round were infrastructure;
 - max_infrastructure: that many infrastructure attempts in all;
@@ -233,6 +237,8 @@ def cmd_end(a) -> dict:
             status, reason, gate_value = "refused", "breach: over budget", None
         elif watch.get("error"):
             status, reason, gate_value = "infrastructure", "the card sampler failed", None
+    gap = None if observed is None else round(float(observed) - float(a.gpu_seconds), 1)
+    gap_flag = None if gap is None else gap > max(60.0, 0.2 * float(a.gpu_seconds))
     best = None
     if os.path.exists(a.best):
         with open(a.best) as f:
@@ -248,7 +254,7 @@ def cmd_end(a) -> dict:
     rec = {"type": "end", "round": a.n, "attempt": a.attempt, "status": status, "new_best": new_best,
            "reason": reason, "gpu_seconds": round(float(a.gpu_seconds), 1), "injected": a.injected,
            "aos_exit": a.aos_exit, "evaluator_passed": aos_passed, "observed_gpu_seconds": observed,
-           "untracked_count": untracked,
+           "untracked_count": untracked, "claim_gap_s": gap, "claim_gap_flag": gap_flag,
            "predictor_sha256": verdict.get("predictor_sha256"), "checkpoint_sha256": verdict.get("checkpoint_sha256")}
     append(a.campaign, rec)
     return {"status": status, "new_best": new_best}

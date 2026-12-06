@@ -28,10 +28,18 @@ While COMMAND runs, trainrun:
     budget. In arm B the trainer and the evaluator each append to a file of their own (AOS lets no
     verifier write where a worker writes) and count both;
 - **writes DIR/trainrun.pid** ({"pid", "pgid"}) so a driver can inject a fault. A SIGKILL from outside
-  ends the run as "killed".
+  ends the run as "killed";
+- **returns only once the run is off the card.** To stop a run it sends the process group SIGTERM, then
+  SIGKILL after --kill-after; a run that ended by itself gets SIGKILL too, so nothing of it outlives trainrun.
+  It then waits for the whole group to exit and for the card to stop listing any process of the run (a
+  process tearing down its CUDA context stays listed for a while after it exits), each for at most
+  --kill-after. Every process the memcap watch saw in the run's tree is the run's own: never "another
+  process", during teardown included (p6: a run stopped at the budget counted its own trainer as foreign and
+  ended card_busy, and the next run found that trainer on the card). Its GPU seconds run until then.
 
 At the end, DIR/exit.json holds {"status", "exit_code", "seconds", "last_step", "steps_seen", "checkpoints":
-[{"path", "step", "size", "sha256"}], "memcap": {...}, "reason"}. Exit status:
+[{"path", "step", "size", "sha256"}], "memcap": {...}, "teardown": {...}, "reason"}. "seconds" is always there:
+0 when nothing ran. Exit status:
 
     0 ok   1 failed   2 usage or no card   3 card_busy   4 memcap   5 timeout   6 nan   7 stalled
     8 budget   9 killed
@@ -196,6 +204,27 @@ def kill_group(pid: int, sig: int) -> None:
         pass
 
 
+def group_alive(pgid: int) -> bool:
+    """Whether any process is left in the group (zombies included, until their parent reaps them)."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def wait_until(done, seconds: float, step: float, clock=time.monotonic) -> bool:
+    """Polls done() until it holds or seconds pass; whether it held."""
+    end = clock() + seconds
+    while not done():
+        if clock() >= end:
+            return False
+        time.sleep(step)
+    return True
+
+
 def run(argv=None, memcap=None, clock=time.monotonic) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--run-dir", required=True)
@@ -218,7 +247,7 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
         return EXIT["usage"]
     os.makedirs(a.run_dir, exist_ok=True)
     rec = {"command": cmd, "uuid": a.uuid, "limit_mib": a.limit_mib, "timeout_s": a.timeout, "last_step": None,
-           "steps_seen": 0, "checkpoints": []}
+           "steps_seen": 0, "checkpoints": [], "exit_code": None, "seconds": 0.0}
     ckpts = Checkpoints(a.run_dir, a.keep_last)
 
     def finish(status: str, reason: str = "") -> int:
@@ -270,19 +299,32 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
                     reason = f"{timeout:g} s" + (" (the GPU budget left)" if stopped == "budget" else "")
                 if stopped:
                     kill_group(child.pid, signal.SIGTERM)
-                    try:
-                        child.wait(timeout=a.kill_after)
-                    except subprocess.TimeoutExpired:
+                    if not wait_until(lambda: child.poll() is not None and not group_alive(child.pid), a.kill_after,
+                                      min(a.poll, 0.1)):
                         kill_group(child.pid, signal.SIGKILL)
                     break
             rc = child.wait()
-        kill_group(child.pid, signal.SIGKILL)  # nothing of the run outlives it
+            kill_group(child.pid, signal.SIGKILL)  # nothing of the run outlives it
+            step = min(a.poll, 0.1)
+            group_gone = wait_until(lambda: not group_alive(child.pid), a.kill_after, step)
+            own = lambda: set(getattr(watch, "seen_own", ())) | {child.pid}
+
+            def off_card() -> bool:
+                try:
+                    return not any(pid in own() for pid, _ in nvml.processes(card))
+                except memcap.NvmlError:
+                    return True
+            t_off = clock()
+            card_free = wait_until(off_card, a.kill_after, step)
+            rec["teardown"] = {"group_exited": group_gone, "off_card": card_free,
+                               "off_card_wait_s": round(clock() - t_off, 3)}
     seconds = clock() - t0
     metrics.poll()
     ckpts.poll()
     rec.update(exit_code=rc, seconds=round(seconds, 3), last_step=metrics.last_step, steps_seen=metrics.steps,
                memcap=watch.result())
-    rec["foreign_after"] = memcap.foreign(nvml.processes(card), memcap.tree(me))
+    # The run's own processes, as the watch saw them, are never another process, even once they have exited.
+    rec["foreign_after"] = memcap.foreign(nvml.processes(card), memcap.tree(me) | own())
     if a.budget_file:
         with open(a.budget_file, "a") as f:
             f.write(json.dumps({"run_dir": os.path.abspath(a.run_dir), "gpu_seconds": round(seconds, 3),

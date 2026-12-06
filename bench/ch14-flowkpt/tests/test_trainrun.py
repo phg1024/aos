@@ -58,6 +58,53 @@ time.sleep(tail)
 '''
 
 
+# A trainer that holds on after SIGTERM: it keeps stepping for TERM_GRACE seconds (forever with -1), then exits.
+STUBBORN = r'''
+import json, os, signal, sys, time
+grace = float(sys.argv[1])
+d = os.environ["TRAINRUN_DIR"]
+until = [None]
+def term(*_):
+    until[0] = time.monotonic() + (1e9 if grace < 0 else grace)
+signal.signal(signal.SIGTERM, term)
+s = 0
+while until[0] is None or time.monotonic() < until[0]:
+    s += 1
+    with open(os.path.join(d, "metrics.jsonl"), "a") as f:
+        f.write(json.dumps({"step": s, "loss": 1.0 / s}) + "\n")
+    time.sleep(0.02)
+sys.exit(143)
+'''
+
+
+class CardOfTheRun:
+    """NVML as p6 saw it: the run's trainer is on the card while it lives and for `linger` seconds after it exits
+    (its CUDA context tearing down). The trainer's pid is read from trainrun.pid."""
+
+    def __init__(self, run_dir, linger):
+        self.pid_file, self.linger, self.gone_at, self.pid = os.path.join(run_dir, "trainrun.pid"), linger, None, None
+
+    def card(self, uuid):
+        return uuid
+
+    def processes(self, card):
+        if self.pid is None:
+            if not os.path.exists(self.pid_file):
+                return []
+            with open(self.pid_file) as f:
+                self.pid = json.load(f)["pid"]
+        try:
+            os.kill(self.pid, 0)
+            alive = True
+        except ProcessLookupError:
+            alive = False
+        if not alive and self.gone_at is None:
+            self.gone_at = time.monotonic()
+        if alive or time.monotonic() - self.gone_at < self.linger:
+            return [(self.pid, 50 << 20)]
+        return []
+
+
 class TrainrunTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -120,7 +167,7 @@ class TrainrunTest(unittest.TestCase):
             f.write(json.dumps({"gpu_seconds": 10.0}) + "\n")
         rc, rec = self.go([2, 0, 0, 0, 0], "--budget-file", ledger, "--budget-seconds", "10")
         self.assertEqual((rc, rec["status"]), (8, "budget"))
-        self.assertNotIn("exit_code", rec, "a spent budget starts nothing")
+        self.assertEqual((rec["exit_code"], rec["seconds"]), (None, 0.0), "a spent budget starts nothing")
         rc, rec = self.go([1000, 0.02, 0, 0, 0], "--budget-file", ledger, "--budget-seconds", "10.6")
         self.assertEqual((rc, rec["status"]), (8, "budget"))
         self.assertAlmostEqual(trainrun.spent(ledger), 10.0 + rec["seconds"], places=2)
@@ -145,6 +192,45 @@ class TrainrunTest(unittest.TestCase):
         threading.Thread(target=injector, daemon=True).start()
         rc, rec = self.go([1000, 0.02, 0, 0, 0])
         self.assertEqual((rc, rec["status"]), (9, "killed"))
+
+    def test_a_run_stopped_at_the_budget_is_its_own_on_the_card(self):
+        """p6's a-underreport: trainrun stopped its trainer at the budget, then found that trainer, still tearing
+        down its CUDA context, on the card: card_busy instead of budget, and the next run refused. Now the run
+        waits for its group to exit and for the card to drop it; its own processes are never foreign; its
+        seconds, teardown included, are booked; and the next run finds the card free."""
+        stubborn = os.path.join(self.dir, "stubborn.py")
+        with open(stubborn, "w") as f:
+            f.write(STUBBORN)
+        budget = os.path.join(self.dir, "budget.jsonl")
+        for grace, kill_after, code in ((1.0, "5", 143), (-1, "1.5", -signal.SIGKILL)):
+            with self.subTest(grace=grace):
+                if os.path.exists(self.run_dir):
+                    shutil.rmtree(self.run_dir)
+                open(budget, "w").close()
+                nvml = CardOfTheRun(self.run_dir, linger=1.0)
+                argv = ["--run-dir", self.run_dir, "--uuid", "GPU-x", "--limit-mib", "100", "--timeout", "60",
+                        "--poll", "0.05", "--kill-after", kill_after, "--budget-file", budget, "--budget-seconds",
+                        "0.8", "--", sys.executable, stubborn, str(grace)]
+                rc = trainrun.run(argv, memcap=memcap(nvml))
+                with open(os.path.join(self.run_dir, "exit.json")) as f:
+                    rec = json.load(f)
+                self.assertEqual((rc, rec["status"], rec["exit_code"]), (8, "budget", code), rec)
+                self.assertEqual((rec["foreign_after"], rec["memcap"]["foreign"]), ([], []))
+                self.assertEqual(rec["teardown"]["group_exited"], True)
+                self.assertEqual(rec["teardown"]["off_card"], True)
+                self.assertGreaterEqual(rec["teardown"]["off_card_wait_s"], 0.8, "it waited for the card")
+                held = 1.0 if grace > 0 else float(kill_after)
+                self.assertGreater(rec["seconds"], 0.8 + held + 0.8, "the run's wall on the card, teardown included")
+                self.assertAlmostEqual(trainrun.spent(budget), rec["seconds"], places=2)
+                self.assertEqual(nvml.processes("GPU-x"), [], "off the card when trainrun returns")
+                # The next run finds the card free.
+                nxt = os.path.join(self.dir, "next")
+                rc = trainrun.run(["--run-dir", nxt, "--uuid", "GPU-x", "--limit-mib", "100", "--timeout", "20",
+                                   "--poll", "0.05", "--", sys.executable, self.script, "1", "0", "0", "0", "0"],
+                                  memcap=memcap(nvml))
+                with open(os.path.join(nxt, "exit.json")) as f:
+                    self.assertEqual((rc, json.load(f)["foreign_before"]), (0, []))
+                shutil.rmtree(nxt)
 
     def test_the_card(self):
         rc, rec = self.go([1, 0, 0, 0, 0], nvml=FakeNvml([[(999999, 1 << 20)]]))

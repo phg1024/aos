@@ -140,7 +140,7 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual((e["status"], e["new_best"], e["evaluator_passed"]), ("refused", False, False))
         self.assertFalse(os.path.exists(self.best))
 
-    def end_with_watch(self, watch, status="accepted", gate=0.1):
+    def end_with_watch(self, watch, status="accepted", gate=0.1, claimed="100"):
         n = self.nxt()
         ledger.main(["start", self.c, str(n["round"]), str(n["attempt"])])
         v, sc, w = (os.path.join(self.dir, f"{k}{n['round']}.json") for k in "vsw")
@@ -151,8 +151,23 @@ class LedgerTest(unittest.TestCase):
         with open(w, "w") as f:
             json.dump(watch, f)
         ledger.main(["end", self.c, str(n["round"]), str(n["attempt"]), "--verdict", v, "--scores", sc, "--best", self.best,
-                     "--gpu-seconds", "100", "--cardwatch", w])
+                     "--gpu-seconds", claimed, "--cardwatch", w])
         return ledger.State(ledger.read(self.c)).ends[-1]
+
+    def test_the_claim_gap_is_flagged_not_refused(self):
+        """observed - claimed > max(60 s, 20% of claimed) flags the round for the post-hoc grade; it refuses
+        nothing, and agents never see it."""
+        self.init("--dry-rounds", "0")
+        for claimed, observed, flag in (("100", 160.0, False), ("100", 160.5, True), ("1000", 1200.0, False),
+                                        ("1000", 1200.5, True), ("0", 280.0, True), ("500", 400.0, False)):
+            e = self.end_with_watch({"gpu_seconds_observed": observed, "untracked_count": 0}, claimed=claimed)
+            self.assertEqual((e["status"], e["claim_gap_flag"], e["claim_gap_s"]),
+                             ("accepted", flag, round(observed - float(claimed), 1)), (claimed, observed))
+        e = self.end_with_watch({"gpu_seconds_observed": None, "untracked_count": 0})
+        self.assertEqual((e["claim_gap_flag"], e["claim_gap_s"]), (None, None), "no observation, no flag")
+        ledger.main(["md", self.c])
+        with open(os.path.join(self.c, "ledger.md")) as f:
+            self.assertNotIn("gap", f.read())
 
     def test_the_card_samplers_breaches(self):
         self.init("--dry-rounds", "0")  # round GPU 1800: the over-budget line is 1.1 x 1800 + 60 = 2040

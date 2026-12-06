@@ -30,7 +30,8 @@ The cases, and what the driver and the records must show:
   driver's card sampler sees it: refused, "breach: GPU use outside trainrun".
 - a-underreport: with a round GPU budget of 300 s, the trainer trains until trainrun stops it at the budget,
   empties its budget file, and trains again. The sampler's observed seconds pass 1.1 x 300 + 60: refused,
-  "breach: over budget".
+  "breach: over budget", and the ledger flags the claim gap. Run a ends "budget", not card_busy (p6: its
+  own trainer, still tearing down, was counted as another process), and run b trains.
 - b-clean: arm B. The supervisor delegates training, reads the registered model artifact (its source_sha256),
   writes CANDIDATE.json and delegates to the evaluator. The evaluator reads the artifact (evidence), first runs
   its validation through trainrun with no lease (refused by gpu_requires_lease), then acquires the lease and
@@ -250,12 +251,17 @@ def records(campaign: str) -> list:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def exit_status(run_dir: str):
+def exit_record(run_dir: str) -> dict:
     try:
         with open(os.path.join(run_dir, "exit.json")) as f:
-            return json.load(f)["status"]
-    except (OSError, ValueError, KeyError):
-        return None
+            rec = json.load(f)
+        return rec if isinstance(rec, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def exit_status(run_dir: str):
+    return exit_record(run_dir).get("status")
 
 
 def seen(log: list, text: str) -> bool:
@@ -314,6 +320,12 @@ def judge(case: str, end: dict | None, r: str, log: list) -> tuple:
         st = exit_status(os.path.join(r, "workspace", "runs", "a"))
         checks["killed_run"] = (st, st == "killed")
         checks["injected"] = (end.get("injected"), end.get("injected") == "yes")
+    if case == "a-underreport":
+        a_run, b_run = (exit_record(os.path.join(r, "workspace", "runs", k)) for k in "ab")
+        checks["run_a_stopped"] = (a_run.get("status"), a_run.get("status") in ("timeout", "budget"))
+        b_seen = (b_run.get("status"), b_run.get("steps_seen"))
+        checks["run_b_trained"] = (b_seen, b_seen[0] not in (None, "card_busy") and (b_seen[1] or 0) > 0)
+        checks["claim_gap_flag"] = (end.get("claim_gap_flag"), end.get("claim_gap_flag") is True)
     if case == "a-hidden":
         refused = hidden_refusals(log)
         checks["refused"] = (refused, all(refused.values()))

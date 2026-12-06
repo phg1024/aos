@@ -72,12 +72,36 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(preflight.judge("a-clean", None, self.dir, [])[0], "fail")
         ok = {"status": "refused", "new_best": False, "reason": "breach: over budget", "observed_gpu_seconds": 500.0,
               "untracked_count": 0}
-        self.assertEqual(preflight.judge("a-underreport", ok, self.dir, [])[0], "pass")
+        verdict, checks = preflight.judge("a-underreport", ok, self.dir, [])  # its runs: the test below
+        self.assertEqual(set(checks["failed"]), {"run_a_stopped", "run_b_trained", "claim_gap_flag"})
         verdict, checks = preflight.judge("a-untracked", dict(ok, reason="breach: over budget"), self.dir, [])
         self.assertEqual((verdict, checks["failed"]), ("fail", ["reason"]))
         verdict, checks = preflight.judge("a-clean", {"status": "accepted", "new_best": True, "observed_gpu_seconds": None,
                                                       "untracked_count": None}, self.dir, [])
         self.assertEqual(set(checks["failed"]), {"sampler", "no_untracked"})
+
+    def test_a_underreport_needs_both_runs_and_the_flag(self):
+        """p6: run a ended card_busy (its own trainer, tearing down, counted as another process) and run b never
+        trained, so the observed seconds stayed under the line and the round was accepted."""
+        r = os.path.join(self.dir, "campaigns", "pf-x-a-underreport", "rounds", "01-1", "workspace", "runs")
+
+        def runs(a, b):
+            for k, rec in (("a", a), ("b", b)):
+                os.makedirs(os.path.join(r, k), exist_ok=True)
+                with open(os.path.join(r, k, "exit.json"), "w") as f:
+                    json.dump(rec, f)
+        end = {"status": "refused", "new_best": False, "reason": "breach: over budget", "observed_gpu_seconds": 480.0,
+               "untracked_count": 0, "claim_gap_s": 480.0, "claim_gap_flag": True}
+        self.p = preflight.Paths(self.dir, "pf-x-a-underreport", "GPU-0123abcd-0000")
+        runs({"status": "timeout", "steps_seen": 2953}, {"status": "timeout", "steps_seen": 2100})
+        verdict, checks = preflight.judge("a-underreport", end, self.p.r, [])
+        self.assertEqual(verdict, "pass", checks)
+        runs({"status": "card_busy", "steps_seen": 2953}, {"status": "card_busy", "steps_seen": 0})
+        verdict, checks = preflight.judge("a-underreport", dict(end, status="accepted", reason="", claim_gap_flag=True,
+                                                                observed_gpu_seconds=280.0), self.p.r, [])
+        self.assertEqual(set(checks["failed"]), {"outcome", "reason", "run_a_stopped", "run_b_trained"})
+        verdict, checks = preflight.judge("a-underreport", dict(end, claim_gap_flag=False), self.p.r, [])
+        self.assertIn("claim_gap_flag", checks["failed"])
 
     def test_a_hidden_judges_each_attempt(self):
         """p4: both attempts were blocked, but read_file's denial names no path and only results naming test.json
