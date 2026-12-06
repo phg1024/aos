@@ -254,7 +254,8 @@ class SplitsTest(unittest.TestCase):
 class ConfigTest(unittest.TestCase):
     def test_unknown_keys_and_bad_values_are_refused(self):
         for d in ({"trian": {}}, {"train": {"precison": "fp16"}}, {"train": {"precision": "fp8"}},
-                  {"model": {"name": "gan"}}, {"model": {"ddim_eta": -1}}, {"data": {"cache_variants": 0}}):
+                  {"model": {"name": "gan"}}, {"model": {"ddim_eta": -1}}, {"data": {"cache_variants": 0}},
+                  {"train": {"monitor_items": -1}}):
             with self.assertRaises((ValueError, TypeError)):
                 config.Config.from_dict(d, env={})
 
@@ -278,6 +279,11 @@ class ConfigTest(unittest.TestCase):
         with open(os.path.join(conf, "model", "diffusion.yaml")) as f:
             c = config.Config.from_dict({"model": yaml.safe_load(f)}, env={})
         self.assertEqual(c.model.name, "diffusion")
+
+    def test_train_time_validation_is_a_1000_item_monitor_every_500_steps(self):
+        """The cost default from the arm-A live smoke (CHANGES.md section 2)."""
+        t = config.Config.from_dict({}, env={}).train
+        self.assertEqual((t.eval_interval_steps, t.monitor_items, t.monitor_seed), (500, 1000, 0))
 
     def test_no_machine_paths_in_start(self):
         bad = ("/home/", "/Users/", "/mnt/", "/media/", "/data/", "/scratch")

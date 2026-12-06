@@ -9,12 +9,16 @@ The recipe is the source's:
 Changed:
 - data comes from split manifests (splits.py), not a random split by sample;
 - precision is a config option;
-- validation scores the whole validation split with NME (evaluate.py) instead of summed MSE on the first 1000;
+- train-time validation is a monitor: NME (evaluate.py) on a fixed 1,000-item subset of the validation split,
+  drawn once by identity-stratified sampling (splits.monitor_subset), every 500 steps; the source summed MSE on
+  the first 1000. The whole split is what evaluate.py scores;
 - the batch order is a permutation from (seed, epoch);
 - every RNG is in the checkpoint, so a resume repeats the uninterrupted run step for step.
 
 Each step appends {"step", "epoch", "loss", "lr", "finite"} to <run_dir>/metrics.jsonl, and each validation
-appends {"step", "val": {set: {...}}}. Checkpoints go to <run_dir>/checkpoints/step_<N>.pt.
+appends {"step", "val": {set: {...}}}. Each run, a resume included, first appends {"step", "monitor": {"items",
+"of", "seed", "sha256", "val_sha256"}}: the subset it validates on, by the sha256 of its keys. Checkpoints go to
+<run_dir>/checkpoints/step_<N>.pt.
 """
 
 from __future__ import annotations
@@ -76,6 +80,9 @@ def run(cfg, encoder=None, stop_after_steps: int = 0) -> dict:
     splits.check_disjoint(train_m, val_m)
     manifests = {"train": train_m["sha256"], "val": val_m["sha256"]}
     train_ds, val_ds = datasets(cfg, train_m, val_m)
+    monitor = splits.monitor_subset(val_m, cfg.train.monitor_items, cfg.train.monitor_seed)
+    val_ds = data.Subset(val_ds, monitor.pop("indices"))
+    monitor["val_sha256"] = val_m["sha256"]
     if cfg.data.feature_cache:
         encoder, feat_dim = None, train_ds.dim
     else:
@@ -107,6 +114,7 @@ def run(cfg, encoder=None, stop_after_steps: int = 0) -> dict:
         step, epoch, pos = ck["step"], ck["epoch"], ck["batch_in_epoch"]
         checkpoint.set_rng_state(ck["rng"])
     log = Log(os.path.join(cfg.run_dir, "metrics.jsonl"))
+    log.write({"step": step, "monitor": monitor})
     ckdir = os.path.join(cfg.run_dir, "checkpoints")
 
     def save():

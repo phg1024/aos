@@ -66,7 +66,13 @@ class Train:
     batch_size: int = 32
     lr: float = 1e-4
     epochs: int = 10
-    eval_interval_steps: int = 250
+    # Train-time validation: every eval_interval_steps, NME on monitor_items items of val.json, a fixed subset
+    # drawn by identity-stratified sampling from monitor_seed (splits.monitor_subset); 0 items: the whole split.
+    # Defaults from the arm-A live smoke (Book, 2026-12-05): validating on the whole split spent most of a
+    # run's GPU time. The whole split is what evaluate.py scores.
+    eval_interval_steps: int = 500
+    monitor_items: int = 1000
+    monitor_seed: int = 0
     checkpoint_interval_steps: int = 250
     num_warmup_steps_ratio: float = 0.05
     max_warmup_steps: int = 100
@@ -139,6 +145,8 @@ class Config:
             raise ValueError("eval_margin must be >= 0")
         if self.data.cache_variants < 1:
             raise ValueError("cache_variants must be >= 1")
+        if self.train.monitor_items < 0:
+            raise ValueError("train.monitor_items must be >= 0 (0: the whole validation split)")
         if self.model.ddim_eta < 0:
             raise ValueError("ddim_eta must be >= 0")
 

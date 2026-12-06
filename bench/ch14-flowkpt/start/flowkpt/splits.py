@@ -33,6 +33,10 @@ Validation is --val-fraction of the training images, drawn by image.
 - Video hashes must be disjoint across the splits, or the build is refused.
 `check_disjoint` checks any set of manifests the same way.
 
+**The training monitor.** `monitor_subset` picks the fixed, seeded subset of val.json that training validates
+on (train.monitor_items, 1,000 by default), by identity-stratified sampling. The whole validation split is
+what evaluate.py scores.
+
 Paths in a manifest are relative to their dataset root ("root": "300w" or "300vw"), so a manifest is the
 same on any machine. Its file's sha256 is what a checkpoint records.
 """
@@ -222,6 +226,44 @@ def check_disjoint(*manifests) -> None:
             if other is not None and other != split:
                 raise SplitError(f"{split} and {other} share {ident[0]} {ident[1]}")
             seen[ident] = split
+
+
+def identity(item: dict) -> str:
+    """An item's identity, for stratified sampling: its 300-VW video, or for a 300-W image the image's bytes
+    (300-W gives no person labels, so each image counts as its own identity)."""
+    return "video:" + item["video"] if "video" in item else "image:" + item["sha256"]
+
+
+def monitor_subset(manifest: dict, n: int, seed: int = 0) -> dict:
+    """The fixed subset of a manifest that training validates on: n items drawn by identity-stratified sampling.
+
+    Each identity gets n x its share of the items, rounded by largest remainder (ties in a seeded order), so its
+    count is within one of its share; its items are then drawn from a generator seeded by (seed, identity). The
+    draw depends only on the manifest's items, n and seed, never on the training seed, the run or a resume.
+    n <= 0 or n >= the manifest's size gives the whole manifest.
+
+    Returns {"indices": positions in the manifest, ascending; "items": n; "of": the manifest's size; "seed";
+    "sha256": of the subset's keys, one per line, in manifest order}.
+    """
+    items = manifest["items"]
+    total = len(items)
+    if n <= 0 or n >= total:
+        indices = list(range(total))
+    else:
+        strata = {}
+        for i, it in enumerate(items):
+            strata.setdefault(identity(it), []).append(i)
+        names = sorted(strata)
+        quota = {s: n * len(strata[s]) // total for s in names}
+        order = names[:]
+        random.Random(f"{seed}:monitor-ties").shuffle(order)
+        rank = {s: r for r, s in enumerate(order)}
+        for s in sorted(names, key=lambda s: (-(n * len(strata[s]) % total), rank[s]))[:n - sum(quota.values())]:
+            quota[s] += 1
+        indices = sorted(i for s in names for i in random.Random(f"{seed}:monitor:{s}").sample(strata[s], quota[s]))
+    keys = "".join(items[i]["key"] + "\n" for i in indices)
+    return {"indices": indices, "items": len(indices), "of": total, "seed": seed,
+            "sha256": hashlib.sha256(keys.encode()).hexdigest()}
 
 
 def build(data_300w: str, data_300vw: str, val_fraction: float = 0.1, val_videos: int = 5, seed: int = 0,

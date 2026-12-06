@@ -33,7 +33,9 @@ path, so `-m flowkpt.splits` needs this directory on `PYTHONPATH`, or `cd` into 
   - Training draws the margins at random per (seed, epoch, sample), each from 0.1 to 0.3.
   - Validation and test use a fixed 0.2.
 - **The metric** is NME by the outer eye corners (points 37 and 46), in the original image's pixels,
-  per set, with the failure rate above 0.08 and AUC. Validation scores the whole validation split.
+  per set, with the failure rate above 0.08 and AUC. `evaluate.py` scores the whole validation split.
+  Train-time validation is a monitor: a fixed 1,000-item subset of it every 500 steps
+  (`train.monitor_items`, `train.eval_interval_steps`).
 - **Precision** is `train.precision` and `eval.precision`: fp16 by default, with a GradScaler for
   training. fp32 and bf16 are options. On the 2080 Ti bf16 is emulated and about 4x slower.
 - **Frames.** `data.frames` is on: 300-VW frames are read as pre-extracted jpg from `paths.frames`

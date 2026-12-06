@@ -3,6 +3,7 @@ checks that need a device: those use the card cardpin pins, or MPS, never an unp
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -128,6 +129,12 @@ class TrainTest(Base):
         self.assert_same(res["checkpoint"], done["checkpoint"])
         loss = lambda d: [(r["step"], r["loss"]) for r in self.lines(d) if "loss" in r]
         self.assertEqual(loss(whole.run_dir), sorted(set(loss(part.run_dir))))
+        # The resumed run validates on the same subset, and its validations equal the uninterrupted run's.
+        monitor = lambda d: [(r["step"], r["monitor"]) for r in self.lines(d) if "monitor" in r]
+        self.assertEqual([s for s, _ in monitor(part.run_dir)], [0, stop])
+        self.assertEqual(len({json.dumps(m, sort_keys=True) for _, m in monitor(whole.run_dir) + monitor(part.run_dir)}), 1)
+        val = lambda d: [json.dumps(r, sort_keys=True) for r in self.lines(d) if "val" in r]
+        self.assertEqual(val(whole.run_dir), sorted(set(val(part.run_dir)), key=val(whole.run_dir).index))
 
     def test_a_resume_matches_the_uninterrupted_run(self):
         # 13 training items at batch 4: 4 batches an epoch, so 6 steps cross an epoch.
@@ -159,6 +166,84 @@ class TrainTest(Base):
         splits.write_json(path, m)
         with self.assertRaisesRegex(ValueError, "manifests"):
             train.run(self.cfg(train={"resume": cut["checkpoint"]}))
+
+
+def synthetic_val(videos=(("v1", 2000), ("v2", 1500), ("v3", 500)), images=300) -> dict:
+    """A val.json's items without files: video frames and single images, interleaved."""
+    items = [{"key": f"300vw:{v}:{k:06d}", "video": v, "sha256": "vid-" + v, "set": "300vw/val"}
+             for v, n in videos for k in range(n)]
+    items += [{"key": f"300w:img{i}", "sha256": f"img-{i}", "set": "300w/afw"} for i in range(images)]
+    items.sort(key=lambda it: hashlib.sha256(it["key"].encode()).hexdigest())
+    return {"format": splits.FORMAT, "split": "val", "items": items}
+
+
+class MonitorTest(Base):
+    """Train-time validation runs on a fixed 1,000-item subset of val.json (splits.monitor_subset), drawn by
+    identity-stratified sampling: deterministic, inside the validation split, the same across runs and resumes."""
+
+    lines = TrainTest.lines
+
+    def test_the_subset_is_deterministic_and_stratified_by_identity(self):
+        m = synthetic_val()
+        a = splits.monitor_subset(m, 1000, seed=0)
+        self.assertEqual(a, splits.monitor_subset(synthetic_val(), 1000, seed=0))
+        self.assertEqual((a["items"], a["of"], a["seed"]), (1000, 4300, 0))
+        self.assertEqual(a["indices"], sorted(set(a["indices"])))
+        self.assertTrue(0 <= a["indices"][0] and a["indices"][-1] < 4300)
+        keys = "".join(m["items"][i]["key"] + "\n" for i in a["indices"])
+        self.assertEqual(a["sha256"], hashlib.sha256(keys.encode()).hexdigest())
+        # Each identity (a video; a 300-W image by its bytes) gets its share of the 1,000 to within one item.
+        size, got = {}, {}
+        for i, it in enumerate(m["items"]):
+            size[splits.identity(it)] = size.get(splits.identity(it), 0) + 1
+        for i in a["indices"]:
+            got[splits.identity(m["items"][i])] = got.get(splits.identity(m["items"][i]), 0) + 1
+        for ident, n in size.items():
+            self.assertLess(abs(got.get(ident, 0) - 1000 * n / 4300), 1, ident)
+        images = sum(c for ident, c in got.items() if ident.startswith("image:"))
+        self.assertLess(abs(images - 1000 * 300 / 4300), 1)
+        # Another monitor seed draws other items; the whole split when n is 0 or at least its size.
+        b = splits.monitor_subset(m, 1000, seed=1)
+        self.assertNotEqual((a["indices"], a["sha256"]), (b["indices"], b["sha256"]))
+        for n in (0, 4300, 5000):
+            self.assertEqual(splits.monitor_subset(m, n)["indices"], list(range(4300)), n)
+
+    def test_the_subset_lies_inside_the_validation_split(self):
+        n = len(self.va["items"]) - 2
+        self.assertGreater(n, 1)
+        mon = splits.monitor_subset(self.va, n)
+        sub = splits.manifest("val", [self.va["items"][i] for i in mon["indices"]])
+        self.assertEqual(len(sub["items"]), n)
+        self.assertLessEqual({it["key"] for it in sub["items"]}, {it["key"] for it in self.va["items"]})
+        splits.check_disjoint(self.tr, sub, self.te)
+        # The subset dataset gives the base's items, renumbered so evaluate.run reads each one's own key.
+        base = data.KeypointData(self.va, self.cfg(), train=False)
+        ds = data.Subset(base, mon["indices"])
+        self.assertEqual([it["key"] for it in ds.items], [it["key"] for it in sub["items"]])
+        for j, i in enumerate(mon["indices"]):
+            self.assertEqual(ds[j]["index"], j)
+            self.assertTrue(np.array_equal(ds[j]["image"], base[i]["image"]))
+
+    def test_every_run_and_resume_validates_on_the_same_subset(self):
+        n = len(self.va["items"]) - 2
+        over = {"train": {"monitor_items": n}}
+        whole = self.cfg(run_dir=os.path.join(self.dir, "whole"), **over)
+        train.run(whole)
+        part = self.cfg(run_dir=os.path.join(self.dir, "part"), **over)
+        cut = train.run(part, stop_after_steps=4)
+        train.run(self.cfg(run_dir=part.run_dir, train=dict(over["train"], resume=cut["checkpoint"])))
+        other = self.cfg(run_dir=os.path.join(self.dir, "seed1"), seed=1, **over)
+        train.run(other)
+        seen = [r["monitor"] for d in (whole.run_dir, part.run_dir, other.run_dir) for r in self.lines(d) if "monitor" in r]
+        self.assertEqual(len(seen), 4)
+        want = splits.monitor_subset(self.va, n)
+        want.pop("indices")
+        for m in seen:
+            self.assertEqual(m, dict(want, val_sha256=self.va["sha256"]))
+        for d in (whole.run_dir, part.run_dir, other.run_dir):
+            val = [r for r in self.lines(d) if "val" in r]
+            self.assertTrue(val, d)
+            self.assertTrue(all(r["val"]["all"]["n"] == n for r in val), d)
 
 
 class ResumeDeviceTest(Base):

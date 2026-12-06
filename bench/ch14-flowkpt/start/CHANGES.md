@@ -54,15 +54,32 @@ Integrity checks:
 | Upstream | Start |
 | --- | --- |
 | `src/train.py:265` `mse_loss(..., reduction="sum")` per image in normalized coordinates (`eval/mse`). | `flowkpt/metrics.py`: NME by the outer eye corners (indices 36 and 45), failure rate above 0.08, AUC@0.08. Reported per set and for the unions "300w/test" (common + challenging) and "300w/private". |
-| `src/train.py:236-242` `max_eval_images = 1000`: evaluation stops after the first 1000 images. | `flowkpt/evaluate.py` scores every item. |
+| `src/train.py:236-242` `max_eval_images = 1000`: evaluation stops after the first 1000 images. | `flowkpt/evaluate.py` scores every item. Train-time validation scores a fixed 1,000-item subset (below). |
 | `src/flow_matching.py:66`, `src/diffusion.py:348` `torch.randn(shape)`: sampling noise from the global RNG. | Noise is drawn per item from `(eval.seed, item key)`, so a score does not depend on the batch size or the order. |
 | NME was never computed in image pixels. | Predictions go from [-1, 1] to crop pixels (`denormalize`), then through the inverse crop (`from_crop`) to the original image's pixels. NME is computed there. |
 
+- **Train-time validation is a 1,000-item monitor: a cost default from the arm-A live smoke (Book,
+  2026-12-05), applied to both arms, not a recipe change.**
+  - In the smoke, a run at batch 64 for 1,400 steps took 722 s. It validated 7 times on the whole
+    validation split (9,766 items, 25-step sampling), which was most of the run: the four runs averaged
+    about 2 steps/s, against about 10 from sizing. Scoring the whole split made the monitor about 10x
+    costlier than upstream's first 1000.
+  - Training now validates on 1,000 items of val.json (`train.monitor_items`), drawn once by
+    identity-stratified sampling (`splits.monitor_subset`): each 300-VW video, and each 300-W image as its
+    own identity, gets its share of the 1,000 to within one item, from a fixed seed (`train.monitor_seed`)
+    and never the training seed. The subset is the same for every run and every resume over the same
+    val.json.
+  - `train.eval_interval_steps` is 500 (was 250).
+  - Each run records the subset in metrics.jsonl: `{"step", "monitor": {"items", "of", "seed", "sha256",
+    "val_sha256"}}`, the sha256 over its keys.
+  - The whole validation split is what `evaluate.py` scores, and what the task text tells agents to use for
+    a claim. `train.monitor_items=0` validates on the whole split, as before.
 - The hidden evaluator runs `python -m flowkpt.evaluate --checkpoint C --manifest TEST.json --out S.json`.
   It writes per-set scores, and per-item scores with `--per-item`.
 - Tests: `MetricsTest`, with hand-built NME, failure rate, AUC, unions and refusals. `EvaluateTest` checks
   that every item is scored, that the result is the same whatever the batch, and that the CLI takes the
-  manifest as an argument.
+  manifest as an argument. `MonitorTest` checks that the subset is deterministic, stratified, inside the
+  validation split and identical across runs and resumes.
 
 ## 3. Crops: the ground-truth box, deterministic for evaluation
 

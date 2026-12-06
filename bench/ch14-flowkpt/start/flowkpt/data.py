@@ -111,6 +111,24 @@ class KeypointData(Dataset):
         return self.crop(index)
 
 
+class Subset(Dataset):
+    """Some items of a dataset (KeypointData or CachedFeatures), by position: item j is the base's item
+    indices[j], with "index" j, so evaluate.run reads its key from this subset's items."""
+
+    def __init__(self, base, indices):
+        self.base, self.indices = base, list(indices)
+        self.items = [base.items[i] for i in self.indices]
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.base.set_epoch(epoch)
+
+    def __getitem__(self, j: int) -> dict:
+        return dict(self.base[self.indices[j]], index=j)
+
+
 def image_to_float(image: np.ndarray) -> np.ndarray:
     """A uint8 crop (3, H, W), or a batch of them, as float32 in [0, 1]: numpy's division, the values the items
     held when they were float. flowkpt.loader applies it to each batch in the main process."""
