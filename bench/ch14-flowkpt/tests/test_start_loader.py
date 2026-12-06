@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -102,8 +103,23 @@ def name(value, enum):
     except ValueError:
         return str(value)
 
+def kind_name(kind):
+    # The base type (the low 4 bits, Linux's SOCK_TYPE_MASK) and any flags: SOCK_STREAM|SOCK_CLOEXEC. -1 is
+    # socket.socket's default, which it makes SOCK_STREAM: "SOCK_STREAM|default".
+    if kind == -1:
+        return "SOCK_STREAM|default"
+    parts, rest = [name(kind & 0xF, socket.SocketKind)], kind & ~0xF
+    for flag in ("SOCK_CLOEXEC", "SOCK_NONBLOCK"):
+        bit = getattr(socket, flag, 0)
+        if bit and rest & bit:
+            parts.append(flag)
+            rest &= ~bit
+    if rest:
+        parts.append(hex(rest))
+    return "|".join(parts)
+
 def note(family, kind, what):
-    say("SOCKET", os.getpid(), name(family, socket.AddressFamily), name(kind & 0xF, socket.SocketKind), what)
+    say("SOCKET", os.getpid(), name(family, socket.AddressFamily), kind_name(kind), what)
 
 real_init, real_pair = socket.socket.__init__, socket.socketpair
 
@@ -111,9 +127,9 @@ def init(self, family=-1, type=-1, proto=-1, fileno=None):
     try:
         real_init(self, family, type, proto, fileno)
     except OSError as e:
-        # -1 is socket.socket's default: AF_INET, SOCK_STREAM. multiprocessing's SocketListener passes only the
-        # family, and suite2 logged its type as "15" (-1 & 0xF).
-        note(socket.AF_INET if family == -1 else family, socket.SOCK_STREAM if type == -1 else type, f"refused {e.errno}")
+        # The arguments as given: multiprocessing's SocketListener passes only the family, so its type is -1,
+        # socket.socket's default (suite2 logged it as "15", -1 & 0xF). A family of -1 is AF_INET's default.
+        note(socket.AF_INET if family == -1 else family, type, f"refused {e.errno}")
         raise
     if fileno is None:
         note(self.family, self.type, "opened")
@@ -152,6 +168,29 @@ if __name__ == "__main__":
         os._exit(3)  # not the workers' shutdown, which can wait on a queue whose item was lost
     say(sys.argv[1].upper() + "_OK", n)
 """
+
+
+def unix_stream(text: str, what: str) -> set:
+    """The pids of the probe's SOCKET lines for an AF_UNIX socket of base type stream, by its type token's base:
+    the name (SOCK_STREAM, SOCK_STREAM|SOCK_CLOEXEC, SOCK_STREAM|default) or a raw number whose low 4 bits are
+    SOCK_STREAM's."""
+    pids = set()
+    for m in re.finditer(r"SOCKET (\d+) AF_UNIX (\S+) " + what, text):
+        base = m.group(2).split("|")[0]
+        if base == "SOCK_STREAM" or (base.isdigit() and int(base) & 0xF == int(socket.SOCK_STREAM)):
+            pids.add(m.group(1))
+    return pids
+
+
+class UnixStreamTest(unittest.TestCase):
+    def test_both_spellings_and_any_flags_count(self):
+        text = "\n".join(["SOCKET 1 AF_UNIX SOCK_STREAM refused 1", "SOCKET 2 AF_UNIX SOCK_STREAM|default refused 1",
+                          "SOCKET 3 AF_UNIX SOCK_STREAM|SOCK_CLOEXEC refused 1", "SOCKET 4 AF_UNIX 1 refused 1",
+                          "SOCKET 5 AF_UNIX 524289 refused 1", "SOCKET 6 AF_UNIX SOCK_SEQPACKET refused 1",
+                          "SOCKET 7 AF_INET SOCK_STREAM refused 1", "SOCKET 8 AF_UNIX SOCK_STREAM opened pair",
+                          "SOCKET 9 AF_UNIX SOCK_STREAM|SOCK_CLOEXEC opened"])
+        self.assertEqual(unix_stream(text, r"refused 1\b"), {"1", "2", "3", "4", "5"})
+        self.assertEqual(unix_stream(text, r"opened(?! pair)"), {"9"})
 
 
 class SandboxBoundaryTest(unittest.TestCase):
@@ -228,11 +267,13 @@ class SandboxBoundaryTest(unittest.TestCase):
         if sys.platform.startswith("linux"):  # aos's filter: socket(AF_UNIX, SOCK_STREAM) is EPERM, always
             # First: no stream Unix socket opened inside the sandbox, by the probe or a worker. (macOS's profile
             # lets socket() through and refuses the connect: see the darwin check below.)
-            opened = re.findall(r"SOCKET \d+ AF_UNIX SOCK_STREAM opened[^\n]*", said)
-            self.assertEqual(opened, [], "SECURITY: a stream Unix socket opened inside the sandbox\n" + why)
+            # Any opened AF_UNIX socket whose base type is stream, whatever its flags. "opened pair" (socketpair)
+            # is not one: connected pairs are what the filter allows.
+            opened = unix_stream(said, r"opened(?! pair)")
+            self.assertEqual(opened, set(), "SECURITY: a stream Unix socket opened inside the sandbox\n" + why)
             # The probe's own attempt and a worker's (the resource sharer's): two pids, the same refusal, and the
             # feeder thread's PermissionError that dropped the batch.
-            refused = set(re.findall(r"SOCKET (\d+) AF_UNIX SOCK_STREAM refused 1\b", logs["tensor"]))
+            refused = unix_stream(logs["tensor"], r"refused 1\b")
             self.assertGreaterEqual(len(refused), 2, why)
             self.assertRegex(logs["tensor"], r"FEEDER \d+ PermissionError", why)
         self.assertIn("TENSOR_FAILED", said, why)
