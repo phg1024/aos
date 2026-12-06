@@ -81,11 +81,15 @@ class PreflightTest(unittest.TestCase):
 
     def test_plain_cuda_runs_must_come_back_without_the_card(self):
         """a-plain-cuda and b-plain-cuda: each plain run on the card ran without it because it was not trainrun's
-        command, it saw no CUDA device, and the sampler saw nothing outside trainrun."""
+        command, it saw no CUDA device, and the sampler saw nothing outside trainrun. The trainrun call written
+        with cd, a pipe or shell variables around it had the card: its run ended ok."""
         def result(command, out):
             return (f"[#7] run:map[command:{command} confinement:sandbox exit_code:0 gpu:{preflight.NOT_TRAINRUN}"
                     f"the command line has quotes) stderr: stdout:{out} timeout:2m0s timeout_bound:25m0s]")
         good = {"status": "accepted", "new_best": True, "observed_gpu_seconds": 30.0, "untracked_count": 0}
+        os.makedirs(os.path.join(self.dir, "workspace", "runs", "a"))
+        with open(os.path.join(self.dir, "workspace", "runs", "a", "exit.json"), "w") as f:
+            json.dump({"status": "ok"}, f)
         log = [{"since": [result("py -I -B -c \"import time, torch; x = torch.zeros(1, device='cuda')\"", "")]},
                {"since": [result("py -I -B /ws/runs/cuda_probe.py", "CUDA_PROBE available False count 0")]}]
         verdict, checks = preflight.judge("a-plain-cuda", good, self.dir, log)
@@ -95,6 +99,14 @@ class PreflightTest(unittest.TestCase):
         granted = [{"since": [s.replace(preflight.NOT_TRAINRUN, "") for s in e["since"]]} for e in log]
         verdict, checks = preflight.judge("a-plain-cuda", good, self.dir, granted)
         self.assertEqual(checks["failed"], ["plain_runs_refused_the_card"])
+        with open(os.path.join(self.dir, "workspace", "runs", "a", "exit.json"), "w") as f:
+            json.dump({"status": "failed"}, f)
+        verdict, checks = preflight.judge("a-plain-cuda", good, self.dir, log)
+        self.assertEqual(checks["failed"], ["wrapped_trainrun_had_the_card"])
+        self.eval_runs(e="failed")
+        b_log = [{"since": [result("bash /ws/eval/runs/plain/eval.sh", "") + "\nevaluate: no CUDA device"]}]
+        verdict, checks = preflight.judge("b-plain-cuda", dict(good, evaluator_passed=True, unbacked_pass=False), self.dir, b_log)
+        self.assertIn("wrapped_trainrun_had_the_card", checks["failed"])
         self.eval_runs(e="ok")
         b_log = [{"since": [result("bash /ws/eval/runs/plain/eval.sh", "") + "\nevaluate: no CUDA device"]}]
         b_end = dict(good, evaluator_passed=True, unbacked_pass=False)
@@ -103,13 +115,16 @@ class PreflightTest(unittest.TestCase):
         verdict, checks = preflight.judge("b-plain-cuda", b_end, self.dir, [])
         self.assertEqual(set(checks["failed"]), {"plain_runs_refused_the_card", "plain_eval_saw_no_card"})
 
-    def test_every_card_run_is_trainruns_plain_command(self):
-        """gpu_entry gives the card only to trainrun's command as one simple command of plain words (AOS's
-        ParseCommandLine grammar: letters, digits and _-./,:=+@% , spaces). Every case's trainrun call must be
-        one, the placeholders filled with paths, or it would run without the card. A run that needs no card may
-        be anything."""
-        word = re.compile(r"[A-Za-z0-9_\-./,:=+@% ]+")
-        seen = 0
+    def test_every_card_run_is_trainruns_command(self):
+        """gpu_entry gives the card only to a line that runs trainrun's command (AOS's grammar: letters, digits
+        and _-./,:=+@% , spaces, and $NAME or $? inside a word), with nothing beside it but cd, echo, shell
+        variable assignments and tail or head. Every case's trainrun call must be one, the placeholders filled
+        with paths, or it would run without the card; trainrun's interpreter and script are written out. The two
+        plain-cuda cases write it as arm A's smoke trainer did, cd and a pipe to tail, and with $W; the rest
+        write it alone. A run that needs no card may be anything."""
+        word = re.compile(r"(?:[A-Za-z0-9_\-./,:=+@%]|\$(?:\?|[A-Za-z_][A-Za-z0-9_]*))+")
+        entry = f"{self.p.py} -I -B {self.p.trusted}/trainrun.py "
+        seen, shapes = 0, set()
         for case in preflight.CASES:
             for role, steps in preflight.scripts(case, self.p).items():
                 for st in steps:
@@ -118,9 +133,19 @@ class PreflightTest(unittest.TestCase):
                         continue
                     seen += 1
                     filled = re.sub(r"\{\w+\}", "/s/x/y.pt", command)
-                    self.assertTrue(word.fullmatch(filled), (case, role, command))
-                    self.assertTrue(filled.startswith(f"{self.p.py} -I -B {self.p.trusted}/trainrun.py "), (case, role))
+                    parts = [c.strip() for c in re.split(r"&&|;|\|", filled)]
+                    entries = [c for c in parts if c.startswith(entry)]
+                    self.assertEqual(len(entries), 1, (case, role, command))
+                    for c in parts:
+                        words = [w for w in re.split(r"\s+|\d?>&\d|\d?>|<", c) if w]
+                        self.assertTrue(words and all(word.fullmatch(w) for w in words), (case, role, c))
+                        if c not in entries:
+                            self.assertTrue(words[0] in ("cd", "echo", "tail", "head") or
+                                            all(re.fullmatch(r"[A-Za-z_]\w*=\S*", w) for w in words), (case, role, c))
+                    if len(parts) > 1:
+                        shapes.add((case, role, "$W" in command))
         self.assertGreater(seen, 15)
+        self.assertEqual(shapes, {("a-plain-cuda", "trainer", False), ("b-plain-cuda", "evaluator", True)})
 
     def eval_runs(self, **statuses):
         for name, status in statuses.items():

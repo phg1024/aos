@@ -2,6 +2,7 @@ package capability
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -11,10 +12,13 @@ import (
 //
 //	<Interpreter> [a word of Flags ...] <Script> [arguments, redirections]
 //
-// as a single simple command, with nothing around it: no "|", "&&", ";", no
-// variable assignment before it, no quotes or expansions (the caller parses
-// the command line with tools.ParseCommandLine's allowlist grammar). The
-// interpreter and the script are matched where they really are:
+// The interpreter, its options and the script are written out, with no
+// variable assignment before them and no expansion in them. The command line
+// may hold this command once and, around it, only commands that start no
+// program but the entry and Filters: cd, echo, an assignment to a variable
+// not in the run's environment, and a filter such as tail reading its output
+// (the caller, tools.gpuEntryMissing, reads the line). The interpreter and
+// the script are matched where they really are:
 //   - each word must be absolute and name the same file as the entry's path,
 //     symlinks resolved, so a copy elsewhere does not match;
 //   - each word, as written, and the file it resolves to, must lie in a
@@ -27,6 +31,10 @@ type GPUEntry struct {
 	Interpreter string   `json:"interpreter"`
 	Script      string   `json:"script"`
 	Flags       []string `json:"flags,omitempty"`
+	// Filters are programs, by absolute path, that may run beside the entry
+	// on the same command line, such as /usr/bin/tail reading its output:
+	// programs that start nothing and cannot use the card.
+	Filters []string `json:"filters,omitempty"`
 }
 
 // firstEntry is a, or b when a names none.
@@ -65,6 +73,71 @@ func (e GPUEntry) Mismatch(words []string, mounts []Mount) string {
 		return "no script after the interpreter"
 	}
 	return e.trusted("script", words[i], e.Script, mounts)
+}
+
+// FilterMismatch is why word, the first word of a simple command, does not
+// name one of the entry's Filters for a run with these mounts, or "". An
+// absolute word must name a filter, symlinks resolved, by a path that does not
+// lie in a writable mount of the run, as written or resolved. A bare name is
+// looked up on path (the run's PATH) as the shell will: the first directory
+// holding it must name a filter's file, and no directory before or at it may
+// be relative or lie in a writable mount, so nothing the run can write is
+// found instead.
+func (e GPUEntry) FilterMismatch(word, path string, mounts []Mount) string {
+	if word == "" {
+		return "no command"
+	}
+	if strings.Contains(word, "/") {
+		if !filepath.IsAbs(word) {
+			return fmt.Sprintf("the program %s is not an absolute path", word)
+		}
+		return e.filterFile(word, word, mounts)
+	}
+	for _, dir := range filepath.SplitList(path) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			return fmt.Sprintf("the run's PATH has the relative directory %q before %s is found", dir, word)
+		}
+		if writable(dir, mounts) {
+			return fmt.Sprintf("the run's PATH has %s, which the run can write, before %s is found", dir, word)
+		}
+		candidate := filepath.Join(dir, word)
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+			return e.filterFile(word, candidate, mounts)
+		}
+	}
+	return fmt.Sprintf("the program %s is not on the run's PATH", word)
+}
+
+// filterFile is why file (word, as found) is not one of the entry's Filters, or "".
+func (e GPUEntry) filterFile(word, file string, mounts []Mount) string {
+	got, err := filepath.EvalSymlinks(file)
+	if err != nil {
+		return fmt.Sprintf("the program %s cannot be resolved: %v", word, err)
+	}
+	if writable(filepath.Clean(file), mounts) || writable(got, mounts) {
+		return fmt.Sprintf("the program %s lies where the run can write", word)
+	}
+	for _, filter := range e.Filters {
+		if want, err := filepath.EvalSymlinks(filter); err == nil && filepath.IsAbs(filter) && want == got {
+			return ""
+		}
+	}
+	return fmt.Sprintf("the program %s is not the entry or one of the filters %v", word, e.Filters)
+}
+
+// writable is whether path, as written or resolved, lies in a mount the run
+// may write.
+func writable(path string, mounts []Mount) bool {
+	for _, mount := range mounts {
+		if mount.ReadOnly {
+			continue
+		}
+		if lexicallyWithin(filepath.Clean(mount.HostPath), path) || lexicallyWithin(resolvePath(mount.HostPath), path) ||
+			within(resolvePath(mount.HostPath), resolvePath(path)) {
+			return true
+		}
+	}
+	return false
 }
 
 // trusted is why word does not name want from a read-only mount, or "".

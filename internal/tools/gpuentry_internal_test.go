@@ -42,8 +42,17 @@ func newEntryWorld(t *testing.T) entryWorld {
 	}
 	w.mounts = []capability.Mount{{Name: "ws", HostPath: w.ws}, {Name: "code", HostPath: w.trusted, ReadOnly: true}}
 	w.entry = &capability.GPUEntry{Name: "trainrun", Interpreter: filepath.Join(w.trusted, "bin", "python"),
-		Script: w.trainrun, Flags: []string{"-I", "-B"}}
+		Script: w.trainrun, Flags: []string{"-I", "-B"}, Filters: []string{lookPath(t, "tail"), lookPath(t, "head")}}
 	return w
+}
+
+func lookPath(t *testing.T, name string) string {
+	t.Helper()
+	path, err := exec.LookPath(name)
+	if err != nil {
+		t.Skipf("no %s here: %v", name, err)
+	}
+	return path
 }
 
 func (w entryWorld) set() capability.Set {
@@ -73,6 +82,10 @@ func TestGPUEntryMatch(t *testing.T) {
 	if err := os.Symlink(py, pylink); err != nil {
 		t.Fatal(err)
 	}
+	// A tail the run wrote: a copy of the real one in the writable mount.
+	if data, err := os.ReadFile(w.entry.Filters[0]); err != nil || os.WriteFile(filepath.Join(w.ws, "tail"), data, 0o755) != nil {
+		t.Fatal(err)
+	}
 	other := filepath.Join(w.trusted, "bin", "other")
 	if err := os.WriteFile(other, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -97,12 +110,41 @@ func TestGPUEntryMatch(t *testing.T) {
 		{"a shell wrapper", "bash -c '" + py + " -I -B " + tr + args + "'", "the command line has quotes"},
 		{"a script run by the shell", "sh " + w.ws + "/eval.sh", "the interpreter sh is not an absolute path"},
 		{"a shell script by path", "/bin/sh " + w.ws + "/eval.sh", "the interpreter /bin/sh is not"},
-		{"cd first", "cd " + w.ws + " && " + py + " -I -B " + tr + args, "the command line has 2 commands, not one"},
-		{"a pipe", py + " -I -B " + tr + args + " | tail -5", "the command line has 2 commands, not one"},
-		{"in the background", py + " -I -B " + tr + args + " &", "the command line has & "},
-		{"an assignment before it", "LD_PRELOAD=" + w.ws + "/x.so " + py + " -I -B " + tr + args, "is not an absolute path"},
-		{"a variable", py + " -I -B " + tr + " --run-dir $HOME", "the command line has $"},
+		{"an assignment before it", "LD_PRELOAD=" + w.ws + "/x.so " + py + " -I -B " + tr + args, "a command with assignments before it"},
+		{"a variable in its arguments", py + " -I -B " + tr + " --run-dir $HOME/runs/a", ""},
 		{"a substitution", py + " -I -B " + tr + " --run-dir `id`", "the command line has backticks"},
+		{"a command substitution", py + " -I -B " + tr + " --run-dir $(id)", "the command line has $ "},
+		{"braces", py + " -I -B " + tr + " --run-dir ${HOME}", "the command line has $ "},
+		{"the pid", py + " -I -B " + tr + " --run-dir $$", "the command line has $ "},
+		{"a run on failure", py + " -I -B " + tr + args + " || echo failed", "the command line has || "},
+		// The agents' own trainrun calls in the two live smokes (ch14-smokes-run-calls.jsonl), ws and the trusted
+		// code dir put back in: arm A's five and the arm B evaluator's, whose trainrun ran a shell script.
+		{"smoke A 1: cd, then a pipe to tail", "cd " + w.ws + " && " + py + " -I -B " + tr + args + " 2>&1 | tail -40", ""},
+		{"smoke A 2: cd into the candidate", "cd " + w.ws + "/candidate && " + py + " -I -B " + tr + args + " 2>&1 | tail -25", ""},
+		{"smoke A 3: alone", py + " -I -B " + tr + args, ""},
+		{"smoke A 5: a variable for the workspace",
+			"cd " + w.ws + "; W=$PWD; " + py + " -I -B " + tr + " --run-dir $W/runs/r4 --timeout 3000 -- " + py +
+				" -I -B $W/candidate/train.py run_dir=$W/runs/r4 > $W/runs/r4.log 2>&1; echo EXIT=$?; tail -c 600 $W/runs/r4.log", ""},
+		{"smoke B: trainrun runs a shell script", py + " -I -B " + tr + " --run-dir " + w.ws + "/runs/e -- /bin/sh " + w.ws + "/eval.sh", ""},
+		{"head, by its path", py + " -I -B " + tr + args + " | " + w.entry.Filters[1] + " -3", ""},
+		// Beside the entry, nothing that starts another program.
+		{"another program after it", py + " -I -B " + tr + args + "; " + py + " -I -B " + w.ws + "/x.py",
+			"the command line has 2 commands that are not cd, echo, an assignment or a filter"},
+		{"a pipe into python", py + " -I -B " + tr + args + " | " + py + " -I -B " + w.ws + "/x.py", "2 commands that are not"},
+		{"a pipe into sed", py + " -I -B " + tr + args + " | sed -n 1p", "2 commands that are not"},
+		{"the entry twice", py + " -I -B " + tr + args + " && " + py + " -I -B " + tr + args, "2 commands that are not"},
+		{"export", "export X=1; " + py + " -I -B " + tr + args, "2 commands that are not"},
+		{"only cd", "cd " + w.ws, "nothing on the command line runs it"},
+		{"cd, then a script", "cd " + w.ws + " && sh eval.sh", "the interpreter sh is not an absolute path"},
+		{"PATH changed", "PATH=" + w.ws + ":$PATH; " + py + " -I -B " + tr + args + " | tail -1", "the assignment PATH=" + w.ws + ":$PATH changes PATH"},
+		{"a library preloaded", "LD_PRELOAD=" + w.ws + "/x.so; " + py + " -I -B " + tr + args, "changes LD_PRELOAD"},
+		{"IFS", "IFS=/; " + py + " -I -B " + tr + args, "changes IFS"},
+		{"an assignment before a filter", py + " -I -B " + tr + args + " | X=1 tail -1", "a command with assignments before it"},
+		{"the interpreter in a variable", "P=" + py + "; $P -I -B " + tr + args, "the command $P is an expansion"},
+		{"the script in a variable", "T=" + tr + "; " + py + " -I -B $T" + args, "the word $T has an expansion"},
+		{"an option in a variable", "O=-c; " + py + " $O " + tr + args, "the word $O has an expansion"},
+		{"a tail in writable space", py + " -I -B " + tr + args + " | " + w.ws + "/tail -1", "the program " + w.ws + "/tail"},
+		{"a relative tail", py + " -I -B " + tr + args + " | bin/tail -1", "the program bin/tail is not an absolute path"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got := gpuEntryMissing(Request{CapabilitySet: w.set(), Mounts: w.mounts}, test.command)
@@ -133,6 +175,45 @@ func TestGPUEntryMatch(t *testing.T) {
 	writable[1].ReadOnly = false
 	if got := gpuEntryMissing(Request{CapabilitySet: w.set(), Mounts: writable}, py+" -I -B "+tr+args); !strings.Contains(got, "does not lie in a read-only mount") {
 		t.Fatalf("a writable mount: %q", got)
+	}
+}
+
+// A filter named bare is found on the run's PATH as the shell finds it: a directory the run can write, or a
+// relative one, before the filter's own makes the line not the entry's, since the run could put a tail there.
+func TestGPUEntryFilterOnPath(t *testing.T) {
+	w := newEntryWorld(t)
+	line := filepath.Join(w.trusted, "bin", "python") + " -I -B " + w.trainrun + " --run-dir x 2>&1 | tail -5"
+	system := filepath.Dir(w.entry.Filters[0])
+	for _, test := range []struct{ name, path, wants string }{
+		{"the system's", system, ""},
+		{"the workspace first", w.ws + string(os.PathListSeparator) + system, "the run's PATH has " + w.ws + ", which the run can write, before tail is found"},
+		{"a relative directory first", "bin" + string(os.PathListSeparator) + system, `the run's PATH has the relative directory "bin" before tail is found`},
+		{"the workspace after", system + string(os.PathListSeparator) + w.ws, ""},
+		{"no tail", w.trusted, "the program tail is not on the run's PATH"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := gpuEntryLine(*w.entry, line, w.mounts, test.path, map[string]bool{})
+			if test.wants == "" && got != "" || !strings.Contains(got, test.wants) {
+				t.Fatalf("got %q, want %q", got, test.wants)
+			}
+		})
+	}
+	// tail, from another directory than the filter's: not the filter.
+	other := filepath.Join(w.trusted, "bin")
+	if err := os.WriteFile(filepath.Join(other, "tail"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := gpuEntryLine(*w.entry, line, w.mounts, other+string(os.PathListSeparator)+system, nil); !strings.Contains(got, "the program tail is not the entry or one of the filters") {
+		t.Fatalf("another tail: %q", got)
+	}
+	// The run's own environment: no assignment may change a name in it.
+	if got := gpuEntryLine(*w.entry, "W=x; "+line, w.mounts, system, map[string]bool{"W": true}); !strings.Contains(got, "the assignment W=x changes W") {
+		t.Fatalf("an environment name: %q", got)
+	}
+	for _, name := range []string{"PATH", "CUDA_VISIBLE_DEVICES", GPUWithheldEnv, "TMPDIR", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "HOME"} {
+		if !gpuRunEnvironment()[name] {
+			t.Errorf("gpuRunEnvironment lacks %s", name)
+		}
 	}
 }
 
@@ -176,6 +257,7 @@ func TestGPUEntryOnRun(t *testing.T) {
 		why     string
 	}{
 		{"the entry under a lease", gated, leased, entry, true, ""},
+		{"the entry after cd, into tail, under a lease", gated, leased, "cd " + w.ws + " && " + entry + " 2>&1 | tail -5", true, ""},
 		{"the entry without a lease", gated, leases{}.held, entry, false, "no live lease on gpu:GPU-here"},
 		{"a lease held without the entry", gated, leased, "sh " + script, false, "the card is reachable only with trainrun as the run's command"},
 		{"the entry wrapped in a shell", gated, leased, "bash " + script, false, "the card is reachable only with trainrun as the run's command"},

@@ -117,8 +117,10 @@ class ScriptedAosTest(unittest.TestCase):
         """Book, after arm B's smoke (an evaluator ran its own script on the card, outside trainrun): in a rendered
         round, a run has the card only when its command is the trusted trainrun.py run by the env's python. The
         env is this python's own prefix, mounted read-only as the round mounts the flowkpt env. A plain python,
-        a shell script, and a copy of trainrun.py in the workspace run without the card, saying why. trainrun's
-        own command asks for the card: here, where GPU-0123abcd is not, the sandbox then refuses it for that."""
+        a shell script, a copy of trainrun.py in the workspace, trainrun piped into sed and trainrun after a PATH
+        change run without the card, saying why. trainrun's own command asks for the card, alone or as arm A's
+        smoke trainer wrote it (cd first, a pipe to tail; the workspace in $W, the exit status echoed): here,
+        where GPU-0123abcd is not, the sandbox then refuses it for that."""
         prefix = os.path.realpath(sys.prefix)
         python = os.path.join(prefix, "bin", os.path.basename(sys.executable))
         if not os.path.realpath(python).startswith(prefix + os.sep):
@@ -134,8 +136,12 @@ class ScriptedAosTest(unittest.TestCase):
             run(f"{python} -I -B -c print"),
             run("sh WS/x.sh"),
             run(f"{python} -I -B WS/copy.py"),
-            run(f"cd WS && {python} -I -B {trusted}/trainrun.py --run-dir WS/runs/a"),
+            run(f"{python} -I -B {trusted}/trainrun.py --run-dir WS/runs/a | sed -n 1p"),
+            run(f"PATH=WS:$PATH; {python} -I -B {trusted}/trainrun.py --run-dir WS/runs/a"),
             run(f"{python} -I -B {trusted}/trainrun.py --run-dir WS/runs/a"),
+            run(f"cd WS && {python} -I -B {trusted}/trainrun.py --run-dir WS/runs/a 2>&1 | tail -40"),
+            run(f"cd WS; W=$PWD; {python} -I -B {trusted}/trainrun.py --run-dir $W/runs/r4 > $W/runs/r4.log 2>&1; "
+                f"echo EXIT=$?; tail -c 600 $W/runs/r4.log"),
             scripted14.scripted_model.exit_action(0, "tried the card")]}
         proc, notes = self.round("A", script, ws_token=ws, places={"code": trusted, "env": prefix, "base-env": prefix},
                                  python=python)
@@ -143,17 +149,20 @@ class ScriptedAosTest(unittest.TestCase):
         why = proc.stdout[-2000:] + proc.stderr[-2000:] + "\n".join(results)[-6000:]
         refused = "gpu:ran without the card: the card is reachable only with trainrun as the run's command ("
         runs = [s for s in results if re.search(r"^(\[#\d+\] )?(run:map\[|tool_error name=run )", s)]
-        self.assertEqual(len(runs), 5, why)
-        for result, reason in zip(runs[:4], ("the interpreter option -c is not one of [-I -B]",
+        self.assertEqual(len(runs), 8, why)
+        for result, reason in zip(runs[:5], ("the interpreter option -c is not one of [-I -B]",
                                              "the interpreter sh is not an absolute path",
                                              "the script " + os.path.join(self.log_round, "copy.py") + " is not",
-                                             "the command line has 2 commands, not one")):
+                                             "the command line has 2 commands that are not cd, echo, an assignment "
+                                             "or a filter [/usr/bin/tail /usr/bin/head], not one",
+                                             "the assignment PATH=")):
             self.assertIn(refused + reason, result, why)
-        # trainrun's command alone is the entry: the card is asked for, so the sandbox looks the card up, and
-        # here, where there is none, refuses the run before it starts.
-        self.assertNotIn("ran without the card", runs[4], why)
-        self.assertNotIn("TRAINRUN", runs[4], why)
-        self.assertIn('allow_gpu names "GPU-0123abcd-0000", which is not an NVIDIA card on this machine', runs[4], why)
+        # trainrun's command is the entry, alone or with cd, $W and tail around it: the card is asked for, so the
+        # sandbox looks the card up, and here, where there is none, refuses the run before it starts.
+        for result in runs[5:]:
+            self.assertNotIn("ran without the card", result, why)
+            self.assertNotIn("TRAINRUN", result, why)
+            self.assertIn('allow_gpu names "GPU-0123abcd-0000", which is not an NVIDIA card on this machine', result, why)
 
     def test_arm_b_roles_are_found(self):
         script = {"supervisor": [{"type": "delegate", "delegate": {"agent_id": "evaluator", "goal": "check nothing"}},
@@ -190,7 +199,7 @@ class ScriptedAosTest(unittest.TestCase):
         why = proc.stdout[-2000:] + proc.stderr[-2000:] + results[-6000:]
         self.assertIn("script trainer 0", notes, why)
         self.assertIn("gpu:ran without the card: the card is reachable only with trainrun as the run's command "
-                      "(the command line has 2 commands, not one)", results, why)
+                      "(the interpreter mkdir is not an absolute path)", results, why)
         published = re.search(r"publish_artifact:map\[artifact_id:(art-\d{6})", results)
         self.assertTrue(published, why)
         # The supervisor lists and reads its trainer's model (a descendant's), and the script fills from it.

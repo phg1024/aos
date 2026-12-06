@@ -65,6 +65,14 @@ func refusedChar(c byte) string {
 // ParseCommandLine splits command into simple commands under the grammar
 // above, or says what it cannot read.
 func ParseCommandLine(command string) ([]SimpleCommand, error) {
+	return parseCommandLine(command, false)
+}
+
+// parseCommandLine is ParseCommandLine; with expansions, a word may also
+// hold a parameter expansion, $NAME or $?, kept in the word as written, so a
+// word holds a $ only as one of those. ${...}, $(...), $$ and the rest are
+// still refused. Only the gpu_entry check reads lines this way.
+func parseCommandLine(command string, expansions bool) ([]SimpleCommand, error) {
 	var commands []SimpleCommand
 	var current SimpleCommand
 	// pending is a "|" or "&&" still waiting for the command after it.
@@ -91,9 +99,7 @@ func ParseCommandLine(command string) ([]SimpleCommand, error) {
 	}
 	word := func(i int) (string, int) {
 		start := i
-		for i < len(command) && commandWordChar(command[i]) {
-			i++
-		}
+		i = wordEnd(command, i, expansions)
 		return command[start:i], i
 	}
 	for i := 0; i < len(command); {
@@ -123,14 +129,14 @@ func ParseCommandLine(command string) ([]SimpleCommand, error) {
 			}
 			i += 2
 		case c == '<' || c == '>':
-			if err := redirection(command, &i, "", &current); err != nil {
+			if err := redirection(command, &i, "", &current, expansions); err != nil {
 				return nil, err
 			}
-		case commandWordChar(c):
+		case commandWordChar(c) || expansions && expansionEnd(command, i) > i:
 			w, next := word(i)
 			if next < len(command) && (command[next] == '<' || command[next] == '>') && isDigits(w) {
 				i = next
-				if err := redirection(command, &i, w, &current); err != nil {
+				if err := redirection(command, &i, w, &current, expansions); err != nil {
 					return nil, err
 				}
 				continue
@@ -153,8 +159,42 @@ func ParseCommandLine(command string) ([]SimpleCommand, error) {
 	return commands, nil
 }
 
+// wordEnd is where the word starting at command[i] ends.
+func wordEnd(command string, i int, expansions bool) int {
+	for i < len(command) {
+		if commandWordChar(command[i]) {
+			i++
+		} else if end := expansionEnd(command, i); expansions && end > i {
+			i = end
+		} else {
+			break
+		}
+	}
+	return i
+}
+
+// expansionEnd is the end of a parameter expansion $NAME or $? at
+// command[i], or i if none starts there.
+func expansionEnd(command string, i int) int {
+	if i+1 >= len(command) || command[i] != '$' {
+		return i
+	}
+	if command[i+1] == '?' {
+		return i + 2
+	}
+	j := i + 1
+	for j < len(command) && (command[j] == '_' || command[j] >= 'a' && command[j] <= 'z' || command[j] >= 'A' && command[j] <= 'Z' ||
+		j > i+1 && command[j] >= '0' && command[j] <= '9') {
+		j++
+	}
+	if j == i+1 {
+		return i
+	}
+	return j
+}
+
 // redirection reads one redirection at command[*i], a < or >, into into.
-func redirection(command string, i *int, fd string, into *SimpleCommand) error {
+func redirection(command string, i *int, fd string, into *SimpleCommand, expansions bool) error {
 	into.Redirected = true
 	rest := command[*i:]
 	op := rest[:1]
@@ -185,9 +225,7 @@ func redirection(command string, i *int, fd string, into *SimpleCommand) error {
 		*i++
 	}
 	start := *i
-	for *i < len(command) && commandWordChar(command[*i]) {
-		*i++
-	}
+	*i = wordEnd(command, *i, expansions)
 	target := command[start:*i]
 	if *i < len(command) && !strings.ContainsRune(" \t\n;|&<>", rune(command[*i])) {
 		return fmt.Errorf("%s in the target of %s", refusedChar(command[*i]), op)

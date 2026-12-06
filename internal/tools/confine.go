@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -57,29 +58,128 @@ var ErrGPULeaseRequired = errors.New("run refused: gpu_requires_lease needs a le
 var ErrGPUEntryRequired = errors.New("run refused: gpu_entry")
 
 // gpuEntryMissing is why command may not have the cards under its process's
-// gpu_entry, or "" (no entry, no card, or the entry's command). The command
-// line is read with ParseCommandLine's allowlist grammar and must be one
-// simple command, so what is matched is what the shell runs: no pipe, list,
-// assignment, quote or expansion. capability.GPUEntry.Mismatch matches its words.
+// gpu_entry, or "" (no entry, no card, or a line that runs the entry). The
+// line is read with ParseCommandLine's allowlist grammar, plus parameter
+// expansions ($NAME, $?) inside words: no quotes, ${...}, $(...), backticks,
+// subshells or background jobs. Exactly one of its simple commands must be
+// the entry's (capability.GPUEntry.Mismatch, with no expansion in the
+// interpreter, its options or the script), and each other one must start no
+// program but a filter (gpuEntryHelper): the shell runs the whole line with
+// the card, so it runs nothing else that could use it. The agents' own
+// trainrun calls were like these:
+//
+//	cd <dir> && <entry> ... 2>&1 | tail -40
+//	cd <dir>; W=$PWD; <entry> ... $W/runs/r4 ... > $W/runs/r4.log 2>&1; echo EXIT=$?; tail -c 600 $W/runs/r4.log
 func gpuEntryMissing(req Request, command string) string {
 	entry := req.CapabilitySet.GPUEntry
 	if entry == nil || len(req.CapabilitySet.AllowGPU) == 0 {
 		return ""
 	}
-	why := ""
-	commands, err := ParseCommandLine(command)
-	switch {
-	case err != nil:
-		why = "the command line has " + err.Error()
-	case len(commands) != 1:
-		why = fmt.Sprintf("the command line has %d commands, not one", len(commands))
-	default:
-		why = entry.Mismatch(commands[0].Words, req.Mounts)
-	}
+	why := gpuEntryLine(*entry, command, req.Mounts, os.Getenv("PATH"), gpuRunEnvironment())
 	if why == "" {
 		return ""
 	}
 	return fmt.Sprintf("the card is reachable only with %s as the run's command (%s)", entry.Label(), why)
+}
+
+// gpuEntryLine is why command is not a line that runs entry, or "".
+func gpuEntryLine(entry capability.GPUEntry, command string, mounts []capability.Mount, path string, env map[string]bool) string {
+	commands, err := parseCommandLine(command, true)
+	if err != nil {
+		return "the command line has " + err.Error()
+	}
+	var others []SimpleCommand
+	for _, simple := range commands {
+		helper, why := gpuEntryHelper(entry, simple.Words, mounts, path, env)
+		if why != "" {
+			return why
+		}
+		if !helper {
+			others = append(others, simple)
+		}
+	}
+	switch {
+	case len(others) == 0:
+		return "nothing on the command line runs it"
+	case len(others) > 1:
+		return fmt.Sprintf("the command line has %d commands that are not cd, echo, an assignment or a filter %v, not one",
+			len(others), entry.Filters)
+	}
+	words := others[0].Words
+	// The interpreter, its options and the script, as the shell will run them: no expansion.
+	for i, w := range words {
+		if strings.Contains(w, "$") {
+			return fmt.Sprintf("the word %s has an expansion: the interpreter, its options and the script are written out", w)
+		}
+		if i > 0 && !strings.HasPrefix(w, "-") {
+			break
+		}
+	}
+	return entry.Mismatch(words, mounts)
+}
+
+// gpuEntryHelper says whether words, one simple command of a gpu_entry line,
+// is a command beside the entry: cd, echo, an assignment to a variable not in
+// the run's environment, or one of the entry's filters. A command that is
+// none of those is not a helper (it may be the entry); why is a refusal of
+// one that looks like a helper but may not stand beside it.
+func gpuEntryHelper(entry capability.GPUEntry, words []string, mounts []capability.Mount, path string, env map[string]bool) (helper bool, why string) {
+	switch words[0] {
+	case "cd", "echo": // shell builtins: no program starts
+		return true, ""
+	}
+	if strings.Contains(words[0], "=") {
+		for _, w := range words {
+			if name, _, ok := strings.Cut(w, "="); !ok || !shellName(name) {
+				return false, fmt.Sprintf("%s follows an assignment: a command with assignments before it", w)
+			}
+		}
+		for _, w := range words {
+			if name, _, _ := strings.Cut(w, "="); env[name] || name == "IFS" {
+				return false, fmt.Sprintf("the assignment %s changes %s, which the run's programs read from the environment", w, name)
+			}
+		}
+		return true, "" // shell variables, never exported: export is not a helper
+	}
+	if strings.Contains(words[0], "$") {
+		return false, fmt.Sprintf("the command %s is an expansion", words[0])
+	}
+	if !slices.ContainsFunc(entry.Filters, func(f string) bool { return filepath.Base(f) == filepath.Base(words[0]) }) {
+		return false, ""
+	}
+	if why := entry.FilterMismatch(words[0], path, mounts); why != "" {
+		return false, why
+	}
+	return true, ""
+}
+
+// shellName is whether name is a shell variable name.
+func shellName(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return name != ""
+}
+
+// gpuRunEnvironment is the names a run's environment may hold: aos's own and
+// every name the sandbox sets (sandbox.Policy.Environment). A line assigning
+// to one of them would change it for the programs after it, the entry's
+// interpreter among them.
+func gpuRunEnvironment() map[string]bool {
+	names := map[string]bool{}
+	probe := sandbox.Policy{Temp: "/", VisibleGPUs: []string{"0"}, GPUWithheld: "-"}
+	for _, entry := range append(os.Environ(), probe.Environment(os.Environ())...) {
+		name, _, _ := strings.Cut(entry, "=")
+		names[name] = true
+	}
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP", "GOCACHE", "GOTMPDIR", "xcrun_db", "CUDA_VISIBLE_DEVICES", GPUWithheldEnv,
+		"PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "HOME", "ENV", "CDPATH"} {
+		names[name] = true
+	}
+	return names
 }
 
 // GPUWithheldEnv names, in the environment of a run that went without the card,

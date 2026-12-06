@@ -75,7 +75,7 @@ class WorkflowTest(unittest.TestCase):
         trainrun.py under the trusted code dir, run by the env's python with -I and -B. Rendered, both lie in a
         read-only mount of that agent, which AOS requires of a match. The task text says so."""
         want = {"name": "trainrun", "interpreter": VALUES["__PYTHON__"], "script": VALUES["__CODE__"] + "/trainrun.py",
-                "flags": ["-I", "-B"]}
+                "flags": ["-I", "-B"], "filters": ["/usr/bin/tail", "/usr/bin/head"]}
         seen = 0
         for arm in ("A", "B"):
             text = json.dumps(mw.template(arm, 1800, 3600))
