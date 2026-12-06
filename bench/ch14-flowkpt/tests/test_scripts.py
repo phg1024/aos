@@ -64,7 +64,8 @@ class ScriptTest(unittest.TestCase):
         r = self.job("s1a", "sizing")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout
-        self.assertNotIn("CUDA_VISIBLE_DEVICES", out, "Ray's CUDA_VISIBLE_DEVICES passes through unchanged")
+        # Ray named the card by index ("0"): sizing gets it by UUID, so CUDA sees that card and no other.
+        self.assertIn("CUDA_VISIBLE_DEVICES=GPU-0123abcd-0000", out)
         for part in ("HF_HUB_OFFLINE=1", "cardrun.py --uuid GPU-0123abcd-0000", "python3 -I -B",
                      "--limit-mib 9000", "--timeout 5400", "sizing.py --out", "--vram-limit-mib 9000",
                      "--deadline 5340", "/runs/sizing/s1a/report.json", "/envs/flowkpt/bin/python"):
@@ -176,6 +177,25 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("job.sh p1 preflight s1", r.stdout)
         self.assertEqual(self.submit("p1", "preflight", "s1").returncode, 2, "needs AOS_BIN")
+
+    def test_suite_runs_its_cuda_tests_on_the_jobs_card_only(self):
+        for dev in ("0", "GPU-0123abcd-0000"):
+            r = self.job("t1", "suite", CUDA_VISIBLE_DEVICES=dev, AOS_BIN="/x/aos")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for part in ("CUDA_VISIBLE_DEVICES=GPU-0123abcd-0000", "AOS_TEST_GPU_UUID=GPU-0123abcd-0000",
+                         "timeout --signal=TERM --kill-after=60 3600", "/envs/flowkpt/bin/python -B -m unittest discover -s",
+                         "/bench/ch14-flowkpt/tests"):
+                self.assertIn(part, r.stdout)
+        for dev in ("0,1", "GPU-0123abcd-0000,GPU-99999999-0000", ""):
+            self.assertEqual(self.job("t1", "suite", CUDA_VISIBLE_DEVICES=dev, AOS_BIN="/x/aos").returncode, 2, dev)
+        self.assertNotEqual(self.job("t1", "suite").returncode, 0, "needs AOS_BIN")
+        self.assertEqual(self.job("t1", "suite", "extra", AOS_BIN="/x/aos").returncode, 2)
+        r = self.submit("t1", "suite", AOS_BIN="/x/aos")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for part in ("--submission-id ch14-s1-suite-t1", "--entrypoint-num-gpus 1", "AOS_BIN=/x/aos",
+                     "AOS_GPU_NAME=NVIDIA_GeForce_RTX_2080_Ti", "job.sh t1 suite"):
+            self.assertIn(part, r.stdout)
+        self.assertEqual(self.submit("t1", "suite").returncode, 2, "needs AOS_BIN")
 
     def test_submit_sizing_takes_the_card(self):
         r = self.submit("s1a", "sizing")

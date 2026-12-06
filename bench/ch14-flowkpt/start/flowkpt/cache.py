@@ -141,6 +141,8 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--train", action="store_true", help="training crops (variants), not the fixed eval crop")
     ap.add_argument("--variants", type=int, default=1)
+    # cuda: the one card this process sees. In the campaign it runs under trainrun, in an aos run whose
+    # CUDA_VISIBLE_DEVICES is the round's card UUID (see config.py's device).
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--precision", default="fp32")
     ap.add_argument("--batch-size", type=int, default=64)

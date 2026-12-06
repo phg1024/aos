@@ -1,4 +1,4 @@
-"""Tests for the vendored snapshot, sizing.py and cardrun.py. CPU only, no download, no card.
+"""Tests for the vendored snapshot, sizing.py and cardrun.py. CPU only, no download, no card (CUDA is faked).
 
     cd bench/ch14-flowkpt && python -m unittest discover -s tests
 """
@@ -15,6 +15,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -144,10 +145,32 @@ class SizingTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 sizing.parse(["--out", self.out] + argv)
 
-    def test_the_cuda_default_needs_a_card(self):
-        if sizing.torch.cuda.is_available():
-            self.skipTest("a card is present")
-        self.assertEqual(sizing.main(["--out", self.out]), 2)
+    def test_the_cuda_default_needs_one_card_named_by_uuid(self):
+        """sizing never takes device 0 of several (on the node, another card, not ours): unless
+        CUDA_VISIBLE_DEVICES names one card by UUID and CUDA reports that card alone, it exits 2."""
+        two = "GPU-0123abcd-0000,GPU-99999999-0000"
+        for visible in (None, "", "0", "0,1", two):
+            env = {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
+            if visible is not None:
+                env["CUDA_VISIBLE_DEVICES"] = visible
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(sizing, "torch", types.SimpleNamespace(manual_seed=lambda s: None, cuda=Untouched())):
+                self.assertEqual(sizing.main(["--out", self.out]), 2, visible)
+        for n, uuid, want in ((2, "0123abcd-0000", "sees 2 devices"), (1, "99999999-0000", "not GPU-0123abcd-0000"),
+                              (1, "0123abcd-0000", "")):
+            cuda = types.SimpleNamespace(is_available=lambda: True, device_count=lambda: n,
+                                         get_device_properties=lambda i: types.SimpleNamespace(uuid=uuid))
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-0123abcd-0000"}), \
+                    mock.patch.object(sizing, "torch", types.SimpleNamespace(cuda=cuda)):
+                why = sizing.one_card()
+            self.assertIn(want, why) if want else self.assertEqual(why, "")
+
+
+class Untouched:
+    """A torch.cuda that fails any use: the refusals come before CUDA is touched."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"torch.cuda.{name} was used")
 
 
 class FakeNvml:

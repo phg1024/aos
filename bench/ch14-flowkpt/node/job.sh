@@ -6,6 +6,7 @@
 #   job.sh <name> sizing               sizing/sizing.py on the card, under sizing/cardrun.py's NVML cap
 #   job.sh <name> campaign NAME ROUNDS campaign/campaign.sh for one arm's campaign (live or scripted), with the card resolved
 #   job.sh <name> preflight SET [CASE ...]  campaign/preflight.py: scripted rounds of both arms on the card (no key)
+#   job.sh <name> suite                the Ch 14 test suite on the flowkpt env, its CUDA tests on the job's card only
 #   job.sh <name> unpack               node/unpack.py in a CPU job: the sha-checked archives into <scratch>/data
 #   job.sh <name> prep                 hidden/prep_300w.py in a CPU job: the IBUG check, then the 300-W tree
 #   job.sh <name> frames               hidden/place_frames.py --extract in a CPU job: every annotated 300-VW frame
@@ -53,7 +54,7 @@ window() {  # window SECONDS: 0 when work of that span can start now
 resolve_card() {  # sets uuid and gpu_name
   # Ray gives the job one card, by index or (as the node's Ray does) by UUID. It is resolved against
   # nvidia-smi's list of every card: exactly one must match. The cap and the foreign check go by its UUID.
-  # CUDA_VISIBLE_DEVICES itself is passed on as Ray set it.
+  # Modes that run CUDA themselves (sizing, suite) set CUDA_VISIBLE_DEVICES to that UUID: never an index.
   dev=${CUDA_VISIBLE_DEVICES:-}
   [[ $dev =~ ^[0-9]+$ || $dev =~ ^GPU-[0-9A-Fa-f-]+$ ]] ||
     { echo "job: CUDA_VISIBLE_DEVICES must name exactly one card, by index or UUID: $dev" >&2; exit 2; }
@@ -90,7 +91,7 @@ case $mode in
       { echo "job: build the flowkpt env and the dino weights first" >&2; exit 2; }
     resolve_card
     [[ -n ${AOS_CH14_DRY_RUN:-} ]] || mkdir -p "$run"
-    cmd=(env HF_HOME="$S/hf" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+    cmd=(env HF_HOME="$S/hf" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 CUDA_VISIBLE_DEVICES="$uuid"
       AOS_CH14_RUN="$run" OMP_NUM_THREADS=4
       python3 -I -B "$ch14/sizing/cardrun.py" --uuid "$uuid" --limit-mib "$vram" --timeout "$limit"
       --kill-after 30 --out "$run" --
@@ -153,6 +154,20 @@ case $mode in
     cmd=(env AOS_CH14_UUID="$uuid" python3 -I -B "$ch14/campaign/preflight.py" --scratch "$S" --set "$set_name"
       --out "$S/runs/preflight/$set_name" ${cases[@]+"${cases[@]}"})
     ;;
+  suite)
+    (( $# == 0 )) || { echo "job: suite takes no arguments" >&2; exit 2; }
+    : "${AOS_GPU_NAME:?AOS_GPU_NAME is part of the name of the card}"
+    : "${AOS_BIN:?AOS_BIN is the aos binary (the node has no Go to build one)}"
+    limit=${AOS_CH14_SUITE_SECONDS:-3600}
+    window $((limit + kill_after))
+    py=$S/envs/flowkpt/bin/python
+    [[ -n ${AOS_CH14_DRY_RUN:-} || -x $py ]] || { echo "job: suite needs the flowkpt env" >&2; exit 2; }
+    resolve_card
+    # tests/cardpin.py: a CUDA test runs only on the card named by both, and confirms CUDA reports that UUID.
+    cd "$ch14" || exit 2
+    cmd=(env CUDA_VISIBLE_DEVICES="$uuid" AOS_TEST_GPU_UUID="$uuid" PYTHONDONTWRITEBYTECODE=1
+      timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -B -m unittest discover -s "$ch14/tests")
+    ;;
   unpack)
     (( $# == 0 )) || { echo "job: unpack takes no arguments" >&2; exit 2; }
     limit=${AOS_CH14_UNPACK_SECONDS:-3600}
@@ -160,7 +175,7 @@ case $mode in
     cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" python3 -I -B "$ch14/node/unpack.py"
       --raw "$S/data/raw" --sums "${AOS_CH14_RAW_SUMS:-$ch14/node/raw.sha256}" --data "$S/data")
     ;;
-  *) echo "job: mode is build, sizing, prep, place, unpack, frames, campaign or preflight" >&2; exit 2 ;;
+  *) echo "job: mode is build, sizing, prep, place, unpack, frames, campaign, preflight or suite" >&2; exit 2 ;;
 esac
 if [[ -n ${AOS_CH14_DRY_RUN:-} ]]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
 exec "${cmd[@]}"

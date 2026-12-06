@@ -1,4 +1,5 @@
-"""start/: data, frames, training with an exact resume, evaluation and the feature cache. CPU only."""
+"""start/: data, frames, training with an exact resume, evaluation and the feature cache. CPU, but for the resume
+checks that need a device: those use the card cardpin pins, or MPS, never an unpinned card."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import unittest
 import numpy as np
 import torch
 
+import cardpin
 import start_fixture as fx
 from flowkpt import cache, checkpoint, data, encoder, evaluate, frames, splits, train
 
@@ -167,17 +169,19 @@ class ResumeDeviceTest(Base):
     lines, state = TrainTest.lines, TrainTest.state
 
     def device_for_the_load(self):
-        if torch.cuda.is_available():
-            return "cuda"
-        if torch.backends.mps.is_available():
-            return "mps"
-        self.skipTest("no device but the CPU to load an RNG state onto")
+        """The pinned card (cardpin), else MPS. Never a card by index: an unpinned card is not ours to use."""
+        try:
+            return cardpin.cuda_device(torch)
+        except unittest.SkipTest as why:
+            if torch.backends.mps.is_available():
+                return "mps"
+            self.skipTest(f"no device but the CPU to load an RNG state onto: {why}")
 
     def test_rng_states_loaded_onto_a_device_still_restore(self):
         dev = self.device_for_the_load()
         cut = train.run(self.cfg(), stop_after_steps=2)
         ck = checkpoint.load(cut["checkpoint"], map_location=dev)
-        self.assertEqual(ck["rng"]["torch"].device.type, dev, "the load the resume used to do")
+        self.assertEqual(ck["rng"]["torch"].device.type, torch.device(dev).type, "the load the resume used to do")
         with self.assertRaises(TypeError):
             torch.set_rng_state(ck["rng"]["torch"])
         checkpoint.set_rng_state(ck["rng"])
@@ -198,11 +202,11 @@ class ResumeDeviceTest(Base):
             checkpoint.load = real
         self.assertEqual((seen, done["step"]), (["cpu"], 6))
 
-    @unittest.skipUnless(torch.cuda.is_available(), "a CUDA card (the node's)")
     def test_a_resume_on_the_card_continues_the_run(self):
         """On the card, bit-identity is not promised (CUDA's kernels need not be deterministic), so the resumed
-        run's losses must equal the uninterrupted run's to float tolerance, and its weights likewise."""
-        over = {"device": "cuda"}
+        run's losses must equal the uninterrupted run's to float tolerance, and its weights likewise. Only on the
+        pinned card (cardpin); skipped otherwise."""
+        over = {"device": cardpin.cuda_device(torch)}
         whole_cfg = self.cfg(run_dir=os.path.join(self.dir, "cuda-whole"), **over)
         whole = train.run(whole_cfg)
         part = self.cfg(run_dir=os.path.join(self.dir, "cuda-part"), **over)

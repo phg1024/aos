@@ -32,7 +32,7 @@ eval:
   seed: 0
 
 seed: 0
-device: cuda
+device: cuda  # the one card this process sees: see flowkpt/config.py
 run_dir: ""
 
 hydra:

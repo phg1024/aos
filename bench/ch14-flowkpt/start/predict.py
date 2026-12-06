@@ -36,6 +36,7 @@ def main(argv=None) -> int:
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--inputs", required=True)
     ap.add_argument("--out", required=True)
+    # cuda: the one card this process sees. The gate runs this with CUDA_VISIBLE_DEVICES set to its card's UUID.
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--precision", default="fp32")
     ap.add_argument("--batch-size", type=int, default=64)

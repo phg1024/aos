@@ -29,6 +29,9 @@ measured. Each section records "seconds" and either its numbers or "error". The 
 The precisions are flowkpt.precision's: fp32; fp16 (autocast, with a GradScaler); bf16 (autocast, no
 scaler). No loss, error or other quality number is recorded, only whether every loss was finite.
 
+--device cuda (the default) runs only on one card named by UUID in CUDA_VISIBLE_DEVICES, as job.sh sets it;
+anything else exits 2 before CUDA is used (one_card).
+
 The parent (cardrun.py) holds the NVML memory cap. --vram-limit-mib also caps PyTorch's allocator, so an
 over-large section fails here as "oom" instead of being killed. --deadline (seconds from start) stops
 starting sections early enough for the report to be written before the parent's timeout.
@@ -45,6 +48,7 @@ import math
 import os
 import platform
 import random
+import re
 import sys
 import time
 
@@ -621,14 +625,33 @@ def parse(argv=None):
     return a
 
 
+def one_card() -> str:
+    """Why --device cuda may not run here, or "" when it may. The card is the one job.sh resolved: the process
+    must see exactly one CUDA device, named by UUID in CUDA_VISIBLE_DEVICES, and CUDA must report that UUID for
+    it. Never device 0 of several: on the node that is another card, which is not ours."""
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None or not re.fullmatch(r"GPU-[0-9A-Fa-f-]+", visible.strip()):
+        return f"CUDA_VISIBLE_DEVICES={visible!r} does not name exactly one card by UUID"
+    if not torch.cuda.is_available():
+        return "no CUDA device"
+    if torch.cuda.device_count() != 1:
+        return f"CUDA sees {torch.cuda.device_count()} devices, not the one card {visible}"
+    seen = getattr(torch.cuda.get_device_properties(0), "uuid", None)
+    if seen is None or ("GPU-" + str(seen)).lower() != visible.strip().lower():
+        return f"CUDA's device is GPU-{seen}, not {visible}"
+    return ""
+
+
 def main(argv=None) -> int:
     a = parse(argv)
     torch.manual_seed(0)
     np.random.seed(0)
     random.seed(0)
-    if a.device == "cuda" and not torch.cuda.is_available():
-        print("sizing: no CUDA device", file=sys.stderr)
-        return 2
+    if a.device == "cuda":
+        why = one_card()
+        if why:
+            print(f"sizing: {why}", file=sys.stderr)
+            return 2
     rep = Sizing(a).run()
     failed = [k for k, v in rep["sections"].items() if "error" in v]
     print(json.dumps({"out": a.out, "failed": failed}))

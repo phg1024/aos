@@ -253,6 +253,8 @@ def main(argv=None) -> int:
     ap.add_argument("--timeout", type=float, default=3600)
     ap.add_argument("--hf-home", default="")
     ap.add_argument("--sockfilter", required=True, help="the aos binary, whose socket filter the predict child runs under")
+    # The predictor's cuda is the card --uuid names: its child gets CUDA_VISIBLE_DEVICES set to that UUID alone,
+    # and the device files of that card only (landlock.gpu_devices).
     ap.add_argument("--device", default="cuda", help="cpu only for tests")
     a = ap.parse_args(argv)
     try:

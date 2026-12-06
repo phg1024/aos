@@ -94,6 +94,9 @@ class Config:
     train: Train = field(default_factory=Train)
     eval: Eval = field(default_factory=Eval)
     seed: int = 0
+    # "cuda" is the one card this process sees. In the campaign, training runs only under trainrun, in an aos run
+    # whose CUDA_VISIBLE_DEVICES is the round's card UUID, so that is the card. Run by hand where several cards are
+    # visible, set CUDA_VISIBLE_DEVICES to one card's UUID first, or CUDA takes device 0.
     device: str = "cuda"
     run_dir: str = "."
 

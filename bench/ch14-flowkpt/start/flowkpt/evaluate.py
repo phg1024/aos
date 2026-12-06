@@ -82,6 +82,8 @@ def main(argv=None) -> int:
     ap.add_argument("--data-300vw", default="")
     ap.add_argument("--frames", default="")
     ap.add_argument("--per-item", default="")
+    # cuda: the one card this process sees. In the campaign it runs under trainrun, in an aos run whose
+    # CUDA_VISIBLE_DEVICES is the round's card UUID (see config.py's device).
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--precision", default="fp32")
     ap.add_argument("--batch-size", type=int, default=0)
