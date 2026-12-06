@@ -111,7 +111,9 @@ def init(self, family=-1, type=-1, proto=-1, fileno=None):
     try:
         real_init(self, family, type, proto, fileno)
     except OSError as e:
-        note(family, type, f"refused {e.errno}")
+        # -1 is socket.socket's default: AF_INET, SOCK_STREAM. multiprocessing's SocketListener passes only the
+        # family, and suite2 logged its type as "15" (-1 & 0xF).
+        note(socket.AF_INET if family == -1 else family, socket.SOCK_STREAM if type == -1 else type, f"refused {e.errno}")
         raise
     if fileno is None:
         note(self.family, self.type, "opened")
