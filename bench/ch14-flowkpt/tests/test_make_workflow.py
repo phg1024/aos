@@ -103,6 +103,38 @@ class WorkflowTest(unittest.TestCase):
         finally:
             shutil.rmtree(d)
 
+    def test_render_refuses_what_landlock_cannot_confine(self):
+        """A read-only mount (or the state dir) strictly inside another granted root: aos on Linux refuses every run
+        of the round, while macOS's profile allows it. The e2e test once nested manifests in data; the node's layout
+        (VALUES, campaign.sh's) keeps them side by side."""
+        names = {"__ROUND_DIR__": "round-dir", "__CODE__": "code", "__MEMCAP__": "memcap", "__PYTHON__": "python",
+                 "__ENV__": "env", "__BASE_ENV__": "base-env", "__DINO__": "dino", "__DATA__": "data",
+                 "__MANIFESTS__": "manifests", "__BEST__": "best", "__PUBLIC__": "public", "__GPU_UUID__": "gpu"}
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        for arm in ("A", "B"):
+            t = os.path.join(d, f"t{arm}.json")
+            self.assertEqual(mw.main(["template", "--arm", arm, "--round-gpu-seconds", "1800",
+                                      "--agent-budget-seconds", "3600", "--out", t]), 0)
+
+            def render(**over):
+                values = dict(VALUES, **over)
+                args = ["render", t, "--out", os.path.join(d, "w.json")]
+                for p, n in names.items():
+                    args += ["--" + n, values[p]]
+                return mw.main(args)
+            self.assertEqual(render(), 0, arm)
+            for over, why in (({"__MANIFESTS__": "/s/data/train/manifests"}, "manifests in data"),
+                              ({"__BEST__": "/s/data/train/best"}, "best in data"),
+                              ({"__DINO__": "/s/envs/flowkpt/dino"}, "dino in the env"),
+                              ({"__ROUND_DIR__": "/s/data/train/rounds/01-1"}, "the round, and its state, in data")):
+                self.assertEqual(render(**over), 2, f"arm {arm}: {why}")
+        spec = {"agents": [{"id": "trainer", "capabilities": {"read_paths": ["/s/data", "/s/data/manifests"]},
+                            "mounts": [mw.mount("data", "/s/data", True), mw.mount("manifests", "/s/data/manifests", True)]}]}
+        self.assertEqual(mw.unconfinable(spec, "/s/r/state"),
+                         [f"agent trainer: read-only mount {os.path.realpath('/s/data/manifests')} lies inside granted "
+                          f"{os.path.realpath('/s/data')}, which Landlock cannot carve out"])
+
 
 if __name__ == "__main__":
     unittest.main()

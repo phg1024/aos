@@ -6,7 +6,7 @@
 #   job.sh <name> sizing               sizing/sizing.py on the card, under sizing/cardrun.py's NVML cap
 #   job.sh <name> campaign NAME ROUNDS campaign/campaign.sh for one arm's campaign (live or scripted), with the card resolved
 #   job.sh <name> preflight SET [CASE ...]  campaign/preflight.py: scripted rounds of both arms on the card (no key)
-#   job.sh <name> suite                the Ch 14 test suite on the flowkpt env, its CUDA tests on the job's card only
+#   job.sh <name> suite                the Ch 14 test suite (-v: skip reasons too) on the flowkpt env, its CUDA tests on the job's card only
 #   job.sh <name> unpack               node/unpack.py in a CPU job: the sha-checked archives into <scratch>/data
 #   job.sh <name> prep                 hidden/prep_300w.py in a CPU job: the IBUG check, then the 300-W tree
 #   job.sh <name> frames               hidden/place_frames.py --extract in a CPU job: every annotated 300-VW frame
@@ -68,6 +68,8 @@ resolve_card() {  # sets uuid and gpu_name
   [[ $uuid =~ ^GPU-[0-9A-Fa-f-]+$ ]] || { echo "job: bad card UUID: $uuid" >&2; exit 2; }
   # As Ch 13's node/health.sh: the card's name, spaces as underscores, contains AOS_GPU_NAME.
   [[ ${gpu_name// /_} == *"$AOS_GPU_NAME"* ]] || { echo "job: card is $gpu_name, want $AOS_GPU_NAME" >&2; exit 2; }
+  # One line in the job's log: what Ray gave, and what it resolved to.
+  echo "job: card: Ray's CUDA_VISIBLE_DEVICES=$dev -> $uuid ($gpu_name)" >&2
 }
 
 case $mode in
@@ -166,7 +168,7 @@ case $mode in
     # tests/cardpin.py: a CUDA test runs only on the card named by both, and confirms CUDA reports that UUID.
     cd "$ch14" || exit 2
     cmd=(env CUDA_VISIBLE_DEVICES="$uuid" AOS_TEST_GPU_UUID="$uuid" PYTHONDONTWRITEBYTECODE=1
-      timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -B -m unittest discover -s "$ch14/tests")
+      timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -B -m unittest discover -v -s "$ch14/tests")
     ;;
   unpack)
     (( $# == 0 )) || { echo "job: unpack takes no arguments" >&2; exit 2; }

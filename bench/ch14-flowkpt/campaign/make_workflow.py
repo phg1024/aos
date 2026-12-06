@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import re
 import sys
 
@@ -245,6 +246,48 @@ def render(text: str, values: dict) -> str:
     return text
 
 
+def _within(base: str, target: str) -> bool:
+    return target == base or target.startswith(base.rstrip("/") + "/")
+
+
+def unconfinable(spec: dict, state_dir: str) -> list:
+    """What aos on Linux would refuse to confine in this workflow: every run of that agent, before it starts.
+
+    For each agent, as aos derives a run's scopes (capability.RunScopes): its read scopes are its read_paths
+    where they overlap a mount, its write scopes its write_paths where they overlap a writable mount, and each
+    read-only mount is a root to keep unwritable. Landlock only adds rights, so a read-only mount or the hidden
+    state directory strictly inside another granted root cannot be carved out (sandbox_linux.go, checkABI), and
+    a read-only mount inside a writable one cannot be kept read-only. macOS's profile can express both, so a
+    round that passes on the Mac can still fail on the node: the e2e test once nested its manifests mount in its
+    data mount, and every run was refused. aos also counts its system read paths and the toolchain prefixes on
+    its PATH as granted; those are not known here, and aos still refuses on them."""
+    problems = []
+    for agent in spec.get("agents", []):
+        caps, mounts = agent.get("capabilities", {}), agent.get("mounts", [])
+        reads, writes, read_only = [], [], []
+        for m in mounts:
+            root = os.path.realpath(m["host_path"])
+            for scope in map(os.path.realpath, caps.get("read_paths", [])):
+                if _within(scope, root) or _within(root, scope):
+                    reads.append(root if _within(scope, root) else scope)
+            if m.get("read_only"):
+                read_only.append(root)
+                continue
+            for scope in map(os.path.realpath, caps.get("write_paths", [])):
+                if _within(scope, root) or _within(root, scope):
+                    writes.append(root if _within(scope, root) else scope)
+        name = agent.get("id", "?")
+        for denied, kind in [(r, "read-only mount") for r in read_only] + [(os.path.realpath(state_dir), "state dir")]:
+            for root in sorted(set(reads + writes)):
+                if root != denied and _within(root, denied):
+                    problems.append(f"agent {name}: {kind} {denied} lies inside granted {root}, which Landlock cannot carve out")
+        for denied in read_only:
+            for root in sorted(set(writes)):
+                if _within(root, denied) and root != denied:
+                    problems.append(f"agent {name}: read-only mount {denied} lies inside writable {root}")
+    return sorted(set(problems))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -271,7 +314,9 @@ def main(argv=None) -> int:
                                 "__ENV__": a.env, "__BASE_ENV__": a.base_env, "__DINO__": a.dino, "__DATA__": a.data,
                                 "__MANIFESTS__": a.manifests, "__BEST__": a.best, "__PUBLIC__": a.public,
                                 "__GPU_UUID__": a.gpu})
-            json.loads(text)
+            problems = unconfinable(json.loads(text), os.path.join(a.round_dir, "state"))
+            if problems:
+                raise ValueError("aos on Linux would refuse every run of this round:\n  " + "\n  ".join(problems))
     except (ValueError, OSError) as e:
         print(f"make_workflow: {e}", file=sys.stderr)
         return 2

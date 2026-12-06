@@ -183,9 +183,11 @@ class ScriptTest(unittest.TestCase):
             r = self.job("t1", "suite", CUDA_VISIBLE_DEVICES=dev, AOS_BIN="/x/aos")
             self.assertEqual(r.returncode, 0, r.stderr)
             for part in ("CUDA_VISIBLE_DEVICES=GPU-0123abcd-0000", "AOS_TEST_GPU_UUID=GPU-0123abcd-0000",
-                         "timeout --signal=TERM --kill-after=60 3600", "/envs/flowkpt/bin/python -B -m unittest discover -s",
+                         "timeout --signal=TERM --kill-after=60 3600", "/envs/flowkpt/bin/python -B -m unittest discover -v -s",
                          "/bench/ch14-flowkpt/tests"):
                 self.assertIn(part, r.stdout)
+            self.assertIn(f"job: card: Ray's CUDA_VISIBLE_DEVICES={dev} -> GPU-0123abcd-0000 (NVIDIA GeForce RTX 2080 Ti)",
+                          r.stderr)
         for dev in ("0,1", "GPU-0123abcd-0000,GPU-99999999-0000", ""):
             self.assertEqual(self.job("t1", "suite", CUDA_VISIBLE_DEVICES=dev, AOS_BIN="/x/aos").returncode, 2, dev)
         self.assertNotEqual(self.job("t1", "suite").returncode, 0, "needs AOS_BIN")

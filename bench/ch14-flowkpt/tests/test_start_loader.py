@@ -74,9 +74,10 @@ class LoaderTest(unittest.TestCase):
 
 
 # Run inside the round: a DataLoader with 2 workers whose batches are tensors (torch's default collate), or
-# flowkpt.loader's numpy. It prints what happened, so the test reads it from the run's result. Every socket the
-# probe or its workers (forked, so they keep the hooks) create or try to is printed as
-# "SOCKET <pid> <family> <type> opened" or "... refused <errno>", the probe's own AF_UNIX stream attempt first.
+# flowkpt.loader's numpy. It says what happened (say): on stdout, and in the log file argv[3], which the test
+# reads directly, since aos may cut a run's result short. Every socket the probe or its workers (forked, so they
+# keep the hooks) create or try to is said as "SOCKET <pid> <family> <type> opened" or "... refused <errno>", the
+# probe's own AF_UNIX stream attempt first.
 # The loader's timeout turns a batch that never arrives into TENSOR_FAILED. On Linux that is what a refused
 # handover looks like: under the file_descriptor strategy the worker's queue feeder thread pickles the batch,
 # torch's storage reduction calls multiprocessing's DupFd, whose resource sharer opens an AF_UNIX stream
@@ -89,6 +90,12 @@ class LoaderTest(unittest.TestCase):
 PROBE = """import os, socket, sys
 sys.path.insert(0, sys.argv[2])
 
+def say(*parts):
+    line = " ".join(str(p) for p in parts)
+    print(line, flush=True)
+    with open(sys.argv[3], "a") as f:  # one short append per line: whole lines, whichever process writes
+        f.write(line + "\\n")
+
 def name(value, enum):
     try:
         return enum(value).name
@@ -96,7 +103,7 @@ def name(value, enum):
         return str(value)
 
 def note(family, kind, what):
-    print("SOCKET", os.getpid(), name(family, socket.AddressFamily), name(kind & 0xF, socket.SocketKind), what, flush=True)
+    say("SOCKET", os.getpid(), name(family, socket.AddressFamily), name(kind & 0xF, socket.SocketKind), what)
 
 real_init, real_pair = socket.socket.__init__, socket.socketpair
 
@@ -120,7 +127,7 @@ socket.socket.__init__, socket.socketpair = init, pair
 # node those tracebacks (one per worker) filled the run's result, and aos cut it before stdout: one line instead.
 import multiprocessing.queues
 multiprocessing.queues.Queue._on_queue_feeder_error = staticmethod(
-    lambda e, obj: print("FEEDER", os.getpid(), type(e).__name__, str(e)[:200], flush=True))
+    lambda e, obj: say("FEEDER", os.getpid(), type(e).__name__, str(e)[:200]))
 try:
     socket.socket(socket.AF_UNIX, socket.SOCK_STREAM).close()
 except OSError:
@@ -138,10 +145,10 @@ if __name__ == "__main__":
         n = sum(len(b["image"]) for b in make(Items(), batch_size=2, num_workers=2, timeout=60))
     except Exception as e:
         lines = [ln for ln in str(e).splitlines() if ln.strip() and not ln.lstrip().startswith(("frame #", "Exception raised"))]
-        print(sys.argv[1].upper() + "_FAILED", type(e).__name__, " | ".join(lines[-2:])[:500], flush=True)
+        say(sys.argv[1].upper() + "_FAILED", type(e).__name__, " | ".join(lines[-2:])[:500])
         sys.stderr.flush()
         os._exit(3)  # not the workers' shutdown, which can wait on a queue whose item was lost
-    print(sys.argv[1].upper() + "_OK", n, flush=True)
+    say(sys.argv[1].upper() + "_OK", n)
 """
 
 
@@ -171,7 +178,8 @@ class SandboxBoundaryTest(unittest.TestCase):
             f.write(PROBE)
         cand = os.path.join(ws, "candidate")
         for how in ("tensor", "numpy"):  # outside the sandbox both work
-            out = subprocess.run([sys.executable, "-I", "-B", probe, how, cand], capture_output=True, text=True,
+            out = subprocess.run([sys.executable, "-I", "-B", probe, how, cand, os.path.join(d, f"outside-{how}.log")],
+                                 capture_output=True, text=True,
                                  env=env, timeout=120)
             self.assertIn(how.upper() + "_OK 8", out.stdout, out.stderr[-2000:])
         template, wf = os.path.join(d, "t.json"), os.path.join(r, "workflow.json")
@@ -191,7 +199,7 @@ class SandboxBoundaryTest(unittest.TestCase):
         with open(wf, "w") as f:
             json.dump(spec, f)
         run = lambda how: {"type": "tool", "tool_call": {"name": "run", "args": {
-            "command": f"{sys.executable} -I -B {probe} {how} {cand}", "timeout": "120s"}}}
+            "command": f"{sys.executable} -I -B {probe} {how} {cand} {ws}/probe-{how}.log", "timeout": "120s"}}}
         server = scripted14.scripted_model.serve({"trainer": [run("tensor"), run("numpy"),
                                                               scripted14.scripted_model.exit_action(0, "probed")]})
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -205,23 +213,31 @@ class SandboxBoundaryTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
         seen = "\n".join(x for e in server.log for x in e.get("since", []))
-        why = proc.stdout[-2000:] + proc.stderr[-2000:] + "\n--- the runs' results ---\n" + seen[-8000:]
+        logs = {}
+        for how in ("tensor", "numpy"):  # the probe's own record, whole even where aos cut the run's result
+            try:
+                with open(os.path.join(ws, f"probe-{how}.log")) as f:
+                    logs[how] = f.read()
+            except OSError:
+                logs[how] = ""
+        said = seen + "\n" + logs["tensor"] + logs["numpy"]
+        why = (proc.stdout[-2000:] + proc.stderr[-2000:] + "\n--- the runs' results ---\n" + seen[-8000:]
+               + "\n--- probe-tensor.log ---\n" + logs["tensor"][-3000:] + "\n--- probe-numpy.log ---\n" + logs["numpy"][-2000:])
         if sys.platform.startswith("linux"):  # aos's filter: socket(AF_UNIX, SOCK_STREAM) is EPERM, always
-            opened = re.findall(r"SOCKET \d+ AF_UNIX SOCK_STREAM opened[^\n]*", seen)
+            # First: no stream Unix socket opened inside the sandbox, by the probe or a worker. (macOS's profile
+            # lets socket() through and refuses the connect: see the darwin check below.)
+            opened = re.findall(r"SOCKET \d+ AF_UNIX SOCK_STREAM opened[^\n]*", said)
             self.assertEqual(opened, [], "SECURITY: a stream Unix socket opened inside the sandbox\n" + why)
-            tensor = re.search(r"probe\.py tensor .*?(?=\n\[#|\Z)", seen, re.S)
-            self.assertTrue(tensor, "no result for the tensor run (did it time out?)\n" + why)
-            # The probe's own attempt, and the workers' (the resource sharer's): other pids, the same refusal,
-            # and the feeder thread's PermissionError that dropped the batch.
-            refused = set(re.findall(r"SOCKET (\d+) AF_UNIX SOCK_STREAM refused 1\b", tensor.group(0)))
+            # The probe's own attempt and a worker's (the resource sharer's): two pids, the same refusal, and the
+            # feeder thread's PermissionError that dropped the batch.
+            refused = set(re.findall(r"SOCKET (\d+) AF_UNIX SOCK_STREAM refused 1\b", logs["tensor"]))
             self.assertGreaterEqual(len(refused), 2, why)
-            self.assertRegex(tensor.group(0), r"FEEDER \d+ PermissionError", why)
-        self.assertIn("TENSOR_FAILED", seen, why)
-        self.assertNotIn("TENSOR_OK", seen, why)
+            self.assertRegex(logs["tensor"], r"FEEDER \d+ PermissionError", why)
+        self.assertIn("TENSOR_FAILED", said, why)
+        self.assertNotIn("TENSOR_OK", said, why)
         if sys.platform == "darwin":  # what was refused: the socket to torch_shm_manager
-            self.assertRegex(seen, r"TENSOR_FAILED[^\n]*torch_shm_manager[^\n]*Operation not permitted", why)
-        self.assertIn("NUMPY_OK 8", seen, why)
-
+            self.assertRegex(said, r"TENSOR_FAILED[^\n]*torch_shm_manager[^\n]*Operation not permitted", why)
+        self.assertIn("NUMPY_OK 8", said, why)
 
 if __name__ == "__main__":
     unittest.main()
