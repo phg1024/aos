@@ -92,7 +92,9 @@ def run(cfg, encoder=None, stop_after_steps: int = 0) -> dict:
     scaler = precision.scaler(device, cfg.train.precision)
     step = epoch = pos = 0
     if cfg.train.resume:
-        ck = checkpoint.load(cfg.train.resume, map_location=device)
+        # On CPU: the model's and the optimizer's load_state_dict move their tensors to the device, and the RNG
+        # states must stay CPU ByteTensors. Mapped to cuda, torch.set_rng_state refused them (p6, p7).
+        ck = checkpoint.load(cfg.train.resume, map_location="cpu")
         if ck["manifests"] != manifests:
             raise ValueError(f"the checkpoint's manifests {ck['manifests']} are not this run's {manifests}")
         if ck["config"]["model"]["name"] != cfg.model.name:

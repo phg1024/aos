@@ -32,12 +32,17 @@ def rng_state() -> dict:
     return s
 
 
+def _cpu_bytes(t) -> torch.Tensor:
+    """torch's RNG setters take CPU ByteTensors only, the CUDA ones included; a state loaded onto a device is not."""
+    return torch.as_tensor(t).detach().to("cpu", torch.uint8)
+
+
 def set_rng_state(s: dict) -> None:
     random.setstate(s["python"])
     np.random.set_state(s["numpy"])
-    torch.set_rng_state(s["torch"])
+    torch.set_rng_state(_cpu_bytes(s["torch"]))
     if "cuda" in s and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(s["cuda"])
+        torch.cuda.set_rng_state_all([_cpu_bytes(t) for t in s["cuda"]])
 
 
 def save(path: str, *, model, optimizer, scheduler, scaler, step: int, epoch: int, batch_in_epoch: int,
@@ -54,6 +59,8 @@ def save(path: str, *, model, optimizer, scheduler, scaler, step: int, epoch: in
 
 
 def load(path: str, map_location="cpu") -> dict:
+    """The checkpoint, on CPU by default. A resume loads it there and lets load_state_dict move the model's and
+    the optimizer's tensors to the device: the RNG states must stay CPU tensors (set_rng_state)."""
     # The checkpoint holds RNG states and the config, not only tensors.
     state = torch.load(path, map_location=map_location, weights_only=False)
     if state.get("format") != FORMAT:

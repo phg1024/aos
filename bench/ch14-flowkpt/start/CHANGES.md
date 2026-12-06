@@ -122,6 +122,11 @@ Integrity checks:
     weights and optimizer state, and the same per-step losses, as the uninterrupted 6-step run.
   - Diffusion with dropout and fp16 matches the same way.
   - A resume with changed manifests is refused.
+  - A resume loads the checkpoint on CPU and restores the RNGs from CPU ByteTensors; load_state_dict moves the
+    model and optimizer state to the device. (Loaded straight onto cuda, `torch.set_rng_state` refused the CPU
+    RNG state, and every resume on the card failed: preflights p6 and p7.) `ResumeDeviceTest`: RNG states
+    loaded onto a device still restore; a resume loads on CPU; on a CUDA host, a run resumed on the card
+    continues with the uninterrupted run's losses.
 - `ModelsTest`: the models equal upstream's, parameter for parameter and output for output.
 
 ## 7. Speed options (sizing s1b decided: frames on, the feature cache off)

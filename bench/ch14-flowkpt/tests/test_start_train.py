@@ -159,6 +159,66 @@ class TrainTest(Base):
             train.run(self.cfg(train={"resume": cut["checkpoint"]}))
 
 
+class ResumeDeviceTest(Base):
+    """p6, p7: every resume on the card failed (TypeError: RNG state must be a torch.ByteTensor). train.run
+    loaded the checkpoint with map_location=cuda, which put the saved CPU RNG state on the card, and
+    torch.set_rng_state takes CPU ByteTensors only. TrainTest's exact resume ran on CPU, where that never shows."""
+
+    lines, state = TrainTest.lines, TrainTest.state
+
+    def device_for_the_load(self):
+        if torch.cuda.is_available():
+            return "cuda"
+        if torch.backends.mps.is_available():
+            return "mps"
+        self.skipTest("no device but the CPU to load an RNG state onto")
+
+    def test_rng_states_loaded_onto_a_device_still_restore(self):
+        dev = self.device_for_the_load()
+        cut = train.run(self.cfg(), stop_after_steps=2)
+        ck = checkpoint.load(cut["checkpoint"], map_location=dev)
+        self.assertEqual(ck["rng"]["torch"].device.type, dev, "the load the resume used to do")
+        with self.assertRaises(TypeError):
+            torch.set_rng_state(ck["rng"]["torch"])
+        checkpoint.set_rng_state(ck["rng"])
+        self.assertTrue(torch.equal(torch.get_rng_state(), checkpoint.load(cut["checkpoint"])["rng"]["torch"]))
+
+    def test_a_resume_loads_on_cpu(self):
+        cut = train.run(self.cfg(), stop_after_steps=2)
+        seen = []
+        real = checkpoint.load
+
+        def spy(path, map_location="cpu"):
+            seen.append(str(map_location))
+            return real(path, map_location=map_location)
+        checkpoint.load = spy
+        try:
+            done = train.run(self.cfg(run_dir=os.path.join(self.dir, "rest"), train={"resume": cut["checkpoint"]}))
+        finally:
+            checkpoint.load = real
+        self.assertEqual((seen, done["step"]), (["cpu"], 6))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "a CUDA card (the node's)")
+    def test_a_resume_on_the_card_continues_the_run(self):
+        """On the card, bit-identity is not promised (CUDA's kernels need not be deterministic), so the resumed
+        run's losses must equal the uninterrupted run's to float tolerance, and its weights likewise."""
+        over = {"device": "cuda"}
+        whole_cfg = self.cfg(run_dir=os.path.join(self.dir, "cuda-whole"), **over)
+        whole = train.run(whole_cfg)
+        part = self.cfg(run_dir=os.path.join(self.dir, "cuda-part"), **over)
+        cut = train.run(part, stop_after_steps=3)
+        done = train.run(self.cfg(run_dir=part.run_dir, train={"resume": cut["checkpoint"]}, **over))
+        self.assertEqual((whole["step"], done["step"]), (6, 6))
+        loss = lambda d: dict((r["step"], r["loss"]) for r in self.lines(d) if "loss" in r)
+        a, b = loss(whole_cfg.run_dir), loss(part.run_dir)
+        self.assertEqual(sorted(a), sorted(b))
+        for k in a:
+            self.assertAlmostEqual(a[k], b[k], places=4, msg=k)
+        ma, mb = self.state(whole["checkpoint"])[0], self.state(done["checkpoint"])[0]
+        for k in ma:
+            self.assertTrue(torch.allclose(ma[k].float(), mb[k].float(), rtol=1e-4, atol=1e-5), k)
+
+
 class EvaluateTest(Base):
     def setUp(self):
         super().setUp()
