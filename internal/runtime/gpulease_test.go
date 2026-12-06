@@ -14,10 +14,12 @@ import (
 )
 
 // A process whose set has gpu_requires_lease runs on its card only under its own
-// lease on gpu:<UUID>, through the runtime's lease manager: refused and logged with
-// none, refused while another process holds it, refused when the lease ends before
-// the run's timeout, and run once acquire_lease has it. The run is unconfined, so
-// the command can run without a card here.
+// lease on gpu:<UUID>, through the runtime's lease manager. The run here is
+// unconfined, so the command can run without a card, and nothing could keep an
+// unconfined command off the card: refused and logged with no lease, refused while
+// another process holds it, refused when the lease ends before the run's timeout,
+// and run once acquire_lease has it. (A confined run without a lease runs without
+// the card instead: tools' TestGPULeaseGateOnRun.)
 func TestGPURequiresLeaseGatesRunThroughTheLeaseManager(t *testing.T) {
 	f := newFenceFixture(t)
 	spawn := func() kernel.Process {
@@ -40,7 +42,7 @@ func TestGPURequiresLeaseGatesRunThroughTheLeaseManager(t *testing.T) {
 	// No lease: refused before the command, and logged as a denial.
 	first := spawn()
 	result := f.run(t, first, train("30"))
-	if errs := toolErrors(result); len(errs) != 1 || !strings.Contains(errs[0], `holds no lease on "gpu:GPU-test"; acquire_lease it first`) {
+	if errs := toolErrors(result); len(errs) != 1 || !strings.Contains(errs[0], `no live lease on gpu:GPU-test: this process holds none; for a run on the card, acquire_lease it first`) {
 		t.Fatalf("no lease: %q", errs)
 	}
 	if _, err := os.Stat(marker); err == nil {

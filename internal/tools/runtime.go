@@ -69,6 +69,9 @@ type Request struct {
 	// has left. The agent runtime answers it from its lease manager. Nil
 	// refuses every gated run.
 	LeaseHeld func(resource string) (owner string, left time.Duration, err error)
+	// gpuWithheld is set by run when gpu_requires_lease kept the cards from
+	// this run: why (gpuLeaseMissing).
+	gpuWithheld string
 }
 
 type Result struct {
@@ -98,6 +101,9 @@ type Runtime struct {
 	// sandbox.Command. Tests replace it to simulate a platform without a
 	// sandbox.
 	Confine func(ctx context.Context, policy sandbox.Policy, dir, command string) (*exec.Cmd, error)
+	// ResolveGPUs turns allow_gpu's UUIDs into device files for run; nil means
+	// sandbox.ResolveGPUs. Tests replace it to stand in for a card.
+	ResolveGPUs func(uuids []string) ([]string, error)
 	// ScratchRoot holds each process's run scratch directory; empty means
 	// a temporary directory made on first use.
 	ScratchRoot string
@@ -456,8 +462,13 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		if clamped {
 			timeout = bound
 		}
-		if err := gpuLeaseDenied(req, timeout); err != nil {
-			return Result{}, err
+		if missing := gpuLeaseMissing(req, timeout); missing != "" {
+			if req.CapabilitySet.UnconfinedRun {
+				// Nothing keeps an unconfined command off the card.
+				return Result{}, fmt.Errorf("%w: %s; an unconfined run cannot be kept off the card", ErrGPULeaseRequired, missing)
+			}
+			req.CapabilitySet.AllowGPU = nil
+			req.gpuWithheld = missing
 		}
 		cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
@@ -509,6 +520,9 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		}
 		if clamped {
 			output["timeout_clamped"] = "true"
+		}
+		if req.gpuWithheld != "" {
+			output["gpu"] = "ran without the card: " + req.gpuWithheld
 		}
 		if leftRunning {
 			output["background"] = "killed: a run call's processes end when it returns; run long commands in the foreground with a timeout"

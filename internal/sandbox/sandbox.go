@@ -45,6 +45,10 @@ type Policy struct {
 	// not stumble on a card it may not open. It is a convenience and no boundary:
 	// the command can change it. Devices is the boundary.
 	VisibleGPUs []string
+	// GPUWithheld, when set, says why a command that could have had cards has
+	// none (no lease on them): it gets CUDA_VISIBLE_DEVICES empty, so CUDA sees no
+	// card, and the reason as AOS_GPU_WITHHELD.
+	GPUWithheld string
 	// Temp is a writable scratch directory for this process only; the
 	// command gets it as TMPDIR, and toolchain caches are pointed there.
 	Temp string
@@ -174,6 +178,10 @@ func (p Policy) Environment(base []string) []string {
 	if len(p.VisibleGPUs) > 0 {
 		overrides["CUDA_VISIBLE_DEVICES"] = strings.Join(p.VisibleGPUs, ",")
 	}
+	if p.GPUWithheld != "" {
+		overrides["CUDA_VISIBLE_DEVICES"] = ""
+		overrides["AOS_GPU_WITHHELD"] = p.GPUWithheld
+	}
 	var env []string
 	for _, entry := range base {
 		name, _, _ := strings.Cut(entry, "=")
@@ -185,6 +193,9 @@ func (p Policy) Environment(base []string) []string {
 		if value != "" {
 			env = append(env, name+"="+value)
 		}
+	}
+	if p.GPUWithheld != "" {
+		env = append(env, "CUDA_VISIBLE_DEVICES=") // set and empty: no card, whatever the caller's said
 	}
 	return env
 }

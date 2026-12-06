@@ -44,10 +44,11 @@ type Set struct {
 	// send plain bytes. macOS keeps semaphores and segments outside the file
 	// system and allows them anyway, so there it changes nothing.
 	AllowSharedMemory bool `json:"allow_shm,omitempty"`
-	// GPURequiresLease ties AllowGPU to leases: a run that would open the cards is
-	// refused unless the process holds a live lease on "gpu:<UUID>" for each of
-	// them, lasting at least as long as the run's timeout. It is a restriction,
-	// so a child keeps it whenever its parent has it.
+	// GPURequiresLease ties AllowGPU to leases: a run has the cards only if the
+	// process holds a live lease on "gpu:<UUID>" for each of them, lasting at least
+	// as long as the run's timeout. A confined run without one runs without the
+	// cards, and its result says so; an unconfined one is refused. It is a
+	// restriction, so a child keeps it whenever its parent has it.
 	GPURequiresLease bool `json:"gpu_requires_lease,omitempty"`
 	// MaxRunSeconds bounds the timeout of a run command; 0 means
 	// DefaultMaxRunSeconds.

@@ -46,41 +46,49 @@ func (r *Runtime) runCommand(ctx context.Context, req Request, command string) (
 }
 
 // ErrGPULeaseRequired means run was refused: its process's set has
-// gpu_requires_lease, and it does not hold a lease on every card it would open
-// for as long as the run may take.
+// gpu_requires_lease and unconfined_run, and it does not hold a lease on every
+// card for as long as the run may take. A confined run is never refused for
+// that: it runs without the card (gpuLeaseMissing).
 var ErrGPULeaseRequired = errors.New("run refused: gpu_requires_lease needs a lease on each allowed GPU")
+
+// GPUWithheldEnv names, in the environment of a run that went without the card,
+// why: a tool that needs the card (Ch 14's trainrun) can say so when it fails.
+const GPUWithheldEnv = "AOS_GPU_WITHHELD"
 
 // GPUResource is the lease resource that stands for the card with this UUID.
 func GPUResource(uuid string) string {
 	return "gpu:" + uuid
 }
 
-// gpuLeaseDenied is why a run that may take timeout may not open its GPUs, or
-// nil. Only a set with GPURequiresLease and AllowGPU is gated, confined or not:
-// such a run needs, for each card in AllowGPU, a live lease on GPUResource held by
-// its own process, with at least timeout left, so the lease outlasts the run.
-func gpuLeaseDenied(req Request, timeout time.Duration) error {
+// gpuLeaseMissing is why a run that may take timeout may not have its GPUs, or
+// "". Only a set with GPURequiresLease and AllowGPU is gated: such a run has the
+// cards only if, for each card in AllowGPU, its own process holds a live lease on
+// GPUResource with at least timeout left, so the lease outlasts the run. The lease
+// gates the device, not the run: a confined run without it goes ahead without the
+// cards (no device file, no CUDA_VISIBLE_DEVICES, the socket filter of a run with
+// no devices), so a copy or a listing needs no lease.
+func gpuLeaseMissing(req Request, timeout time.Duration) string {
 	if !req.CapabilitySet.GPURequiresLease || len(req.CapabilitySet.AllowGPU) == 0 {
-		return nil
+		return ""
 	}
 	for _, uuid := range req.CapabilitySet.AllowGPU {
 		resource := GPUResource(uuid)
 		if req.LeaseHeld == nil {
-			return fmt.Errorf("%w: no lease manager can say who holds %q", ErrGPULeaseRequired, resource)
+			return fmt.Sprintf("no live lease on %s: no lease manager can say who holds it", resource)
 		}
 		owner, left, err := req.LeaseHeld(resource)
 		switch {
 		case err != nil:
-			return fmt.Errorf("%w: reading the lease on %q: %v", ErrGPULeaseRequired, resource, err)
+			return fmt.Sprintf("no live lease on %s: reading the lease failed: %v", resource, err)
 		case owner == "":
-			return fmt.Errorf("%w: this process holds no lease on %q; acquire_lease it first, with a ttl longer than the run's timeout of %s", ErrGPULeaseRequired, resource, timeout)
+			return fmt.Sprintf("no live lease on %s: this process holds none; for a run on the card, acquire_lease it first, with a ttl longer than the run's timeout of %s", resource, timeout)
 		case owner != req.PID:
-			return fmt.Errorf("%w: %q is held by %s, not this process; wait for its release, then acquire_lease it", ErrGPULeaseRequired, resource, owner)
+			return fmt.Sprintf("no live lease on %s: it is held by %s, not this process; wait for its release, then acquire_lease it", resource, owner)
 		case left < timeout:
-			return fmt.Errorf("%w: this process's lease on %q has %s left, less than the run's timeout of %s; acquire_lease it again with a longer ttl, or shorten the timeout", ErrGPULeaseRequired, resource, left.Round(time.Second), timeout)
+			return fmt.Sprintf("no live lease on %s for this run: this process's lease has %s left, less than the run's timeout of %s; acquire_lease it again with a longer ttl, or shorten the timeout", resource, left.Round(time.Second), timeout)
 		}
 	}
-	return nil
+	return ""
 }
 
 // runPolicy is what a confined run of req's process may touch: its read
@@ -95,7 +103,11 @@ func (r *Runtime) runPolicy(req Request) (sandbox.Policy, error) {
 	}
 	var devices []string
 	if len(req.CapabilitySet.AllowGPU) > 0 {
-		if devices, err = sandbox.ResolveGPUs(req.CapabilitySet.AllowGPU); err != nil {
+		resolve := r.ResolveGPUs
+		if resolve == nil {
+			resolve = sandbox.ResolveGPUs
+		}
+		if devices, err = resolve(req.CapabilitySet.AllowGPU); err != nil {
 			return sandbox.Policy{}, err
 		}
 	}
@@ -112,6 +124,7 @@ func (r *Runtime) runPolicy(req Request) (sandbox.Policy, error) {
 		SharedMemory: req.CapabilitySet.AllowSharedMemory,
 		Devices:      devices,
 		VisibleGPUs:  req.CapabilitySet.AllowGPU,
+		GPUWithheld:  req.gpuWithheld,
 		Temp:         temp,
 	}, nil
 }
