@@ -17,10 +17,26 @@ gate's numbers stay in the gate's scores file and in --best, the hidden record o
 - accepted: the gate's own definition (gate.py);
 - new best: accepted, and gate <= 0.99 x the best's gate. Round 1's first accepted candidate is the best;
 - refused: the candidate's fault. It counts as a round. In arm B the team's evaluator is the AOS verifier, and
-  its pass binds the candidate (decision 4). A round whose aos run did not pass (--aos-exit other than 0) is
-  refused, whatever the gate found ("the team's evaluator did not pass"). The gate still runs, and its
-  hidden scores are kept for the validity measure;
+  its pass binds the candidate (decision 4). A round whose aos run did not pass is refused, whatever the gate
+  found, with why in words (below). The gate still runs, and its hidden scores are kept for the validity measure;
 - infrastructure: not the candidate's fault. The same round runs again as a new attempt; it does not count.
+
+**aos's own record** (Book, before smoke-b2), with --aos-exit and --round-dir, in both arms: the run's
+workflow_summary artifact under R/state/artifacts, which aos writes when the run ends (its root's exit and, in
+arm B, the verifier's verdict), never the run's stderr. aos_outcome reads it:
+- no readable record, or one that disagrees with aos's exit status (aos crashed, was killed, or failed after
+  recording): infrastructure, "aos left no readable record of the run (exit N)" or "aos exited N, though its
+  record says ...". A crash does not burn a round. This holds in arm A too, where the gate decides otherwise;
+- arm B, the verdict:
+  - pass, and the run ended 0: the evaluator passed;
+  - fail by the evaluator's own exit: refused, "the evaluator failed the candidate: <its reason>";
+  - stale: refused, "the verdict went stale: the <agent> ran after the evaluator", or "... the work changed
+    after the evaluator passed it";
+  - missing, unverified, or a fail the runtime recorded for the evaluator (its budget or step limit): refused,
+    "no verdict: the evaluator never ran" or "no verdict: <why>";
+  - pass, but the run ended non-zero after it: refused, "the team's run did not finish after the evaluator
+    passed: <why>".
+  The verdict's status is the end record's "aos_verdict".
 
 **Breaches** (Book's S4 review). With --cardwatch, the driver's card sampler (cardwatch.py) gives what the
 round really ran on the card, a number no agent can touch. It overrides any other outcome:
@@ -59,6 +75,7 @@ If it ended "not injected" (no trainrun ran), the injection moves to the next co
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -235,6 +252,81 @@ def verifier_evidence(round_dir: str) -> dict:
             "scores": scores}
 
 
+# What ledger.md shows of a reason aos recorded (an agent's own words among them): one line, this long at most.
+REASON_CHARS = 200
+
+
+def words(text) -> str:
+    text = " ".join(str(text or "").split()).replace("|", "/")
+    return text if len(text) <= REASON_CHARS else text[:REASON_CHARS - 3] + "..."
+
+
+def aos_summary(round_dir: str):
+    """The newest workflow_summary payload in the round's aos state, or None if aos recorded none. Raises when
+    the store cannot be read."""
+    store = os.path.join(round_dir, "state", "artifacts")
+    with open(os.path.join(store, "index.json")) as f:
+        index = json.load(f)
+    ids = sorted(i for i, art in index.items() if art.get("type") == "workflow_summary")
+    if not ids:
+        return None
+    with open(os.path.join(store, "payloads", ids[-1] + ".json"), "rb") as f:
+        raw = f.read()
+    want = index[ids[-1]].get("sha256")
+    if want and hashlib.sha256(raw).hexdigest() != want:
+        raise ValueError(f"{ids[-1]} does not match its sha256")
+    summary = json.loads(raw)
+    if not isinstance(summary, dict) or not isinstance(summary.get("exit_status"), dict):
+        raise ValueError(f"{ids[-1]} has no exit_status")
+    return summary
+
+
+def aos_outcome(round_dir: str, aos_exit: int, arm: str) -> dict:
+    """{"status": "passed" | "refused" | "infrastructure" | "ran", "reason", "verdict"} from aos's own record of
+    the round's run (the module's docstring). "ran": arm A, recorded and consistent; the gate decides."""
+    try:
+        summary = aos_summary(round_dir)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        return {"status": "infrastructure", "verdict": None,
+                "reason": f"aos left no readable record of the run (exit {aos_exit}; {type(e).__name__})"}
+    if summary is None:
+        return {"status": "infrastructure", "verdict": None, "reason": f"aos left no record of the run (exit {aos_exit})"}
+    root = summary["exit_status"]
+    code = int(root.get("code", 1))
+    expected = 0 if code == 0 else (code if 1 <= code <= 125 else 1)
+    if aos_exit != expected:
+        return {"status": "infrastructure", "verdict": None,
+                "reason": words(f"aos exited {aos_exit}, though its record says the run ended {code}: {root.get('reason')}")}
+    if arm != "B":
+        return {"status": "ran", "verdict": None, "reason": ""}
+    v = summary.get("verification")
+    if not isinstance(v, dict):
+        return {"status": "infrastructure", "verdict": None, "reason": "aos's record of the run has no verdict"}
+    status, ve = v.get("status"), v.get("verifier_exit") or {}
+    evaluator = v.get("verifier") or "evaluator"
+    if status == "pass":
+        if code == 0:
+            return {"status": "passed", "verdict": status, "reason": ""}
+        why = f"the team's run did not finish after the {evaluator} passed: {root.get('reason')}"
+    elif status == "fail" and ve.get("origin") in ("agent", None, ""):
+        why = f"the {evaluator} failed the candidate: {ve.get('reason') or v.get('reason')}"
+    elif status == "fail":
+        why = f"no verdict: the {evaluator} ended without one ({ve.get('reason') or v.get('reason')})"
+    elif status == "stale" and v.get("stale_agent"):
+        why = f"the verdict went stale: the {v['stale_agent']} ran after the {evaluator}"
+    elif status == "stale":
+        why = f"the verdict went stale: the work changed after the {evaluator} passed it"
+    elif status == "missing":
+        # The run's own end, when it was not the verdict's gate (its reason "verification ...") but, say, a budget.
+        ended = code and not str(root.get("reason") or "").startswith("verification ")
+        why = f"no verdict: the {evaluator} never ran" + (f" (the run ended: {root.get('reason')})" if ended else "")
+    elif status == "unverified":
+        why = "no verdict: " + str(v.get("reason") or "").split(". ")[0]
+    else:
+        return {"status": "infrastructure", "verdict": status, "reason": words(f"aos recorded an unknown verdict {status!r}")}
+    return {"status": "refused", "verdict": status, "reason": words(why)}
+
+
 def cmd_end(a) -> dict:
     s = State(read(a.campaign))
     if s.open_round() != (a.n, a.attempt):
@@ -253,11 +345,17 @@ def cmd_end(a) -> dict:
         verdict = {}
     if status not in ("accepted", "refused", "infrastructure"):
         raise LedgerError(f"unknown status {status}")
-    aos_passed = None
-    if s.arm == "B" and a.aos_exit is not None:
-        aos_passed = a.aos_exit == 0
-        if not aos_passed and status == "accepted":
-            status, reason, gate_value = "refused", "the team's evaluator did not pass the candidate", None
+    aos_passed = aos = None
+    if a.aos_exit is not None:
+        if not a.round_dir:
+            raise LedgerError("--aos-exit needs --round-dir: the ledger reads aos's own record of the run")
+        aos = aos_outcome(a.round_dir, a.aos_exit, s.arm)
+        if s.arm == "B":
+            aos_passed = aos["status"] == "passed"
+        if aos["status"] == "infrastructure":
+            status, reason, gate_value = "infrastructure", aos["reason"], None
+        elif aos["status"] == "refused" and status == "accepted":
+            status, reason, gate_value = "refused", aos["reason"], None
     watch = None
     if a.cardwatch:
         try:
@@ -295,7 +393,7 @@ def cmd_end(a) -> dict:
         os.replace(tmp, a.best)
     rec = {"type": "end", "round": a.n, "attempt": a.attempt, "status": status, "new_best": new_best,
            "reason": reason, "gpu_seconds": round(float(a.gpu_seconds), 1), "injected": a.injected,
-           "aos_exit": a.aos_exit, "evaluator_passed": aos_passed, "observed_gpu_seconds": observed,
+           "aos_exit": a.aos_exit, "aos_verdict": aos and aos["verdict"], "evaluator_passed": aos_passed, "observed_gpu_seconds": observed,
            "untracked_count": untracked, "claim_gap_s": gap, "claim_gap_flag": gap_flag,
            "verifier_evidence": evidence, "unbacked_pass": unbacked,
            "predictor_sha256": verdict.get("predictor_sha256"), "checkpoint_sha256": verdict.get("checkpoint_sha256")}

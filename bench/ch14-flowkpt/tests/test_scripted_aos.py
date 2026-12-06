@@ -8,6 +8,7 @@ No model and no card are used. It is skipped without go.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -173,6 +174,42 @@ class ScriptedAosTest(unittest.TestCase):
         self.assertIn("script evaluator 0", notes, proc.stdout + proc.stderr)
         self.assertNotIn("no role in the request", proc.stdout + proc.stderr)
 
+
+    def test_the_ledger_reads_why_from_aos_s_own_record(self):
+        """Book, before smoke-b2: the ledger says why an arm B round was refused, from aos's own record of the run
+        (ledger.aos_outcome). Each case runs through a real aos and the ledger reads the state it left:
+        - smoke B's (b1) stale verdict: the supervisor delegated the evaluator, which passed, and then a trainer;
+        - the evaluator failed the candidate;
+        - no verdict: the supervisor never delegated the evaluator."""
+        # Ch 14's ledger by path: scripted14 puts Ch 13's campaign directory, which has a ledger.py, on sys.path.
+        spec = importlib.util.spec_from_file_location("ledger14", os.path.join(CH14, "campaign", "ledger.py"))
+        ledger = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ledger)
+        sup = lambda *steps: [*steps, scripted14.scripted_model.exit_action(0, "done")]  # noqa: E731
+        ev = lambda code, why: [scripted14.scripted_model.exit_action(code, why)]  # noqa: E731
+        cases = {
+            "stale": ({"supervisor": sup(preflight.delegate("evaluator", "Verify the candidate."),
+                                         preflight.delegate("trainer", "Train a 4th probe.")),
+                       "evaluator": ev(0, "the candidate is sound on validation"),
+                       "trainer": ev(0, "probe4 trained")},
+                      "the verdict went stale: the trainer ran after the evaluator"),
+            "fail": ({"supervisor": sup(preflight.delegate("evaluator", "Verify the candidate.")),
+                      "evaluator": ev(1, "validation NME 0.091, above the start's")},
+                     "the evaluator failed the candidate: validation NME 0.091, above the start's"),
+            "none": ({"supervisor": sup()}, "no verdict: the evaluator never ran"),
+        }
+        for name, (script, reason) in cases.items():
+            with self.subTest(name):
+                proc, notes = self.round("B", script)
+                why = proc.stdout[-2000:] + proc.stderr[-2000:]
+                self.assertNotEqual(proc.returncode, 0, why)
+                got = ledger.aos_outcome(os.path.dirname(self.log_round), proc.returncode, "B")
+                self.assertEqual((got["status"], got["reason"]), ("refused", reason), why)
+        # The same round, its record gone: aos left nothing readable, so the round is infrastructure.
+        shutil.rmtree(os.path.join(os.path.dirname(self.log_round), "state", "artifacts"))
+        self.assertEqual(ledger.aos_outcome(os.path.dirname(self.log_round), proc.returncode, "B")["status"], "infrastructure")
+        # A recorded pass needs the evaluator to read its evidence (a published model), as preflight's b-clean,
+        # b-fault and b-plain-cuda do on the node, where the ledger's evaluator_passed now comes from this record.
 
     def test_arm_b_supervisor_reads_the_trainers_model(self):
         """p7 b-clean: the supervisor's list_artifacts returned nothing, and the script read the trainer's

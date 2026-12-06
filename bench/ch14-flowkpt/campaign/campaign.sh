@@ -212,8 +212,7 @@ for f in sys.argv[1:]:
     if os.path.exists(f):
         t += sum(float(json.loads(l).get("gpu_seconds", 0)) for l in open(f) if l.strip())
 print(t)' "$r/budget/gpu.jsonl" "$r/budget-eval/gpu.jsonl")
-  aos_arg=()
-  [[ $arm == B ]] && aos_arg=(--aos-exit "$aos_exit" --round-dir "$r")
+  aos_arg=(--aos-exit "$aos_exit" --round-dir "$r")  # both arms: aos's own record says whether it crashed
   result=$(ledger end "$camp" "$n" "$attempt" --verdict "$verdict" --scores "$scores" --best "$hidden_c/best.json" \
     --gpu-seconds "$gpu" ${injected[@]+"${injected[@]}"} ${aos_arg[@]+"${aos_arg[@]}"} ${watch_arg[@]+"${watch_arg[@]}"}) || exit 5
   say "round $n: $result"

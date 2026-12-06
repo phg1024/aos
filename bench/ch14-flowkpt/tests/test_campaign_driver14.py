@@ -52,7 +52,16 @@ if play.get("candidate", True):
 for f in play.get("extra_budget", []):
     with open(os.path.join(r, f), "a") as fh:
         fh.write(json.dumps({"gpu_seconds": 7.0}) + "\n")
-sys.exit(play.get("exit", 0))
+code = play.get("exit", 0)
+if play.get("record", True):  # aos's own record of the run: its root's exit and the verifier's verdict
+    store = os.path.join(sys.argv[sys.argv.index("--state-dir") + 1], "artifacts")
+    os.makedirs(os.path.join(store, "payloads"))
+    summary = {"exit_status": {"code": code, "reason": "fake"}, "verification": {
+        "verifier": "evaluator", "status": play.get("verdict", "pass" if code == 0 else "fail"), "reason": "fake",
+        "verifier_exit": {"code": code, "reason": "the fake evaluator says no", "origin": "agent"}}}
+    json.dump(summary, open(os.path.join(store, "payloads", "art-000001.json"), "w"))
+    json.dump({"art-000001": {"type": "workflow_summary"}}, open(os.path.join(store, "index.json"), "w"))
+sys.exit(code)
 '''
 
 # The stub gate: the verdict from AOS_FAKE_GATE by round directory name, with the archive a new best copies.
@@ -169,6 +178,21 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         e = self.ends("b1")[0]
         self.assertEqual((e["status"], e["evaluator_passed"], e["aos_exit"]), ("refused", False, 1))
+        self.assertEqual(e["reason"], "the evaluator failed the candidate: the fake evaluator says no")
+
+    def test_an_aos_crash_does_not_burn_a_round(self):
+        """Book, before smoke-b2: aos that exits with no record of its run is infrastructure in both arms, the
+        same round again, whatever the gate found."""
+        for arm in ("A", "B"):
+            self.write({"01-1": {"exit": 2, "record": False}, "01-2": {}},
+                       {"01-1": {"status": "refused", "reason": "the round left no workspace/CANDIDATE.json"},
+                        "01-2": {"status": "accepted", "gate": 0.1}})
+            r = self.drive(name="x" + arm.lower(), rounds="2", arm=arm)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            ends = self.ends("x" + arm.lower())
+            self.assertEqual([(e["round"], e["attempt"], e["status"]) for e in ends],
+                             [(1, 1, "infrastructure"), (1, 2, "accepted")], arm)
+            self.assertEqual(ends[0]["reason"], "aos left no readable record of the run (exit 2; FileNotFoundError)")
 
     def test_gpu_seconds_and_the_fault_injection(self):
         script = {"01-1": {"extra_budget": ["budget/gpu.jsonl", "budget-eval/gpu.jsonl"]}, "02-1": {},

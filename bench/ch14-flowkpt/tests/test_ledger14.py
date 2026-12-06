@@ -12,6 +12,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "campaign"))
 
+import aosrecord  # noqa: E402
 import ledger  # noqa: E402
 
 
@@ -134,14 +135,18 @@ class LedgerTest(unittest.TestCase):
             json.dump({"status": "accepted", "reason": "", "predictor_sha256": "p", "checkpoint_sha256": "k"}, f)
         with open(sc, "w") as f:
             json.dump({"gate": 0.05}, f)
+        r = os.path.join(self.dir, "round")
+        aosrecord.write(r, 1, aosrecord.verdict("stale", "verdict stale; trainer (pid-000007) ran after verifier pid-000006",
+                                                stale_agent="trainer", stale_pid="pid-000007"))
         ledger.main(["end", self.c, "1", "1", "--verdict", v, "--scores", sc, "--best", self.best, "--gpu-seconds", "10",
-                     "--aos-exit", "1"])
+                     "--aos-exit", "1", "--round-dir", r])
         st = ledger.State(ledger.read(self.c))
         e = st.ends[-1]
         self.assertEqual((e["status"], e["new_best"], e["evaluator_passed"]), ("refused", False, False))
+        self.assertEqual((e["reason"], e["aos_verdict"]), ("the verdict went stale: the trainer ran after the evaluator", "stale"))
         self.assertFalse(os.path.exists(self.best))
-        # Any aos exit but 0 (a failed check, or arm B's smoke's "verdict stale" after a 4th trainer run) is the
-        # team's refusal: a counted round, the next round next, never an infrastructure attempt.
+        # A verdict aos recorded and did not pass (here arm B's smoke's "verdict stale" after a 4th trainer run) is
+        # the team's refusal: a counted round, the next round next, never an infrastructure attempt.
         self.assertEqual((len(st.counted()), st.next_round()), (1, (2, 1)))
         self.assertNotEqual(e["status"], "infrastructure")
 
@@ -163,6 +168,8 @@ class LedgerTest(unittest.TestCase):
                 json.dump({"status": status}, f)
 
         def end(aos_exit, n):
+            aosrecord.write(r, aos_exit, aosrecord.PASS if aos_exit == 0 else aosrecord.verdict(
+                "fail", "verifier failed", verifier_exit={"code": 1, "reason": "NME too high", "origin": "agent"}))
             ledger.main(["start", self.c, str(n), "1"])
             v, sc = os.path.join(self.dir, f"v{n}.json"), os.path.join(self.dir, f"s{n}.json")
             with open(v, "w") as f:
@@ -194,6 +201,84 @@ class LedgerTest(unittest.TestCase):
             md = f.read()
         self.assertNotIn("0.0412", md)
         self.assertNotIn("unbacked", md)
+
+    def test_aos_record_says_why(self):
+        """Book, before smoke-b2: why an arm B round was refused, from aos's own record of the run (its
+        workflow_summary artifact), in words in ledger.md. The evaluator failed, the verdict went stale, or there
+        was no verdict: counted refusals. No readable record, or one aos's exit contradicts: infrastructure."""
+        fail = aosrecord.verdict("fail", "verifier pid-000006 failed",
+                                 verifier_exit={"code": 1, "reason": "NME 0.091 on validation | too high", "origin": "agent"})
+        budget = aosrecord.verdict("fail", "verifier pid-000006 failed", verifier_exit={
+            "code": 1, "reason": "strict time budget of run spent: 3600s", "origin": "runtime"})
+        stale_hash = aosrecord.verdict("stale", "verdict stale; the work changed after verifier pid-000006 passed it "
+                                                "(hash 0123456789ab at its exit, ba9876543210 now)")
+        unverified = aosrecord.verdict("unverified", "verifier pid-000006 exited 0, and no hash of the work was recorded "
+                                                     "at its exit. This says nothing about the work")
+        infra = [
+            (1, None, "infrastructure", "aos left no readable record of the run (exit 1; FileNotFoundError)"),
+            (137, None, "infrastructure", "aos left no readable record of the run (exit 137; FileNotFoundError)"),
+            (1, (0, aosrecord.PASS), "infrastructure", "aos exited 1, though its record says the run ended 0: workflow completed"),
+            (0, (1, fail), "infrastructure", "aos exited 0, though its record says the run ended 1: failed"),
+        ]
+        counted = [
+            # (aos exit, record: (root code, verdict) or None, status, reason)
+            (0, (0, aosrecord.PASS), "accepted", ""),
+            (1, (1, fail), "refused", "the evaluator failed the candidate: NME 0.091 on validation / too high"),
+            (1, (1, budget), "refused", "no verdict: the evaluator ended without one (strict time budget of run spent: 3600s)"),
+            (1, (1, stale_hash), "refused", "the verdict went stale: the work changed after the evaluator passed it"),
+            (1, (1, aosrecord.verdict("missing", "no verifier run")), "refused", "no verdict: the evaluator never ran (the run ended: failed)"),
+            (1, (1, unverified), "refused", "no verdict: verifier pid-000006 exited 0, and no hash of the work was recorded at its exit"),
+            (1, (1, aosrecord.PASS), "refused", "the team's run did not finish after the evaluator passed: failed"),
+        ]
+        # An infrastructure attempt, then a counted one: two infrastructure attempts in a row would stop the campaign.
+        cases = [c for pair in zip(infra + [None] * 3, counted) for c in pair if c is not None]
+        self.init("--dry-rounds", "0", "--max-infrastructure", "99", "--max-rounds", "99")
+        path = os.path.join(self.c, "ledger.jsonl")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(text.replace('"arm": "A"', '"arm": "B"', 1))
+        for i, (aos_exit, record, status, reason) in enumerate(cases):
+            n = self.nxt()
+            r = os.path.join(self.dir, f"round{i}")
+            os.makedirs(r)
+            if record is not None:
+                aosrecord.write(r, record[0], record[1])
+            ledger.main(["start", self.c, str(n["round"]), str(n["attempt"])])
+            v, sc = os.path.join(r, "v.json"), os.path.join(r, "s.json")
+            with open(v, "w") as f:
+                json.dump({"status": "accepted", "reason": "", "predictor_sha256": "p", "checkpoint_sha256": "k"}, f)
+            with open(sc, "w") as f:
+                json.dump({"gate": 0.05}, f)
+            self.assertEqual(ledger.main(["end", self.c, str(n["round"]), str(n["attempt"]), "--verdict", v, "--scores", sc,
+                                          "--best", self.best, "--gpu-seconds", "10", "--aos-exit", str(aos_exit),
+                                          "--round-dir", r]), 0)
+            e = ledger.State(ledger.read(self.c)).ends[-1]
+            self.assertEqual((e["status"], e["reason"]), (status, reason), (i, record))
+            self.assertEqual(e["evaluator_passed"], status == "accepted", i)
+        ledger.main(["md", self.c])
+        with open(os.path.join(self.c, "ledger.md")) as f:
+            md = f.read()
+        for _, _, status, reason in cases:
+            self.assertIn(f"| {status} |", md)
+            self.assertIn(reason, md)
+        # A record whose payload is not what the index hashed, or no summary in the store: no readable record.
+        r = os.path.join(self.dir, "tampered")
+        with open(aosrecord.write(r, 0, aosrecord.PASS), "ab") as f:
+            f.write(b" ")
+        self.assertEqual(ledger.aos_outcome(r, 0, "B")["reason"], "aos left no readable record of the run (exit 0; ValueError)")
+        os.makedirs(os.path.join(self.dir, "empty", "state", "artifacts"))
+        with open(os.path.join(self.dir, "empty", "state", "artifacts", "index.json"), "w") as f:
+            json.dump({}, f)
+        self.assertEqual(ledger.aos_outcome(os.path.join(self.dir, "empty"), 1, "B")["reason"], "aos left no record of the run (exit 1)")
+        # Arm A: recorded and consistent, the gate decides; a crash is infrastructure there too.
+        self.assertEqual(ledger.aos_outcome(os.path.join(self.dir, "round3"), 1, "A")["status"], "ran")
+        self.assertEqual(ledger.aos_outcome(os.path.join(self.dir, "nothing"), 2, "A")["status"], "infrastructure")
+        # --aos-exit alone is refused: the record is what says why.
+        n = self.nxt()
+        ledger.main(["start", self.c, str(n["round"]), str(n["attempt"])])
+        self.assertEqual(ledger.main(["end", self.c, str(n["round"]), str(n["attempt"]), "--verdict", v, "--scores", sc,
+                                      "--best", self.best, "--gpu-seconds", "10", "--aos-exit", "1"]), 2)
 
     def end_with_watch(self, watch, status="accepted", gate=0.1, claimed="100"):
         n = self.nxt()
