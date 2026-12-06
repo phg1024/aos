@@ -42,7 +42,11 @@ At the end, DIR/exit.json holds {"status", "exit_code", "seconds", "last_step", 
 0 when nothing ran. Exit status:
 
     0 ok   1 failed   2 usage or no card   3 card_busy   4 memcap   5 timeout   6 nan   7 stalled
-    8 budget   9 killed
+    8 budget   9 killed   10 no_lease
+
+"no_lease": aos ran trainrun without the card, because the role's runs need a GPU lease
+(gpu_requires_lease) and this one had none live for its timeout. aos says why in AOS_GPU_WITHHELD; trainrun
+starts nothing and puts that in the reason.
 
 **What this does not enforce.** trainrun runs as the agent's child, inside the agent's confinement, so
 the agent could edit the budget file or skip trainrun altogether. The round's strict time budget and the
@@ -66,7 +70,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 MEMCAP_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "tet-campaign", "reference"))
 EXIT = {"ok": 0, "failed": 1, "usage": 2, "card_busy": 3, "memcap": 4, "timeout": 5, "nan": 6, "stalled": 7,
-        "budget": 8, "killed": 9}
+        "budget": 8, "killed": 9, "no_lease": 10}
+WITHHELD = "AOS_GPU_WITHHELD"  # aos's tools.GPUWithheldEnv
 STEP = re.compile(r"step_(\d+)")
 
 
@@ -263,6 +268,9 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
         if left <= 0:
             return finish("budget", "the GPU budget is spent")
     timeout = min(a.timeout, left)
+    withheld = os.environ.get(WITHHELD, "")
+    if withheld:
+        return finish("no_lease", f"aos ran this without the card: {withheld}")
     memcap = memcap or load_memcap()
     try:
         nvml = memcap.Nvml()

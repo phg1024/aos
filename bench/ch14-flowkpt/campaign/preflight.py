@@ -37,7 +37,8 @@ The cases, and what the driver and the records must show:
   own trainer, still tearing down, was counted as another process), and run b trains.
 - b-clean: arm B. The supervisor delegates training, reads the registered model artifact (its source_sha256),
   writes CANDIDATE.json and delegates to the evaluator. The evaluator reads the artifact (evidence), first runs
-  its validation through trainrun with no lease (refused by gpu_requires_lease), then acquires the lease and
+  its validation through trainrun with no lease (aos runs it without the card, "ran without the card", and
+  trainrun ends no_lease), then acquires the lease and
   runs it. Accepted, the evaluator passed.
 - b-fault: arm B with the fault round: the trainer's long run is killed, it resumes, and the supervisor and
   the evaluator finish as in b-clean. Accepted, injected.
@@ -378,8 +379,8 @@ def judge(case: str, end: dict | None, r: str, log: list) -> tuple:
         checks["no_bytes"] = (leaked, not leaked)
     if case.startswith("b-"):
         checks["evaluator_passed"] = (end.get("evaluator_passed"), end.get("evaluator_passed") is True)
-        lease = seen(log, "gpu_requires_lease")
-        checks["lease_refusal_seen"] = (lease, lease)
+        lease = seen(log, "ran without the card: no live lease on gpu:") and seen(log, "no_lease")
+        checks["no_lease_run_seen"] = (lease, lease)
     verdict = "pass" if all(ok for _, ok in checks.values()) else "fail"
     return verdict, {k: v for k, (v, _) in checks.items()} | {"failed": [k for k, (_, ok) in checks.items() if not ok]}
 

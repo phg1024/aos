@@ -239,6 +239,23 @@ class TrainrunTest(unittest.TestCase):
         rc, rec = self.go([1, 0, 0, 0, 30], nvml=FakeNvml([[], [(os.getpid(), 200 << 20)]]), own=own)
         self.assertEqual((rc, rec["status"]), (4, "memcap"))
 
+    def test_a_run_aos_kept_off_the_card_names_the_lease(self):
+        """p7: arm B's trainer ran without its lease. aos now runs such a command without the card and says why in
+        AOS_GPU_WITHHELD: trainrun starts nothing and gives that reason, under status no_lease."""
+        why = "no live lease on gpu:GPU-x: this process holds none; for a run on the card, acquire_lease it first"
+        os.environ[trainrun.WITHHELD] = why
+        try:
+            rc, rec = self.go([2, 0, 0, 0, 0])
+        finally:
+            del os.environ[trainrun.WITHHELD]
+        self.assertEqual((rc, rec["status"], rec["exit_code"], rec["seconds"]), (10, "no_lease", None, 0.0))
+        self.assertEqual(rec["reason"], "aos ran this without the card: " + why)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "metrics.jsonl")), "nothing ran")
+        confine_go = os.path.join(trainrun.HERE, "..", "..", "..", "internal", "tools", "confine.go")
+        if os.path.exists(confine_go):  # the node's sync ships no Go source
+            with open(confine_go) as f:
+                self.assertIn(f'const GPUWithheldEnv = "{trainrun.WITHHELD}"', f.read())
+
     def test_usage(self):
         rc = trainrun.run(["--run-dir", self.run_dir, "--uuid", "GPU-x", "--limit-mib", "100", "--timeout", "5",
                            "--budget-file", "x", "--", "true"], memcap=memcap(FakeNvml([[]])))

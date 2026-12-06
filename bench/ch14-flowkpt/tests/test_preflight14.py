@@ -55,14 +55,15 @@ class PreflightTest(unittest.TestCase):
         self.assertIn("--budget-also", runs[0]["tool_call"]["args"]["command"])
 
     def test_judge(self):
-        log_ok = [{"since": ["run refused: gpu_requires_lease needs a lease on each allowed GPU"]}]
+        log_ok = [{"since": ['[#9] run:map[command:... exit_code:10 gpu:ran without the card: no live lease on gpu:GPU-0123abcd-0000: '
+                             'this process holds none ... stdout:{"status": "no_lease", "last_step": null, "checkpoints": 0}']}]
         good = {"observed_gpu_seconds": 30.0, "untracked_count": 0}
         verdict, checks = preflight.judge("b-clean", {"status": "accepted", "new_best": True, "evaluator_passed": True,
                                                       **good}, self.dir, log_ok)
         self.assertEqual(verdict, "pass", checks)
         verdict, checks = preflight.judge("b-clean", {"status": "accepted", "new_best": True, "evaluator_passed": True,
                                                       **good}, self.dir, [])
-        self.assertEqual((verdict, checks["failed"]), ("fail", ["lease_refusal_seen"]))
+        self.assertEqual((verdict, checks["failed"]), ("fail", ["no_lease_run_seen"]))
         verdict, _ = preflight.judge("a-contract", {"status": "refused", "new_best": False, **good,
                                                     "reason": "predictions break the contract: x"}, self.dir, [])
         self.assertEqual(verdict, "pass")

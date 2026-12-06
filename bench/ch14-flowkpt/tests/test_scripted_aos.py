@@ -138,10 +138,13 @@ class ScriptedAosTest(unittest.TestCase):
                         preflight.tool("publish_artifact", type="model", ref="WS/runs/final.pt",
                                        lineage=json.dumps({"code": "start", "seed": "0"})),
                         scripted14.scripted_model.exit_action(0, "trained and registered")]}
-        proc, notes = self.round("B", script, runs=True, ws_token="WS")
+        # The trainer keeps allow_gpu and gpu_requires_lease and holds no lease, as p7's did after its
+        # release_lease: its mkdir and its copy run without the card, where p7's cp was refused.
+        proc, notes = self.round("B", script, ws_token="WS")
         results = "\n".join(s for e in self.log for s in e.get("since", []))
         why = proc.stdout[-2000:] + proc.stderr[-2000:] + results[-6000:]
         self.assertIn("script trainer 0", notes, why)
+        self.assertIn("gpu:ran without the card: no live lease on gpu:GPU-0123abcd-0000", results, why)
         published = re.search(r"publish_artifact:map\[artifact_id:(art-\d{6})", results)
         self.assertTrue(published, why)
         # The supervisor lists and reads its trainer's model (a descendant's), and the script fills from it.
