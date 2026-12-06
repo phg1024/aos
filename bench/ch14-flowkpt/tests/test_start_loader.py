@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -73,9 +74,48 @@ class LoaderTest(unittest.TestCase):
 
 
 # Run inside the round: a DataLoader with 2 workers whose batches are tensors (torch's default collate), or
-# flowkpt.loader's numpy. It prints what happened, so the test reads it from the run's result.
-PROBE = """import sys
+# flowkpt.loader's numpy. It prints what happened, so the test reads it from the run's result. Every socket the
+# probe or its workers (forked, so they keep the hooks) create or try to is printed as
+# "SOCKET <pid> <family> <type> opened" or "... refused <errno>", the probe's own AF_UNIX stream attempt first.
+# The loader's timeout turns a batch that never arrives into TENSOR_FAILED. On Linux that is what a refused
+# handover looks like: under the file_descriptor strategy the worker's queue feeder thread pickles the batch,
+# torch's storage reduction calls multiprocessing's DupFd, whose resource sharer opens an AF_UNIX stream
+# listener; aos's filter refuses the socket() with EPERM, the feeder thread prints the error and drops the
+# batch, and the main process waits for it. The suite on the node at 2837255 saw exactly the wait: the tensor
+# probe ran into the run tool's 2 minute timeout and printed nothing, while the numpy probe gave NUMPY_OK 8.
+PROBE = """import os, socket, sys
 sys.path.insert(0, sys.argv[2])
+
+def name(value, enum):
+    try:
+        return enum(value).name
+    except ValueError:
+        return str(value)
+
+def note(family, kind, what):
+    print("SOCKET", os.getpid(), name(family, socket.AddressFamily), name(kind & 0xF, socket.SocketKind), what, flush=True)
+
+real_init, real_pair = socket.socket.__init__, socket.socketpair
+
+def init(self, family=-1, type=-1, proto=-1, fileno=None):
+    try:
+        real_init(self, family, type, proto, fileno)
+    except OSError as e:
+        note(family, type, f"refused {e.errno}")
+        raise
+    if fileno is None:
+        note(self.family, self.type, "opened")
+
+def pair(*args, **kwargs):
+    a, b = real_pair(*args, **kwargs)
+    note(a.family, a.type, "opened pair")
+    return a, b
+
+socket.socket.__init__, socket.socketpair = init, pair
+try:
+    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM).close()
+except OSError:
+    pass
 import torch
 from flowkpt import loader
 class Items(torch.utils.data.Dataset):
@@ -86,19 +126,22 @@ class Items(torch.utils.data.Dataset):
 if __name__ == "__main__":
     make = loader.dataloader if sys.argv[1] == "numpy" else torch.utils.data.DataLoader
     try:
-        n = sum(len(b["image"]) for b in make(Items(), batch_size=2, num_workers=2))
+        n = sum(len(b["image"]) for b in make(Items(), batch_size=2, num_workers=2, timeout=60))
     except Exception as e:
         lines = [ln for ln in str(e).splitlines() if ln.strip() and not ln.lstrip().startswith(("frame #", "Exception raised"))]
-        print(sys.argv[1].upper() + "_FAILED", type(e).__name__, " | ".join(lines[-2:])[:500])
-        sys.exit(3)
-    print(sys.argv[1].upper() + "_OK", n)
+        print(sys.argv[1].upper() + "_FAILED", type(e).__name__, " | ".join(lines[-2:])[:500], flush=True)
+        sys.stderr.flush()
+        os._exit(3)  # not the workers' shutdown, which can wait on a queue whose item was lost
+    print(sys.argv[1].upper() + "_OK", n, flush=True)
 """
 
 
 class SandboxBoundaryTest(unittest.TestCase):
     """The boundary, in aos's real sandbox (built from this tree) under arm A's trainer grants, allow_shm
     included: workers that send tensors fail; flowkpt.loader's workers do not. Outside the sandbox both work, so
-    the sandbox is what decides. On the Mac this is macOS's profile; Linux's filter is preflight p4's check."""
+    the sandbox is what decides. On the Mac, macOS's profile refuses the connection to torch_shm_manager. On
+    Linux, aos's filter refuses socket(AF_UNIX, SOCK_STREAM) itself: the probe's own attempt and the resource
+    sharer's must both show as refused (EPERM), and no stream Unix socket may open at all."""
 
     def test_tensor_workers_fail_and_numpy_workers_do_not(self):
         d = tempfile.mkdtemp(prefix="lb-", dir="/tmp")  # short: torch_shm_manager's socket path, unconfined
@@ -153,8 +196,15 @@ class SandboxBoundaryTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
         seen = "\n".join(x for e in server.log for x in e.get("since", []))
-        results = [ln for ln in seen.splitlines() if ln.startswith("[#") and " run:" in ln]
-        why = proc.stdout[-2000:] + proc.stderr[-2000:] + "\n".join(results)[-4000:]
+        why = proc.stdout[-2000:] + proc.stderr[-2000:] + "\n--- the runs' results ---\n" + seen[-8000:]
+        if sys.platform.startswith("linux"):  # aos's filter: socket(AF_UNIX, SOCK_STREAM) is EPERM, always
+            opened = re.findall(r"SOCKET \d+ AF_UNIX SOCK_STREAM opened[^\n]*", seen)
+            self.assertEqual(opened, [], "SECURITY: a stream Unix socket opened inside the sandbox\n" + why)
+            tensor = re.search(r"probe\.py tensor .*?(?=\n\[#|\Z)", seen, re.S)
+            self.assertTrue(tensor, "no result for the tensor run (did it time out?)\n" + why)
+            # The probe's own attempt, and the workers' (the resource sharer's): other pids, the same refusal.
+            refused = set(re.findall(r"SOCKET (\d+) AF_UNIX SOCK_STREAM refused 1\b", tensor.group(0)))
+            self.assertGreaterEqual(len(refused), 2, why)
         self.assertIn("TENSOR_FAILED", seen, why)
         self.assertNotIn("TENSOR_OK", seen, why)
         if sys.platform == "darwin":  # what was refused: the socket to torch_shm_manager

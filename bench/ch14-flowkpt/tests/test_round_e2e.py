@@ -192,11 +192,16 @@ class RoundTest(unittest.TestCase):
         seen = "\n".join(s for e in server.log for s in e.get("since", []))
         why = proc.stdout[-3000:] + proc.stderr[-3000:] + seen[-4000:]
         self.assertEqual(proc.returncode, 0, why)
-        try:
-            with open(os.path.join(run_dir, "stderr.txt")) as f:
-                why += "\n--- the training's stderr ---\n" + f.read()[-3000:]
-        except OSError:
-            pass
+        for name in ("stdout.txt", "stderr.txt"):
+            try:
+                with open(os.path.join(run_dir, name)) as f:
+                    why += f"\n--- the training's {name} ---\n" + f.read()[-3000:]
+            except OSError:
+                pass
+        if not os.path.exists(os.path.join(run_dir, "exit.json")):
+            # On the node this was only a FileNotFoundError; say what the round did instead.
+            listing = sorted(os.listdir(run_dir)) if os.path.isdir(run_dir) else "no run directory"
+            self.fail(f"trainrun left no exit.json; {run_dir}: {listing}\n" + why + "\n--- all results ---\n" + seen[-8000:])
         with open(os.path.join(run_dir, "exit.json")) as f:
             exit_rec = json.load(f)
         self.assertEqual((exit_rec["status"], exit_rec["last_step"]), ("ok", 6), why)
