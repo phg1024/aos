@@ -2475,6 +2475,8 @@ func (r *AgentRuntime) executeToolCall(ctx context.Context, process kernel.Proce
 		r.logDenial(process.PID, call.Name, "unconfined_run", "", err.Error())
 	case errors.Is(err, tools.ErrGPULeaseRequired):
 		r.logDenial(process.PID, call.Name, "gpu_requires_lease", "", err.Error())
+	case errors.Is(err, tools.ErrGPUEntryRequired):
+		r.logDenial(process.PID, call.Name, "gpu_entry", "", err.Error())
 	}
 	return result, intent, err
 }

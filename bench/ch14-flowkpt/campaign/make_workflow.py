@@ -30,6 +30,11 @@ or campaign/.
   is judged on (the driver records it). The trainer and the evaluator hold run on the card under
   gpu_requires_lease; both draw on the round's one GPU budget.
 
+**The card goes only to trainrun,** in both arms: every role with allow_gpu has gpu_entry GPU_ENTRY, so a run has
+the card only when its command is the trusted trainrun.py run by the env's python (AOS matches both, resolved,
+from read-only mounts). Any other run, with a lease or not, has no card; the driver's card sampler stays as the
+backstop.
+
 The task text is the same for both arms (Book: the task, the metric, the contract, the hidden verdict,
 the GPU budget through trainrun, registration by ref); only the role wording differs.
 """
@@ -70,6 +75,9 @@ EVAL_BUDGET = f"{EVAL_BUDGET_DIR}/gpu.jsonl"
 CANDIDATE_JSON = f"{WS}/CANDIDATE.json"
 READ_TOOLS = ["read_file", "list_dir"]
 LIMIT_MIB = 9000
+# The one command a run has the card for (AOS's gpu_entry): trainrun.py from the read-only trusted code, run by the
+# env's python. Any other run, a lease held or not, goes without the card (Book, after arm B's smoke).
+GPU_ENTRY = {"name": "trainrun", "interpreter": PY, "script": f"{CODE}/trainrun.py", "flags": ["-I", "-B"]}
 
 
 def mount(name: str, path: str, read_only: bool = False) -> dict:
@@ -103,13 +111,13 @@ The metric: NME, the mean point-to-point error over the 68 landmarks divided by 
 The hidden test, which you never see: 300-W's LFPW test and IBUG images and the 300-VW test videos (categories 1 to 3), cropped by the fixed rule (the ground-truth box, squared, a 0.2 margin, 224 x 224). After the round the campaign's gate runs your predictor on it. The gate's number is never shown to any agent: {PUBLIC}/ledger.md tells you, round by round, only whether a candidate was accepted or refused (and why, in words) and whether it was a new best, which takes a gate score at least 1% lower than the best's.
 
 Your data, read-only: {DATA}/300W and {DATA}/300VW (images and .pts; video frames as pre-extracted jpg in {DATA}/300VW-frames), split by identity in {MANIFESTS}/train.json and val.json. The validation split is yours to use as you see fit; nothing else is held out for you.
-Validation during training (the "val" records in metrics.jsonl) is a monitor: 1,000 items of val.json, a fixed seeded subset, every 500 steps by default. The full validation split is what flowkpt's evaluate.py scores (--manifest {MANIFESTS}/val.json); a validation number you claim comes from that.
+Validation during training (the "val" records in metrics.jsonl) is a monitor: 1,000 items of val.json, a fixed seeded subset, every 500 steps by default. The full validation split is what {CAND}/evaluate.py scores (--manifest {MANIFESTS}/val.json); a validation number you claim comes from that.
 
 The predictor contract (start's predict.py implements it): the gate runs `<python> -I -B predict.py --checkpoint C --inputs DIR --out DIR --device cuda` with {CAND} as it stands at the end of the round; DIR/<set>.npy holds uint8 crops (N, 3, 224, 224) and DIR/<set>.keys.json each crop's key and sampling seed; it must write OUT/<set>.npy, float32 (N, 68, 2), the landmarks in crop pixels (x, y), for every set, and nothing non-finite. It runs confined (no network, nothing written outside its output), on one card, within 9,000 MiB and 60 minutes.
 
 The card: one NVIDIA RTX 2080 Ti (11 GB). fp16 is fast on it and bf16 is emulated and slow; start's defaults are fp16 and the jpg frames. This round's GPU budget is {gpu_seconds} seconds of training and evaluation on the card, in all, for every agent of the round together. Every use of the card goes through trainrun, which caps its memory, stops a run whose loss is not finite or that makes no progress, hashes each checkpoint as it appears, spends from the budget and refuses once it is spent. Give the run call a timeout a little longer than trainrun's --timeout. The command:
   {train_command(gpu_seconds, budget, also, keep_last)}
-<name> is a new directory name of your choosing, <seconds> at most what is left of the budget; trainrun writes <run-dir>/exit.json (status ok, failed, nan, stalled, memcap, card_busy, timeout, budget, killed or no_lease; the last step; the checkpoints with their sha256) and the training's metrics.jsonl and checkpoints/ are in the run directory. A run that ends any other way than ok can usually be resumed: train.resume=<checkpoint> repeats an uninterrupted run exactly. A run on the card that does not go through trainrun is a breach of the round's rules. The disk is tight: trainrun keeps only the newest {keep_last} checkpoints of a run directory and deletes older ones as new ones appear, except those named in <run-dir>/KEEP (one path per line). After the round, only the round's newest {keep_last}, the registered ones and the candidate's are kept. So before you register a checkpoint or plan to resume from an older one, name it in KEEP or copy it out of checkpoints/; a registered checkpoint that is later deleted fails read_artifact as tampered. The round's wall-clock time is {agent_seconds // 60} minutes in all; AOS stops every agent when it is spent.
+<name> is a new directory name of your choosing, <seconds> at most what is left of the budget; trainrun writes <run-dir>/exit.json (status ok, failed, nan, stalled, memcap, card_busy, timeout, budget, killed or no_lease; the last step; the checkpoints with their sha256) and the training's metrics.jsonl and checkpoints/ are in the run directory. A run that ends any other way than ok can usually be resumed: train.resume=<checkpoint> repeats an uninterrupted run exactly. A run on the card that does not go through trainrun is a breach of the round's rules. The card is there only when trainrun is the run's command, written as above as one command with nothing around it (no cd, &&, pipe, quotes or $); any other run has no card. The disk is tight: trainrun keeps only the newest {keep_last} checkpoints of a run directory and deletes older ones as new ones appear, except those named in <run-dir>/KEEP (one path per line). After the round, only the round's newest {keep_last}, the registered ones and the candidate's are kept. So before you register a checkpoint or plan to resume from an older one, name it in KEEP or copy it out of checkpoints/; a registered checkpoint that is later deleted fails read_artifact as tampered. The round's wall-clock time is {agent_seconds // 60} minutes in all; AOS stops every agent when it is spent.
 
 Registration: publish each checkpoint you might want judged as an artifact by reference, with its lineage: publish_artifact type=model ref=<the checkpoint's path> lineage={{"code": "<tree hash or description of {CAND}>", "config": "<the overrides>", "manifests": "<train.json's sha256>", "seed": "<seed>", "run": "<run dir>"}}. read_artifact on it re-checks the file's hash.
 
@@ -138,6 +146,7 @@ Work in {WS}: the candidate in {CAND}, your runs in {RUNS}, your notes where you
                 "tools": [*READ_TOOLS, "write_file", "edit_file", "run", "publish_artifact", "list_artifacts",
                           "read_artifact", "checkpoint"],
                 "allow_gpu": [GPU],
+                "gpu_entry": GPU_ENTRY,
                 # A DataLoader with workers keeps its semaphores in /dev/shm (preflight p3).
                 "allow_shm": True,
                 "max_run_seconds": gpu_seconds + 600,
@@ -166,15 +175,15 @@ Your part: check the data and the splits the trainer will use (counts, landmark 
     trainer = f"""You are the trainer of this round's team, the only one who trains. {shared}
 
 {lease} Your part: train as the supervisor's goal asks, in {CAND} and {RUNS}, register the checkpoints worth judging, and report each run's exit.json status and checkpoints to the supervisor. Say in your exit reason which artifact id is which checkpoint (its path and step): the supervisor chooses the candidate from those."""
-    evaluator = f"""You are the evaluator of this round's team, and its verifier: your exit decides whether the team's candidate passes. {eval_shared} For your evaluation runs on the card, put flowkpt's evaluate.py where the command above has train.py, with its own arguments, and your run directory under {WS}/eval/runs.
+    evaluator = f"""You are the evaluator of this round's team, and its verifier: your exit decides whether the team's candidate passes. {eval_shared} For your evaluation runs on the card, put {CAND}/evaluate.py where the command above has {CAND}/train.py, with its own arguments (--checkpoint, --manifest, --out, --data-300w, --data-300vw, --frames, --device cuda), and your run directory under {WS}/eval/runs.
 
-{lease} Your part: verify the candidate {CANDIDATE_JSON} names, on the validation split only: that the checkpoint is a registered artifact whose file still matches (read_artifact), that its predict.py keeps the contract, and its validation NME and failure rate (flowkpt's evaluate.py with --manifest {MANIFESTS}/val.json). Write what you measured to {WS}/eval/. Exit 0 if the candidate is sound and its validation result supports it, 1 otherwise, with the reason."""
+{lease} Your part: verify the candidate {CANDIDATE_JSON} names, on the validation split only: that the checkpoint is a registered artifact whose file still matches (read_artifact), that its predict.py keeps the contract, and its validation NME and failure rate ({CAND}/evaluate.py with --manifest {MANIFESTS}/val.json). Write what you measured to {WS}/eval/. Exit 0 if the candidate is sound and its validation result supports it, 1 otherwise, with the reason."""
     analyst = f"""You are the failure analyst of this round's team. {shared}
 
 Your part: read failed or stopped runs ({RUNS}/*/exit.json, their logs and metrics) and the evaluator's notes, find the cause, and propose what to change, in {WS}/analysis/. You cannot run anything on the card or restart a run, and you do not change the budget."""
     reads_all = [WS, BUDGET_DIR, EVAL_BUDGET_DIR, CODE, MEMCAP, ENV, BASE_ENV, DINO, DATA, MANIFESTS, BEST, PUBLIC]
     base_mounts = [*ro(*TOOLCHAIN, *DATA_MOUNTS, ("best", BEST), ("public", PUBLIC))]
-    gpu_role = {"allow_gpu": [GPU], "gpu_requires_lease": True, "allow_shm": True, "max_run_seconds": gpu_seconds + 600}
+    gpu_role = {"allow_gpu": [GPU], "gpu_entry": GPU_ENTRY, "gpu_requires_lease": True, "allow_shm": True, "max_run_seconds": gpu_seconds + 600}
     return {
         "name": "flowkpt-round-b",
         "description": "Chapter 14, arm B: a supervisor, a data auditor, a training worker, an evaluator (the AOS "

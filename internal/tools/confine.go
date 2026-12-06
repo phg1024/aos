@@ -51,6 +51,37 @@ func (r *Runtime) runCommand(ctx context.Context, req Request, command string) (
 // that: it runs without the card (gpuLeaseMissing).
 var ErrGPULeaseRequired = errors.New("run refused: gpu_requires_lease needs a lease on each allowed GPU")
 
+// ErrGPUEntryRequired means run was refused: its process's set has gpu_entry
+// and unconfined_run, and the command is not the entry's. A confined run is
+// never refused for that: it runs without the card (gpuEntryMissing).
+var ErrGPUEntryRequired = errors.New("run refused: gpu_entry")
+
+// gpuEntryMissing is why command may not have the cards under its process's
+// gpu_entry, or "" (no entry, no card, or the entry's command). The command
+// line is read with ParseCommandLine's allowlist grammar and must be one
+// simple command, so what is matched is what the shell runs: no pipe, list,
+// assignment, quote or expansion. capability.GPUEntry.Mismatch matches its words.
+func gpuEntryMissing(req Request, command string) string {
+	entry := req.CapabilitySet.GPUEntry
+	if entry == nil || len(req.CapabilitySet.AllowGPU) == 0 {
+		return ""
+	}
+	why := ""
+	commands, err := ParseCommandLine(command)
+	switch {
+	case err != nil:
+		why = "the command line has " + err.Error()
+	case len(commands) != 1:
+		why = fmt.Sprintf("the command line has %d commands, not one", len(commands))
+	default:
+		why = entry.Mismatch(commands[0].Words, req.Mounts)
+	}
+	if why == "" {
+		return ""
+	}
+	return fmt.Sprintf("the card is reachable only with %s as the run's command (%s)", entry.Label(), why)
+}
+
 // GPUWithheldEnv names, in the environment of a run that went without the card,
 // why: a tool that needs the card (Ch 14's trainrun) can say so when it fails.
 const GPUWithheldEnv = "AOS_GPU_WITHHELD"

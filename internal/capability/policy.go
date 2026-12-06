@@ -50,6 +50,13 @@ type Set struct {
 	// cards, and its result says so; an unconfined one is refused. It is a
 	// restriction, so a child keeps it whenever its parent has it.
 	GPURequiresLease bool `json:"gpu_requires_lease,omitempty"`
+	// GPUEntry ties AllowGPU to one command: a confined run has the cards only
+	// when its command is GPUEntry's (GPUEntry.Matches), and otherwise runs
+	// without them, its result saying why; an unconfined run that does not match
+	// is refused. What the entry starts keeps the cards (Ch 14's trainrun runs the
+	// training it budgets). gpu_requires_lease still applies to a matching run. It
+	// is a restriction, so a child keeps its parent's entry.
+	GPUEntry *GPUEntry `json:"gpu_entry,omitempty"`
 	// MaxRunSeconds bounds the timeout of a run command; 0 means
 	// DefaultMaxRunSeconds.
 	MaxRunSeconds int `json:"max_run_seconds,omitempty"`
@@ -166,6 +173,8 @@ func DeriveChildSet(parent, requested Set) Set {
 		AllowSharedMemory: parent.AllowSharedMemory && requested.AllowSharedMemory,
 		// A restriction: the child cannot drop it.
 		GPURequiresLease: parent.GPURequiresLease || requested.GPURequiresLease,
+		// A restriction too: the parent's entry, or the child's own where the parent names none.
+		GPUEntry: firstEntry(parent.GPUEntry, requested.GPUEntry),
 	}
 	if parent.MaxRunSeconds > 0 || requested.MaxRunSeconds > 0 {
 		derived.MaxRunSeconds = min(effectiveRunSeconds(parent.MaxRunSeconds), effectiveRunSeconds(requested.MaxRunSeconds))

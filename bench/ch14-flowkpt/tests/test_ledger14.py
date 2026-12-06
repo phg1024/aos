@@ -136,9 +136,14 @@ class LedgerTest(unittest.TestCase):
             json.dump({"gate": 0.05}, f)
         ledger.main(["end", self.c, "1", "1", "--verdict", v, "--scores", sc, "--best", self.best, "--gpu-seconds", "10",
                      "--aos-exit", "1"])
-        e = ledger.State(ledger.read(self.c)).ends[-1]
+        st = ledger.State(ledger.read(self.c))
+        e = st.ends[-1]
         self.assertEqual((e["status"], e["new_best"], e["evaluator_passed"]), ("refused", False, False))
         self.assertFalse(os.path.exists(self.best))
+        # Any aos exit but 0 (a failed check, or arm B's smoke's "verdict stale" after a 4th trainer run) is the
+        # team's refusal: a counted round, the next round next, never an infrastructure attempt.
+        self.assertEqual((len(st.counted()), st.next_round()), (1, (2, 1)))
+        self.assertNotEqual(e["status"], "infrastructure")
 
     def test_arm_b_records_the_verifiers_evidence(self):
         """p8: a pass with every eval run failed. The pass still binds (decision 4); the end record says what

@@ -70,6 +70,32 @@ class WorkflowTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             mw.template("A", 0, 3600)
 
+    def test_the_card_goes_only_to_trainrun(self):
+        """Book, after arm B's smoke: every set with allow_gpu, own or delegable, in both arms, names gpu_entry:
+        trainrun.py under the trusted code dir, run by the env's python with -I and -B. Rendered, both lie in a
+        read-only mount of that agent, which AOS requires of a match. The task text says so."""
+        want = {"name": "trainrun", "interpreter": VALUES["__PYTHON__"], "script": VALUES["__CODE__"] + "/trainrun.py",
+                "flags": ["-I", "-B"]}
+        seen = 0
+        for arm in ("A", "B"):
+            text = json.dumps(mw.template(arm, 1800, 3600))
+            for k, v in VALUES.items():
+                text = text.replace(k, v)
+            for agent in json.loads(text)["agents"]:
+                ro = [m["host_path"] for m in agent["mounts"] if m["read_only"]]
+                for key in ("capabilities", "delegable"):
+                    caps = agent.get(key) or {}
+                    if "allow_gpu" not in caps:
+                        self.assertNotIn("gpu_entry", caps, (arm, agent["id"], key))
+                        continue
+                    seen += 1
+                    self.assertEqual(caps["gpu_entry"], want, (arm, agent["id"], key))
+                    for path in (want["interpreter"], want["script"]):
+                        self.assertTrue(any(path.startswith(m + "/") for m in ro), (arm, agent["id"], path))
+                self.assertIn("The card is there only when trainrun is the run's command", agent["system_prompt"],
+                              (arm, agent["id"]))
+        self.assertEqual(seen, 4)  # A's trainer; B's supervisor (delegable), trainer and evaluator
+
     def test_the_task_is_the_same_for_both_arms(self):
         a = mw.task(1800, 3600)
         self.assertIn("The sandbox has no Unix sockets", a)

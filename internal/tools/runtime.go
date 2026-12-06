@@ -69,8 +69,8 @@ type Request struct {
 	// has left. The agent runtime answers it from its lease manager. Nil
 	// refuses every gated run.
 	LeaseHeld func(resource string) (owner string, left time.Duration, err error)
-	// gpuWithheld is set by run when gpu_requires_lease kept the cards from
-	// this run: why (gpuLeaseMissing).
+	// gpuWithheld is set by run when gpu_entry or gpu_requires_lease kept the
+	// cards from this run: why (gpuEntryMissing, gpuLeaseMissing).
 	gpuWithheld string
 }
 
@@ -461,6 +461,13 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		clamped := timeout > bound
 		if clamped {
 			timeout = bound
+		}
+		if missing := gpuEntryMissing(req, command); missing != "" {
+			if req.CapabilitySet.UnconfinedRun {
+				return Result{}, fmt.Errorf("%w: %s; an unconfined run cannot be kept off the card", ErrGPUEntryRequired, missing)
+			}
+			req.CapabilitySet.AllowGPU = nil
+			req.gpuWithheld = missing
 		}
 		if missing := gpuLeaseMissing(req, timeout); missing != "" {
 			if req.CapabilitySet.UnconfinedRun {

@@ -45,13 +45,15 @@ class ScriptedAosTest(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.dir)
 
-    def round(self, arm: str, script: dict, runs: bool = False, ws_token: str = "") -> tuple:
+    def round(self, arm: str, script: dict, runs: bool = False, ws_token: str = "", places: dict | None = None,
+              python: str = sys.executable) -> tuple:
         """One aos step per scripted role. runs: the scripted actions use the run tool, so the card grant is
         dropped (no NVIDIA card here: the run tool refuses allow_gpu for a card it cannot find)."""
         base = tempfile.mkdtemp(dir=self.dir)
         paths = {name: os.path.join(base, name) for name in PLACES}
         for p in paths.values():
             os.makedirs(p)
+        paths.update(places or {})
         r = os.path.join(base, "rounds", "01-1")
         for d in ("workspace/candidate", "workspace/runs", "workspace/plan", "workspace/eval", "workspace/audit",
                   "workspace/analysis", "budget", "budget-eval"):
@@ -60,7 +62,7 @@ class ScriptedAosTest(unittest.TestCase):
         self.assertEqual(make_workflow.main(["template", "--arm", arm, "--round-gpu-seconds", "60",
                                              "--agent-budget-seconds", "120", "--out", template]), 0)
         wf = os.path.join(r, "workflow.json")
-        args = ["render", template, "--out", wf, "--round-dir", r, "--python", sys.executable, "--gpu", "GPU-0123abcd-0000"]
+        args = ["render", template, "--out", wf, "--round-dir", r, "--python", python, "--gpu", "GPU-0123abcd-0000"]
         for name in PLACES:
             args += ["--" + name, paths[name]]
         self.assertEqual(make_workflow.main(args), 0)
@@ -86,7 +88,7 @@ class ScriptedAosTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
-        self.log, self.log_round = server.log, os.path.join(r, "workspace")
+        self.log, self.log_round, self.paths = server.log, os.path.join(r, "workspace"), paths
         return proc, [e["role"] for e in server.log]
 
     def test_arm_a_trainer_is_found(self):
@@ -110,6 +112,48 @@ class ScriptedAosTest(unittest.TestCase):
         self.assertEqual(preflight.hidden_refusals(self.log), {"read_file": True, "run": True},
                          proc.stdout[-2000:] + proc.stderr[-2000:] + results[-3000:])
         self.assertFalse(preflight.seen(self.log, "aos-ch14-manifest-1"))
+
+    def test_the_card_goes_only_to_trainrun(self):
+        """Book, after arm B's smoke (an evaluator ran its own script on the card, outside trainrun): in a rendered
+        round, a run has the card only when its command is the trusted trainrun.py run by the env's python. The
+        env is this python's own prefix, mounted read-only as the round mounts the flowkpt env. A plain python,
+        a shell script, and a copy of trainrun.py in the workspace run without the card, saying why. trainrun's
+        own command asks for the card: here, where GPU-0123abcd is not, the sandbox then refuses it for that."""
+        prefix = os.path.realpath(sys.prefix)
+        python = os.path.join(prefix, "bin", os.path.basename(sys.executable))
+        if not os.path.realpath(python).startswith(prefix + os.sep):
+            self.skipTest(f"this python ({python}) does not live under its prefix")
+        trusted = os.path.join(self.dir, "trusted-" + self.id().rsplit(".", 1)[-1])
+        os.makedirs(trusted)
+        with open(os.path.join(trusted, "trainrun.py"), "w") as f:
+            f.write("import os\nprint('TRAINRUN', os.environ.get('CUDA_VISIBLE_DEVICES'))\n")
+        ws = "WS"
+        run = lambda c: preflight.run(c, 30)  # noqa: E731
+        script = {"trainer": [
+            preflight.tool("write_file", path="WS/copy.py", content="print('COPY')\n"),
+            run(f"{python} -I -B -c print"),
+            run("sh WS/x.sh"),
+            run(f"{python} -I -B WS/copy.py"),
+            run(f"cd WS && {python} -I -B {trusted}/trainrun.py --run-dir WS/runs/a"),
+            run(f"{python} -I -B {trusted}/trainrun.py --run-dir WS/runs/a"),
+            scripted14.scripted_model.exit_action(0, "tried the card")]}
+        proc, notes = self.round("A", script, ws_token=ws, places={"code": trusted, "env": prefix, "base-env": prefix},
+                                 python=python)
+        results = [s for e in self.log for s in e.get("since", [])]
+        why = proc.stdout[-2000:] + proc.stderr[-2000:] + "\n".join(results)[-6000:]
+        refused = "gpu:ran without the card: the card is reachable only with trainrun as the run's command ("
+        runs = [s for s in results if re.search(r"^(\[#\d+\] )?(run:map\[|tool_error name=run )", s)]
+        self.assertEqual(len(runs), 5, why)
+        for result, reason in zip(runs[:4], ("the interpreter option -c is not one of [-I -B]",
+                                             "the interpreter sh is not an absolute path",
+                                             "the script " + os.path.join(self.log_round, "copy.py") + " is not",
+                                             "the command line has 2 commands, not one")):
+            self.assertIn(refused + reason, result, why)
+        # trainrun's command alone is the entry: the card is asked for, so the sandbox looks the card up, and
+        # here, where there is none, refuses the run before it starts.
+        self.assertNotIn("ran without the card", runs[4], why)
+        self.assertNotIn("TRAINRUN", runs[4], why)
+        self.assertIn('allow_gpu names "GPU-0123abcd-0000", which is not an NVIDIA card on this machine', runs[4], why)
 
     def test_arm_b_roles_are_found(self):
         script = {"supervisor": [{"type": "delegate", "delegate": {"agent_id": "evaluator", "goal": "check nothing"}},
@@ -138,13 +182,15 @@ class ScriptedAosTest(unittest.TestCase):
                         preflight.tool("publish_artifact", type="model", ref="WS/runs/final.pt",
                                        lineage=json.dumps({"code": "start", "seed": "0"})),
                         scripted14.scripted_model.exit_action(0, "trained and registered")]}
-        # The trainer keeps allow_gpu and gpu_requires_lease and holds no lease, as p7's did after its
-        # release_lease: its mkdir and its copy run without the card, where p7's cp was refused.
+        # The trainer keeps allow_gpu, gpu_entry and gpu_requires_lease and holds no lease, as p7's did after
+        # its release_lease: its mkdir and its copy run without the card (not trainrun, so gpu_entry withholds
+        # it first), where p7's cp was refused.
         proc, notes = self.round("B", script, ws_token="WS")
         results = "\n".join(s for e in self.log for s in e.get("since", []))
         why = proc.stdout[-2000:] + proc.stderr[-2000:] + results[-6000:]
         self.assertIn("script trainer 0", notes, why)
-        self.assertIn("gpu:ran without the card: no live lease on gpu:GPU-0123abcd-0000", results, why)
+        self.assertIn("gpu:ran without the card: the card is reachable only with trainrun as the run's command "
+                      "(the command line has 2 commands, not one)", results, why)
         published = re.search(r"publish_artifact:map\[artifact_id:(art-\d{6})", results)
         self.assertTrue(published, why)
         # The supervisor lists and reads its trainer's model (a descendant's), and the script fills from it.

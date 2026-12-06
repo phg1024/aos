@@ -211,6 +211,45 @@ func TestGPURequiresLeaseCannotBeDropped(t *testing.T) {
 	}
 }
 
+// gpu_entry is a restriction: a child keeps its parent's entry, cannot swap it for its own, and has its own
+// only where the parent names none; the union a parent grants from keeps it; it reads and writes as JSON.
+func TestGPUEntryCannotBeDropped(t *testing.T) {
+	entry := &capability.GPUEntry{Name: "trainrun", Interpreter: "/env/bin/python", Script: "/code/trainrun.py", Flags: []string{"-I", "-B"}}
+	other := &capability.GPUEntry{Interpreter: "/usr/bin/python3", Script: "/ws/mine.py"}
+	gated := capability.Set{Tools: []string{"run"}, AllowGPU: []string{"GPU-a"}, GPUEntry: entry}
+	open := capability.Set{Tools: []string{"run"}, AllowGPU: []string{"GPU-a"}}
+	mine := capability.Set{Tools: []string{"run"}, AllowGPU: []string{"GPU-a"}, GPUEntry: other}
+	if capability.DeriveChildSet(gated, open).GPUEntry != entry {
+		t.Fatal("a child dropped its parent's gpu_entry")
+	}
+	if capability.DeriveChildSet(gated, mine).GPUEntry != entry {
+		t.Fatal("a child swapped its parent's gpu_entry for its own")
+	}
+	if capability.DeriveChildSet(open, gated).GPUEntry != entry {
+		t.Fatal("a child that asked for gpu_entry lost it")
+	}
+	if capability.DeriveChildSet(open, open).GPUEntry != nil {
+		t.Fatal("gpu_entry appeared from nowhere")
+	}
+	if capability.Union(gated, capability.Set{}).GPUEntry != entry || capability.Union(capability.Set{}, gated).GPUEntry != entry {
+		t.Fatal("the union a parent grants from dropped gpu_entry")
+	}
+	if capability.DeriveChildSet(capability.Union(open, gated), mine).GPUEntry != entry {
+		t.Fatal("a child of own plus delegable authority dropped gpu_entry")
+	}
+	if excess := capability.Excess(gated, open); len(excess) != 0 {
+		t.Fatalf("excess = %v", excess)
+	}
+	if raw, err := json.Marshal(open); err != nil || strings.Contains(string(raw), "gpu_entry") {
+		t.Fatalf("a set without an entry writes one: %s %v", raw, err)
+	}
+	var read capability.Set
+	if err := json.Unmarshal([]byte(`{"allow_gpu":["GPU-a"],"gpu_entry":{"name":"trainrun","interpreter":"/env/bin/python","script":"/code/trainrun.py","flags":["-I","-B"]}}`), &read); err != nil ||
+		read.GPUEntry == nil || read.GPUEntry.Script != "/code/trainrun.py" || read.GPUEntry.Label() != "trainrun" || len(read.GPUEntry.Flags) != 2 {
+		t.Fatalf("read %+v, %v", read.GPUEntry, err)
+	}
+}
+
 // allow_shm is authority: a child has it only when its parent and its own set both do, and asking for it
 // beyond what may be granted is an excess.
 func TestAllowSharedMemoryAttenuates(t *testing.T) {

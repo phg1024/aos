@@ -21,6 +21,7 @@ func Union(a, b Set) Set {
 		// A restriction, not authority: either set's keeps it, so what a
 		// child derives from the union cannot drop it.
 		GPURequiresLease: a.GPURequiresLease || b.GPURequiresLease,
+		GPUEntry:         firstEntry(a.GPUEntry, b.GPUEntry),
 	}
 	if a.MaxRunSeconds > 0 || b.MaxRunSeconds > 0 {
 		union.MaxRunSeconds = max(effectiveRunSeconds(a.MaxRunSeconds), effectiveRunSeconds(b.MaxRunSeconds))
