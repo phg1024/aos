@@ -19,6 +19,7 @@ ROOT = os.path.dirname(fx.START)
 sys.path.insert(0, os.path.join(ROOT, "campaign"))
 sys.path.insert(0, os.path.join(ROOT, "hidden"))
 
+import aosbin  # noqa: E402
 import gate  # noqa: E402
 import testsets  # noqa: E402
 from flowkpt import splits, train  # noqa: E402
@@ -211,7 +212,10 @@ class GateTest(unittest.TestCase):
         self.assertEqual(seen["argv"][:3], [os.path.realpath(self.sockfilter), "__aos_socket_filter_exec", sys.executable])
         self.assertIn(os.path.dirname(os.path.realpath(self.sockfilter)), seen["read"])
         # The arguments are aos's own (internal/sandbox.SocketFilterArg, SocketFilterDevices).
-        with open(os.path.join(REPO, "internal", "sandbox", "sandbox.go")) as f:
+        sandbox_go = os.path.join(REPO, "internal", "sandbox", "sandbox.go")
+        if not os.path.exists(sandbox_go):
+            self.skipTest("internal/sandbox/sandbox.go is not in this tree (the node's sync ships no Go source)")
+        with open(sandbox_go) as f:
             src = f.read()
         self.assertIn('const SocketFilterArg = "__aos_socket_filter_exec"', src)
         self.assertIn('const SocketFilterDevices = "--devices"', src)
@@ -331,23 +335,14 @@ class LinuxGateSocketTest(unittest.TestCase):
         import landlock
         if landlock.abi() < landlock.MIN_ABI:
             self.skipTest(f"needs Landlock ABI >= {landlock.MIN_ABI} (this kernel has {landlock.abi()})")
-        self.aos = os.environ.get("AOS_BIN", "")
-        if self.aos:
-            self.assertTrue(os.path.isfile(self.aos) and os.access(self.aos, os.X_OK),
-                            f"AOS_BIN={self.aos} is not an executable file")
-        elif not shutil.which("go"):
-            self.skipTest("needs an aos binary: AOS_BIN is unset and go is not on PATH to build one")
         self.landlock = landlock
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir, True)
+        os.makedirs(os.path.join(self.dir, "bin"))
+        self.aos = aosbin.aos(os.path.join(self.dir, "bin"))
 
     def test_a_predictor_gets_eperm_for_a_unix_socket(self):
-        if self.aos:
-            aos = os.path.realpath(self.aos)
-        else:
-            aos = os.path.join(self.dir, "bin", "aos")
-            env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "OPENAI_", "AOS_"))}
-            subprocess.run(["go", "build", "-buildvcs=false", "-o", aos, "./cmd/aos"], cwd=REPO, check=True, env=env)
+        aos = self.aos
         inputs, out = os.path.join(self.dir, "in", "inputs"), os.path.join(self.dir, "gate", "pred")
         os.makedirs(inputs)
         os.makedirs(out)

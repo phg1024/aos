@@ -48,6 +48,7 @@ REPO = os.path.dirname(os.path.dirname(CH14))
 sys.path.insert(0, os.path.join(CH14, "campaign"))
 sys.path.insert(0, os.path.join(CH14, "hidden"))
 
+import aosbin  # noqa: E402
 import gate  # noqa: E402
 import make_workflow  # noqa: E402
 import prune  # noqa: E402
@@ -81,14 +82,15 @@ class Watch:
 '''
 
 
-@unittest.skipIf(shutil.which("go") is None, "go is needed to build aos")
 class RoundTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = tempfile.mkdtemp()
-        cls.aos = os.path.join(cls.dir, "aos")
-        subprocess.run(["go", "build", "-buildvcs=false", "-o", cls.aos, "./cmd/aos"], cwd=REPO, check=True,
-                       env={k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "OPENAI_", "AOS_LLM_"))})
+        try:
+            cls.aos = aosbin.aos(cls.dir)
+        except unittest.SkipTest:
+            shutil.rmtree(cls.dir)
+            raise
 
     @classmethod
     def tearDownClass(cls):

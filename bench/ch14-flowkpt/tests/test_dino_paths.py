@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.join(CH14, "env"))
 sys.path.insert(0, os.path.join(CH14, "campaign"))
 sys.path.insert(0, os.path.join(REPO, "bench", "tet-campaign", "reference"))
 
+import aosbin  # noqa: E402
 import dino_flat  # noqa: E402
 import make_workflow  # noqa: E402
 import scripted14  # noqa: E402
@@ -99,16 +100,17 @@ class FlatTest(unittest.TestCase):
             self.assertEqual(MARKER in r.stdout, ok, (where, r.stderr))
 
 
-@unittest.skipIf(shutil.which("go") is None, "go is needed to build aos")
 class AgentSandboxTest(unittest.TestCase):
     """An agent's run in a real aos round, reading paths.dino's config.json as the encoder would."""
 
     @classmethod
     def setUpClass(cls):
         cls.dir = tempfile.mkdtemp()
-        cls.aos = os.path.join(cls.dir, "aos")
-        subprocess.run(["go", "build", "-buildvcs=false", "-o", cls.aos, "./cmd/aos"], cwd=REPO, check=True,
-                       env={k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "OPENAI_", "AOS_LLM_"))})
+        try:
+            cls.aos = aosbin.aos(cls.dir)
+        except unittest.SkipTest:
+            shutil.rmtree(cls.dir)
+            raise
         cls.rec, cls.snap = make_cache(cls.dir)
         cls.flat = os.path.join(cls.dir, "hf", "dinov2-base")
         assert dino_flat.main(["--record", cls.rec, "--out", cls.flat]) == 0

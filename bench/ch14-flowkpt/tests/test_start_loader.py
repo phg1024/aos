@@ -27,6 +27,7 @@ CH14 = os.path.dirname(fx.START)
 REPO = os.path.dirname(os.path.dirname(CH14))
 sys.path.insert(0, os.path.join(CH14, "campaign"))
 
+import aosbin  # noqa: E402
 import make_workflow  # noqa: E402
 import scripted14  # noqa: E402
 
@@ -94,7 +95,6 @@ if __name__ == "__main__":
 """
 
 
-@unittest.skipIf(shutil.which("go") is None, "go is needed to build aos")
 class SandboxBoundaryTest(unittest.TestCase):
     """The boundary, in aos's real sandbox (built from this tree) under arm A's trainer grants, allow_shm
     included: workers that send tensors fail; flowkpt.loader's workers do not. Outside the sandbox both work, so
@@ -105,8 +105,7 @@ class SandboxBoundaryTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "OPENAI_", "AOS_"))}
         env.update(TMPDIR=d, PYTHONDONTWRITEBYTECODE="1")
-        aos = os.path.join(d, "aos")
-        subprocess.run(["go", "build", "-buildvcs=false", "-o", aos, "./cmd/aos"], cwd=REPO, check=True, env=env)
+        aos = aosbin.aos(d)
         places = {n: os.path.join(d, n) for n in ("code", "memcap", "dino", "data", "manifests", "best", "public")}
         for p in places.values():
             os.makedirs(p)

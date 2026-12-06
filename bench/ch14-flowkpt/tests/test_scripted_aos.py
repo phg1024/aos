@@ -22,6 +22,7 @@ CH14 = os.path.dirname(HERE)
 REPO = os.path.dirname(os.path.dirname(CH14))
 sys.path.insert(0, os.path.join(CH14, "campaign"))
 
+import aosbin  # noqa: E402
 import make_workflow  # noqa: E402
 import preflight  # noqa: E402
 import scripted14  # noqa: E402
@@ -29,14 +30,15 @@ import scripted14  # noqa: E402
 PLACES = ("code", "memcap", "env", "base-env", "dino", "data", "manifests", "best", "public")
 
 
-@unittest.skipIf(shutil.which("go") is None, "go is needed to build aos")
 class ScriptedAosTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = tempfile.mkdtemp()
-        cls.aos = os.path.join(cls.dir, "aos")
-        subprocess.run(["go", "build", "-buildvcs=false", "-o", cls.aos, "./cmd/aos"], cwd=REPO, check=True,
-                       env={k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "OPENAI_", "AOS_LLM_"))})
+        try:
+            cls.aos = aosbin.aos(cls.dir)
+        except unittest.SkipTest:
+            shutil.rmtree(cls.dir)
+            raise
 
     @classmethod
     def tearDownClass(cls):

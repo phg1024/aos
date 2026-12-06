@@ -51,6 +51,8 @@ class ScriptTest(unittest.TestCase):
                               capture_output=True, text=True)
 
     def submit(self, *args, **kw):
+        if not shutil.which("zsh"):
+            self.skipTest("submit.sh is a zsh script, run from the Mac; this host has no zsh")
         env = self.env(AOS_RAY=os.path.join(self.bin, "ray"), AOS_RAY_ADDRESS="http://ray.invalid:8265",
                        AOS_RAY_RESOURCES='{"vram_mib":8500,"host_x":0.001}', AOS_GPU_NAME="NVIDIA_GeForce_RTX_2080_Ti",
                        AOS_CH14_NOW=QUIET_OK)
