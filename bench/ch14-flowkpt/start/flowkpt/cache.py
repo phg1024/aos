@@ -1,6 +1,9 @@
 """Cached frozen DINOv2 features (an option, off unless sizing says otherwise).
 
-    python -I -m flowkpt.cache --manifest M.json --out DIR [--train --variants K] [--device cuda] [--precision fp32]
+    python -I cache.py --manifest M.json --out DIR [--train --variants K] [--device cuda] [--precision fp32]
+
+(start/cache.py, the script beside this package, from any copy of start/: a module run with -I finds
+no flowkpt.)
 
 The encoder is frozen, so its output for a given crop never changes, and a cached feature map is exactly
 what training would have computed. That only holds for a crop that does not change.

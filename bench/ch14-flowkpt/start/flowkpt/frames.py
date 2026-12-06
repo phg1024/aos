@@ -1,7 +1,10 @@
 """Pre-extract the annotated 300-VW frames once (an option, off unless sizing says otherwise).
 
-    python -I -m flowkpt.frames --manifest M.json [--manifest M2.json ...] --data-300vw DIR --out DIR
+    python -I frames.py --manifest M.json [--manifest M2.json ...] --data-300vw DIR --out DIR
         [--format png|jpg] [--quality 95]
+
+(start/frames.py, the script beside this package, from any copy of start/: a module run with -I finds
+no flowkpt.)
 
 The source opened the video and seeked for every sample. This decodes each video once, front to back,
 and writes the frames the manifests annotate as DIR/<video>/<frame + 1:06d>.<format>. Data then reads them

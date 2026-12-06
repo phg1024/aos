@@ -1,7 +1,10 @@
 """Split manifests by identity: whole 300-VW videos, 300-W images by their published sets.
 
-    python -I -m flowkpt.splits --data-300w DIR --data-300vw DIR --vw-readme README --out DIR --test-out FILE
+    python -I splits.py --data-300w DIR --data-300vw DIR --vw-readme README --out DIR --test-out FILE
         [--vw-exclude EXCLUDE.json] [--val-fraction 0.1] [--val-videos 5] [--seed 0] [--allow-missing-videos]
+
+(start/splits.py, the script beside this package, from any copy of start/: a module run with -I finds
+no flowkpt.)
 
 Writes DIR/train.json, DIR/val.json and DIR/summary.json, and the test manifest at FILE, which must be
 outside DIR: the test manifest goes where no agent can read it (S2 places it).

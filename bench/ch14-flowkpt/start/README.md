@@ -8,7 +8,7 @@ source's. `CHANGES.md` lists every change and the upstream line it replaces.
 
 1. **Split the data, once.** The test manifest goes somewhere else: `--test-out` must be outside `--out`.
    ```
-   python -I -m flowkpt.splits --data-300w $DATA_300W --data-300vw $DATA_300VW --out manifests --test-out <elsewhere>/test.json
+   python -I splits.py --data-300w $DATA_300W --data-300vw $DATA_300VW --vw-readme $DATA_300VW/ReadMe.txt --out manifests --test-out <elsewhere>/test.json
    ```
 2. **Train.** Hydra reads `conf/`, and paths come from the environment.
    ```
@@ -16,12 +16,14 @@ source's. `CHANGES.md` lists every change and the upstream line it replaces.
    ```
 3. **Score a checkpoint** on a manifest:
    ```
-   python -I -m flowkpt.evaluate --checkpoint runs/.../checkpoints/step_00002500.pt --manifest M.json --out scores.json
+   python -I evaluate.py --checkpoint runs/.../checkpoints/step_00002500.pt --manifest M.json --out scores.json
    ```
 4. **Resume** exactly with `train.resume=<checkpoint>`.
 
-Run the `flowkpt` modules from this directory. The `-I` flag keeps the current directory off the import
-path, so `-m flowkpt.splits` needs this directory on `PYTHONPATH`, or `cd` into it and drop `-I`.
+Every command is a script in this directory: `train.py`, `predict.py`, `evaluate.py`, `splits.py`, `frames.py`
+(pre-extracted 300-VW frames) and `cache.py` (the feature cache). Each puts its own directory on the import
+path, so `python -I <copy of this directory>/<script>.py` works from any directory and any copy. `-I` keeps
+the current directory and `PYTHONPATH` off the path, so running a `flowkpt` module with `-m` finds no `flowkpt`.
 
 ## Conventions every run shares
 
@@ -41,6 +43,6 @@ path, so `-m flowkpt.splits` needs this directory on `PYTHONPATH`, or `cd` into 
 - **Frames.** `data.frames` is on: 300-VW frames are read as pre-extracted jpg from `paths.frames`
   (`AOS_CH14_FRAMES`), not decoded from the video per sample.
 - **Feature cache.** `data.feature_cache` is off: it holds cached DINOv2 features
-  (`python -m flowkpt.cache`), and it fixes the training crops.
+  (`python -I cache.py`), and it fixes the training crops.
 - **Logs.** `<run>/metrics.jsonl` records each step's loss and each validation's scores.
   `<run>/checkpoints/` holds full checkpoints.

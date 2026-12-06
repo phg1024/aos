@@ -1,9 +1,10 @@
 """Evaluation on a whole split: seeded sampling, NME in the original image's pixels, per set.
 
-    python -I -m flowkpt.evaluate --checkpoint CKPT --manifest TEST.json --out SCORES.json
+    python -I evaluate.py --checkpoint CKPT --manifest TEST.json --out SCORES.json
         [--data-300w DIR] [--data-300vw DIR] [--frames DIR] [--per-item FILE] [--device cuda] [--precision fp32]
 
-The test manifest is an argument: it and its images live where no agent can read them, and the hidden
+Run start/evaluate.py, the script beside this package, from any copy of start/: a module run with -I finds
+no flowkpt. The test manifest is an argument: it and its images live where no agent can read them, and the hidden
 evaluator passes their paths here. Every item in the manifest is scored; the source stopped after its
 first 1000.
 

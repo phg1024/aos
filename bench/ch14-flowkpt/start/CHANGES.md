@@ -74,7 +74,7 @@ Integrity checks:
     "val_sha256"}}`, the sha256 over its keys.
   - The whole validation split is what `evaluate.py` scores, and what the task text tells agents to use for
     a claim. `train.monitor_items=0` validates on the whole split, as before.
-- The hidden evaluator runs `python -m flowkpt.evaluate --checkpoint C --manifest TEST.json --out S.json`.
+- The hidden evaluator runs `python -I evaluate.py --checkpoint C --manifest TEST.json --out S.json`.
   It writes per-set scores, and per-item scores with `--per-item`.
 - Tests: `MetricsTest`, with hand-built NME, failure rate, AUC, unions and refusals. `EvaluateTest` checks
   that every item is scored, that the result is the same whatever the batch, and that the CLI takes the
@@ -145,6 +145,13 @@ Integrity checks:
     loaded onto a device still restore; a resume loads on CPU; on the card the test pins by UUID
     (`tests/cardpin.py`; never an unpinned card), a run resumed on the card continues with the uninterrupted
     run's losses.
+- **Every command is a script in start/** (a fix from arm B's live smoke, 2026-12-06): `train.py`,
+  `predict.py`, `evaluate.py`, `splits.py`, `frames.py` and `cache.py`. Each puts its own directory on the
+  import path and calls its `flowkpt` module's `main`. Before this, the docs ran each module with `-I` and `-m`,
+  which cannot import `flowkpt` from a copy: `-I` leaves both `PYTHONPATH` and the current directory off the
+  path. In the smoke, the evaluator's evaluation, run that way, failed three times through trainrun
+  with ModuleNotFoundError. It then dropped `-I` and ran the evaluation outside trainrun. Both arms get this.
+  `StartCommandsTest` runs each documented command once, from a copy of start/ in another directory.
 - `ModelsTest`: the models equal upstream's, parameter for parameter and output for output.
 
 ## 7. Speed options (sizing s1b decided: frames on, the feature cache off)
