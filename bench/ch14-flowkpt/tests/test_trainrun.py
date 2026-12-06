@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -178,6 +180,103 @@ class TrainrunTest(unittest.TestCase):
         fresh = os.path.join(self.dir, "fresh.jsonl")
         rc, rec = self.go([2, 0, 0, 0, 0], "--budget-file", fresh, "--budget-seconds", "5", "--budget-also", other)
         self.assertEqual((rc, rec["status"]), (8, "budget"))
+        self.assertEqual(rec["budget_also_missing"], [])
+        rc, rec = self.go([2, 0, 0, 0, 0], "--budget-file", fresh, "--budget-seconds", "6", "--budget-also", other)
+        self.assertEqual((rc, rec["status"], rec["last_step"]), (0, "ok", 2))
+        self.assertAlmostEqual(trainrun.spent(fresh), rec["seconds"], places=2)
+
+    def refused_before_launch(self, nvml, *extra):
+        """A usage refusal over the budget files: nothing ran and the card was never asked about."""
+        rc, rec = self.go([2, 0, 0, 0, 0], *extra, nvml=nvml)
+        self.assertEqual((rc, rec["status"], rec["exit_code"], rec["seconds"]), (2, "usage", None, 0.0), rec)
+        self.assertEqual(nvml.calls, 0, "nothing touched the card")
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "metrics.jsonl")), "nothing ran")
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "trainrun.pid")))
+        return rec
+
+    def test_an_unwritable_budget_file_is_refused_before_launch(self):
+        """smoke-b2: arm B's evaluator passed the trainer's budget file, read-only in its sandbox. trainrun opened
+        it only after the run: 2.5 min on the card, then a PermissionError, no budget record and no exit.json.
+        Now the file is opened before anything starts."""
+        if os.geteuid() == 0:
+            self.skipTest("root writes a read-only file")
+        theirs = os.path.join(self.dir, "budget", "gpu.jsonl")
+        os.makedirs(os.path.dirname(theirs))
+        with open(theirs, "w") as f:
+            f.write(json.dumps({"gpu_seconds": 1.0}) + "\n")
+        os.chmod(theirs, 0o444)
+        mine = os.path.join(self.dir, "budget-eval", "gpu.jsonl")
+        rec = self.refused_before_launch(FakeNvml([[]]), "--budget-file", theirs, "--budget-seconds", "600",
+                                         "--budget-also", mine)
+        self.assertTrue(rec["reason"].startswith(f"{theirs}: cannot write the budget file ("), rec["reason"])
+        with open(theirs) as f:
+            self.assertEqual(f.read(), json.dumps({"gpu_seconds": 1.0}) + "\n", "untouched")
+        for not_a_file in (os.path.join(self.dir, "budget"), os.devnull):
+            with self.subTest(budget_file=not_a_file):
+                shutil.rmtree(self.run_dir)
+                rec = self.refused_before_launch(FakeNvml([[]]), "--budget-file", not_a_file, "--budget-seconds", "600")
+                self.assertTrue(rec["reason"].startswith(f"{not_a_file}: "), rec["reason"])
+
+    def test_a_budget_also_that_does_not_exist_yet_is_fine(self):
+        mine = os.path.join(self.dir, "mine.jsonl")
+        absent = os.path.join(self.dir, "budget-eval", "gpu.jsonl")
+        rc, rec = self.go([2, 0, 0, 0, 0], "--budget-file", mine, "--budget-seconds", "600", "--budget-also", absent)
+        self.assertEqual((rc, rec["status"], rec["last_step"]), (0, "ok", 2))
+        self.assertEqual(rec["budget_also_missing"], [absent])
+        self.assertAlmostEqual(trainrun.spent(mine), rec["seconds"], places=2)
+        self.assertFalse(os.path.exists(absent), "read only")
+
+    def test_an_unreadable_budget_also_is_refused(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads an unreadable file")
+        mine = os.path.join(self.dir, "mine.jsonl")
+        hidden = os.path.join(self.dir, "theirs.jsonl")
+        with open(hidden, "w") as f:
+            f.write(json.dumps({"gpu_seconds": 1.0}) + "\n")
+        os.chmod(hidden, 0)
+        rec = self.refused_before_launch(FakeNvml([[]]), "--budget-file", mine, "--budget-seconds", "600",
+                                         "--budget-also", hidden)
+        self.assertTrue(rec["reason"].startswith(f"{hidden}: cannot read the budget file ("), rec["reason"])
+        for other in (self.dir, os.devnull):
+            with self.subTest(budget_also=other):
+                shutil.rmtree(self.run_dir)
+                rec = self.refused_before_launch(FakeNvml([[]]), "--budget-file", mine, "--budget-seconds", "600",
+                                                 "--budget-also", other)
+                self.assertEqual(rec["reason"], f"{other}: the budget file is not a regular file")
+        self.assertEqual(trainrun.spent(mine), 0.0, "no run, no record")
+
+    def test_a_budget_record_lost_after_the_run_is_failed_not_a_crash(self):
+        """The file was open before the run; if its record still cannot be written (a full disk), trainrun does
+        not raise: the run ends failed, the reason says the record was lost, and stderr says so too."""
+        mine = os.path.join(self.dir, "mine.jsonl")
+        real_open = open
+
+        class Full:
+            def __init__(self, f):
+                self.f = f
+
+            def __getattr__(self, name):
+                return getattr(self.f, name)
+
+            def write(self, _):
+                raise OSError(28, "No space left on device")
+
+        def full_open(path, mode="r", *args, **kwargs):
+            f = real_open(path, mode, *args, **kwargs)
+            return Full(f) if path == mine and "a" in mode else f
+
+        trainrun.open = full_open
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                rc, rec = self.go([2, 0, 0, 0, 0], "--budget-file", mine, "--budget-seconds", "600")
+        finally:
+            del trainrun.open
+        self.assertEqual((rc, rec["status"], rec["run_status"], rec["exit_code"], rec["last_step"]),
+                         (1, "failed", "ok", 0, 2))
+        self.assertIn("budget record", rec["reason"])
+        self.assertIn("was lost: " + mine + ": No space left on device", rec["reason"])
+        self.assertTrue(rec["reason"].endswith("the run itself ended ok"), rec["reason"])
+        self.assertIn("trainrun: the budget record", err.getvalue())
 
     def test_a_kill_from_outside_is_killed(self):
         def injector():

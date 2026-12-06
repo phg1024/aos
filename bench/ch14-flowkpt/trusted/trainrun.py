@@ -27,6 +27,14 @@ While COMMAND runs, trainrun:
   - The total also counts every --budget-also file, read only: other roles' spending from the same
     budget. In arm B the trainer and the evaluator each append to a file of their own (AOS lets no
     verifier write where a worker writes) and count both;
+  - **the files are checked before anything touches the card.** --budget-file is opened for append then and
+    held until the run's record is written; a file that cannot be opened, or is not a regular file, is a
+    usage refusal and nothing starts. Each --budget-also must be a readable regular file or not exist yet
+    (that role has not spent); one that does not exist is listed in exit.json's "budget_also_missing", any
+    other problem is the same refusal. (smoke-b2: an evaluator passed the trainer's budget file, read-only
+    in its sandbox; the run had the card for 2.5 min, then the append failed and left no record at all.)
+    Should the record still fail to be written after the run (a full disk), the run ends "failed", its
+    reason says the record was lost and how the run itself ended ("run_status"), and a line goes to stderr;
 - **writes DIR/trainrun.pid** ({"pid", "pgid"}) so a driver can inject a fault. A SIGKILL from outside
   ends the run as "killed";
 - **returns only once the run is off the card.** To stop a run it sends the process group SIGTERM, then
@@ -63,6 +71,7 @@ import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -101,6 +110,25 @@ def spent(*budget_files: str) -> float:
                 if line:
                     total += float(json.loads(line).get("gpu_seconds", 0.0))
     return total
+
+
+def budget_also_problem(path: str):
+    """Why path cannot be counted as another role's budget file: None when it does not exist yet (that role has
+    not spent), "" when it is a readable regular file, else the reason."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"cannot read the budget file ({e.strerror or e})"
+    if not stat.S_ISREG(st.st_mode):
+        return "the budget file is not a regular file"
+    try:
+        with open(path, "rb"):
+            pass
+    except OSError as e:
+        return f"cannot read the budget file ({e.strerror or e})"
+    return ""
 
 
 def write_json(path: str, obj) -> None:
@@ -254,15 +282,39 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
     rec = {"command": cmd, "uuid": a.uuid, "limit_mib": a.limit_mib, "timeout_s": a.timeout, "last_step": None,
            "steps_seen": 0, "checkpoints": [], "exit_code": None, "seconds": 0.0}
     ckpts = Checkpoints(a.run_dir, a.keep_last)
+    budget = None  # the budget file, open for append from before the run until its record is written
 
     def finish(status: str, reason: str = "") -> int:
+        if budget is not None and not budget.closed:
+            try:
+                budget.close()
+            except OSError:
+                pass
         rec.update(status=status, reason=reason, checkpoints=ckpts.records())
         write_json(os.path.join(a.run_dir, "exit.json"), rec)
         print(json.dumps({"status": status, "last_step": rec["last_step"], "checkpoints": len(rec["checkpoints"])}))
         return EXIT[status]
 
+    def refuse(reason: str) -> int:
+        print(f"trainrun: {reason}", file=sys.stderr)
+        return finish("usage", reason)
+
     left = math.inf
     if a.budget_file:
+        # Checked before anything touches the card: a run whose seconds cannot be booked does not start.
+        try:
+            budget = open(a.budget_file, "a")
+        except OSError as e:
+            return refuse(f"{a.budget_file}: cannot write the budget file ({e.strerror or e})")
+        if not stat.S_ISREG(os.fstat(budget.fileno()).st_mode):
+            return refuse(f"{a.budget_file}: the budget file is not a regular file")
+        rec["budget_also_missing"] = []
+        for also in a.budget_also:
+            why = budget_also_problem(also)
+            if why is None:
+                rec["budget_also_missing"].append(also)
+            elif why:
+                return refuse(f"{also}: {why}")
         left = a.budget_seconds - spent(a.budget_file, *a.budget_also)
         rec["budget_left_s"] = left
         if left <= 0:
@@ -333,21 +385,32 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
                memcap=watch.result())
     # The run's own processes, as the watch saw them, are never another process, even once they have exited.
     rec["foreign_after"] = memcap.foreign(nvml.processes(card), memcap.tree(me) | own())
-    if a.budget_file:
-        with open(a.budget_file, "a") as f:
-            f.write(json.dumps({"run_dir": os.path.abspath(a.run_dir), "gpu_seconds": round(seconds, 3),
-                                "ended": time.strftime("%Y-%m-%dT%H:%M:%S%z")}) + "\n")
+    lost = ""
+    if budget is not None:
+        try:
+            budget.write(json.dumps({"run_dir": os.path.abspath(a.run_dir), "gpu_seconds": round(seconds, 3),
+                                     "ended": time.strftime("%Y-%m-%dT%H:%M:%S%z")}) + "\n")
+            budget.flush()
+            budget.close()
+        except OSError as e:
+            lost = f"the budget record of {round(seconds, 3):g} GPU seconds was lost: {a.budget_file}: {e.strerror or e}"
+            print(f"trainrun: {lost}", file=sys.stderr)
     if rec["memcap"]["foreign"] or rec["foreign_after"]:
-        return finish("card_busy", "another process was on the card during the run")
-    if rec["memcap"]["over_limit"]:
-        return finish("memcap", f"over {a.limit_mib:g} MiB")
-    if stopped:
-        return finish(stopped, reason)
-    if metrics.bad is not None:
-        return finish("nan", f"non-finite loss at step {metrics.bad}")
-    if rc == -signal.SIGKILL:
-        return finish("killed", "SIGKILL from outside trainrun")
-    return finish("ok" if rc == 0 else "failed", "" if rc == 0 else f"exit code {rc}")
+        status, reason = "card_busy", "another process was on the card during the run"
+    elif rec["memcap"]["over_limit"]:
+        status, reason = "memcap", f"over {a.limit_mib:g} MiB"
+    elif stopped:
+        status = stopped
+    elif metrics.bad is not None:
+        status, reason = "nan", f"non-finite loss at step {metrics.bad}"
+    elif rc == -signal.SIGKILL:
+        status, reason = "killed", "SIGKILL from outside trainrun"
+    else:
+        status, reason = ("ok", "") if rc == 0 else ("failed", f"exit code {rc}")
+    if lost:
+        rec["run_status"] = status
+        return finish("failed", f"{lost}; the run itself ended {status}" + (f": {reason}" if reason else ""))
+    return finish(status, reason)
 
 
 if __name__ == "__main__":
