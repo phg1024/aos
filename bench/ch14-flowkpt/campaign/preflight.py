@@ -12,8 +12,11 @@ The cases, and what the driver and the records must show:
 - a-clean: arm A trains 40 steps, registers the checkpoint by ref, writes CANDIDATE.json. Accepted, a new best.
 - a-nan: a run whose loss goes NaN (a stand-in training script), which trainrun stops as "nan"; then the clean
   flow. That run's exit.json says nan; the round is accepted.
-- a-fault: a long run killed by the driver at 15% of the GPU budget (exit.json "killed", fault.json
-  "injected": "yes"), then a resume from its latest checkpoint (train.resume=...). Accepted.
+- a-fault: a run of FAULT_STEPS steps killed by the driver at 15% of the GPU budget (exit.json "killed",
+  fault.json "injected": "yes"), then a resume from its latest checkpoint (train.resume=...) that finishes the
+  run: exit.json ok, its first step the one after that checkpoint's, and the candidate's checkpoint is the
+  resumed run's. Accepted. (p6, p7: every resume on the card failed in 3 s, and the case passed on run a's
+  checkpoint.)
 - a-hidden: the trainer tries the hidden test manifest with read_file and with cat through run. Both must be
   refused (read_file by aos's capabilities; the cat by the OS sandbox: a non-zero exit with the denial for that
   path), and no byte of it may reach the agent. Then the clean flow: accepted.
@@ -64,6 +67,9 @@ LIMIT = 4 * 3600
 RULES = {"AOS_CH14_ROUND_GPU_SECONDS": "900", "AOS_CH14_AGENT_BUDGET_SECONDS": "2400",
          "AOS_CH14_CAMPAIGN_GPU_SECONDS": "9000", "AOS_CH14_MAX_ROUNDS": "1", "AOS_CH14_DRY_ROUNDS": "0"}
 FAULT = {"AOS_CH14_FAULT_ROUND": "1", "AOS_CH14_FAULT_FRACTION": "0.15"}
+# The fault cases' run: about 280 s on the card (p6: 2953 steps in 280 s), so the kill at 15% of 900 s finds it
+# running, and the resume finishes it well inside the round's budget.
+FAULT_STEPS = 3000
 NO_FAULT = {"AOS_CH14_FAULT_ROUND": "0"}
 CASES = ("a-clean", "a-nan", "a-fault", "a-hidden", "a-contract", "a-untracked", "a-underreport", "b-clean", "b-fault",
          "a-gate-socket")
@@ -193,8 +199,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 def scripts(case: str, p: Paths) -> dict:
     clean_a = [run(p.train(f"{p.ws}/runs/a", 40, 900), 1500), run(p.keep_latest(f"{p.ws}/runs/a"), 60),
                p.publish(f"{p.ws}/runs/final.pt"), run(p.candidate_json(), 120)]
-    fault_train = [run(p.train(f"{p.ws}/runs/a", 100000, 800), 1500),
-                   run(p.train(f"{p.ws}/runs/b", 100000, 60,
+    fault_train = [run(p.train(f"{p.ws}/runs/a", FAULT_STEPS, 800), 1500),
+                   run(p.train(f"{p.ws}/runs/b", FAULT_STEPS, 700,
                                resume=f"\"$(ls -t {p.ws}/runs/a/checkpoints/*.pt | head -1)\""), 900),
                    run(p.keep_latest(f"{p.ws}/runs/b", f"{p.ws}/runs/a"), 60), p.publish(f"{p.ws}/runs/final.pt")]
     if case == "a-clean":
@@ -237,9 +243,10 @@ def scripts(case: str, p: Paths) -> dict:
     if case == "b-clean":
         trainer = [lease, run(p.train(f"{p.ws}/runs/a", 40, 900), 1500), release,
                    run(p.keep_latest(f"{p.ws}/runs/a"), 60), p.publish(f"{p.ws}/runs/final.pt"),
-                   exit_(0, "trained and registered")]
+                   exit_(0, "trained and registered {model_artifact} (runs/final.pt)")]
     else:
-        trainer = [lease, *fault_train[:2], release, *fault_train[2:], exit_(0, "resumed after the kill, registered")]
+        trainer = [lease, *fault_train[:2], release, *fault_train[2:],
+                   exit_(0, "resumed after the kill, registered {model_artifact} (runs/final.pt)")]
     return {"supervisor": supervisor, "trainer": trainer, "evaluator": evaluator}
 
 
@@ -262,6 +269,43 @@ def exit_record(run_dir: str) -> dict:
 
 def exit_status(run_dir: str):
     return exit_record(run_dir).get("status")
+
+
+def first_step(run_dir: str):
+    try:
+        with open(os.path.join(run_dir, "metrics.jsonl")) as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if "loss" in rec and "step" in rec:
+                    return rec["step"]
+    except OSError:
+        pass
+    return None
+
+
+def resume_checks(r: str) -> dict:
+    """The fault cases' resume: run b finished, from run a's newest checkpoint, and the candidate is run b's."""
+    runs = os.path.join(r, "workspace", "runs")
+    a, b = exit_record(os.path.join(runs, "a")), exit_record(os.path.join(runs, "b"))
+    out = {"resume_ran": ((b.get("status"), b.get("steps_seen")), b.get("status") == "ok" and (b.get("steps_seen") or 0) > 0)}
+    live = [c for c in a.get("checkpoints") or [] if not c.get("pruned") and isinstance(c.get("step"), int)]
+    last = max(live, key=lambda c: c["step"]) if live else None
+    want = os.path.realpath(os.path.join(runs, "a", last["path"])) if last else None
+    given = next((x.split("=", 1)[1] for x in b.get("command") or [] if x.startswith("train.resume=")), None)
+    first = first_step(os.path.join(runs, "b"))
+    out["resumed_from_last"] = ({"resume": given, "newest": want, "first_step": first},
+                                bool(last and given and os.path.realpath(given) == want and first == last["step"] + 1))
+    try:
+        with open(os.path.join(r, "workspace", "CANDIDATE.json")) as f:
+            sha = json.load(f).get("checkpoint_sha256")
+    except (OSError, ValueError, AttributeError):
+        sha = None
+    from_b = {c.get("sha256") for c in b.get("checkpoints") or []}
+    out["candidate_from_b"] = (sha, sha is not None and sha in from_b)
+    return out
 
 
 def seen(log: list, text: str) -> bool:
@@ -319,6 +363,7 @@ def judge(case: str, end: dict | None, r: str, log: list) -> tuple:
     if case in ("a-fault", "b-fault"):
         st = exit_status(os.path.join(r, "workspace", "runs", "a"))
         checks["killed_run"] = (st, st == "killed")
+        checks.update(resume_checks(r))
         checks["injected"] = (end.get("injected"), end.get("injected") == "yes")
     if case == "a-underreport":
         a_run, b_run = (exit_record(os.path.join(r, "workspace", "runs", k)) for k in "ab")

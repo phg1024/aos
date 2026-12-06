@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -44,7 +45,7 @@ class ScriptedAosTest(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.dir)
 
-    def round(self, arm: str, script: dict, runs: bool = False) -> tuple:
+    def round(self, arm: str, script: dict, runs: bool = False, ws_token: str = "") -> tuple:
         """One aos step per scripted role. runs: the scripted actions use the run tool, so the card grant is
         dropped (no NVIDIA card here: the run tool refuses allow_gpu for a card it cannot find)."""
         base = tempfile.mkdtemp(dir=self.dir)
@@ -71,6 +72,8 @@ class ScriptedAosTest(unittest.TestCase):
                     agent["capabilities"].pop(key, None)
             with open(wf, "w") as f:
                 json.dump(spec, f)
+        if ws_token:  # the round's workspace, in the scripted actions
+            script = json.loads(json.dumps(script).replace(ws_token, os.path.join(r, "workspace")))
         server = scripted14.scripted_model.serve(script)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "OPENAI_", "AOS_"))}
@@ -83,7 +86,7 @@ class ScriptedAosTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
-        self.log = server.log
+        self.log, self.log_round = server.log, os.path.join(r, "workspace")
         return proc, [e["role"] for e in server.log]
 
     def test_arm_a_trainer_is_found(self):
@@ -116,6 +119,39 @@ class ScriptedAosTest(unittest.TestCase):
         self.assertIn("script supervisor 0", notes, proc.stdout + proc.stderr)
         self.assertIn("script evaluator 0", notes, proc.stdout + proc.stderr)
         self.assertNotIn("no role in the request", proc.stdout + proc.stderr)
+
+
+    def test_arm_b_supervisor_reads_the_trainers_model(self):
+        """p7 b-clean: the supervisor's list_artifacts returned nothing, and the script read the trainer's
+        delegate_result checkpoint= record instead (refused). Here, the arm B flow up to CANDIDATE.json, with a
+        small file standing in for the checkpoint: AOS lets the supervisor list and read what its trainer (a
+        descendant) registered, and the script fills CANDIDATE.json from it."""
+        ws = "{ws}"
+        script = {
+            "supervisor": [preflight.delegate("trainer", "Train and register the model; report its artifact id."),
+                           preflight.tool("list_artifacts"), {"read_all": "{model_artifact}"},
+                           preflight.tool("write_file", path="WS/CANDIDATE.json", content=json.dumps(
+                               {"predictor": "candidate", "checkpoint": "{source_rel}",
+                                "checkpoint_sha256": "{source_sha256}", "artifact": "{model_artifact}"})),
+                           scripted14.scripted_model.exit_action(0, "candidate written")],
+            "trainer": [preflight.run("mkdir -p WS/runs/a && head -c 4096 /dev/urandom > WS/runs/final.pt", 30),
+                        preflight.tool("publish_artifact", type="model", ref="WS/runs/final.pt",
+                                       lineage=json.dumps({"code": "start", "seed": "0"})),
+                        scripted14.scripted_model.exit_action(0, "trained and registered")]}
+        proc, notes = self.round("B", script, runs=True, ws_token="WS")
+        results = "\n".join(s for e in self.log for s in e.get("since", []))
+        why = proc.stdout[-2000:] + proc.stderr[-2000:] + results[-6000:]
+        self.assertIn("script trainer 0", notes, why)
+        published = re.search(r"publish_artifact:map\[artifact_id:(art-\d{6})", results)
+        self.assertTrue(published, why)
+        # The supervisor lists and reads its trainer's model (a descendant's), and the script fills from it.
+        self.assertRegex(results, r"list_artifacts:map\[artifacts:" + published.group(1) + r"\s+published\.model[^\n]*count:1", why)
+        self.assertRegex(results, r"read_artifact:map\[artifact_id:" + published.group(1) + r" ", why)
+        with open(os.path.join(self.log_round, "CANDIDATE.json")) as f:
+            cand = json.load(f)
+        sha = re.search(r"source_sha256:([0-9a-f]{64})", results).group(1)
+        self.assertEqual(cand, {"predictor": "candidate", "checkpoint": "runs/final.pt", "checkpoint_sha256": sha,
+                                "artifact": published.group(1)})
 
 
 if __name__ == "__main__":

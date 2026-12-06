@@ -14,7 +14,8 @@ reason. So the role here is the header's agent_id, and Ch 13's ways only follow 
 
 **The placeholders.** A Chapter 14 script needs these from the transcript, because a role without run (arm
 B's supervisor) cannot compute a checkpoint's hash:
-- {model_artifact}: the id of the latest published model artifact the transcript mentions;
+- {model_artifact}: the id of the latest published model artifact the transcript mentions (never the
+  runtime records a delegate_result names as checkpoint= or result_artifact=);
 - {source_sha256} and {source_path}: the latest source_sha256 and source_path a tool result showed
   (read_artifact or list_artifacts on a reference);
 - {source_rel}: source_path relative to the round's workspace (from "<round>/workspace/").
@@ -67,7 +68,9 @@ def context(messages: list) -> dict:
         if ids:
             ctx["model_artifact"] = min(ids)[1]
     if "model_artifact" not in ctx:  # a delegation names the artifact without its type: the latest id mentioned
-        found = ARTIFACT.findall(text)
+        # never a delegate_result's own records (checkpoint=, result_artifact=): p7's supervisor read one
+        found = [m.group(0) for m in ARTIFACT.finditer(text)
+                 if not re.search(r"(checkpoint|result_artifact)=$", text[max(0, m.start() - 20):m.start()])]
         if found:
             ctx["model_artifact"] = found[-1]
     sha = latest(r'"?source_sha256"?\s*[:=]\s*"?([0-9a-f]{64})', text)
