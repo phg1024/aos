@@ -2451,7 +2451,9 @@ func (r *AgentRuntime) executeToolCall(ctx context.Context, process kernel.Proce
 	if err := r.authorize(process, call.Name, call.Name); err != nil {
 		return tools.Result{}, "", err
 	}
-	if !r.NoToolArgCheck {
+	// A frozen probe arm (Recall.NoPromptFraming) behaves as it did when
+	// frozen: no arg check, and read_file without pages.
+	if !r.NoToolArgCheck && !r.Recall.NoPromptFraming {
 		if err := checkToolArgs(call); err != nil {
 			return tools.Result{}, "", err
 		}
@@ -2479,6 +2481,7 @@ func (r *AgentRuntime) executeToolCall(ctx context.Context, process kernel.Proce
 			PID:           process.PID,
 			HashOutputs:   call.Name == "run" && !r.NoPublishProvenance && !r.PublishProvenanceV1,
 			LeaseHeld:     r.leaseHeld,
+			NoReadPaging:  r.Recall.NoPromptFraming,
 		})
 		return nil
 	}

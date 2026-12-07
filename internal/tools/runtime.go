@@ -69,6 +69,11 @@ type Request struct {
 	// has left. The agent runtime answers it from its lease manager. Nil
 	// refuses every gated run.
 	LeaseHeld func(resource string) (owner string, left time.Duration, err error)
+	// NoReadPaging has read_file read as it did before pages: offset and
+	// limit ignored, the file cut at MaxToolOutputBytes, and the note on a
+	// cut pointing at run. It is for frozen probe arms, which behave as they
+	// did when frozen.
+	NoReadPaging bool
 	// gpuWithheld is set by run when gpu_entry or gpu_requires_lease kept the
 	// cards from this run: why (gpuEntryMissing, gpuLeaseMissing).
 	gpuWithheld string
@@ -307,6 +312,9 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		}
 		if err := r.readDenied(path, req); err != nil {
 			return Result{}, err
+		}
+		if req.NoReadPaging {
+			return readFileWhole(req.Tool, path)
 		}
 		offset, err := ByteArg(req.Args["offset"], 0, 0)
 		if err != nil {
@@ -796,6 +804,24 @@ func ByteArg(raw string, fallback, least int) (int, error) {
 		return 0, fmt.Errorf("got %d", n)
 	}
 	return n, nil
+}
+
+// readFileWhole is read_file from before pages (Request.NoReadPaging).
+func readFileWhole(tool, path string) (Result, error) {
+	contentBytes, err := os.ReadFile(path)
+	if err != nil {
+		return Result{}, err
+	}
+	content, truncated := capToolOutput(string(contentBytes), "use run with head, tail, sed -n, or a script to inspect the rest")
+	output := map[string]string{
+		"path":    path,
+		"content": content,
+	}
+	if truncated {
+		output["truncated"] = "true"
+		output["size_bytes"] = fmt.Sprintf("%d", len(contentBytes))
+	}
+	return Result{Tool: tool, Summary: "read file", Output: output}, nil
 }
 
 // capToolOutput truncates s to MaxToolOutputBytes on a UTF-8 boundary and

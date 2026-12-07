@@ -87,3 +87,40 @@ func TestToolArgsCoverTheToolsPackage(t *testing.T) {
 		t.Fatal("an unknown tool has no args to check; it is refused where it would run")
 	}
 }
+
+// A frozen probe arm (Recall.NoPromptFraming) behaves as it did when
+// frozen: a call with an arg its tool does not read runs, and read_file
+// reads the whole file, cut at 64 KiB with the old note, whatever offset
+// it is given.
+func TestAFrozenArmKeepsItsTools(t *testing.T) {
+	f := newRecoveryFixture(t)
+	process := f.spawn(t)
+	noted := filepath.Join(f.workspace, "noted.txt")
+	big := filepath.Join(f.workspace, "big.txt")
+	if err := os.WriteFile(big, []byte(strings.Repeat("a", tools.MaxToolOutputBytes+100)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agent := f.runtime(steps(
+		toolAction("write_file", map[string]string{"path": noted, "content": "x", "args_note": "why"}),
+		toolAction("read_file", map[string]string{"path": big, "offset": "10"}),
+	))
+	agent.Recall = runtime.RecallOff()
+	var results []tools.Result
+	if _, err := agent.RunWithOptions(context.Background(), process.PID, nil, runtime.RunOptions{
+		ContinueOnToolError: true,
+		OnToolResult:        func(result tools.Result) { results = append(results, result) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := os.ReadFile(noted); err != nil || string(body) != "x" {
+		t.Fatalf("a frozen arm's write with an extra arg should run: %q %v", body, err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("results %d", len(results))
+	}
+	read := results[1].Output
+	if read["next_offset"] != "" || read["offset"] != "" || !strings.HasPrefix(read["content"], strings.Repeat("a", 100)) ||
+		!strings.Contains(read["content"], "use run with head, tail, sed -n, or a script to inspect the rest") || read["truncated"] != "true" {
+		t.Fatalf("a frozen arm's read_file should read as before pages: %v", map[string]string{"next_offset": read["next_offset"], "offset": read["offset"], "truncated": read["truncated"], "tail": read["content"][len(read["content"])-120:]})
+	}
+}
