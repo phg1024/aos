@@ -1,0 +1,254 @@
+package profile
+
+import (
+	"sort"
+	"strings"
+	"time"
+)
+
+// Segment is a stretch of one process's time with one class. A process's
+// timeline is a gapless run of segments from its start to its end.
+type Segment struct {
+	PID      string
+	Class    string
+	Name     string
+	Detail   string
+	Start    time.Time
+	End      time.Time
+	Children []string
+	Args     map[string]any
+	// Handoff marks a critical-path stretch between a delegator's wait and
+	// its delegate's life (spawning it, taking its result): it is the
+	// engine's, not the delegator's own time.
+	Handoff bool
+}
+
+// Seconds is the segment's length.
+func (s Segment) Seconds() float64 { return s.End.Sub(s.Start).Seconds() }
+
+// Timeline is pid's life as classed segments: its activities, with tool
+// calls split by the card where it says so, and the gaps between them
+// classed by the runtime records in them.
+func (r *Round) Timeline(pid string) []Segment {
+	if segs, ok := r.timelines[pid]; ok {
+		return segs
+	}
+	p, ok := r.Processes[pid]
+	if !ok {
+		return nil
+	}
+	var segs []Segment
+	cursor := p.Start
+	for _, a := range p.Activities {
+		if a.Start.After(cursor) {
+			segs = append(segs, gapSegments(pid, cursor, a.Start, p.Marks)...)
+		}
+		segs = append(segs, r.splitByCard(pid, a)...)
+		cursor = a.End
+	}
+	if p.End.After(cursor) {
+		segs = append(segs, gapSegments(pid, cursor, p.End, p.Marks)...)
+	}
+	if r.timelines == nil {
+		r.timelines = map[string][]Segment{}
+	}
+	r.timelines[pid] = segs
+	return segs
+}
+
+// splitByCard classes an activity's time. A trainrun call is tool.gpu while
+// the card held a run and tool.other around it; a sleep or poll is
+// waiting.poll_gpu while the card was busy and waiting.sleep otherwise.
+// With no card record at all, a trainrun call is tool.gpu_unmeasured.
+func (r *Round) splitByCard(pid string, a Activity) []Segment {
+	base := Segment{PID: pid, Class: a.Class, Name: a.Name, Detail: a.Detail, Start: a.Start, End: a.End, Children: a.Children, Args: a.Args}
+	if a.Name == "" {
+		base.Name = a.Class
+	}
+	if !strings.HasPrefix(a.Class, "tool.") {
+		return []Segment{base}
+	}
+	busy, idle := ToolGPU, ToolOther
+	switch a.Kind {
+	case "trainrun":
+		if r.Card.BusySource == "" {
+			base.Class = ToolGPUUnmeasured
+			return []Segment{base}
+		}
+	case "sleep":
+		busy, idle = WaitPollGPU, WaitSleep
+	default:
+		return []Segment{base}
+	}
+	var out []Segment
+	cursor := a.Start
+	emit := func(class string, start, end time.Time) {
+		if !end.After(start) {
+			return
+		}
+		s := base
+		s.Class, s.Start, s.End = class, start, end
+		out = append(out, s)
+	}
+	for _, b := range r.Card.Busy {
+		if !b.End.After(cursor) || !b.Start.Before(a.End) {
+			continue
+		}
+		start, end := maxTime(b.Start, cursor), minTime(b.End, a.End)
+		emit(idle, cursor, start)
+		emit(busy, start, end)
+		cursor = end
+	}
+	emit(idle, cursor, a.End)
+	return out
+}
+
+// gapSegments classes [from, to], where no activity of pid was running.
+// A backend retry's delay is waiting.backoff. The rest is runtime up to the
+// last runtime record in it, and unaccounted after it: a record shows the
+// runtime was working until then, nothing shows what came after. Each
+// stretch of runtime is named by the record that ends it (runtime.checkpoint
+// up to a checkpoint), the weightiest kind where several end it at once.
+func gapSegments(pid string, from, to time.Time, marks []Mark) []Segment {
+	if !to.After(from) {
+		return nil
+	}
+	var out []Segment
+	cursor := from
+	for _, m := range marks {
+		if m.Kind != "backoff" || m.Time.Before(cursor) || !m.Time.Before(to) {
+			continue
+		}
+		out = append(out, runtimeSegments(pid, cursor, m.Time, marks)...)
+		end := minTime(m.Time.Add(m.Delay), to)
+		if end.After(m.Time) {
+			out = append(out, Segment{PID: pid, Class: WaitBackoff, Name: "backoff", Start: m.Time, End: end})
+		}
+		cursor = maxTime(cursor, end)
+	}
+	return append(out, runtimeSegments(pid, cursor, to, marks)...)
+}
+
+func runtimeSegments(pid string, from, to time.Time, marks []Mark) []Segment {
+	if !to.After(from) {
+		return nil
+	}
+	rank := map[string]int{}
+	for i, k := range runtimeOrder {
+		rank[k] = i + 1
+	}
+	weight := func(kind string) int {
+		if n, ok := rank[kind]; ok {
+			return n
+		}
+		return len(runtimeOrder) + 1
+	}
+	var out []Segment
+	cursor := from
+	for i := 0; i < len(marks); {
+		m := marks[i]
+		if m.Kind == "backoff" || !m.Time.After(cursor) || m.Time.After(to) {
+			i++
+			continue
+		}
+		// Every record at this instant; the weightiest names the stretch.
+		kind := m.Kind
+		j := i + 1
+		for ; j < len(marks) && marks[j].Time.Equal(m.Time); j++ {
+			if marks[j].Kind != "backoff" && weight(marks[j].Kind) < weight(kind) {
+				kind = marks[j].Kind
+			}
+		}
+		class := RuntimePrefix + kind
+		if n := len(out); n > 0 && out[n-1].Class == class {
+			out[n-1].End = m.Time
+		} else {
+			out = append(out, Segment{PID: pid, Class: class, Name: class, Start: cursor, End: m.Time})
+		}
+		cursor = m.Time
+		i = j
+	}
+	if to.After(cursor) {
+		out = append(out, Segment{PID: pid, Class: Unaccounted, Name: Unaccounted, Start: cursor, End: to})
+	}
+	return out
+}
+
+// CriticalPath is the chain of segments the round's end waited on. AOS's
+// delegations are synchronous (the delegator's step blocks until its
+// delegate returns), so the round's DAG is a tree of delegation windows,
+// and the path is the root's timeline with every wait on a delegate
+// replaced by that delegate's own path through the window. The stretches
+// of a window outside its delegates' lives are handoffs, classed like any
+// gap by the runtime records in them.
+func (r *Round) CriticalPath() []Segment {
+	return r.pathIn([]string{r.Root}, r.Start, r.End, r.Root, 0)
+}
+
+func (r *Round) pathIn(pids []string, from, to time.Time, owner string, depth int) []Segment {
+	var segs []Segment
+	var marks []Mark
+	if p, ok := r.Processes[owner]; ok {
+		marks = append(marks, p.Marks...)
+	}
+	for _, pid := range pids {
+		if p, ok := r.Processes[pid]; ok && pid != owner {
+			marks = append(marks, p.Marks...)
+		}
+		for _, s := range r.Timeline(pid) {
+			if s, ok := clip(s, from, to); ok {
+				segs = append(segs, s)
+			}
+		}
+	}
+	sort.SliceStable(marks, func(i, j int) bool { return marks[i].Time.Before(marks[j].Time) })
+	sort.SliceStable(segs, func(i, j int) bool { return segs[i].Start.Before(segs[j].Start) })
+	var out []Segment
+	cursor := from
+	handoff := func(start, end time.Time) {
+		for _, g := range gapSegments(owner, start, end, marks) {
+			g.Handoff = true
+			out = append(out, g)
+		}
+	}
+	for _, s := range segs {
+		if s.Start.Before(cursor) {
+			s.Start = cursor
+			if !s.End.After(s.Start) {
+				continue
+			}
+		}
+		if s.Start.After(cursor) {
+			handoff(cursor, s.Start)
+		}
+		if s.Class == WaitChild && len(s.Children) > 0 && depth < 64 {
+			out = append(out, r.pathIn(s.Children, s.Start, s.End, s.PID, depth+1)...)
+		} else {
+			out = append(out, s)
+		}
+		cursor = s.End
+	}
+	if to.After(cursor) {
+		handoff(cursor, to)
+	}
+	return out
+}
+
+func clip(s Segment, from, to time.Time) (Segment, bool) {
+	s.Start, s.End = maxTime(s.Start, from), minTime(s.End, to)
+	return s, s.End.After(s.Start)
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}

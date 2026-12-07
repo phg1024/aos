@@ -1,0 +1,271 @@
+{
+ "source": "artifacts",
+ "missing_inputs": [
+  "kernel event log (state/kernel/events.json)",
+  "trace (state/run/trace.jsonl)",
+  "model-call ledger (state/run/calls.jsonl)",
+  "card sampler (cardwatch.json)",
+  "GPU budget files (budget*/gpu.jsonl)"
+ ],
+ "notes": [
+  "artifact-only round: each step (model call, tool and runtime together) is one segment, classed by its tool; the kernel log, trace and model-call ledger would split it"
+ ],
+ "round": {
+  "start": "2026-12-07T02:42:52.121784382Z",
+  "end": "2026-12-07T03:57:10.365616266Z",
+  "wall_s": 4458.244,
+  "root": "pid-000001"
+ },
+ "processes": [
+  {
+   "pid": "pid-000001",
+   "agent": "",
+   "start_s": 0,
+   "end_s": 4458.244,
+   "wall_s": 4458.244,
+   "exited": true,
+   "exit_code": 0,
+   "on_path_s": 0.832,
+   "classes": {
+    "runtime.record": 0.009,
+    "runtime.verification": 0.822,
+    "waiting.child": 4457.412
+   },
+   "model_calls": 0,
+   "tool_calls": 0
+  },
+  {
+   "pid": "pid-000002",
+   "agent": "supervisor",
+   "parent": "pid-000001",
+   "start_s": 0,
+   "end_s": 4457.412,
+   "wall_s": 4457.412,
+   "exited": true,
+   "exit_code": 0,
+   "on_path_s": 352.769,
+   "classes": {
+    "runtime.checkpoint": 0.022,
+    "step.other": 352.747,
+    "waiting.child": 4104.643
+   },
+   "model_calls": 0,
+   "tool_calls": 0,
+   "steps": 33
+  },
+  {
+   "pid": "pid-000003",
+   "agent": "trainer",
+   "parent": "pid-000002",
+   "start_s": 195.825,
+   "end_s": 1913.099,
+   "wall_s": 1717.274,
+   "exited": true,
+   "exit_code": 0,
+   "on_path_s": 1717.274,
+   "classes": {
+    "step.other": 1384.522,
+    "step.trainrun": 332.752
+   },
+   "model_calls": 0,
+   "tool_calls": 0,
+   "steps": 147
+  },
+  {
+   "pid": "pid-000004",
+   "agent": "trainer",
+   "parent": "pid-000002",
+   "start_s": 1976.246,
+   "end_s": 3654.066,
+   "wall_s": 1677.819,
+   "exited": true,
+   "exit_code": 0,
+   "on_path_s": 1677.819,
+   "classes": {
+    "step.other": 1373.16,
+    "step.trainrun": 304.659
+   },
+   "model_calls": 0,
+   "tool_calls": 0,
+   "steps": 152
+  },
+  {
+   "pid": "pid-000005",
+   "agent": "evaluator",
+   "parent": "pid-000002",
+   "start_s": 3684.851,
+   "end_s": 4393.578,
+   "wall_s": 708.727,
+   "exited": true,
+   "exit_code": 0,
+   "on_path_s": 708.727,
+   "classes": {
+    "step.other": 511.122,
+    "step.trainrun": 197.605
+   },
+   "model_calls": 0,
+   "tool_calls": 0,
+   "steps": 49
+  }
+ ],
+ "delegations": [
+  {
+   "parent": "pid-000001",
+   "children": [
+    "pid-000002"
+   ],
+   "agent": "supervisor",
+   "start_s": 0,
+   "end_s": 4457.412,
+   "implicit": true
+  },
+  {
+   "parent": "pid-000002",
+   "children": [
+    "pid-000003"
+   ],
+   "agent": "trainer",
+   "start_s": 195.825,
+   "end_s": 1913.104
+  },
+  {
+   "parent": "pid-000002",
+   "children": [
+    "pid-000004"
+   ],
+   "agent": "trainer",
+   "start_s": 1976.246,
+   "end_s": 3654.074
+  },
+  {
+   "parent": "pid-000002",
+   "children": [
+    "pid-000005"
+   ],
+   "agent": "evaluator",
+   "start_s": 3684.851,
+   "end_s": 4394.388
+  }
+ ],
+ "critical_path": {
+  "wall_s": 4458.244,
+  "classes": {
+   "runtime.checkpoint": 0.022,
+   "runtime.record": 0.833,
+   "runtime.verification": 0.822,
+   "step.other": 3621.552,
+   "step.trainrun": 835.015
+  },
+  "groups": {
+   "runtime": 1.677,
+   "step_unsplit": 4456.567
+  },
+  "by_process": {
+   "pid-000001": 0.832,
+   "pid-000002": 352.769,
+   "pid-000003": 1717.274,
+   "pid-000004": 1677.819,
+   "pid-000005": 708.727
+  },
+  "handoff_s": 0.823,
+  "segments": 389
+ },
+ "process_time": {
+  "runtime.checkpoint": 0.022,
+  "runtime.record": 0.009,
+  "runtime.verification": 0.822,
+  "step.other": 3621.552,
+  "step.trainrun": 835.015,
+  "waiting.child": 8562.056
+ },
+ "off_path": {
+  "waiting.child": 8562.056
+ },
+ "counterfactuals": [
+  {
+   "group": "runtime",
+   "on_path_s": 1.677,
+   "share": 0,
+   "cases": [
+    {
+     "factor": 2,
+     "round_s": 4457.406,
+     "saved_s": 0.838,
+     "speedup": 1
+    },
+    {
+     "factor": 4,
+     "round_s": 4456.986,
+     "saved_s": 1.257,
+     "speedup": 1
+    },
+    {
+     "factor": 10,
+     "round_s": 4456.735,
+     "saved_s": 1.509,
+     "speedup": 1
+    },
+    {
+     "factor": 0,
+     "round_s": 4456.567,
+     "saved_s": 1.677,
+     "speedup": 1
+    }
+   ],
+   "classes": [
+    "runtime."
+   ]
+  },
+  {
+   "group": "step_unsplit",
+   "on_path_s": 4456.567,
+   "share": 1,
+   "cases": [
+    {
+     "factor": 2,
+     "round_s": 2229.96,
+     "saved_s": 2228.284,
+     "speedup": 1.999
+    },
+    {
+     "factor": 4,
+     "round_s": 1115.818,
+     "saved_s": 3342.425,
+     "speedup": 3.995
+    },
+    {
+     "factor": 10,
+     "round_s": 447.333,
+     "saved_s": 4010.91,
+     "speedup": 9.966
+    },
+    {
+     "factor": 0,
+     "round_s": 1.677,
+     "saved_s": 4456.567,
+     "speedup": 2659.062
+    }
+   ],
+   "classes": [
+    "step."
+   ]
+  }
+ ],
+ "card": {
+  "busy_source": "",
+  "busy_s": 0,
+  "utilization": 0,
+  "runs": 0
+ },
+ "model": {
+  "calls": 0,
+  "in_flight": 0,
+  "errors": 0,
+  "prompt_tokens": 0,
+  "cached_tokens": 0,
+  "completion_tokens": 0,
+  "wall_s": 0,
+  "median_s": 0,
+  "p90_s": 0
+ }
+}

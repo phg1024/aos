@@ -1,0 +1,399 @@
+{
+ "source": "records",
+ "missing_inputs": [],
+ "notes": [],
+ "round": {
+  "start": "2026-12-06T10:00:00Z",
+  "end": "2026-12-06T10:14:22.5Z",
+  "wall_s": 862.5,
+  "root": "pid-000001"
+ },
+ "processes": [
+  {
+   "pid": "pid-000001",
+   "agent": "workflow:synthetic",
+   "start_s": 0,
+   "end_s": 862.5,
+   "wall_s": 862.5,
+   "exited": true,
+   "exit_code": 0,
+   "on_path_s": 2.02,
+   "classes": {
+    "runtime.gate": 1.5,
+    "runtime.process": 0.5,
+    "unaccounted": 0.02,
+    "waiting.child": 860.48
+   },
+   "model_calls": 0,
+   "tool_calls": 0
+  },
+  {
+   "pid": "pid-000002",
+   "agent": "supervisor",
+   "parent": "pid-000001",
+   "start_s": 0.02,
+   "end_s": 860.5,
+   "wall_s": 860.48,
+   "exited": true,
+   "exit_code": 0,
+   "on_path_s": 26.18,
+   "classes": {
+    "model.call": 25,
+    "runtime.checkpoint": 0.08,
+    "runtime.process": 0.1,
+    "tool.other": 0.4,
+    "unaccounted": 0.6,
+    "waiting.child": 834.3
+   },
+   "model_calls": 5,
+   "tool_calls": 3
+  },
+  {
+   "pid": "pid-000003",
+   "agent": "trainer",
+   "parent": "pid-000002",
+   "start_s": 15.72,
+   "end_s": 714.2,
+   "wall_s": 698.48,
+   "exited": true,
+   "exit_code": 0,
+   "on_path_s": 698.48,
+   "classes": {
+    "model.call": 32,
+    "runtime.checkpoint": 0.1,
+    "runtime.process": 0.1,
+    "tool.gpu": 293,
+    "tool.other": 8.1,
+    "unaccounted": 1.18,
+    "waiting.backoff": 4,
+    "waiting.poll_gpu": 355.3,
+    "waiting.sleep": 4.7
+   },
+   "model_calls": 8,
+   "tool_calls": 5
+  },
+  {
+   "pid": "pid-000004",
+   "agent": "evaluator",
+   "parent": "pid-000002",
+   "start_s": 719.52,
+   "end_s": 855.1,
+   "wall_s": 135.58,
+   "exited": true,
+   "exit_code": 0,
+   "on_path_s": 135.58,
+   "classes": {
+    "model.call": 15,
+    "runtime.checkpoint": 0.04,
+    "runtime.process": 0.1,
+    "tool.gpu": 113,
+    "tool.other": 7.1,
+    "unaccounted": 0.34
+   },
+   "model_calls": 3,
+   "tool_calls": 2
+  }
+ ],
+ "delegations": [
+  {
+   "parent": "pid-000001",
+   "children": [
+    "pid-000002"
+   ],
+   "agent": "supervisor",
+   "start_s": 0.02,
+   "end_s": 860.5,
+   "implicit": true
+  },
+  {
+   "parent": "pid-000002",
+   "children": [
+    "pid-000003"
+   ],
+   "agent": "trainer",
+   "start_s": 15.7,
+   "end_s": 714.3
+  },
+  {
+   "parent": "pid-000002",
+   "children": [
+    "pid-000004"
+   ],
+   "agent": "evaluator",
+   "start_s": 719.5,
+   "end_s": 855.2
+  }
+ ],
+ "critical_path": {
+  "wall_s": 862.5,
+  "classes": {
+   "model.call": 72,
+   "runtime.checkpoint": 0.22,
+   "runtime.gate": 1.5,
+   "runtime.process": 0.84,
+   "runtime.record": 0.2,
+   "tool.gpu": 406,
+   "tool.other": 15.6,
+   "unaccounted": 2.14,
+   "waiting.backoff": 4,
+   "waiting.poll_gpu": 355.3,
+   "waiting.sleep": 4.7
+  },
+  "groups": {
+   "gpu": 761.3,
+   "model": 72,
+   "runtime": 2.76,
+   "tool_other": 15.6,
+   "waiting": 8.7
+  },
+  "by_process": {
+   "pid-000001": 2.02,
+   "pid-000002": 26.18,
+   "pid-000003": 698.48,
+   "pid-000004": 135.58
+  },
+  "handoff_s": 0.24,
+  "segments": 76
+ },
+ "process_time": {
+  "model.call": 72,
+  "runtime.checkpoint": 0.22,
+  "runtime.gate": 1.5,
+  "runtime.process": 0.8,
+  "tool.gpu": 406,
+  "tool.other": 15.6,
+  "unaccounted": 2.14,
+  "waiting.backoff": 4,
+  "waiting.child": 1694.78,
+  "waiting.poll_gpu": 355.3,
+  "waiting.sleep": 4.7
+ },
+ "off_path": {
+  "waiting.child": 1694.78
+ },
+ "counterfactuals": [
+  {
+   "group": "model",
+   "on_path_s": 72,
+   "share": 0.083,
+   "cases": [
+    {
+     "factor": 2,
+     "round_s": 826.5,
+     "saved_s": 36,
+     "speedup": 1.044
+    },
+    {
+     "factor": 4,
+     "round_s": 808.5,
+     "saved_s": 54,
+     "speedup": 1.067
+    },
+    {
+     "factor": 10,
+     "round_s": 797.7,
+     "saved_s": 64.8,
+     "speedup": 1.081
+    },
+    {
+     "factor": 0,
+     "round_s": 790.5,
+     "saved_s": 72,
+     "speedup": 1.091
+    }
+   ],
+   "classes": [
+    "model.call"
+   ]
+  },
+  {
+   "group": "gpu",
+   "on_path_s": 761.3,
+   "share": 0.883,
+   "cases": [
+    {
+     "factor": 2,
+     "round_s": 481.85,
+     "saved_s": 380.65,
+     "speedup": 1.79
+    },
+    {
+     "factor": 4,
+     "round_s": 291.525,
+     "saved_s": 570.975,
+     "speedup": 2.959
+    },
+    {
+     "factor": 10,
+     "round_s": 177.33,
+     "saved_s": 685.17,
+     "speedup": 4.864
+    },
+    {
+     "factor": 0,
+     "round_s": 101.2,
+     "saved_s": 761.3,
+     "speedup": 8.523
+    }
+   ],
+   "classes": [
+    "tool.gpu",
+    "tool.gpu_unmeasured",
+    "waiting.poll_gpu"
+   ]
+  },
+  {
+   "group": "tool_other",
+   "on_path_s": 15.6,
+   "share": 0.018,
+   "cases": [
+    {
+     "factor": 2,
+     "round_s": 854.7,
+     "saved_s": 7.8,
+     "speedup": 1.009
+    },
+    {
+     "factor": 4,
+     "round_s": 850.8,
+     "saved_s": 11.7,
+     "speedup": 1.014
+    },
+    {
+     "factor": 10,
+     "round_s": 848.46,
+     "saved_s": 14.04,
+     "speedup": 1.017
+    },
+    {
+     "factor": 0,
+     "round_s": 846.9,
+     "saved_s": 15.6,
+     "speedup": 1.018
+    }
+   ],
+   "classes": [
+    "tool.other"
+   ]
+  },
+  {
+   "group": "waiting",
+   "on_path_s": 8.7,
+   "share": 0.01,
+   "cases": [
+    {
+     "factor": 2,
+     "round_s": 858.15,
+     "saved_s": 4.35,
+     "speedup": 1.005
+    },
+    {
+     "factor": 4,
+     "round_s": 855.975,
+     "saved_s": 6.525,
+     "speedup": 1.008
+    },
+    {
+     "factor": 10,
+     "round_s": 854.67,
+     "saved_s": 7.83,
+     "speedup": 1.009
+    },
+    {
+     "factor": 0,
+     "round_s": 853.8,
+     "saved_s": 8.7,
+     "speedup": 1.01
+    }
+   ],
+   "classes": [
+    "waiting.sleep",
+    "waiting.blocked",
+    "waiting.backoff",
+    "waiting.child"
+   ]
+  },
+  {
+   "group": "runtime",
+   "on_path_s": 2.76,
+   "share": 0.003,
+   "cases": [
+    {
+     "factor": 2,
+     "round_s": 861.12,
+     "saved_s": 1.38,
+     "speedup": 1.002
+    },
+    {
+     "factor": 4,
+     "round_s": 860.43,
+     "saved_s": 2.07,
+     "speedup": 1.002
+    },
+    {
+     "factor": 10,
+     "round_s": 860.016,
+     "saved_s": 2.484,
+     "speedup": 1.003
+    },
+    {
+     "factor": 0,
+     "round_s": 859.74,
+     "saved_s": 2.76,
+     "speedup": 1.003
+    }
+   ],
+   "classes": [
+    "runtime."
+   ]
+  }
+ ],
+ "card": {
+  "busy_source": "budget",
+  "busy_s": 782,
+  "utilization": 0.907,
+  "runs": 2,
+  "path_while_busy": {
+   "model.call": 16.1,
+   "runtime.checkpoint": 0.04,
+   "tool.gpu": 406,
+   "unaccounted": 0.56,
+   "waiting.backoff": 4,
+   "waiting.poll_gpu": 355.3
+  },
+  "cardwatch": {
+   "samples": 172,
+   "active_samples": 156,
+   "interval_s": 5,
+   "gpu_seconds_observed": 780,
+   "utilization": 0.905
+  },
+  "trainrun_exits": [
+   {
+    "run": "eval1",
+    "status": "ok",
+    "exit_code": 0,
+    "seconds": 113,
+    "last_step": 10
+   },
+   {
+    "run": "ft2",
+    "status": "ok",
+    "exit_code": 0,
+    "seconds": 293,
+    "last_step": 10
+   }
+  ]
+ },
+ "model": {
+  "calls": 16,
+  "in_flight": 0,
+  "errors": 1,
+  "prompt_tokens": 93000,
+  "cached_tokens": 0,
+  "completion_tokens": 5180,
+  "wall_s": 72,
+  "median_s": 5,
+  "p90_s": 6
+ }
+}

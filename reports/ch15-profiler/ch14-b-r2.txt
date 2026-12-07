@@ -1,0 +1,28 @@
+round 2026-12-07T02:42:52Z, 1h14m, root pid-000001, from the artifact index alone
+missing: kernel event log (state/kernel/events.json); trace (state/run/trace.jsonl); model-call ledger (state/run/calls.jsonl); card sampler (cardwatch.json); GPU budget files (budget*/gpu.jsonl)
+
+critical path (389 segments; 0.82s of it handoffs between delegator and delegate)
+                 class  on path   share  off path
+            step.other    1h00m   81.2%     0.00s
+         step.trainrun   13m55s   18.7%     0.00s
+        runtime.record    0.83s    0.0%     0.00s
+  runtime.verification    0.82s    0.0%     0.00s
+    runtime.checkpoint    0.02s    0.0%     0.00s
+         waiting.child    0.00s    0.0%     2h22m
+                 total    1h14m  100.0%          
+
+processes
+pid         agent       parent      start   wall    on path  model calls  tool calls  exit
+pid-000001                          0.00s   1h14m   0.83s    -            0 steps     0
+pid-000002  supervisor  pid-000001  0.00s   1h14m   5m52s    -            33 steps    0
+pid-000003  trainer     pid-000002  3m15s   28m37s  28m37s   -            147 steps   0
+pid-000004  trainer     pid-000002  32m56s  27m57s  27m57s   -            152 steps   0
+pid-000005  evaluator   pid-000002  1h01m   11m48s  11m48s   -            49 steps    0
+
+if a group were faster (critical path only; an upper bound on the saving)
+         group  on path   share      2x      4x    10x  removed
+       runtime    1.68s    0.0%   1h14m   1h14m  1h14m    1h14m
+  step_unsplit    1h14m  100.0%  37m09s  18m35s  7m27s    1.68s
+
+card: no card record places GPU work in time
+note: artifact-only round: each step (model call, tool and runtime together) is one segment, classed by its tool; the kernel log, trace and model-call ledger would split it

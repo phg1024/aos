@@ -1,0 +1,35 @@
+round 2026-12-06T10:00:00Z, 14m22s, root pid-000001, from the kernel log, trace and model-call ledger
+
+critical path (76 segments; 0.24s of it handoffs between delegator and delegate)
+               class  on path   share  off path
+            tool.gpu    6m46s   47.1%     0.00s
+    waiting.poll_gpu    5m55s   41.2%     0.00s
+          model.call    1m12s    8.3%     0.00s
+          tool.other      16s    1.8%     0.00s
+       waiting.sleep    4.70s    0.5%     0.00s
+     waiting.backoff    4.00s    0.5%     0.00s
+         unaccounted    2.14s    0.2%     0.00s
+        runtime.gate    1.50s    0.2%     0.00s
+     runtime.process    0.84s    0.1%     0.00s
+  runtime.checkpoint    0.22s    0.0%     0.00s
+      runtime.record    0.20s    0.0%     0.00s
+       waiting.child    0.00s    0.0%    28m14s
+               total   14m22s  100.0%          
+
+processes
+pid         agent               parent      start   wall    on path  model calls  tool calls  exit
+pid-000001  workflow:synthetic              0.00s   14m22s  2.02s    0            0           0
+pid-000002  supervisor          pid-000001  0.02s   14m20s  26s      5            3           0
+pid-000003  trainer             pid-000002  16s     11m38s  11m38s   8            5           0
+pid-000004  evaluator           pid-000002  11m59s  2m15s   2m15s    3            2           0
+
+if a group were faster (critical path only; an upper bound on the saving)
+       group  on path  share      2x      4x     10x  removed
+       model    1m12s   8.3%  13m46s  13m28s  13m17s   13m10s
+         gpu   12m41s  88.3%   8m01s   4m51s   2m57s    1m41s
+  tool_other      16s   1.8%  14m14s  14m10s  14m08s   14m06s
+     waiting    8.70s   1.0%  14m18s  14m15s  14m14s   14m13s
+     runtime    2.76s   0.3%  14m21s  14m20s  14m20s   14m19s
+
+card: busy 13m02s of 14m22s (90.7%), from budget records; cardwatch saw the round on the card in 156 of 172 samples, 13m00s (90.5% of its span)
+model: 16 calls (0 in flight, 1 errors), 1m12s, median 5.00s, p90 6.00s; 93000 prompt (0 cached) and 5180 completion tokens
