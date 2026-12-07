@@ -160,8 +160,10 @@ func TestInspectReconstructsKilledRun(t *testing.T) {
 	if strings.Join(kinds, ",") != want {
 		t.Fatalf("trace = %s\nwant    %s", strings.Join(kinds, ","), want)
 	}
-	if joined != 4 {
-		t.Fatalf("start and exit events should name their kernel events, %d did", joined)
+	// Three starts, the writer's exit and the coordinator's
+	// delegate_result (which names the child's start event).
+	if joined != 5 {
+		t.Fatalf("start, exit and delegate_result events should name their kernel events, %d did", joined)
 	}
 	if report.RunActive {
 		t.Fatal("the killed run no longer holds the state directory")
