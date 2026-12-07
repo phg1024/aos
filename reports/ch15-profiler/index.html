@@ -69,6 +69,10 @@ svg rect.lane { fill:var(--lane) } svg rect.wait { stroke:var(--muted); stroke-w
 <h3>If a group were faster</h3>
 <table><tr><th>group</th><th>on path</th><th>share</th><th>2×</th><th>4×</th><th>10×</th><th>removed</th></tr><tr><td>model</td><td>1m12s</td><td>8.3%</td><td>13m46s</td><td>13m28s</td><td>13m17s</td><td>13m10s</td></tr><tr><td>gpu</td><td>12m41s</td><td>88.3%</td><td>8m01s</td><td>4m51s</td><td>2m57s</td><td>1m41s</td></tr><tr><td>tool_other</td><td>15.6s</td><td>1.8%</td><td>14m14s</td><td>14m10s</td><td>14m08s</td><td>14m06s</td></tr><tr><td>waiting</td><td>8.70s</td><td>1.0%</td><td>14m18s</td><td>14m15s</td><td>14m14s</td><td>14m13s</td></tr><tr><td>runtime</td><td>2.76s</td><td>0.3%</td><td>14m21s</td><td>14m20s</td><td>14m20s</td><td>14m19s</td></tr></table>
 <p>Here GPU work, including polls while the card is busy, is 88% of the path. A card 2× faster would take the round from 14m22s to about 8m. A model 10× faster saves only about a minute. The card was busy for 90.7% of the round by the budget records, and cardwatch's count, 90.5% of its span, agrees.</p>
+<h3>Model time by tokens (an estimate)</h3>
+<p>From the calls ledger, per round and per agent: calls, latency, prompt, cached and completion tokens, and the cache hit rate (cached / prompt). An ordinary least-squares fit, latency_s ≈ a + b·uncached_prompt_tokens + c·completion_tokens, over the finished, error-free calls, gives n, R², and the share of their time the fit puts on the fixed term (a·n), on prefill-like work (b·Σ uncached) and on decode-like work (c·Σ completion). With an intercept these shares sum to 1. The backend reports no prefill or decode times, so this is a model of the calls, not a measurement. A fit needs 8 calls; a negative coefficient is flagged, and the split is then not meaningful. Prompt growth compares the median prompt of a run's first and last tenth of calls.</p>
+<table><tr><th></th><th>calls</th><th>total</th><th>median</th><th>prompt</th><th>cached</th><th>hit</th><th>completion</th><th>a</th><th>b (ms / 1k uncached)</th><th>c (ms / completion token)</th><th>R²</th><th>fixed / prefill / decode</th></tr><tr><td>round</td><td>16</td><td>1m12s</td><td>5.00s</td><td>93000</td><td>0</td><td>0%</td><td>5180</td><td>3.78s</td><td>-38.9</td><td>3.5</td><td>0.32</td><td>80% / -5% / 25% <i>(a negative coefficient: the calls do not follow this model, so the split is not meaningful)</i></td></tr><tr><td>supervisor</td><td>5</td><td>25.0s</td><td>5.00s</td><td>36500</td><td>0</td><td>0%</td><td>1630</td><td colspan=5>no fit: 5 finished calls; a fit needs 8</td></tr><tr><td>trainer</td><td>8</td><td>32.0s</td><td>4.00s</td><td>42800</td><td>0</td><td>0%</td><td>2450</td><td colspan=5>no fit: 7 finished calls; a fit needs 8</td></tr><tr><td>evaluator</td><td>3</td><td>15.0s</td><td>5.00s</td><td>13700</td><td>0</td><td>0%</td><td>1100</td><td colspan=5>no fit: 3 finished calls; a fit needs 8</td></tr></table><p>Prompt growth (median prompt tokens, first vs last tenth of a run's calls): supervisor pid-000002: 6000 → 9000 (1.5×); trainer pid-000003: 5000 → 7400 (1.5×); evaluator pid-000004: 4000 → 5200 (1.3×).</p>
+<p>This round's 16 hand-written calls do not follow the model, so the round's fit is flagged and no agent has enough calls to fit. The unit test <code>TestTheTokenFitRecoversKnownCoefficients</code> builds calls with a = 1.5 s, b = 0.4 ms per uncached prompt token and c = 20 ms per completion token, and recovers them with R² = 1.</p>
 <details><summary>Text output and JSON</summary><pre>round 2026-12-06T10:00:00Z, 14m22s, root pid-000001, from the kernel log, trace and model-call ledger
 
 critical path (76 segments; 0.24s of it handoffs between delegator and delegate)
@@ -104,6 +108,14 @@ if a group were faster (critical path only; an upper bound on the saving)
 
 card: busy 13m02s of 14m22s (90.7%), from budget records; cardwatch saw the round on the card in 156 of 172 samples, 13m00s (90.5% of its span)
 model: 16 calls (0 in flight, 1 errors), 1m12s, median 5.00s, p90 6.00s; 93000 prompt (0 cached) and 5180 completion tokens
+
+model time by tokens (estimate: an ordinary least-squares fit of each finished, error-free call&#x27;s wall time on its uncached prompt and completion tokens; the backend reports no prefill/decode times, so the split is a model of the calls, not a measurement)
+                  calls    total  median     prompt     cached   hit completion        a     b ms/1k  c ms/tok    R²  fixed/prefill/dec
+  round              16    1m12s   5.00s      93000          0    0%       5180    3.78s       -38.9       3.5  0.32    80/ -5/ 25%  (a negative coefficient: the calls do not follow this model, so the split is not meaningful)
+  supervisor          5      25s   5.00s      36500          0    0%       1630  no fit: 5 finished calls; a fit needs 8
+  trainer             8      32s   4.00s      42800          0    0%       2450  no fit: 7 finished calls; a fit needs 8
+  evaluator           3      15s   5.00s      13700          0    0%       1100  no fit: 3 finished calls; a fit needs 8
+  prompt growth (median prompt tokens, first vs last tenth of a run&#x27;s calls): supervisor pid-000002 6000→9000 (1.5×); trainer pid-000003 5000→7400 (1.5×); evaluator pid-000004 4000→5200 (1.3×)
 </pre><p><a href="synthetic-summary.json">synthetic-summary.json</a> · <a href="synthetic.txt">synthetic.txt</a></p></details>
 
 <h2>4. ch14-b round 2, from its local copy</h2>
@@ -153,27 +165,29 @@ model: 16 calls (0 in flight, 1 errors), 1m12s, median 5.00s, p90 6.00s; 93000 p
 <li>the trace export, with call arguments only under <code>-args</code>;</li>
 <li>the CLI.</li>
 </ul>
-<pre>--- PASS: TestTwoAgentRoundWithADelegation
---- PASS: TestSleepPollLoopWhileTheCardIsBusy
---- PASS: TestMissingCardwatchAndBudget
---- PASS: TestBackoffInFlightAndParkedTime
---- PASS: TestGapsAreRuntimeUpToTheLastRecordThenUnaccounted
---- PASS: TestArtifactOnlyRound
---- PASS: TestTheProfilerNeverReadsHiddenOrScores
---- PASS: TestTornLinesAndForeignPayloadsAreNoted
---- PASS: TestTraceExport
---- PASS: TestALongTrainrunCommandIsFoundPastTheTracesCut
---- PASS: TestSymlinksIntoScoresOrHiddenAreRefused
---- PASS: TestABlockingSpawnAgentIsAChildEdge
---- PASS: TestAnAsyncSpawnAgentJoinsAtTheParentsWait
---- PASS: TestASpawnAgentPairedByAgentNameAndOrder
---- PASS: TestASpawnAgentInAnArtifactOnlyRound
+<pre>--- PASS: TestTwoAgentRoundWithADelegation (0.01s)
+--- PASS: TestSleepPollLoopWhileTheCardIsBusy (0.00s)
+--- PASS: TestMissingCardwatchAndBudget (0.01s)
+--- PASS: TestBackoffInFlightAndParkedTime (0.00s)
+--- PASS: TestGapsAreRuntimeUpToTheLastRecordThenUnaccounted (0.00s)
+--- PASS: TestArtifactOnlyRound (0.00s)
+--- PASS: TestTheProfilerNeverReadsHiddenOrScores (0.01s)
+--- PASS: TestTornLinesAndForeignPayloadsAreNoted (0.00s)
+--- PASS: TestTraceExport (0.00s)
+--- PASS: TestALongTrainrunCommandIsFoundPastTheTracesCut (0.00s)
+--- PASS: TestSymlinksIntoScoresOrHiddenAreRefused (0.03s)
+--- PASS: TestABlockingSpawnAgentIsAChildEdge (0.01s)
+--- PASS: TestAnAsyncSpawnAgentJoinsAtTheParentsWait (0.00s)
+--- PASS: TestASpawnAgentPairedByAgentNameAndOrder (0.00s)
+--- PASS: TestASpawnAgentInAnArtifactOnlyRound (0.00s)
+--- PASS: TestTheTokenFitRecoversKnownCoefficients (0.00s)
+--- PASS: TestTokenFitsThatCannotBeMadeOrRead (0.00s)
 PASS
-ok  	aos/internal/profile	0.215s
---- PASS: TestProfileARound
---- PASS: TestStateFlagsAndRefusals
+ok  	aos/internal/profile	0.180s
+--- PASS: TestProfileARound (0.01s)
+--- PASS: TestStateFlagsAndRefusals (0.01s)
 PASS
-ok  	aos/cmd/aos-profile	0.153s
+ok  	aos/cmd/aos-profile	0.098s
 </pre>
 </body>
 </html>

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,6 +93,16 @@ func (b *Builder) Model(pid string, from, to float64, prompt, completion int) {
 		inference.CallRecord{Seq: start, Phase: inference.PhaseStart, Time: At(from), PID: pid, AgentID: b.agents[pid], Backend: "synthetic", Model: "m", RequestSHA256: "x"},
 		inference.CallRecord{Seq: start + 1, Phase: inference.PhaseOutcome, Start: start, Time: At(to), PID: pid, AgentID: b.agents[pid], Backend: "synthetic", Model: "m",
 			PromptTokens: prompt, CompletionTokens: completion, LatencyMS: int64((to - from) * 1000), RequestSHA256: "x"})
+}
+
+// ModelTokens records a finished call of the given length with cached
+// prompt tokens, for fits of latency on tokens.
+func (b *Builder) ModelTokens(pid string, from, seconds float64, prompt, cached, completion int) {
+	start := len(b.Calls) + 1
+	b.Calls = append(b.Calls,
+		inference.CallRecord{Seq: start, Phase: inference.PhaseStart, Time: At(from), PID: pid, AgentID: b.agents[pid], Backend: "synthetic", Model: "m", RequestSHA256: "x"},
+		inference.CallRecord{Seq: start + 1, Phase: inference.PhaseOutcome, Start: start, Time: At(from + seconds), PID: pid, AgentID: b.agents[pid], Backend: "synthetic", Model: "m",
+			PromptTokens: prompt, CachedTokens: cached, CompletionTokens: completion, LatencyMS: int64(math.Round(seconds * 1000)), RequestSHA256: "x"})
 }
 
 // ModelError records a failed call; with retry > 0, the runtime's

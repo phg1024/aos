@@ -33,3 +33,11 @@ if a group were faster (critical path only; an upper bound on the saving)
 
 card: busy 13m02s of 14m22s (90.7%), from budget records; cardwatch saw the round on the card in 156 of 172 samples, 13m00s (90.5% of its span)
 model: 16 calls (0 in flight, 1 errors), 1m12s, median 5.00s, p90 6.00s; 93000 prompt (0 cached) and 5180 completion tokens
+
+model time by tokens (estimate: an ordinary least-squares fit of each finished, error-free call's wall time on its uncached prompt and completion tokens; the backend reports no prefill/decode times, so the split is a model of the calls, not a measurement)
+                  calls    total  median     prompt     cached   hit completion        a     b ms/1k  c ms/tok    R²  fixed/prefill/dec
+  round              16    1m12s   5.00s      93000          0    0%       5180    3.78s       -38.9       3.5  0.32    80/ -5/ 25%  (a negative coefficient: the calls do not follow this model, so the split is not meaningful)
+  supervisor          5      25s   5.00s      36500          0    0%       1630  no fit: 5 finished calls; a fit needs 8
+  trainer             8      32s   4.00s      42800          0    0%       2450  no fit: 7 finished calls; a fit needs 8
+  evaluator           3      15s   5.00s      13700          0    0%       1100  no fit: 3 finished calls; a fit needs 8
+  prompt growth (median prompt tokens, first vs last tenth of a run's calls): supervisor pid-000002 6000→9000 (1.5×); trainer pid-000003 5000→7400 (1.5×); evaluator pid-000004 4000→5200 (1.3×)

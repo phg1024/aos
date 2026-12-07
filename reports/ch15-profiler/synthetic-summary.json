@@ -399,5 +399,103 @@
   "wall_s": 72,
   "median_s": 5,
   "p90_s": 6
+ },
+ "model_tokens": {
+  "estimate": "estimate: an ordinary least-squares fit of each finished, error-free call's wall time on its uncached prompt and completion tokens; the backend reports no prefill/decode times, so the split is a model of the calls, not a measurement",
+  "round": {
+   "pids": [
+    "pid-000002",
+    "pid-000003",
+    "pid-000004"
+   ],
+   "calls": 16,
+   "total_s": 72,
+   "median_s": 5,
+   "prompt_tokens": 93000,
+   "cached_tokens": 0,
+   "completion_tokens": 5180,
+   "cache_hit_rate": 0,
+   "fit": {
+    "n": 15,
+    "a_s": 3.780818,
+    "b_s_per_uncached_prompt_token": -0.000038877,
+    "c_s_per_completion_token": 0.003456226,
+    "r2": 0.324,
+    "fixed_share": 0.799,
+    "prefill_share": -0.051,
+    "decode_share": 0.252,
+    "caveat": "a negative coefficient: the calls do not follow this model, so the split is not meaningful"
+   }
+  },
+  "by_agent": [
+   {
+    "agent": "supervisor",
+    "pids": [
+     "pid-000002"
+    ],
+    "calls": 5,
+    "total_s": 25,
+    "median_s": 5,
+    "prompt_tokens": 36500,
+    "cached_tokens": 0,
+    "completion_tokens": 1630,
+    "cache_hit_rate": 0,
+    "no_fit": "5 finished calls; a fit needs 8"
+   },
+   {
+    "agent": "trainer",
+    "pids": [
+     "pid-000003"
+    ],
+    "calls": 8,
+    "total_s": 32,
+    "median_s": 4,
+    "prompt_tokens": 42800,
+    "cached_tokens": 0,
+    "completion_tokens": 2450,
+    "cache_hit_rate": 0,
+    "no_fit": "7 finished calls; a fit needs 8"
+   },
+   {
+    "agent": "evaluator",
+    "pids": [
+     "pid-000004"
+    ],
+    "calls": 3,
+    "total_s": 15,
+    "median_s": 5,
+    "prompt_tokens": 13700,
+    "cached_tokens": 0,
+    "completion_tokens": 1100,
+    "cache_hit_rate": 0,
+    "no_fit": "3 finished calls; a fit needs 8"
+   }
+  ],
+  "prompt_growth": [
+   {
+    "pid": "pid-000002",
+    "agent": "supervisor",
+    "calls": 5,
+    "first_decile_median": 6000,
+    "last_decile_median": 9000,
+    "ratio": 1.5
+   },
+   {
+    "pid": "pid-000003",
+    "agent": "trainer",
+    "calls": 7,
+    "first_decile_median": 5000,
+    "last_decile_median": 7400,
+    "ratio": 1.48
+   },
+   {
+    "pid": "pid-000004",
+    "agent": "evaluator",
+    "calls": 3,
+    "first_decile_median": 4000,
+    "last_decile_median": 5200,
+    "ratio": 1.3
+   }
+  ]
  }
 }

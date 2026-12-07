@@ -70,6 +70,8 @@ type Summary struct {
 	Counterfactuals []Counterfactual   `json:"counterfactuals"`
 	Card            CardSummary        `json:"card"`
 	Model           ModelSummary       `json:"model"`
+	// ModelTokens looks inside model time by tokens; an estimate.
+	ModelTokens *TokenSplit `json:"model_tokens,omitempty"`
 }
 
 // ProcessSummary is one process's share.
@@ -292,6 +294,7 @@ func (r *Round) Summarize() *Summary {
 		}
 	}
 	sort.Float64s(latencies)
+	s.ModelTokens = r.TokenSplit()
 	s.Model.WallS = round3(s.Model.WallS)
 	s.Model.MedianS = round3(quantile(latencies, 0.5))
 	s.Model.P90S = round3(quantile(latencies, 0.9))
@@ -372,6 +375,9 @@ func (s *Summary) WriteText(w io.Writer) error {
 	if s.Model.Calls > 0 {
 		fmt.Fprintf(b, "model: %d calls (%d in flight, %d errors), %s, median %s, p90 %s; %d prompt (%d cached) and %d completion tokens\n",
 			s.Model.Calls, s.Model.InFlight, s.Model.Errors, dur(s.Model.WallS), dur(s.Model.MedianS), dur(s.Model.P90S), s.Model.PromptTokens, s.Model.CachedTokens, s.Model.CompletionTokens)
+	}
+	if s.ModelTokens != nil {
+		s.ModelTokens.writeText(b)
 	}
 	for _, note := range s.Notes {
 		fmt.Fprintf(b, "note: %s\n", note)
