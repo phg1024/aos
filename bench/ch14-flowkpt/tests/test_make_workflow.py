@@ -75,7 +75,8 @@ class WorkflowTest(unittest.TestCase):
         trainrun.py under the trusted code dir, run by the env's python with -I and -B. Rendered, both lie in a
         read-only mount of that agent, which AOS requires of a match. The task text says so."""
         want = {"name": "trainrun", "interpreter": VALUES["__PYTHON__"], "script": VALUES["__CODE__"] + "/trainrun.py",
-                "flags": ["-I", "-B"], "filters": ["/usr/bin/tail", "/usr/bin/head"]}
+                "flags": ["-I", "-B"], "filters": ["/usr/bin/tail", "/usr/bin/head"],
+                "status": {"run_dir_flag": "--run-dir", "file": "exit.json", "field": "status", "normal": ["ok"]}}
         seen = 0
         for arm in ("A", "B"):
             text = json.dumps(mw.template(arm, 1800, 3600))
@@ -95,6 +96,21 @@ class WorkflowTest(unittest.TestCase):
                 self.assertIn("The card is there only when trainrun is the run's command", agent["system_prompt"],
                               (arm, agent["id"]))
         self.assertEqual(seen, 4)  # A's trainer; B's supervisor (delegable), trainer and evaluator
+
+    def test_the_entry_declares_trainruns_status_file(self):
+        """Book, after ch14-b2y: gpu_entry declares trainrun's own record of how a run ended, as AOS reads it
+        (capability.EntryStatus): the run directory from --run-dir, exit.json there, its "status", and only "ok"
+        normal, so a planned timeout is reported too. The option and the file are trainrun's own."""
+        status = mw.GPU_ENTRY["status"]
+        self.assertEqual(status, {"run_dir_flag": "--run-dir", "file": "exit.json", "field": "status", "normal": ["ok"]})
+        self.assertIn(f"--run-dir {mw.RUNS}/<name>", mw.train_command(1800))
+        self.assertIn("trainrun writes <run-dir>/exit.json (status ok,", mw.task(1800, 3600))
+        for arm in ("A", "B"):
+            for agent in mw.template(arm, 1800, 3600)["agents"]:
+                for key in ("capabilities", "delegable"):
+                    entry = (agent.get(key) or {}).get("gpu_entry")
+                    if entry is not None:
+                        self.assertEqual(entry["status"], status, (arm, agent["id"], key))
 
     def test_the_task_is_the_same_for_both_arms(self):
         a = mw.task(1800, 3600)

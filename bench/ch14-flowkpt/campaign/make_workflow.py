@@ -89,8 +89,13 @@ LIMIT_MIB = 9000
 # The one command a run has the card for (AOS's gpu_entry): trainrun.py from the read-only trusted code, run by the
 # env's python. Any other run, a lease held or not, goes without the card (Book, after arm B's smoke).
 # tail and head may read its output on the same line (filters, found on the run's PATH as the shell finds them).
+# "status" (Book, after ch14-b2y; aos 5902b24 and later, which an older aos ignores): the run reads trainrun's
+# <run-dir>/exit.json when the call returns, shows its status as entry_status, and a delegate_result lists a run
+# whose status is not "ok" (killed, timeout, ...) beside the delegate's own report. Only campaigns started from
+# now get it: campaign.sh writes workflow-template.json once, when it starts a campaign.
 GPU_ENTRY = {"name": "trainrun", "interpreter": PY, "script": f"{CODE}/trainrun.py", "flags": ["-I", "-B"],
-             "filters": ["/usr/bin/tail", "/usr/bin/head"]}
+             "filters": ["/usr/bin/tail", "/usr/bin/head"],
+             "status": {"run_dir_flag": "--run-dir", "file": "exit.json", "field": "status", "normal": ["ok"]}}
 
 
 def mount(name: str, path: str, read_only: bool = False) -> dict:
