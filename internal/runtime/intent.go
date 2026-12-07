@@ -231,11 +231,14 @@ func changeSummary(changes *tools.FileChanges) string {
 }
 
 // toolErrorPayload is a tool_error artifact's payload. A command cut off
-// by its timeout adds the files it changed.
-func toolErrorPayload(tool string, err error, changes *tools.FileChanges) map[string]any {
+// by its timeout adds the files it changed and its timing.
+func toolErrorPayload(tool string, err error, result tools.Result) map[string]any {
 	payload := map[string]any{"tool": tool, "error": err.Error()}
-	if changes != nil {
-		payload["changes"] = changes
+	if result.Changes != nil {
+		payload["changes"] = result.Changes
+	}
+	if result.Timing != nil {
+		payload["timing"] = result.Timing
 	}
 	return payload
 }

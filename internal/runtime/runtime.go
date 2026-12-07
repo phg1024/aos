@@ -1212,6 +1212,9 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 						if toolResult.Changes != nil {
 							payload["changes"] = toolResult.Changes
 						}
+						if toolResult.Timing != nil {
+							payload["timing"] = toolResult.Timing
+						}
 						artifactRecord, recordErr := r.Artifacts.CreateJSON(ToolCancelledType, pid, payload, latest(), outcomeMetadata(result.Action.ToolCall.Name, intent))
 						if recordErr != nil {
 							return RunResult{}, recordErr
@@ -1226,7 +1229,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 					if session.HandoffSeq != 0 && writesMemory(result.Action) {
 						session.HandoffRefused = true
 					}
-					artifactRecord, recordErr := r.Artifacts.CreateJSON("tool_error", pid, toolErrorPayload(result.Action.ToolCall.Name, err, toolResult.Changes), latest(), outcomeMetadata(result.Action.ToolCall.Name, intent))
+					artifactRecord, recordErr := r.Artifacts.CreateJSON("tool_error", pid, toolErrorPayload(result.Action.ToolCall.Name, err, toolResult), latest(), outcomeMetadata(result.Action.ToolCall.Name, intent))
 					if recordErr != nil {
 						return RunResult{}, recordErr
 					}
@@ -1244,7 +1247,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 				}
 				if intent != "" {
 					// The call's outcome is on record before the exit it causes.
-					if _, recordErr := r.Artifacts.CreateJSON("tool_error", pid, toolErrorPayload(result.Action.ToolCall.Name, err, toolResult.Changes), latest(), outcomeMetadata(result.Action.ToolCall.Name, intent)); recordErr != nil {
+					if _, recordErr := r.Artifacts.CreateJSON("tool_error", pid, toolErrorPayload(result.Action.ToolCall.Name, err, toolResult), latest(), outcomeMetadata(result.Action.ToolCall.Name, intent)); recordErr != nil {
 						return RunResult{}, recordErr
 					}
 				}

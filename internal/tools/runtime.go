@@ -87,6 +87,23 @@ type Result struct {
 	// taken when it ended. A command outside ParseCommandLine's grammar has
 	// none. It is recorded, not shown to the agent.
 	Wrote map[string]string `json:"wrote,omitempty"`
+	// Timing, on a run result (or the result a cut-off run returns with its
+	// error), is where the call's time went. It is recorded, not shown to
+	// the agent.
+	Timing *RunTiming `json:"timing,omitempty"`
+}
+
+// RunTiming splits a run call's time: StartedAt is when the call reached
+// the tool; SetupMS runs from there to the command's start (checking the
+// arguments, building the confined command, snapshotting the mounts);
+// ExecMS is the command, until it ended and its output pipes closed; and
+// FinishMS is stopping what it left running and listing the files it
+// changed.
+type RunTiming struct {
+	StartedAt time.Time `json:"started_at"`
+	SetupMS   int64     `json:"setup_ms"`
+	ExecMS    int64     `json:"exec_ms"`
+	FinishMS  int64     `json:"finish_ms"`
 }
 
 type Runtime struct {
@@ -448,6 +465,7 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 			},
 		}, nil
 	case "run":
+		began := time.Now()
 		command := strings.TrimSpace(req.Args["command"])
 		if command == "" {
 			return Result{}, errors.New("run requires command")
@@ -491,7 +509,16 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		var stdoutBuf, stderrBuf bytes.Buffer
 		cmd.Stdout = &stdoutBuf
 		cmd.Stderr = &stderrBuf
-		err = cmd.Run()
+		// Run, in its two halves, timed.
+		err = cmd.Start()
+		started := time.Now()
+		if err == nil {
+			err = cmd.Wait()
+		}
+		waited := time.Now()
+		timing := func() *RunTiming {
+			return &RunTiming{StartedAt: began.UTC(), SetupMS: started.Sub(began).Milliseconds(), ExecMS: waited.Sub(started).Milliseconds(), FinishMS: time.Since(waited).Milliseconds()}
+		}
 		// Nothing a command starts outlives its call: a child it left running
 		// in the background (`cmd &`, nohup) is killed with the group now, so it
 		// cannot run on past the call's timeout, the agent, or into the gate.
@@ -501,13 +528,15 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 			// A command cut off may have changed files before it stopped; the
 			// result carries those changes with the error.
 			if ctx.Err() != nil {
-				return Result{Tool: req.Tool, Changes: changes()}, fmt.Errorf("%w: %w", ErrToolCancelled, ctx.Err())
+				files := changes()
+				return Result{Tool: req.Tool, Changes: files, Timing: timing()}, fmt.Errorf("%w: %w", ErrToolCancelled, ctx.Err())
 			}
 			if cmdCtx.Err() != nil {
+				files := changes()
 				if clamped {
-					return Result{Tool: req.Tool, Changes: changes()}, fmt.Errorf("command execution timed out after %s, this process's limit (asked for %s)", timeout, asked)
+					return Result{Tool: req.Tool, Changes: files, Timing: timing()}, fmt.Errorf("command execution timed out after %s, this process's limit (asked for %s)", timeout, asked)
 				}
-				return Result{Tool: req.Tool, Changes: changes()}, fmt.Errorf("command execution timed out after %s", timeout)
+				return Result{Tool: req.Tool, Changes: files, Timing: timing()}, fmt.Errorf("command execution timed out after %s", timeout)
 			}
 			if exitErr, ok := err.(*exec.ExitError); ok {
 				exitCode = exitErr.ExitCode()
@@ -543,6 +572,7 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		if req.HashOutputs {
 			result.Wrote = redirectHashes(command, mountRoot(req.Mounts))
 		}
+		result.Timing = timing()
 		return result, nil
 	case "web_search":
 		query := strings.TrimSpace(req.Args["query"])

@@ -685,14 +685,15 @@ func (p *player) tool(ctx context.Context, req tools.Request) (tools.Result, err
 		var failure struct {
 			Error   string             `json:"error"`
 			Changes *tools.FileChanges `json:"changes"`
+			Timing  *tools.RunTiming   `json:"timing"`
 		}
 		if err := json.Unmarshal(raw, &failure); err != nil {
 			return tools.Result{}, err
 		}
 		p.report.Tools++
 		var result tools.Result
-		if failure.Changes != nil {
-			result = tools.Result{Tool: req.Tool, Changes: failure.Changes}
+		if failure.Changes != nil || failure.Timing != nil {
+			result = tools.Result{Tool: req.Tool, Changes: failure.Changes, Timing: failure.Timing}
 		}
 		return result, tools.RecordedError(failure.Error)
 	}
@@ -706,6 +707,7 @@ func (p *player) tool(ctx context.Context, req tools.Request) (tools.Result, err
 		}
 		var cancelled struct {
 			Changes *tools.FileChanges `json:"changes"`
+			Timing  *tools.RunTiming   `json:"timing"`
 		}
 		if err := json.Unmarshal(raw, &cancelled); err != nil {
 			return tools.Result{}, err
@@ -713,7 +715,7 @@ func (p *player) tool(ctx context.Context, req tools.Request) (tools.Result, err
 		p.report.Tools++
 		p.stop(cause)
 		<-ctx.Done()
-		return tools.Result{Tool: req.Tool, Changes: cancelled.Changes}, fmt.Errorf("%w: %w", tools.ErrToolCancelled, ctx.Err())
+		return tools.Result{Tool: req.Tool, Changes: cancelled.Changes, Timing: cancelled.Timing}, fmt.Errorf("%w: %w", tools.ErrToolCancelled, ctx.Err())
 	}
 	if cause != nil && ok && recorded.Type == "checkpoint" {
 		// The original tool was cut off before cut-off calls were recorded:

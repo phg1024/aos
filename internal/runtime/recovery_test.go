@@ -346,11 +346,12 @@ func TestCancelledCommandRecordsItsChanges(t *testing.T) {
 	var payload struct {
 		Reason  string             `json:"reason"`
 		Changes *tools.FileChanges `json:"changes"`
+		Timing  *tools.RunTiming   `json:"timing"`
 	}
 	if err := f.store.ReadJSON(cancelled.ID, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Reason != "interrupted_by_user" || payload.Changes == nil || !slices.Equal(payload.Changes.Created, []string{"effects"}) {
+	if payload.Reason != "interrupted_by_user" || payload.Changes == nil || !slices.Equal(payload.Changes.Created, []string{"effects"}) || payload.Timing == nil || payload.Timing.ExecMS < 300 {
 		t.Fatalf("tool_cancelled payload = %+v", payload)
 	}
 	last := result.Session.Messages[len(result.Session.Messages)-1].Content
@@ -370,6 +371,36 @@ func TestCancelledCommandRecordsItsChanges(t *testing.T) {
 	}
 }
 
+// A finished command's tool_result records its timing, which the agent is
+// not shown.
+func TestRunResultRecordsItsTiming(t *testing.T) {
+	f := newRecoveryFixture(t)
+	process := f.spawn(t)
+	before := time.Now().UTC()
+	result, err := f.runtime(steps(toolAction("run", map[string]string{"command": "sleep 0.1"}))).RunWithOptions(context.Background(), process.PID, nil, runtime.RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, _ := f.store.List()
+	for _, record := range records {
+		if record.Type != "tool_result" {
+			continue
+		}
+		var payload tools.Result
+		if err := f.store.ReadJSON(record.ID, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if timing := payload.Timing; timing == nil || timing.StartedAt.Before(before) || timing.ExecMS < 100 {
+			t.Fatalf("tool_result timing = %+v", payload.Timing)
+		}
+		if text := joinContents(result.Session.Messages); strings.Contains(text, "exec_ms") || strings.Contains(text, "started_at") {
+			t.Fatalf("the agent was shown the timing: %s", text)
+		}
+		return
+	}
+	t.Fatal("no tool_result")
+}
+
 // A command cut off by its timeout records its changes on the tool_error.
 func TestTimedOutCommandRecordsItsChanges(t *testing.T) {
 	f := newRecoveryFixture(t)
@@ -386,11 +417,12 @@ func TestTimedOutCommandRecordsItsChanges(t *testing.T) {
 		var payload struct {
 			Error   string             `json:"error"`
 			Changes *tools.FileChanges `json:"changes"`
+			Timing  *tools.RunTiming   `json:"timing"`
 		}
 		if err := f.store.ReadJSON(record.ID, &payload); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(payload.Error, "timed out") || payload.Changes == nil || !slices.Equal(payload.Changes.Created, []string{"effects"}) || record.Metadata["intent"] == "" {
+		if !strings.Contains(payload.Error, "timed out") || payload.Changes == nil || !slices.Equal(payload.Changes.Created, []string{"effects"}) || record.Metadata["intent"] == "" || payload.Timing == nil || payload.Timing.ExecMS < 200 {
 			t.Fatalf("tool_error = %+v %+v", record, payload)
 		}
 		return
