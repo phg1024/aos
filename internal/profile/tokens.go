@@ -43,6 +43,9 @@ type TokenStats struct {
 	// Reasoning splits completion into reasoning and visible output, where
 	// calls show their reasoning.
 	Reasoning *ReasoningSplit `json:"reasoning,omitempty"`
+	// CacheByClass is the cache hit rate by what came before each call in
+	// its process (cacheClasses); a round with only its artifacts has none.
+	CacheByClass []CacheClass `json:"cache_by_class,omitempty"`
 }
 
 // FirstTokenSplit is measured, not fitted: over the finished, error-free
@@ -102,15 +105,24 @@ type tokenCall struct {
 	// and of the reply, where the call kept its reasoning text.
 	reasoning                  int
 	reasoningChars, replyChars int
+	// cacheClass is what came before the call (cacheClasses), or "" where
+	// the round cannot tell.
+	cacheClass string
 }
 
 func (r *Round) tokenCalls() []tokenCall {
 	var out []tokenCall
 	for _, pid := range r.Order {
+		var previousEnd time.Time
 		for _, a := range r.Processes[pid].Activities {
 			if a.Class != ModelCall {
 				continue
 			}
+			class := ""
+			if r.cacheMarks != nil {
+				class = r.cacheClass(pid, previousEnd, a.Start)
+			}
+			previousEnd = a.End
 			c := tokenCall{pid: pid, start: a.Start, seconds: a.End.Sub(a.Start).Seconds(),
 				prompt: intArg(a.Args, "prompt_tokens"), cached: intArg(a.Args, "cached_tokens"), completion: intArg(a.Args, "completion_tokens"),
 				failed: a.Args["error"] == true, inFlight: a.Args["in_flight"] == true, firstToken: -1, reasoning: -1,
@@ -118,6 +130,7 @@ func (r *Round) tokenCalls() []tokenCall {
 			if _, ok := a.Args["reasoning_tokens"]; ok {
 				c.reasoning = intArg(a.Args, "reasoning_tokens")
 			}
+			c.cacheClass = class
 			if ms, ok := a.Args["first_token_ms"].(int64); ok {
 				c.firstToken = float64(ms) / 1000
 			}
@@ -216,6 +229,7 @@ func tokenStats(calls []tokenCall) TokenStats {
 	s.Fit, s.NoFit = fitLatency(fitCalls)
 	s.FirstToken = firstTokenSplit(fitCalls)
 	s.Reasoning = reasoningSplit(fitCalls, s.Fit)
+	s.CacheByClass = cacheByClass(calls)
 	return s
 }
 
@@ -388,6 +402,19 @@ func (t *TokenSplit) writeText(b *strings.Builder) {
 			}
 			reasoning = append(reasoning, line)
 		}
+	}
+	var classes []string
+	for i, s := range rows {
+		if len(s.CacheByClass) > 0 {
+			name := s.Agent
+			if i == 0 {
+				name = "round"
+			}
+			classes = append(classes, name+": "+writeCacheClasses(s.CacheByClass))
+		}
+	}
+	if len(classes) > 0 {
+		fmt.Fprintf(b, "  cache hit by what came before the call in its process (since its previous call): %s\n", strings.Join(classes, "; "))
 	}
 	if len(reasoning) > 0 {
 		fmt.Fprintf(b, "  reasoning in completion (counted by the server, or estimated by its share of characters): %s\n", strings.Join(reasoning, "; "))

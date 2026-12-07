@@ -189,6 +189,9 @@ type Round struct {
 	// and eventProcess each kernel event's process.
 	runTiming    map[string]*RunTiming
 	eventProcess map[string]string
+	// cacheMarks are, per process, what can cost a model call its cached
+	// prefix (addCacheMarks).
+	cacheMarks map[string][]cacheMark
 }
 
 // Wall is the round's wall time in seconds.
@@ -222,6 +225,7 @@ func Build(rec *Records) (*Round, error) {
 		if err := r.buildFromRecords(rec); err != nil {
 			return nil, err
 		}
+		r.addCacheMarks(rec)
 	case len(rec.Artifacts) > 0:
 		r.Source = "artifacts"
 		r.buildFromArtifacts(rec)

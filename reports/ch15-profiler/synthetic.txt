@@ -32,13 +32,14 @@ if a group were faster (critical path only; an upper bound on the saving)
      runtime    2.76s   0.3%  14m21s  14m20s  14m20s   14m19s
 
 card: busy 13m02s of 14m22s (90.7%), from budget records; cardwatch saw the round on the card in 156 of 172 samples, 13m00s (90.5% of its span)
-model: 16 calls (0 in flight, 1 errors), 1m12s, median 5.00s, p90 6.00s; 93000 prompt (0 cached) and 5180 completion tokens
+model: 16 calls (0 in flight, 1 errors), 1m12s, median 5.00s, p90 6.00s; 93000 prompt (47400 cached) and 5180 completion tokens
 
 model time by tokens (estimate: an ordinary least-squares fit of each finished, error-free call's wall time on its uncached prompt and completion tokens; the backend reports no prefill/decode times, so the split is a model of the calls, not a measurement)
                   calls    total  median     prompt     cached   hit completion        a     b ms/1k  c ms/tok    R²  fixed/prefill/dec
-  round              16    1m12s   5.00s      93000          0    0%       5180    3.78s       -38.9       3.5  0.32    80/ -5/ 25%  (a negative coefficient: the calls do not follow this model, so the split is not meaningful)
-  supervisor          5      25s   5.00s      36500          0    0%       1630  no fit: 5 finished calls; a fit needs 8
-  trainer             8      32s   4.00s      42800          0    0%       2450  no fit: 7 finished calls; a fit needs 8
-  evaluator           3      15s   5.00s      13700          0    0%       1100  no fit: 3 finished calls; a fit needs 8
-  reasoning in completion (counted by the server, or estimated by its share of characters): round 68% of 5180 (n=15: 8 counted, 7 estimated); supervisor 64% of 1630 (n=5: 4 counted, 1 estimated); trainer 70% of 2450 (n=7: 3 counted, 4 estimated); evaluator 71% of 1100 (n=3: 1 counted, 2 estimated)
+  round              16    1m12s   5.00s      93000      47400   51%       5180    3.02s       123.5       3.9  0.50    64/  8/ 28%
+  supervisor          5      25s   5.00s      36500      16600   46%       1630  no fit: 5 finished calls; a fit needs 8
+  trainer             8      32s   4.00s      42800      22600   53%       2450  no fit: 7 finished calls; a fit needs 8
+  evaluator           3      15s   5.00s      13700       8200   60%       1100  no fit: 3 finished calls; a fit needs 8
+  cache hit by what came before the call in its process (since its previous call): round: first call 0% (3 calls), after compaction 10% (2 calls), after delegate_result 30% (2 calls), other 85% (8 calls); supervisor: first call 0% (1 call), after delegate_result 30% (2 calls), other 85% (2 calls); trainer: first call 0% (1 call), after compaction 10% (2 calls), other 85% (4 calls); evaluator: first call 0% (1 call), other 84% (2 calls)
+  reasoning in completion (counted by the server, or estimated by its share of characters): round 68% of 5180 (n=15: 8 counted, 7 estimated), ~14s of decode; supervisor 64% of 1630 (n=5: 4 counted, 1 estimated); trainer 70% of 2450 (n=7: 3 counted, 4 estimated); evaluator 71% of 1100 (n=3: 1 counted, 2 estimated)
   prompt growth (median prompt tokens, first vs last tenth of a run's calls): supervisor pid-000002 6000→9000 (1.5×); trainer pid-000003 5000→7400 (1.5×); evaluator pid-000004 4000→5200 (1.3×)

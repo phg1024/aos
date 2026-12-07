@@ -394,7 +394,7 @@
   "in_flight": 0,
   "errors": 1,
   "prompt_tokens": 93000,
-  "cached_tokens": 0,
+  "cached_tokens": 47400,
   "completion_tokens": 5180,
   "wall_s": 72,
   "median_s": 5,
@@ -412,19 +412,18 @@
    "total_s": 72,
    "median_s": 5,
    "prompt_tokens": 93000,
-   "cached_tokens": 0,
+   "cached_tokens": 47400,
    "completion_tokens": 5180,
-   "cache_hit_rate": 0,
+   "cache_hit_rate": 0.51,
    "fit": {
     "n": 15,
-    "a_s": 3.780818,
-    "b_s_per_uncached_prompt_token": -0.000038877,
-    "c_s_per_completion_token": 0.003456226,
-    "r2": 0.324,
-    "fixed_share": 0.799,
-    "prefill_share": -0.051,
-    "decode_share": 0.252,
-    "caveat": "a negative coefficient: the calls do not follow this model, so the split is not meaningful"
+    "a_s": 3.021296,
+    "b_s_per_uncached_prompt_token": 0.000123495,
+    "c_s_per_completion_token": 0.003870503,
+    "r2": 0.496,
+    "fixed_share": 0.638,
+    "prefill_share": 0.079,
+    "decode_share": 0.282
    },
    "reasoning": {
     "calls": 15,
@@ -432,8 +431,39 @@
     "estimated": 7,
     "completion_tokens": 5180,
     "reasoning_tokens": 3525,
-    "reasoning_share": 0.681
-   }
+    "reasoning_share": 0.681,
+    "reasoning_decode_s": 13.644
+   },
+   "cache_by_class": [
+    {
+     "class": "first call",
+     "calls": 3,
+     "prompt_tokens": 15000,
+     "cached_tokens": 0,
+     "cache_hit_rate": 0
+    },
+    {
+     "class": "after compaction",
+     "calls": 2,
+     "prompt_tokens": 12800,
+     "cached_tokens": 1300,
+     "cache_hit_rate": 0.102
+    },
+    {
+     "class": "after delegate_result",
+     "calls": 2,
+     "prompt_tokens": 17000,
+     "cached_tokens": 5100,
+     "cache_hit_rate": 0.3
+    },
+    {
+     "class": "other",
+     "calls": 8,
+     "prompt_tokens": 48200,
+     "cached_tokens": 41000,
+     "cache_hit_rate": 0.851
+    }
+   ]
   },
   "by_agent": [
    {
@@ -445,9 +475,9 @@
     "total_s": 25,
     "median_s": 5,
     "prompt_tokens": 36500,
-    "cached_tokens": 0,
+    "cached_tokens": 16600,
     "completion_tokens": 1630,
-    "cache_hit_rate": 0,
+    "cache_hit_rate": 0.455,
     "no_fit": "5 finished calls; a fit needs 8",
     "reasoning": {
      "calls": 5,
@@ -456,7 +486,30 @@
      "completion_tokens": 1630,
      "reasoning_tokens": 1035,
      "reasoning_share": 0.635
-    }
+    },
+    "cache_by_class": [
+     {
+      "class": "first call",
+      "calls": 1,
+      "prompt_tokens": 6000,
+      "cached_tokens": 0,
+      "cache_hit_rate": 0
+     },
+     {
+      "class": "after delegate_result",
+      "calls": 2,
+      "prompt_tokens": 17000,
+      "cached_tokens": 5100,
+      "cache_hit_rate": 0.3
+     },
+     {
+      "class": "other",
+      "calls": 2,
+      "prompt_tokens": 13500,
+      "cached_tokens": 11500,
+      "cache_hit_rate": 0.852
+     }
+    ]
    },
    {
     "agent": "trainer",
@@ -467,9 +520,9 @@
     "total_s": 32,
     "median_s": 4,
     "prompt_tokens": 42800,
-    "cached_tokens": 0,
+    "cached_tokens": 22600,
     "completion_tokens": 2450,
-    "cache_hit_rate": 0,
+    "cache_hit_rate": 0.528,
     "no_fit": "7 finished calls; a fit needs 8",
     "reasoning": {
      "calls": 7,
@@ -478,7 +531,30 @@
      "completion_tokens": 2450,
      "reasoning_tokens": 1710,
      "reasoning_share": 0.698
-    }
+    },
+    "cache_by_class": [
+     {
+      "class": "first call",
+      "calls": 1,
+      "prompt_tokens": 5000,
+      "cached_tokens": 0,
+      "cache_hit_rate": 0
+     },
+     {
+      "class": "after compaction",
+      "calls": 2,
+      "prompt_tokens": 12800,
+      "cached_tokens": 1300,
+      "cache_hit_rate": 0.102
+     },
+     {
+      "class": "other",
+      "calls": 4,
+      "prompt_tokens": 25000,
+      "cached_tokens": 21300,
+      "cache_hit_rate": 0.852
+     }
+    ]
    },
    {
     "agent": "evaluator",
@@ -489,9 +565,9 @@
     "total_s": 15,
     "median_s": 5,
     "prompt_tokens": 13700,
-    "cached_tokens": 0,
+    "cached_tokens": 8200,
     "completion_tokens": 1100,
-    "cache_hit_rate": 0,
+    "cache_hit_rate": 0.599,
     "no_fit": "3 finished calls; a fit needs 8",
     "reasoning": {
      "calls": 3,
@@ -500,7 +576,23 @@
      "completion_tokens": 1100,
      "reasoning_tokens": 780,
      "reasoning_share": 0.709
-    }
+    },
+    "cache_by_class": [
+     {
+      "class": "first call",
+      "calls": 1,
+      "prompt_tokens": 4000,
+      "cached_tokens": 0,
+      "cache_hit_rate": 0
+     },
+     {
+      "class": "other",
+      "calls": 2,
+      "prompt_tokens": 9700,
+      "cached_tokens": 8200,
+      "cache_hit_rate": 0.845
+     }
+    ]
    }
   ],
   "prompt_growth": [

@@ -72,11 +72,14 @@ svg rect.lane { fill:var(--lane) } svg rect.wait { stroke:var(--muted); stroke-w
 <p>Here GPU work, including polls while the card is busy, is 88% of the path. A card 2× faster would take the round from 14m22s to about 8m. A model 10× faster saves only about a minute. The card was busy for 90.7% of the round by the budget records, and cardwatch's count, 90.5% of its span, agrees.</p>
 <h3>Model time by tokens (an estimate)</h3>
 <p>From the calls ledger, per round and per agent: calls, latency, prompt, cached and completion tokens, and the cache hit rate (cached / prompt). An ordinary least-squares fit, latency_s ≈ a + b·uncached_prompt_tokens + c·completion_tokens, over the finished, error-free calls, gives n, R², and the share of their time the fit puts on the fixed term (a·n), on prefill-like work (b·Σ uncached) and on decode-like work (c·Σ completion). With an intercept these shares sum to 1. The backend reports no prefill or decode times, so this is a model of the calls, not a measurement. A fit needs 8 calls; a negative coefficient is flagged, and the split is then not meaningful. Prompt growth compares the median prompt of a run's first and last tenth of calls.</p>
-<table><tr><th></th><th>calls</th><th>total</th><th>median</th><th>prompt</th><th>cached</th><th>hit</th><th>completion</th><th>a</th><th>b (ms / 1k uncached)</th><th>c (ms / completion token)</th><th>R²</th><th>fixed / prefill / decode</th></tr><tr><td>round</td><td>16</td><td>1m12s</td><td>5.00s</td><td>93000</td><td>0</td><td>0%</td><td>5180</td><td>3.78s</td><td>-38.9</td><td>3.5</td><td>0.32</td><td>80% / -5% / 25% <i>(a negative coefficient: the calls do not follow this model, so the split is not meaningful)</i></td></tr><tr><td>supervisor</td><td>5</td><td>25.0s</td><td>5.00s</td><td>36500</td><td>0</td><td>0%</td><td>1630</td><td colspan=5>no fit: 5 finished calls; a fit needs 8</td></tr><tr><td>trainer</td><td>8</td><td>32.0s</td><td>4.00s</td><td>42800</td><td>0</td><td>0%</td><td>2450</td><td colspan=5>no fit: 7 finished calls; a fit needs 8</td></tr><tr><td>evaluator</td><td>3</td><td>15.0s</td><td>5.00s</td><td>13700</td><td>0</td><td>0%</td><td>1100</td><td colspan=5>no fit: 3 finished calls; a fit needs 8</td></tr></table><p>Reasoning in completion: round: 68% of 5180 completion tokens (15 calls: 8 counted by the server, 7 estimated from text); supervisor: 64% of 1630 completion tokens (5 calls: 4 counted by the server, 1 estimated from text); trainer: 70% of 2450 completion tokens (7 calls: 3 counted by the server, 4 estimated from text); evaluator: 71% of 1100 completion tokens (3 calls: 1 counted by the server, 2 estimated from text).</p><p>Prompt growth (median prompt tokens, first vs last tenth of a run's calls): supervisor pid-000002: 6000 → 9000 (1.5×); trainer pid-000003: 5000 → 7400 (1.5×); evaluator pid-000004: 4000 → 5200 (1.3×).</p>
-<p>This round's 16 hand-written calls do not follow the model, so the round's fit is flagged and no agent has enough calls to fit. The unit test <code>TestTheTokenFitRecoversKnownCoefficients</code> builds calls with a = 1.5 s, b = 0.4 ms per uncached prompt token and c = 20 ms per completion token, and recovers them with R² = 1.</p>
+<table><tr><th></th><th>calls</th><th>total</th><th>median</th><th>prompt</th><th>cached</th><th>hit</th><th>completion</th><th>a</th><th>b (ms / 1k uncached)</th><th>c (ms / completion token)</th><th>R²</th><th>fixed / prefill / decode</th></tr><tr><td>round</td><td>16</td><td>1m12s</td><td>5.00s</td><td>93000</td><td>47400</td><td>51%</td><td>5180</td><td>3.02s</td><td>123.5</td><td>3.9</td><td>0.50</td><td>64% / 8% / 28%</td></tr><tr><td>supervisor</td><td>5</td><td>25.0s</td><td>5.00s</td><td>36500</td><td>16600</td><td>46%</td><td>1630</td><td colspan=5>no fit: 5 finished calls; a fit needs 8</td></tr><tr><td>trainer</td><td>8</td><td>32.0s</td><td>4.00s</td><td>42800</td><td>22600</td><td>53%</td><td>2450</td><td colspan=5>no fit: 7 finished calls; a fit needs 8</td></tr><tr><td>evaluator</td><td>3</td><td>15.0s</td><td>5.00s</td><td>13700</td><td>8200</td><td>60%</td><td>1100</td><td colspan=5>no fit: 3 finished calls; a fit needs 8</td></tr></table><p>Reasoning in completion: round: 68% of 5180 completion tokens (15 calls: 8 counted by the server, 7 estimated from text, about 13.6s of decode by the fit); supervisor: 64% of 1630 completion tokens (5 calls: 4 counted by the server, 1 estimated from text); trainer: 70% of 2450 completion tokens (7 calls: 3 counted by the server, 4 estimated from text); evaluator: 71% of 1100 completion tokens (3 calls: 1 counted by the server, 2 estimated from text).</p><p>Prompt growth (median prompt tokens, first vs last tenth of a run's calls): supervisor pid-000002: 6000 → 9000 (1.5×); trainer pid-000003: 5000 → 7400 (1.5×); evaluator pid-000004: 4000 → 5200 (1.3×).</p>
+<p>This round's 16 hand-written calls follow the model only loosely (R² = 0.50), and no agent has enough calls to fit. The unit test <code>TestTheTokenFitRecoversKnownCoefficients</code> builds calls with a = 1.5 s, b = 0.4 ms per uncached prompt token and c = 20 ms per completion token, and recovers them with R² = 1.</p>
 <h3>Reasoning in completion</h3>
-<p>Completion tokens split into reasoning and visible reply. A call whose server counted its reasoning (<code>usage.completion_tokens_details.reasoning_tokens</code>, now kept in the calls ledger as <code>reasoning_tokens</code>) is taken at that count. Otherwise, where the call kept its reasoning text (the ledger's <code>reasoning</code> field, or <code>&lt;think&gt;</code> blocks in the reply), its completion is split by the share of characters that are reasoning. That is an estimate: it assumes reasoning and reply take as many characters per token. Calls that show neither, and failed calls, are left out. Where there is a fit with no caveat, c × reasoning tokens gives the decode time spent on reasoning; this round's fit is flagged, so it gives none. For this example the synthetic calls were given reasoning by hand: odd calls a server count of 60% of completion, even calls reasoning text three times the reply's length (75%). The unit test <code>TestReasoningSplitsCompletion</code> covers both, inline <code>&lt;think&gt;</code>, a zero count and the calls left out.</p>
+<p>Completion tokens split into reasoning and visible reply. A call whose server counted its reasoning (<code>usage.completion_tokens_details.reasoning_tokens</code>, now kept in the calls ledger as <code>reasoning_tokens</code>) is taken at that count. Otherwise, where the call kept its reasoning text (the ledger's <code>reasoning</code> field, or <code>&lt;think&gt;</code> blocks in the reply), its completion is split by the share of characters that are reasoning. That is an estimate: it assumes reasoning and reply take as many characters per token. Calls that show neither, and failed calls, are left out. Where there is a fit with no caveat, c × reasoning tokens gives the decode time spent on reasoning: here about 14 s of the round's 1m12s of model time, from a loose fit. For this example the synthetic calls were given reasoning by hand: odd calls a server count of 60% of completion, even calls reasoning text three times the reply's length (75%). The unit test <code>TestReasoningSplitsCompletion</code> covers both, inline <code>&lt;think&gt;</code>, a zero count and the calls left out.</p>
 <p>No ledger made before this change has a server count. Ledgers since fcbe014 keep the reasoning text, so they can be split by the estimate. Older ledgers have neither: their reasoning was counted in completion and not returned.</p>
+<h3>Cache hit by what came before the call</h3>
+<p>Each finished call is classed by what happened in its process since its previous call, the first that applies of: a compaction (<code>memory.compacted</code>, which rewrites the history and the header's working-memory snapshot), a delegation's result coming back (a <code>delegate_result</code>, or spawn_agent's result), and a tool result whose payload is over 8 KiB (its file size, nothing read). A process's first call is its own class; the rest are "other". The cache hit rate (cached / prompt tokens) per class turns the compaction explanation of Ch 14's lower hit rate into a measurement: if compaction is the cause, calls after a compaction hit far less than the rest. The synthetic round recorded no cached tokens, so for this example it was given two compactions in the trainer and cached tokens by a rule (first calls 0%, after a compaction 10%, after a delegate_result 30%, other 85%); the table shows the classes the profiler found. <code>TestCacheHitByWhatCameBefore</code> covers every class and the order between them.</p>
+<table><tr><th>what came before the call</th><th>calls</th><th>prompt</th><th>cached</th><th>hit</th></tr><tr><td>first call</td><td>3</td><td>15000</td><td>0</td><td>0%</td></tr><tr><td>after compaction</td><td>2</td><td>12800</td><td>1300</td><td>10%</td></tr><tr><td>after delegate_result</td><td>2</td><td>17000</td><td>5100</td><td>30%</td></tr><tr><td>other</td><td>8</td><td>48200</td><td>41000</td><td>85%</td></tr></table>
 <details><summary>Text output and JSON</summary><pre>round 2026-12-06T10:00:00Z, 14m22s, root pid-000001, from the kernel log, trace and model-call ledger
 
 critical path (76 segments; 0.24s of it handoffs between delegator and delegate)
@@ -111,15 +114,16 @@ if a group were faster (critical path only; an upper bound on the saving)
      runtime    2.76s   0.3%  14m21s  14m20s  14m20s   14m19s
 
 card: busy 13m02s of 14m22s (90.7%), from budget records; cardwatch saw the round on the card in 156 of 172 samples, 13m00s (90.5% of its span)
-model: 16 calls (0 in flight, 1 errors), 1m12s, median 5.00s, p90 6.00s; 93000 prompt (0 cached) and 5180 completion tokens
+model: 16 calls (0 in flight, 1 errors), 1m12s, median 5.00s, p90 6.00s; 93000 prompt (47400 cached) and 5180 completion tokens
 
 model time by tokens (estimate: an ordinary least-squares fit of each finished, error-free call&#x27;s wall time on its uncached prompt and completion tokens; the backend reports no prefill/decode times, so the split is a model of the calls, not a measurement)
                   calls    total  median     prompt     cached   hit completion        a     b ms/1k  c ms/tok    R²  fixed/prefill/dec
-  round              16    1m12s   5.00s      93000          0    0%       5180    3.78s       -38.9       3.5  0.32    80/ -5/ 25%  (a negative coefficient: the calls do not follow this model, so the split is not meaningful)
-  supervisor          5      25s   5.00s      36500          0    0%       1630  no fit: 5 finished calls; a fit needs 8
-  trainer             8      32s   4.00s      42800          0    0%       2450  no fit: 7 finished calls; a fit needs 8
-  evaluator           3      15s   5.00s      13700          0    0%       1100  no fit: 3 finished calls; a fit needs 8
-  reasoning in completion (counted by the server, or estimated by its share of characters): round 68% of 5180 (n=15: 8 counted, 7 estimated); supervisor 64% of 1630 (n=5: 4 counted, 1 estimated); trainer 70% of 2450 (n=7: 3 counted, 4 estimated); evaluator 71% of 1100 (n=3: 1 counted, 2 estimated)
+  round              16    1m12s   5.00s      93000      47400   51%       5180    3.02s       123.5       3.9  0.50    64/  8/ 28%
+  supervisor          5      25s   5.00s      36500      16600   46%       1630  no fit: 5 finished calls; a fit needs 8
+  trainer             8      32s   4.00s      42800      22600   53%       2450  no fit: 7 finished calls; a fit needs 8
+  evaluator           3      15s   5.00s      13700       8200   60%       1100  no fit: 3 finished calls; a fit needs 8
+  cache hit by what came before the call in its process (since its previous call): round: first call 0% (3 calls), after compaction 10% (2 calls), after delegate_result 30% (2 calls), other 85% (8 calls); supervisor: first call 0% (1 call), after delegate_result 30% (2 calls), other 85% (2 calls); trainer: first call 0% (1 call), after compaction 10% (2 calls), other 85% (4 calls); evaluator: first call 0% (1 call), other 84% (2 calls)
+  reasoning in completion (counted by the server, or estimated by its share of characters): round 68% of 5180 (n=15: 8 counted, 7 estimated), ~14s of decode; supervisor 64% of 1630 (n=5: 4 counted, 1 estimated); trainer 70% of 2450 (n=7: 3 counted, 4 estimated); evaluator 71% of 1100 (n=3: 1 counted, 2 estimated)
   prompt growth (median prompt tokens, first vs last tenth of a run&#x27;s calls): supervisor pid-000002 6000→9000 (1.5×); trainer pid-000003 5000→7400 (1.5×); evaluator pid-000004 4000→5200 (1.3×)
 </pre><p><a href="synthetic-summary.json">synthetic-summary.json</a> · <a href="synthetic.txt">synthetic.txt</a></p></details>
 
@@ -170,34 +174,36 @@ model time by tokens (estimate: an ordinary least-squares fit of each finished, 
 <li>the trace export, with call arguments only under <code>-args</code>;</li>
 <li>the CLI.</li>
 </ul>
-<pre>--- PASS: TestARunsTimingSplitsItsCall (0.02s)
---- PASS: TestStreamedCallsSplitAtTheFirstToken (0.01s)
---- PASS: TestADelegateResultNamesTheChildsStart (0.03s)
---- PASS: TestTwoAgentRoundWithADelegation (0.02s)
---- PASS: TestSleepPollLoopWhileTheCardIsBusy (0.02s)
---- PASS: TestMissingCardwatchAndBudget (0.03s)
---- PASS: TestBackoffInFlightAndParkedTime (0.01s)
---- PASS: TestGapsAreRuntimeUpToTheLastRecordThenUnaccounted (0.01s)
---- PASS: TestArtifactOnlyRound (0.01s)
---- PASS: TestTheProfilerNeverReadsHiddenOrScores (0.04s)
---- PASS: TestTornLinesAndForeignPayloadsAreNoted (0.01s)
---- PASS: TestTraceExport (0.01s)
---- PASS: TestALongTrainrunCommandIsFoundPastTheTracesCut (0.01s)
---- PASS: TestSymlinksIntoScoresOrHiddenAreRefused (0.17s)
---- PASS: TestABlockingSpawnAgentIsAChildEdge (0.07s)
---- PASS: TestAnAsyncSpawnAgentJoinsAtTheParentsWait (0.04s)
---- PASS: TestASpawnAgentPairedByAgentNameAndOrder (0.01s)
---- PASS: TestASpawnAgentInAnArtifactOnlyRound (0.01s)
---- PASS: TestReasoningSplitsCompletion (0.03s)
---- PASS: TestNoReasoningShownNoSplit (0.01s)
---- PASS: TestTheTokenFitRecoversKnownCoefficients (0.01s)
---- PASS: TestTokenFitsThatCannotBeMadeOrRead (0.05s)
+<pre>--- PASS: TestCacheHitByWhatCameBefore (0.19s)
+--- PASS: TestCacheClassesWithNothingBefore (0.06s)
+--- PASS: TestARunsTimingSplitsItsCall (0.25s)
+--- PASS: TestStreamedCallsSplitAtTheFirstToken (0.07s)
+--- PASS: TestADelegateResultNamesTheChildsStart (0.19s)
+--- PASS: TestTwoAgentRoundWithADelegation (0.15s)
+--- PASS: TestSleepPollLoopWhileTheCardIsBusy (0.10s)
+--- PASS: TestMissingCardwatchAndBudget (0.25s)
+--- PASS: TestBackoffInFlightAndParkedTime (0.07s)
+--- PASS: TestGapsAreRuntimeUpToTheLastRecordThenUnaccounted (0.09s)
+--- PASS: TestArtifactOnlyRound (0.07s)
+--- PASS: TestTheProfilerNeverReadsHiddenOrScores (0.25s)
+--- PASS: TestTornLinesAndForeignPayloadsAreNoted (0.12s)
+--- PASS: TestTraceExport (0.11s)
+--- PASS: TestALongTrainrunCommandIsFoundPastTheTracesCut (0.11s)
+--- PASS: TestSymlinksIntoScoresOrHiddenAreRefused (1.20s)
+--- PASS: TestABlockingSpawnAgentIsAChildEdge (0.30s)
+--- PASS: TestAnAsyncSpawnAgentJoinsAtTheParentsWait (0.17s)
+--- PASS: TestASpawnAgentPairedByAgentNameAndOrder (0.09s)
+--- PASS: TestASpawnAgentInAnArtifactOnlyRound (0.08s)
+--- PASS: TestReasoningSplitsCompletion (0.12s)
+--- PASS: TestNoReasoningShownNoSplit (0.05s)
+--- PASS: TestTheTokenFitRecoversKnownCoefficients (0.06s)
+--- PASS: TestTokenFitsThatCannotBeMadeOrRead (0.14s)
 PASS
-ok  	aos/internal/profile	0.808s
---- PASS: TestProfileARound (0.02s)
---- PASS: TestStateFlagsAndRefusals (0.03s)
+ok  	aos/internal/profile	4.468s
+--- PASS: TestProfileARound (0.17s)
+--- PASS: TestStateFlagsAndRefusals (0.14s)
 PASS
-ok  	aos/cmd/aos-profile	0.218s
+ok  	aos/cmd/aos-profile	0.491s
 </pre>
 </body>
 </html>

@@ -218,6 +218,10 @@ type ArtifactRecord struct {
 	SHA256      string            `json:"sha256,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
 	CreatedAt   time.Time         `json:"created_at"`
+	// PayloadBytes is a tool outcome's payload size, from a stat of the
+	// file, nothing read: about what the result added to the agent's
+	// history. It is -1 where the payload is not there.
+	PayloadBytes int64 `json:"-"`
 }
 
 // CardWatch is the driver's card sampler record. It keeps counts only, no
@@ -452,6 +456,17 @@ func loadArtifacts(rec *Records) error {
 		}
 		return a.ID < b.ID
 	})
+	for i := range rec.Artifacts {
+		record := &rec.Artifacts[i]
+		if record.Type != "tool_result" && record.Type != "tool_error" {
+			continue
+		}
+		size, err := payloadSize(dir, *record)
+		if err != nil {
+			return err
+		}
+		record.PayloadBytes = size
+	}
 	for _, record := range rec.Artifacts {
 		tool := record.Metadata["tool"]
 		want := record.Type == "agent_run" || record.Type == "delegate_result" ||
@@ -476,15 +491,35 @@ func loadArtifacts(rec *Records) error {
 	return nil
 }
 
-// readPayload reads an artifact's payload from this state directory (the
-// index's path may be another machine's), checks its hash, and keeps only
-// the fields payloadInfo names.
-func readPayload(dir string, record ArtifactRecord) (payloadInfo, error) {
+// payloadPath is where an artifact's payload is in this state directory:
+// the index's path may be another machine's.
+func payloadPath(dir string, record ArtifactRecord) string {
 	name := filepath.Base(filepath.FromSlash(record.Path))
 	if name == "." || name == "/" || name == "" {
 		name = record.ID + ".json"
 	}
-	path := filepath.Join(dir, "payloads", name)
+	return filepath.Join(dir, "payloads", name)
+}
+
+// payloadSize is the size of an artifact's payload file, or -1 where it is
+// not there.
+func payloadSize(dir string, record ArtifactRecord) (int64, error) {
+	path := payloadPath(dir, record)
+	if forbidden(path) {
+		return 0, fmt.Errorf("%w: %s", ErrForbidden, path)
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return -1, nil
+	}
+	return info.Size(), nil
+}
+
+// readPayload reads an artifact's payload from this state directory (the
+// index's path may be another machine's), checks its hash, and keeps only
+// the fields payloadInfo names.
+func readPayload(dir string, record ArtifactRecord) (payloadInfo, error) {
+	path := payloadPath(dir, record)
 	if ok, err := present(path); err != nil {
 		return payloadInfo{}, err
 	} else if !ok {

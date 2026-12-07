@@ -179,6 +179,14 @@ func (b *Builder) Tool(pid, call string, from, to float64) {
 	b.artifact(pid, "tool_result", to, metadata, map[string]any{"tool": name, "output": map[string]string{"command": command}})
 }
 
+// ToolOutput records a tool call whose result's payload is about bytes
+// long, for the cache classes' large results.
+func (b *Builder) ToolOutput(pid, name string, from, to float64, bytes int) {
+	b.trace(pid, "tool_call", name+" path=x", from)
+	b.trace(pid, "tool_result", name+" ok", to)
+	b.artifact(pid, "tool_result", to, map[string]string{"tool": name}, map[string]any{"tool": name, "output": map[string]string{"content": strings.Repeat("x", bytes)}})
+}
+
 // TimedRun records a run call from from to to whose outcome records its
 // timing: the command starts setup seconds after the call reached the
 // tool (0.002 after from) and runs exec seconds; finish is the tool's own
