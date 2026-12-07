@@ -184,7 +184,20 @@ type CallRecord struct {
 	CachedTokens     int       `json:"cached_tokens"`
 	CompletionTokens int       `json:"completion_tokens"`
 	LatencyMS        int64     `json:"latency_ms"`
-	Error            string    `json:"error,omitempty"`
+	// FirstTokenMS and ServerTiming are recorded on streamed calls'
+	// outcomes from 5fadd3e on; older ledgers have neither.
+	FirstTokenMS *int64            `json:"first_token_ms,omitempty"`
+	ServerTiming map[string]string `json:"server_timing,omitempty"`
+	Error        string            `json:"error,omitempty"`
+}
+
+// RunTiming is a run call's own split of its time (tools.RunTiming),
+// recorded on its outcome from a4dfc61 on.
+type RunTiming struct {
+	StartedAt time.Time `json:"started_at"`
+	SetupMS   int64     `json:"setup_ms"`
+	ExecMS    int64     `json:"exec_ms"`
+	FinishMS  int64     `json:"finish_ms"`
 }
 
 // ArtifactRecord is one entry of the artifact index (artifact.Artifact).
@@ -262,6 +275,8 @@ type payloadInfo struct {
 	Kind    string
 	// SpawnedPID is the child a spawn_agent call's result names.
 	SpawnedPID string
+	// Timing is a run outcome's timing, where it has one.
+	Timing *RunTiming
 }
 
 // Load reads a round's records. A missing optional file is listed in
@@ -432,7 +447,8 @@ func loadArtifacts(rec *Records) error {
 	for _, record := range rec.Artifacts {
 		tool := record.Metadata["tool"]
 		want := record.Type == "agent_run" || record.Type == "delegate_result" ||
-			(record.Type == "tool_result" && (tool == "run" || tool == "spawn_agent"))
+			(record.Type == "tool_result" && (tool == "run" || tool == "spawn_agent")) ||
+			((record.Type == "tool_error" || record.Type == "tool_cancelled") && tool == "run")
 		if !want {
 			continue
 		}
@@ -481,12 +497,13 @@ func readPayload(dir string, record ArtifactRecord) (payloadInfo, error) {
 			Command string `json:"command"`
 			PID     string `json:"pid"`
 		} `json:"output"`
+		Timing *RunTiming `json:"timing"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return payloadInfo{}, err
 	}
 	return payloadInfo{AgentID: payload.AgentID, PID: payload.PID, ParentPID: payload.ParentPID,
-		Command: shorten(payload.Output.Command), Kind: runKind(payload.Output.Command), SpawnedPID: payload.Output.PID}, nil
+		Command: shorten(payload.Output.Command), Kind: runKind(payload.Output.Command), SpawnedPID: payload.Output.PID, Timing: payload.Timing}, nil
 }
 
 // shorten keeps a command to the length the trace keeps (120 characters),

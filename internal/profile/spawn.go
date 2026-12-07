@@ -90,6 +90,7 @@ func (r *Round) foldSpawns(rec *Records) {
 				*a = Activity{Class: WaitChild, Name: agent, Detail: a.Detail, Start: a.Start, End: a.End, Children: children}
 			}
 			if delegation >= 0 {
+				d.StartEvent = r.Delegations[delegation].StartEvent
 				r.Delegations[delegation] = d
 			} else {
 				r.Delegations = append(r.Delegations, d)

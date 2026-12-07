@@ -101,7 +101,10 @@ type DelegationOut struct {
 	Implicit bool     `json:"implicit,omitempty"`
 	Via      string   `json:"via,omitempty"`
 	Pairing  string   `json:"pairing,omitempty"`
-	Async    bool     `json:"async,omitempty"`
+	// StartEvent is the kernel event that started the child's run, where
+	// the records name it.
+	StartEvent string `json:"start_event,omitempty"`
+	Async      bool   `json:"async,omitempty"`
 	// JoinedS is where an async child's exit ended a wait of its parent's.
 	JoinedS *float64 `json:"joined_s,omitempty"`
 }
@@ -211,7 +214,7 @@ func (r *Round) Summarize() *Summary {
 	}
 	for _, d := range r.Delegations {
 		out := DelegationOut{Parent: d.Parent, Children: d.Children, Agent: d.Agent, StartS: rel(d.Start), EndS: rel(d.End), Implicit: d.Implicit,
-			Via: d.Via, Pairing: d.Pairing, Async: d.Async}
+			Via: d.Via, Pairing: d.Pairing, StartEvent: d.StartEvent, Async: d.Async}
 		if !d.JoinedAt.IsZero() {
 			joined := rel(d.JoinedAt)
 			out.JoinedS = &joined

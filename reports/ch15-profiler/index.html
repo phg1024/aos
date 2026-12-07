@@ -46,9 +46,10 @@ svg rect.lane { fill:var(--lane) } svg rect.wait { stroke:var(--muted); stroke-w
 
 <h2>2. How time is classed</h2>
 <ul>
-<li><b>model.call</b>: from a call's start line to its outcome. The ledger does not split queue, prefill and decode, so the whole wall time is counted.</li>
+<li><b>model.call</b>: from a call's start line to its outcome, counted whole. A streamed call's outcome now records its first token (<code>first_token_ms</code>, on the trace span), and the token split reports the measured time before it (queue and prefill) and after it (decode). Older ledgers have no first token, and their split is the fitted estimate alone.</li>
 <li><b>tool.gpu / tool.other</b>: a tool call's span. A call is a <code>trainrun</code> call if its full command (from its outcome payload or intent, not the cut trace) runs trainrun. Such a call is tool.gpu while the card held a run, by the budget records, and tool.other around that time. With no card record, it is <b>tool.gpu_unmeasured</b>, counted whole.</li>
 <li><b>waiting.*</b>: a <code>sleep</code>/poll command is <b>waiting.poll_gpu</b> while the round's card was busy and waiting.sleep otherwise. A parked process is waiting.blocked. A retry's delay is waiting.backoff. A delegator's wait on its delegate is waiting.child.</li>
+<li><b>runtime.tool</b>: AOS's own time around a <code>run</code> call's command, where its outcome records the run's timing. "run setup" runs from the call to the command's start: the intent, the confined command and the mount snapshot. "run finish" runs from the command's end to the outcome: stopping its process group, listing file changes and writing the outcome record. The command keeps the tool's class. A run with no timing stays whole.</li>
 <li><b>runtime.*</b>: a gap between activities counts as runtime up to the last runtime record in it. Each stretch is named by the record that ends it (runtime.checkpoint, runtime.memory, runtime.process, runtime.gate …). A record shows the runtime was working until then.</li>
 <li><b>unaccounted</b>: the rest of a gap, after its last record. It is always reported on its own and never folded into another class.</li>
 <li><b>step.*</b>: used only for artifact-only rounds. A step runs from one checkpoint to the next (model call, tool and runtime together) and is classed by its tool: step.trainrun, step.sleep or step.other.</li>
@@ -138,12 +139,12 @@ model time by tokens (estimate: an ordinary least-squares fit of each finished, 
 <table><tr><th>group</th><th>on path</th><th>share</th><th>2×</th><th>4×</th><th>10×</th><th>removed</th></tr><tr><td>runtime</td><td>1.68s</td><td>0.0%</td><td>1h14m</td><td>1h14m</td><td>1h14m</td><td>1h14m</td></tr><tr><td>step_unsplit</td><td>1h14m</td><td>100.0%</td><td>37m09s</td><td>18m35s</td><td>7m27s</td><td>1.68s</td></tr></table>
 
 <h2>5. Gaps: fields that would make attribution exact</h2>
-<p>These are proposals only. Nothing in the runtime was changed, and nothing under <code>bench/ch14-flowkpt/</code> was touched while ch14-b2 runs.</p>
+<p>Gaps 1–4 are now recorded, as additions only (5fadd3e, a4dfc61, 76f20a2), and the profiler uses them when present. Records written before them still profile as before. Gaps 5–7 remain proposals. Nothing under <code>bench/ch14-flowkpt/</code> was touched while ch14-b2 runs.</p>
 <ol>
-<li><b>Model calls: no queue/prefill/decode.</b> The outcome line has only latency_ms. Recording the time to the first token on streamed calls, plus any server timing the backend returns, would split queue+prefill from decode. Neither backend reports this today, so it is model.call whole.</li>
-<li><b>Tool calls: no inner phases.</b> A <code>run</code> call's span includes sandbox setup, the command, and waiting for its process group. Recording started_at, setup_ms and exec_ms in the run outcome would separate AOS's own overhead from the command.</li>
-<li><b>Trace and intent are joined by time.</b> <code>tool_call</code> traces leave <code>kernel_event</code> empty, and each argument is cut at 117 chars. Setting kernel_event to the call's <code>tool.started</code> id would join the trace, the intent and the outcome exactly.</li>
-<li><b>Delegations are paired by agent name and order.</b> The <code>delegate</code> trace names no event. Giving it the child's spawn (or resume) event would make the DAG edge exact.</li>
+<li><b>Model calls: queue/prefill/decode. Recorded.</b> A streamed call's outcome carries <code>first_token_ms</code>: the time from sending to the first content or thinking delta, on latency_ms's clock. It also carries <code>server_timing</code>: any Server-Timing, Openai-Processing-Ms or X-Envoy-Upstream-Service-Time header, kept verbatim. Both drivers record them. The profiler puts both on the call's span and reports the measured before/after split next to the fit.</li>
+<li><b>Tool calls: inner phases. Recorded.</b> A run outcome now carries <code>timing</code>: started_at, setup_ms, exec_ms and finish_ms. tool_error and tool_cancelled carry it too, for a run cut off by its timeout or its caller. Like file changes, it is recorded but never shown to the agent. The profiler splits the run's span into runtime.tool around the command.</li>
+<li><b>Trace and intent: joined exactly. Recorded.</b> The <code>tool_call</code> trace is written before the intent exists, so the id goes on the trace that closes the call. A world tool's <code>tool_result</code> or <code>tool_error</code> trace carries <code>kernel_event</code>, its <code>tool.started</code> id. A process runs one call at a time, so this joins call, intent and outcome exactly. The profiler finds a run's outcome, and with it the full command and the timing, by that id, and falls back to time for older traces.</li>
+<li><b>Delegations: the child's start. Recorded.</b> The <code>delegate</code> trace is also written before the child starts. The closing <code>delegate_result</code> trace now carries the event that started the child's run: its spawn, or a parked child's resume. It keeps the first such event even when a restart replaced the child. The profiler records it as the delegation's <code>start_event</code> and counts that process as a child. A parked child resumed outside the window is otherwise missed.</li>
 <li><b>Runtime between steps.</b> A checkpoint artifact has only its end time, and there is no end-of-step record. A gap after the last record in it is unaccounted. A per-step record (the step's end, and checkpoint and compaction start and end) would turn that unaccounted time into named runtime.</li>
 <li><b>The card has no timeline.</b> cardwatch.json keeps counts only. One JSONL line per sample (time, active, the round's pids, MiB) would give a measured card-busy counter. Budget lines and exit.json have whole-second end times only: an exit.json started/ended in sub-second UTC would place each run exactly, and would serve when budget lines are missing.</li>
 <li><b>The driver's own phases.</b> The scope start, the hidden gate's start and end, and the ledger's writes are outside the state directory. A driver-side record of phase times, with no scores, would cover the round beyond aos's own run.</li>
@@ -165,17 +166,20 @@ model time by tokens (estimate: an ordinary least-squares fit of each finished, 
 <li>the trace export, with call arguments only under <code>-args</code>;</li>
 <li>the CLI.</li>
 </ul>
-<pre>--- PASS: TestTwoAgentRoundWithADelegation (0.01s)
+<pre>--- PASS: TestARunsTimingSplitsItsCall (0.01s)
+--- PASS: TestStreamedCallsSplitAtTheFirstToken (0.00s)
+--- PASS: TestADelegateResultNamesTheChildsStart (0.00s)
+--- PASS: TestTwoAgentRoundWithADelegation (0.00s)
 --- PASS: TestSleepPollLoopWhileTheCardIsBusy (0.00s)
 --- PASS: TestMissingCardwatchAndBudget (0.01s)
 --- PASS: TestBackoffInFlightAndParkedTime (0.00s)
 --- PASS: TestGapsAreRuntimeUpToTheLastRecordThenUnaccounted (0.00s)
 --- PASS: TestArtifactOnlyRound (0.00s)
---- PASS: TestTheProfilerNeverReadsHiddenOrScores (0.01s)
+--- PASS: TestTheProfilerNeverReadsHiddenOrScores (0.00s)
 --- PASS: TestTornLinesAndForeignPayloadsAreNoted (0.00s)
 --- PASS: TestTraceExport (0.00s)
 --- PASS: TestALongTrainrunCommandIsFoundPastTheTracesCut (0.00s)
---- PASS: TestSymlinksIntoScoresOrHiddenAreRefused (0.03s)
+--- PASS: TestSymlinksIntoScoresOrHiddenAreRefused (0.02s)
 --- PASS: TestABlockingSpawnAgentIsAChildEdge (0.01s)
 --- PASS: TestAnAsyncSpawnAgentJoinsAtTheParentsWait (0.00s)
 --- PASS: TestASpawnAgentPairedByAgentNameAndOrder (0.00s)
@@ -183,9 +187,9 @@ model time by tokens (estimate: an ordinary least-squares fit of each finished, 
 --- PASS: TestTheTokenFitRecoversKnownCoefficients (0.00s)
 --- PASS: TestTokenFitsThatCannotBeMadeOrRead (0.00s)
 PASS
-ok  	aos/internal/profile	0.180s
+ok  	aos/internal/profile	0.172s
 --- PASS: TestProfileARound (0.01s)
---- PASS: TestStateFlagsAndRefusals (0.01s)
+--- PASS: TestStateFlagsAndRefusals (0.00s)
 PASS
 ok  	aos/cmd/aos-profile	0.098s
 </pre>

@@ -54,7 +54,21 @@ func (b *Builder) event(pid, kind string, at float64, data map[string]string) st
 }
 
 func (b *Builder) trace(pid, kind, detail string, at float64) {
-	b.Trace = append(b.Trace, agentflow.TraceRecord{Seq: len(b.Trace) + 1, Time: At(at), AgentID: b.agents[pid], PID: pid, Kind: kind, Detail: detail})
+	b.traceEvent(pid, kind, detail, at, "")
+}
+
+func (b *Builder) traceEvent(pid, kind, detail string, at float64, kernelEvent string) {
+	b.Trace = append(b.Trace, agentflow.TraceRecord{Seq: len(b.Trace) + 1, Time: At(at), AgentID: b.agents[pid], PID: pid, Kind: kind, Detail: detail, KernelEvent: kernelEvent})
+}
+
+// SpawnEvent is the ID of pid's process.spawned event.
+func (b *Builder) SpawnEvent(pid string) string {
+	for _, e := range b.Events {
+		if e.ProcessID == pid && e.Type == "process.spawned" {
+			return e.ID
+		}
+	}
+	return ""
 }
 
 // Spawn records a process's spawn and its move to running.
@@ -105,6 +119,14 @@ func (b *Builder) ModelTokens(pid string, from, seconds float64, prompt, cached,
 			PromptTokens: prompt, CachedTokens: cached, CompletionTokens: completion, LatencyMS: int64(math.Round(seconds * 1000)), RequestSHA256: "x"})
 }
 
+// FirstToken gives the last call's outcome a first token, ms after its
+// start, and a server timing header, as a streamed call records them.
+func (b *Builder) FirstToken(ms int64) {
+	last := &b.Calls[len(b.Calls)-1]
+	last.FirstTokenMS = &ms
+	last.ServerTiming = map[string]string{"Server-Timing": "prefill;dur=1"}
+}
+
 // ModelError records a failed call; with retry > 0, the runtime's
 // backend.retry event and its delay follow it.
 func (b *Builder) ModelError(pid string, from, to float64, retry time.Duration) {
@@ -147,6 +169,36 @@ func (b *Builder) Tool(pid, call string, from, to float64) {
 	}
 	b.trace(pid, "tool_result", name+" ok", to)
 	b.artifact(pid, "tool_result", to, metadata, map[string]any{"tool": name, "output": map[string]string{"command": command}})
+}
+
+// TimedRun records a run call from from to to whose outcome records its
+// timing: the command starts setup seconds after the call reached the
+// tool (0.002 after from) and runs exec seconds; finish is the tool's own
+// time after it. With failed, the outcome is a tool_error. With
+// nameIntent, the outcome trace names the intent, as newer traces do.
+func (b *Builder) TimedRun(pid, command string, from, to, setup, exec, finish float64, failed, nameIntent bool) {
+	b.trace(pid, "tool_call", "run command="+command, from)
+	id := b.event(pid, runtime.ToolStartedEvent, from+0.001, map[string]string{"tool": "run", "target": command})
+	kernelEvent := ""
+	if nameIntent {
+		kernelEvent = id
+	}
+	timing := map[string]any{"started_at": At(from + 0.002), "setup_ms": int64(setup * 1000), "exec_ms": int64(exec * 1000), "finish_ms": int64(finish * 1000)}
+	metadata := map[string]string{"tool": "run", "intent": id}
+	if failed {
+		b.traceEvent(pid, "tool_error", "run command="+command+" error=command execution timed out", to, kernelEvent)
+		b.artifact(pid, "tool_error", to, metadata, map[string]any{"tool": "run", "error": "command execution timed out", "timing": timing})
+		return
+	}
+	b.traceEvent(pid, "tool_result", "run ok", to, kernelEvent)
+	b.artifact(pid, "tool_result", to, metadata, map[string]any{"tool": "run", "output": map[string]string{"command": command}, "timing": timing})
+}
+
+// DelegateResultStarted is DelegateResult whose trace names the event
+// that started the child's run, as newer traces do.
+func (b *Builder) DelegateResultStarted(parent, child, startEvent string, at float64) {
+	b.traceEvent(parent, "delegate_result", fmt.Sprintf("from=%s pid=%s reason=done", b.agents[child], child), at, startEvent)
+	b.artifact(parent, "delegate_result", at, map[string]string{"agent_id": b.agents[child], "pid": child}, map[string]any{"agent_id": b.agents[child], "pid": child})
 }
 
 // SpawnAgent records a spawn_agent call by parent from from to to, for a

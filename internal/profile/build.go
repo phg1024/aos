@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -14,9 +15,17 @@ import (
 // Segment classes. A class names what a process was doing; the part before
 // the dot is its group.
 const (
-	// ModelCall is a model call's wall time, request sent to reply read. The
-	// ledger has no queue, prefill or decode split.
+	// ModelCall is a model call's wall time, request sent to reply read. A
+	// streamed call's outcome records its first token (first_token_ms on
+	// the span), which splits it into queue and prefill before, decode
+	// after; older ledgers have no split.
 	ModelCall = "model.call"
+	// RuntimeTool is AOS's own time around a run call's command, where its
+	// outcome records the run's timing: from the call to the command's
+	// start (intent, arguments, confinement, mount snapshot) and from the
+	// command's end to the outcome (stopping its group, listing changes,
+	// the outcome record). Without the timing it is part of the tool.
+	RuntimeTool = "runtime.tool"
 	// ToolGPU is a trainrun tool call's time while the card held its run.
 	ToolGPU = "tool.gpu"
 	// ToolGPUUnmeasured is a trainrun tool call with no card record to split
@@ -115,6 +124,10 @@ type Delegation struct {
 	// Pairing says how parent and child were paired: by a record naming
 	// the child's pid, or by agent name and order.
 	Pairing string `json:"pairing,omitempty"`
+	// StartEvent is the kernel event that started the child's run (its
+	// spawn, or a parked child's resume), where the delegate_result trace
+	// names it; its process is always among Children.
+	StartEvent string `json:"start_event,omitempty"`
 	// Async is a spawn_agent call that returned while its child still ran.
 	// Start and End are the call's; the child is on the path only through
 	// a later wait of the parent's that its exit ends (JoinedAt).
@@ -172,6 +185,10 @@ type Round struct {
 	// payload: the trace keeps only 117 characters of it.
 	runIntents map[string][]KernelEvent
 	intentKind map[string]string
+	// runTiming is each run intent's timing, from its outcome's payload,
+	// and eventProcess each kernel event's process.
+	runTiming    map[string]*RunTiming
+	eventProcess map[string]string
 }
 
 // Wall is the round's wall time in seconds.
@@ -316,16 +333,25 @@ func (r *Round) buildFromRecords(rec *Records) error {
 		}
 	}
 
-	r.runIntents, r.intentKind = map[string][]KernelEvent{}, map[string]string{}
+	r.runIntents, r.intentKind, r.runTiming, r.eventProcess = map[string][]KernelEvent{}, map[string]string{}, map[string]*RunTiming{}, map[string]string{}
 	for _, event := range rec.Events {
+		r.eventProcess[event.ID] = event.ProcessID
 		if event.Type == "tool.started" && event.Data["tool"] == "run" {
 			r.runIntents[event.ProcessID] = append(r.runIntents[event.ProcessID], event)
 			r.intentKind[event.ID] = runKind(event.Data["target"])
 		}
 	}
 	for _, a := range rec.Artifacts {
-		if info, ok := rec.Payloads[a.ID]; ok && a.Metadata["intent"] != "" && a.Metadata["tool"] == "run" {
+		info, ok := rec.Payloads[a.ID]
+		if !ok || a.Metadata["intent"] == "" || a.Metadata["tool"] != "run" {
+			continue
+		}
+		// An error or a cancel names no command: the intent's target stands.
+		if info.Command != "" {
 			r.intentKind[a.Metadata["intent"]] = info.Kind
+		}
+		if info.Timing != nil {
+			r.runTiming[a.Metadata["intent"]] = info.Timing
 		}
 	}
 	r.addModelCalls(rec)
@@ -384,6 +410,12 @@ func (r *Round) addModelCalls(rec *Records) {
 		if c.Error != "" {
 			args["error"] = true
 		}
+		if c.FirstTokenMS != nil {
+			args["first_token_ms"] = *c.FirstTokenMS
+		}
+		if len(c.ServerTiming) > 0 {
+			args["server_timing"] = c.ServerTiming
+		}
 		switch c.Phase {
 		case "outcome":
 			start, ok := starts[c.Start]
@@ -433,7 +465,7 @@ func (r *Round) addTraceActivities(rec *Records) {
 				continue
 			}
 			if prev := tools[t.PID]; prev != nil {
-				r.addTool(p, prev.name, prev.detail, prev.at, t.Time, "cut off by the next call")
+				r.addTool(p, prev.name, prev.detail, prev.at, t.Time, "cut off by the next call", "")
 			}
 			name, _, _ := strings.Cut(t.Detail, " ")
 			tools[t.PID] = &open{t.Time, name, t.Detail}
@@ -442,7 +474,9 @@ func (r *Round) addTraceActivities(rec *Records) {
 				continue
 			}
 			call := tools[t.PID]
-			r.addTool(p, call.name, call.detail, call.at, t.Time, "")
+			// Newer outcome traces name the call's intent; with older ones
+			// it is found by time.
+			r.addTool(p, call.name, call.detail, call.at, t.Time, "", t.KernelEvent)
 			tools[t.PID] = nil
 		case "delegate":
 			agent := ""
@@ -480,12 +514,15 @@ func (r *Round) addTraceActivities(rec *Records) {
 				}
 			}
 			r.addDelegation(t.PID, child, agent, start, t.Time, pairing)
+			if t.KernelEvent != "" {
+				r.namesStart(t.PID, t.KernelEvent)
+			}
 		}
 	}
 	for pid, call := range tools {
 		if call != nil {
 			p := r.Processes[pid]
-			r.addTool(p, call.name, call.detail, call.at, p.End, "no result: the process ended")
+			r.addTool(p, call.name, call.detail, call.at, p.End, "no result: the process ended", "")
 		}
 	}
 	for pid, list := range delegates {
@@ -517,29 +554,84 @@ func (r *Round) addIntentTools(rec *Records) {
 			end, cutoff = outcome.CreatedAt, ""
 		}
 		name := event.Data["tool"]
-		r.addTool(p, name, name+" command="+event.Data["target"], event.Timestamp, end, cutoff)
+		r.addTool(p, name, name+" command="+event.Data["target"], event.Timestamp, end, cutoff, event.ID)
 	}
 	r.Notes = append(r.Notes, "no trace: only world tools (with a tool.started intent) have spans; other tools' time is unaccounted")
 }
 
-func (r *Round) addTool(p *Process, name, detail string, start, end time.Time, note string) {
+// addTool adds a tool call's span. intent is the call's tool.started event
+// where a record names it; a run call's intent is otherwise the one inside
+// the span. A run whose outcome recorded its timing is split: its command
+// keeps the tool's class, and AOS's time around it is runtime.tool.
+func (r *Round) addTool(p *Process, name, detail string, start, end time.Time, note, intent string) {
 	a := Activity{Class: ToolOther, Name: name, Detail: shorten(detail), Start: start, End: end}
-	if name == "run" {
-		a.Kind = runKind(detail)
-		for _, intent := range r.runIntents[p.PID] {
-			if !intent.Timestamp.Before(start) && !intent.Timestamp.After(end) {
-				if kind, ok := r.intentKind[intent.ID]; ok && kind != "" {
-					a.Kind = kind
-				}
+	if note != "" {
+		a.Args = map[string]any{"note": note}
+	}
+	p.ToolCalls++
+	if name != "run" {
+		p.Activities = append(p.Activities, a)
+		return
+	}
+	a.Kind = runKind(detail)
+	if intent == "" {
+		for _, event := range r.runIntents[p.PID] {
+			if !event.Timestamp.Before(start) && !event.Timestamp.After(end) {
+				intent = event.ID
 				break
 			}
 		}
 	}
-	if note != "" {
-		a.Args = map[string]any{"note": note}
+	if kind, ok := r.intentKind[intent]; ok && kind != "" {
+		a.Kind = kind
 	}
-	p.Activities = append(p.Activities, a)
-	p.ToolCalls++
+	timing := r.runTiming[intent]
+	if timing == nil || note != "" {
+		p.Activities = append(p.Activities, a)
+		return
+	}
+	clamp := func(t time.Time) time.Time { return maxTime(start, minTime(end, t)) }
+	execStart := clamp(timing.StartedAt.Add(time.Duration(timing.SetupMS) * time.Millisecond))
+	execEnd := clamp(execStart.Add(time.Duration(timing.ExecMS) * time.Millisecond))
+	if a.Args == nil {
+		a.Args = map[string]any{}
+	}
+	a.Args["setup_ms"], a.Args["exec_ms"], a.Args["finish_ms"] = timing.SetupMS, timing.ExecMS, timing.FinishMS
+	if execStart.After(start) {
+		p.Activities = append(p.Activities, Activity{Class: RuntimeTool, Name: "run setup", Start: start, End: execStart})
+	}
+	a.Start, a.End = execStart, execEnd
+	if execEnd.After(execStart) {
+		p.Activities = append(p.Activities, a)
+	}
+	if end.After(execEnd) {
+		p.Activities = append(p.Activities, Activity{Class: RuntimeTool, Name: "run finish", Start: execEnd, End: end})
+	}
+}
+
+// namesStart records on parent's last delegation the event that started
+// its child's run, and makes sure that event's process is a child.
+func (r *Round) namesStart(parent, event string) {
+	for i := len(r.Delegations) - 1; i >= 0; i-- {
+		d := &r.Delegations[i]
+		if d.Parent != parent {
+			continue
+		}
+		d.StartEvent = event
+		pid := r.eventProcess[event]
+		if _, ok := r.Processes[pid]; !ok || slices.Contains(d.Children, pid) {
+			return
+		}
+		d.Children = append([]string{pid}, d.Children...)
+		p := r.Processes[parent]
+		for j := len(p.Activities) - 1; j >= 0; j-- {
+			if w := &p.Activities[j]; w.Class == WaitChild && w.Start.Equal(d.Start) {
+				w.Children = d.Children
+				break
+			}
+		}
+		return
+	}
 }
 
 // addDelegation records parent's wait on child, with any predecessor of the

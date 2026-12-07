@@ -37,6 +37,22 @@ type TokenStats struct {
 	Fit          *Fit    `json:"fit,omitempty"`
 	// NoFit says why there is no fit.
 	NoFit string `json:"no_fit,omitempty"`
+	// FirstToken is measured, where streamed calls recorded their first
+	// token.
+	FirstToken *FirstTokenSplit `json:"first_token,omitempty"`
+}
+
+// FirstTokenSplit is measured, not fitted: over the finished, error-free
+// calls that recorded a first token, their time before it (queue and
+// prefill) and after it (decode).
+type FirstTokenSplit struct {
+	N       int     `json:"n"`
+	TotalS  float64 `json:"total_s"`
+	BeforeS float64 `json:"before_first_token_s"`
+	AfterS  float64 `json:"after_first_token_s"`
+	// Share is BeforeS / TotalS.
+	Share   float64 `json:"before_share"`
+	MedianS float64 `json:"median_first_token_s"`
 }
 
 // Fit is the least-squares fit latency_s ≈ a + b·uncached_prompt_tokens +
@@ -76,6 +92,8 @@ type tokenCall struct {
 	seconds                    float64
 	prompt, cached, completion int
 	failed, inFlight           bool
+	// firstToken is the seconds to the first token, or -1 for none.
+	firstToken float64
 }
 
 func (r *Round) tokenCalls() []tokenCall {
@@ -85,9 +103,13 @@ func (r *Round) tokenCalls() []tokenCall {
 			if a.Class != ModelCall {
 				continue
 			}
-			out = append(out, tokenCall{pid: pid, start: a.Start, seconds: a.End.Sub(a.Start).Seconds(),
+			c := tokenCall{pid: pid, start: a.Start, seconds: a.End.Sub(a.Start).Seconds(),
 				prompt: intArg(a.Args, "prompt_tokens"), cached: intArg(a.Args, "cached_tokens"), completion: intArg(a.Args, "completion_tokens"),
-				failed: a.Args["error"] == true, inFlight: a.Args["in_flight"] == true})
+				failed: a.Args["error"] == true, inFlight: a.Args["in_flight"] == true, firstToken: -1}
+			if ms, ok := a.Args["first_token_ms"].(int64); ok {
+				c.firstToken = float64(ms) / 1000
+			}
+			out = append(out, c)
 		}
 	}
 	return out
@@ -101,6 +123,9 @@ func (r *Round) TokenSplit() *TokenSplit {
 	}
 	t := &TokenSplit{Estimate: "estimate: an ordinary least-squares fit of each finished, error-free call's wall time on its uncached prompt and completion tokens; the backend reports no prefill/decode times, so the split is a model of the calls, not a measurement"}
 	t.Round = tokenStats(calls)
+	if t.Round.FirstToken != nil {
+		t.Estimate = "estimate: an ordinary least-squares fit of each finished, error-free call's wall time on its uncached prompt and completion tokens, a model of the calls; the first-token split, from streamed calls' recorded first token, is measured"
+	}
 	agentOf := func(pid string) string {
 		p := r.Processes[pid]
 		if p.AgentID != "" {
@@ -177,7 +202,31 @@ func tokenStats(calls []tokenCall) TokenStats {
 	s.TotalS, s.MedianS = round3(s.TotalS), round3(median(seconds))
 	s.CacheHitRate = ratio(float64(s.CachedTokens), float64(s.PromptTokens))
 	s.Fit, s.NoFit = fitLatency(fitCalls)
+	s.FirstToken = firstTokenSplit(fitCalls)
 	return s
+}
+
+func firstTokenSplit(calls []tokenCall) *FirstTokenSplit {
+	f := &FirstTokenSplit{}
+	var firsts []float64
+	for _, c := range calls {
+		if c.firstToken < 0 {
+			continue
+		}
+		before := math.Min(c.firstToken, c.seconds)
+		f.N++
+		f.TotalS += c.seconds
+		f.BeforeS += before
+		firsts = append(firsts, before)
+	}
+	if f.N == 0 {
+		return nil
+	}
+	sort.Float64s(firsts)
+	f.AfterS = round3(f.TotalS - f.BeforeS)
+	f.Share = round3(ratio(f.BeforeS, f.TotalS))
+	f.TotalS, f.BeforeS, f.MedianS = round3(f.TotalS), round3(f.BeforeS), round3(median(firsts))
+	return f
 }
 
 // fitLatency solves the normal equations of y = a + b·u + c·d, with tokens
@@ -299,6 +348,19 @@ func (t *TokenSplit) writeText(b *strings.Builder) {
 			fmt.Fprintf(b, "  no fit: %s", s.NoFit)
 		}
 		fmt.Fprintln(b)
+	}
+	var measured []string
+	for i, s := range rows {
+		if f := s.FirstToken; f != nil {
+			name := s.Agent
+			if i == 0 {
+				name = "round"
+			}
+			measured = append(measured, fmt.Sprintf("%s %.0f%% of %s before it (n=%d, median %s)", name, 100*f.Share, dur(f.TotalS), f.N, dur(f.MedianS)))
+		}
+	}
+	if len(measured) > 0 {
+		fmt.Fprintf(b, "  measured first token (queue+prefill before it, decode after): %s\n", strings.Join(measured, "; "))
 	}
 	if len(t.Growth) > 0 {
 		var runs []string
