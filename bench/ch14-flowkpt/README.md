@@ -77,6 +77,10 @@ All are Ray jobs submitted with `node/submit.sh <name> <mode>`, after `node/sync
    While aos runs, `campaign/cardwatch.py` samples the card every 5 s from outside every scope. The ledger
    refuses a round that used the card outside trainrun, or that ran past 1.1 × its GPU budget + 60 s
    ("breach: ...").
+   A campaign with `NAME/inject.json` (`{"mode": "supp", "min_age_s": A, "max_age_s": B}`) uses
+   `campaign/inject.py` in its fault round instead of the campaign's injector: it kills a training trainrun
+   that has a checkpoint, either at the campaign's trigger or once the run has run half its own timeout,
+   clamped to [A, B]. It is for the supplementary arm-B fault round (Book, after ch14-b2).
 
 ## Sizing (what Eval runs)
 

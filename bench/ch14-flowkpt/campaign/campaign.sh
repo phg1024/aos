@@ -8,6 +8,11 @@
 #   36000, AOS_CH14_AGENT_BUDGET_SECONDS 5400 (the hidden gate's time is outside it), AOS_CH14_MAX_ROUNDS 10;
 #   optionally AOS_CH14_DRY_ROUNDS, AOS_CH14_FAULT_ROUND, AOS_CH14_FAULT_FRACTION, and AOS_CH14_KEEP_CHECKPOINTS
 #   (default 3: the newest checkpoints kept per run by trainrun, and per round by prune.py after the gate).
+# Optionally NAME/inject.json, {"mode": "supp", "min_age_s": A, "max_age_s": B} (Book, after ch14-b2): the
+#   fault round's injector is then campaign/inject.py, which kills a training trainrun with a checkpoint at the
+#   campaign's trigger or once it has run half its own timeout, clamped to [A, B]. Without the file the injector
+#   is the campaign's own (below). A file, not the environment: aos's environment, and the command lines of the
+#   job's processes, are what every agent can see; NAME itself, apart from public/ and best/, is not.
 # Always: AOS_CH14_SCRATCH, AOS_BIN, AOS_CH14_UUID (the card, resolved by node/job.sh), AOS_LLM_BASE_URL,
 # AOS_LLM_MODEL, and AOS_LLM_KEY_FILE unless AOS_CH14_MODE=scripted (the preflight's scripted model, no key).
 #
@@ -88,6 +93,16 @@ gate_timeout=3600
 dino=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["flat"])' "$S/hf/dino.json" 2>/dev/null) ||
   { say "no flat DINOv2 copy in $S/hf/dino.json: run build dino-flat"; exit 5; }
 span=$(( budget + 300 + kill_after + gate_timeout + 600 ))
+inject_mode=fraction
+if [[ -e $camp/inject.json ]]; then
+  supp=$(python3 -I -B -c 'import json, sys
+s = json.load(open(sys.argv[1]))
+lo, hi = float(s["min_age_s"]), float(s["max_age_s"])
+assert s["mode"] == "supp" and 0 < lo <= hi, "mode supp, 0 < min_age_s <= max_age_s"
+print(lo, hi)' "$camp/inject.json") || { say "$camp/inject.json is not a supp injector's settings"; exit 5; }
+  read -r inject_min inject_max <<< "$supp"
+  inject_mode=supp
+fi
 
 # Fault injection: SIGKILL a running trainrun's training group once the round has spent its share of the GPU budget.
 injector() {  # injector ROUND_DIR THRESHOLD_SECONDS
@@ -160,7 +175,7 @@ for (( job_round = 1; job_round <= rounds; job_round++ )); do
     say "a live round needs a systemd user scope: nothing started"; exit 5
   fi
   ledger start "$camp" "$n" "$attempt" > /dev/null || exit 5
-  say "round $n attempt $attempt (arm $arm) from $from; inject=$inject"
+  say "round $n attempt $attempt (arm $arm) from $from; inject=$inject$([[ $inject_mode == supp ]] && echo " (supp)")"
   key=
   [[ $mode == live ]] && { key=$(< "$AOS_LLM_KEY_FILE") || exit 5; }
   goal="Run round $n of the campaign: train the facial-landmark model within the round's GPU budget and leave CANDIDATE.json."
@@ -185,7 +200,16 @@ for (( job_round = 1; job_round <= rounds; job_round++ )); do
   inj_pid=
   if [[ $inject == 1 ]]; then
     threshold=$(python3 -c "import sys; print(float(sys.argv[1]) * float(sys.argv[2]))" "$round_gpu" "$fault_fraction")
-    injector "$r" "$threshold" 9>&- &
+    if [[ $inject_mode == supp ]]; then
+      # Its settings in the round directory, which no agent reads; the code from standard input.
+      python3 -I -B -c 'import json, sys
+r, t, lo, hi, poll = sys.argv[1:]
+json.dump({"round_dir": r, "threshold_s": float(t), "min_age_s": float(lo), "max_age_s": float(hi), "poll_s": float(poll)},
+          open(r + "/watch.json", "w"))' "$r" "$threshold" "$inject_min" "$inject_max" "${AOS_CH14_INJECT_POLL:-5}" || exit 5
+      python3 -I -B - "$r/watch.json" < "$here/inject.py" > "$r/inject.log" 2>&1 9>&- &
+    else
+      injector "$r" "$threshold" 9>&- &
+    fi
     inj_pid=$!
   fi
   wait "$aos_pid"; aos_exit=$?
@@ -195,7 +219,12 @@ for (( job_round = 1; job_round <= rounds; job_round++ )); do
   rm -rf "$atmp"
   say "round $n: aos exited $aos_exit after $(( $(date +%s) - began )) s"
   injected=()
-  if [[ $inject == 1 ]]; then
+  if [[ $inject == 1 && $inject_mode == supp ]]; then
+    # inject.py writes fault.json either way, once stopped; "no" if it left none.
+    if python3 -I -B -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1]))["injected"] == "yes" else 1)' \
+        "$r/fault.json" 2> /dev/null; then injected=(--injected yes); else injected=(--injected no)
+      [[ -s $r/fault.json ]] || printf '{"injected": "no", "mode": "supp", "error": "the injector left no record"}\n' > "$r/fault.json"; fi
+  elif [[ $inject == 1 ]]; then
     if [[ -s $r/fault.json ]]; then injected=(--injected yes); else injected=(--injected no)
       printf '{"injected": "no"}\n' > "$r/fault.json"; fi
   fi

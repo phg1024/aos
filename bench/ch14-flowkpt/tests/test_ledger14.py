@@ -282,6 +282,56 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(ledger.main(["end", self.c, str(n["round"]), str(n["attempt"]), "--verdict", v, "--scores", sc,
                                       "--best", self.best, "--gpu-seconds", "10", "--aos-exit", "1"]), 2)
 
+    def test_no_summary_says_how_the_engine_stopped(self):
+        """Book, after ch14-b2: with no workflow_summary the reason gives run.log's last line, the error aos
+        printed after its result; the outcome stays infrastructure, and run.log never decides."""
+        loop = "repeated unsuccessful tool call suppressed after prior loop warning; agent did not adjust"
+        result = '{\n  "workflow": "flowkpt-round-b",\n  "error": "%s"\n}\n' % loop
+        r = os.path.join(self.dir, "stopped")
+        os.makedirs(os.path.join(r, "state", "artifacts"))
+        with open(os.path.join(r, "state", "artifacts", "index.json"), "w") as f:
+            json.dump({}, f)
+        for arm in ("A", "B"):
+            with open(os.path.join(r, "run.log"), "w") as f:
+                f.write("a warning first\n" + result + loop + "\n\n")
+            got = ledger.aos_outcome(r, 1, arm)
+            self.assertEqual((got["status"], got["reason"]), ("infrastructure", "aos left no record of the run (exit 1): " + loop))
+        # Long or odd lines are cut to what ledger.md shows.
+        with open(os.path.join(r, "run.log"), "w") as f:
+            f.write("x | y " * 100 + "\n")
+        got = ledger.aos_outcome(r, 1, "B")["reason"]
+        self.assertEqual(len(got), ledger.REASON_CHARS)
+        self.assertNotIn("|", got)
+        # No error line (the result's JSON last), an empty run.log, or none: the reason as before.
+        for log in (result, "", None):
+            if log is None:
+                os.remove(os.path.join(r, "run.log"))
+            else:
+                with open(os.path.join(r, "run.log"), "w") as f:
+                    f.write(log)
+            self.assertEqual(ledger.aos_outcome(r, 1, "B")["reason"], "aos left no record of the run (exit 1)")
+        # No readable store either: the line follows the old reason.
+        r = os.path.join(self.dir, "crashed")
+        os.makedirs(r)
+        with open(os.path.join(r, "run.log"), "w") as f:
+            f.write("panic: boom\n")
+        got = ledger.aos_outcome(r, 2, "B")
+        self.assertEqual((got["status"], got["reason"]),
+                         ("infrastructure", "aos left no readable record of the run (exit 2; FileNotFoundError): panic: boom"))
+        # Through end: the reason reaches the ledger, and the attempt does not count.
+        self.init()
+        n = self.nxt()
+        ledger.main(["start", self.c, str(n["round"]), str(n["attempt"])])
+        v, sc = os.path.join(self.dir, "v.json"), os.path.join(self.dir, "s.json")
+        with open(v, "w") as f:
+            json.dump({"status": "refused", "reason": "no candidate"}, f)
+        self.assertEqual(ledger.main(["end", self.c, str(n["round"]), str(n["attempt"]), "--verdict", v, "--scores", sc,
+                                      "--best", self.best, "--gpu-seconds", "10", "--aos-exit", "2", "--round-dir", r]), 0)
+        e = ledger.State(ledger.read(self.c)).ends[-1]
+        self.assertEqual((e["status"], e["reason"]),
+                         ("infrastructure", "aos left no readable record of the run (exit 2; FileNotFoundError): panic: boom"))
+        self.assertEqual(self.nxt()["attempt"], 2)
+
     def test_the_candidate_is_what_the_evaluator_verified(self):
         """Book, after ch14-b round 2: AOS binds the verdict to the team's work, not to CANDIDATE.json, so a
         supervisor could switch the checkpoint after the pass. The ledger binds it: the checkpoint the gate judged

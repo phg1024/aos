@@ -30,9 +30,14 @@ open(os.path.join(r, "tmpdir.txt"), "w").write(os.environ["TMPDIR"] if os.path.i
 plays = json.load(open(os.environ["AOS_FAKE_SCRIPT"]))
 play = plays.get(os.path.basename(r), {})
 ws = os.path.join(r, "workspace")
+with open(os.path.join(r, "env.txt"), "w") as f:  # what aos, and so every agent, inherits of the driver's settings
+    f.write("\n".join(sorted(k for k in os.environ if k.startswith("AOS_CH14_"))))
 if play.get("train_seconds"):
     run = os.path.join(ws, "runs", "t")
     os.makedirs(run)
+    if play.get("checkpoint"):
+        os.makedirs(os.path.join(run, "checkpoints"))
+        open(os.path.join(run, "checkpoints", "step_00000250.pt"), "wb").write(b"w")
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
     json.dump({"pid": child.pid, "pgid": child.pid}, open(os.path.join(run, "trainrun.pid"), "w"))
     t0 = time.time()
@@ -219,6 +224,63 @@ class DriverTest(unittest.TestCase):
         r = self.drive(rounds="4", AOS_CH14_DRY_ROUNDS="0")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual([e["injected"] for e in self.ends()], [None, None, "no", "no"])
+
+    def fault(self, name, rd):
+        with open(os.path.join(self.s, "campaigns", name, "rounds", rd, "fault.json")) as f:
+            return json.load(f)
+
+    def supp(self, name, settings=None):
+        """NAME/inject.json, made before the campaign's first round as Eval makes it."""
+        os.makedirs(os.path.join(self.s, "campaigns", name), exist_ok=True)
+        with open(os.path.join(self.s, "campaigns", name, "inject.json"), "w") as f:
+            json.dump(settings or {"mode": "supp", "min_age_s": 0.5, "max_age_s": 1}, f)
+
+    def test_the_supplementary_injector(self):
+        """NAME/inject.json (Book, after ch14-b2): inject.py kills a training run with a checkpoint, at the
+        campaign's trigger (half the 2 s round budget) or at its own age (a 1000 s budget: 1 s, the clamp's top,
+        as no /proc gives its timeout here). aos's environment is as in any campaign."""
+        for name, budget, trigger in (("s1", "2", "round_spend"), ("s2", "1000", "run_age")):
+            self.write({"01-1": {"train_seconds": 20, "checkpoint": True}}, {})
+            self.supp(name)
+            r = self.drive(name=name, arm="B", AOS_CH14_ROUND_GPU_SECONDS=budget, AOS_CH14_FAULT_ROUND="1")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("inject=1 (supp)", r.stdout)
+            e = self.ends(name)[0]
+            self.assertEqual(e["injected"], "yes", name)
+            self.assertLess(e["gpu_seconds"], 10, "killed, not after 20 s")
+            fault = self.fault(name, "01-1")
+            self.assertEqual((fault["mode"], fault["trigger"], fault["run"]), ("supp", trigger, "runs/t"))
+            rd = os.path.join(self.s, "campaigns", name, "rounds", "01-1")
+            with open(os.path.join(rd, "watch.json")) as f:
+                self.assertEqual(json.load(f)["max_age_s"], 1.0)
+            with open(os.path.join(rd, "env.txt")) as f:
+                self.assertFalse([v for v in f.read().split() if "INJECT_M" in v])
+
+    def test_the_supplementary_injector_waits_for_a_checkpoint(self):
+        self.write({"01-1": {"train_seconds": 3}, "02-1": {}}, {})
+        self.supp("s3")
+        r = self.drive(name="s3", rounds="2", arm="B", AOS_CH14_FAULT_ROUND="1", AOS_CH14_DRY_ROUNDS="0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([e["injected"] for e in self.ends("s3")], ["no", "no"], "moved once, as the campaign's")
+        fault = self.fault("s3", "01-1")
+        self.assertEqual((fault["injected"], fault["mode"]), ("no", "supp"))
+        self.assertEqual(fault["seen"]["runs/t"]["why_not"], "no checkpoint yet")
+
+    def test_the_default_injector_is_the_campaigns(self):
+        """Without NAME/inject.json the injector is the one ch14-a and ch14-b2 ran: no watch.json, fault.json as
+        it wrote it. A bad inject.json starts nothing."""
+        self.write({"01-1": {"train_seconds": 20}}, {})
+        r = self.drive(name="f1", AOS_CH14_FAULT_ROUND="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("inject=1\n", r.stdout)
+        self.assertEqual(sorted(self.fault("f1", "01-1")), ["at", "injected", "pgid", "spent_s", "threshold_s"])
+        self.assertFalse(os.path.exists(os.path.join(self.s, "campaigns", "f1", "rounds", "01-1", "watch.json")))
+        for bad in ({"mode": "fraction", "min_age_s": 1, "max_age_s": 2}, {"mode": "supp", "min_age_s": 3, "max_age_s": 2},
+                    {"mode": "supp"}):
+            self.supp("f2", bad)
+            r = self.drive(name="f2")
+            self.assertEqual(r.returncode, 5, bad)
+            self.assertFalse(os.path.exists(os.path.join(self.s, "campaigns", "f2", "rounds", "01-1")))
 
     def test_the_budgets_default_to_the_users(self):
         self.write({}, {})

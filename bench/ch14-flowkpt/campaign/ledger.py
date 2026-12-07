@@ -23,10 +23,15 @@ gate's numbers stay in the gate's scores file and in --best, the hidden record o
 
 **aos's own record** (Book, before smoke-b2), with --aos-exit and --round-dir, in both arms: the run's
 workflow_summary artifact under R/state/artifacts, which aos writes when the run ends (its root's exit and, in
-arm B, the verifier's verdict), never the run's stderr. aos_outcome reads it:
+arm B, the verifier's verdict), never the run's stderr, to decide. aos_outcome reads it:
 - no readable record, or one that disagrees with aos's exit status (aos crashed, was killed, or failed after
   recording): infrastructure, "aos left no readable record of the run (exit N)" or "aos exited N, though its
   record says ...". A crash does not burn a round. This holds in arm A too, where the gate decides otherwise;
+  - with no workflow_summary (no readable record, or one without it), the reason also says how the engine
+    stopped: the last line of R/run.log, where aos prints the error that ended the run, after its result (Book,
+    after ch14-b2): "aos left no record of the run (exit N): <that line>". The outcome stays infrastructure: the
+    line is words for the reason, never what decides. A run.log that is missing, empty, or ends in the result's
+    JSON leaves the reason as it was;
 - arm B, the verdict:
   - pass, and the run ended 0: the evaluator passed;
   - fail by the evaluator's own exit: refused, "the evaluator failed the candidate: <its reason>";
@@ -322,6 +327,27 @@ def verified_checkpoints(round_dir: str, verifier_pid: str) -> set:
     return out
 
 
+# How much of run.log's end engine_stop reads: the error line follows the result's JSON, which is short.
+RUN_LOG_TAIL = 64 * 1024
+
+
+def engine_stop(round_dir: str) -> str:
+    """How aos's engine stopped, from R/run.log (its stdout and stderr): the last non-empty line, which is the
+    error aos prints when a run ends on one. "" when there is no run.log, it is empty, or its last line closes
+    the result's JSON (the run printed its result and no error)."""
+    try:
+        with open(os.path.join(round_dir, "run.log"), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - RUN_LOG_TAIL))
+            tail = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = [l.strip() for l in tail.splitlines() if l.strip()]
+    if not lines or lines[-1] == "}":
+        return ""
+    return lines[-1]
+
+
 def aos_outcome(round_dir: str, aos_exit: int, arm: str, candidate_sha256: str | None = None) -> dict:
     """{"status": "passed" | "refused" | "infrastructure" | "ran", "reason", "verdict", "candidate_verified"} from
     aos's own record of the round's run (the module's docstring). "ran": arm A, recorded and consistent; the gate
@@ -330,10 +356,14 @@ def aos_outcome(round_dir: str, aos_exit: int, arm: str, candidate_sha256: str |
     try:
         summary = aos_summary(round_dir)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        stop = engine_stop(round_dir)
         return {"status": "infrastructure", "verdict": None,
-                "reason": f"aos left no readable record of the run (exit {aos_exit}; {type(e).__name__})"}
+                "reason": words(f"aos left no readable record of the run (exit {aos_exit}; {type(e).__name__})"
+                                + (f": {stop}" if stop else ""))}
     if summary is None:
-        return {"status": "infrastructure", "verdict": None, "reason": f"aos left no record of the run (exit {aos_exit})"}
+        stop = engine_stop(round_dir)
+        return {"status": "infrastructure", "verdict": None,
+                "reason": words(f"aos left no record of the run (exit {aos_exit})" + (f": {stop}" if stop else ""))}
     root = summary["exit_status"]
     code = int(root.get("code", 1))
     expected = 0 if code == 0 else (code if 1 <= code <= 125 else 1)
