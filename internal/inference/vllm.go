@@ -131,14 +131,26 @@ type Sampling struct {
 }
 
 type chatCompletionRequest struct {
-	Model                 string         `json:"model"`
-	Messages              []chatMessage  `json:"messages"`
-	Temperature           float64        `json:"temperature"`
-	TopP                  float64        `json:"top_p,omitempty"`
-	MaxTokens             int            `json:"max_tokens,omitempty"`
-	ReasoningBudgetTokens int            `json:"reasoning_budget_tokens,omitempty"`
-	Stream                bool           `json:"stream,omitempty"`
-	StreamOptions         *streamOptions `json:"stream_options,omitempty"`
+	Model                 string        `json:"model"`
+	Messages              []chatMessage `json:"messages"`
+	Temperature           float64       `json:"temperature"`
+	TopP                  float64       `json:"top_p,omitempty"`
+	MaxTokens             int           `json:"max_tokens,omitempty"`
+	ReasoningBudgetTokens int           `json:"reasoning_budget_tokens,omitempty"`
+	// ChatTemplateKwargs go to the server's chat template: {"enable_thinking":
+	// false} for an agent whose reasoning is off (runtime.ReasoningOff).
+	ChatTemplateKwargs map[string]any `json:"chat_template_kwargs,omitempty"`
+	Stream             bool           `json:"stream,omitempty"`
+	StreamOptions      *streamOptions `json:"stream_options,omitempty"`
+}
+
+// templateKwargs are the chat_template_kwargs a call's reasoning setting
+// sends, or nil for none.
+func templateKwargs(reasoning string) map[string]any {
+	if reasoning == runtime.ReasoningOff {
+		return map[string]any{"enable_thinking": false}
+	}
+	return nil
 }
 
 type streamOptions struct {
@@ -261,6 +273,11 @@ type chatCompletionChunk struct {
 func (b *VLLMBackend) complete(ctx context.Context, messages []chatMessage) (string, error) {
 	payload := b.request(messages)
 	info, _ := runtime.CallInfoFrom(ctx)
+	payload.ChatTemplateKwargs = templateKwargs(info.Reasoning)
+	if info.Reasoning == runtime.ReasoningBudget {
+		// The agent's own budget replaces the run-wide one for its calls.
+		payload.ReasoningBudgetTokens = info.ReasoningBudgetTokens
+	}
 	// What is left of the caller's token budget, less the prompt.
 	limit, err := b.prompts.replyCap(info, payload.Messages, payload.MaxTokens)
 	if err != nil {

@@ -108,6 +108,9 @@ type tokenCall struct {
 	// cacheClass is what came before the call (cacheClasses), or "" where
 	// the round cannot tell.
 	cacheClass string
+	// setting is the call's reasoning setting ("off", "budget N"), or ""
+	// for none.
+	setting string
 }
 
 func (r *Round) tokenCalls() []tokenCall {
@@ -131,6 +134,7 @@ func (r *Round) tokenCalls() []tokenCall {
 				c.reasoning = intArg(a.Args, "reasoning_tokens")
 			}
 			c.cacheClass = class
+			c.setting, _ = a.Args["reasoning_setting"].(string)
 			if ms, ok := a.Args["first_token_ms"].(int64); ok {
 				c.firstToken = float64(ms) / 1000
 			}
@@ -161,7 +165,12 @@ func (r *Round) TokenSplit() *TokenSplit {
 	byAgent := map[string][]tokenCall{}
 	var agents []string
 	for _, c := range calls {
+		// Calls are grouped by agent and reasoning setting; an agent's calls
+		// without a setting keep its plain name.
 		a := agentOf(c.pid)
+		if c.setting != "" {
+			a += " (thinking " + c.setting + ")"
+		}
 		if _, ok := byAgent[a]; !ok {
 			agents = append(agents, a)
 		}

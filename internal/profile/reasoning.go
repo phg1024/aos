@@ -45,6 +45,12 @@ func reasoningArgs(args map[string]any, c CallRecord) {
 	}
 }
 
+// reasoningSetting is the reasoning setting a call was sent with, from its
+// start line: "off", "budget N", or "" for one sent without a setting.
+func reasoningSetting(c CallRecord) string {
+	return c.ReasoningSetting
+}
+
 // splitThink takes the <think>…</think> blocks out of a reply that carries
 // its reasoning inline. An unclosed block runs to the end.
 func splitThink(response string) (thought, visible string) {

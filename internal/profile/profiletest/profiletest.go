@@ -135,6 +135,13 @@ func (b *Builder) Reasoning(tokens *int, reasoning, response string) {
 	last.ReasoningTokens, last.Reasoning, last.Response = tokens, reasoning, response
 }
 
+// ReasoningSetting marks the last call as sent with its agent's reasoning
+// setting ("off", "budget N"), on its start line as the driver records it.
+func (b *Builder) ReasoningSetting(setting string) {
+	last := b.Calls[len(b.Calls)-1]
+	b.Calls[last.Start-1].ReasoningSetting = setting
+}
+
 // ModelError records a failed call; with retry > 0, the runtime's
 // backend.retry event and its delay follow it.
 func (b *Builder) ModelError(pid string, from, to float64, retry time.Duration) {

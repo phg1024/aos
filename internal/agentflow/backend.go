@@ -84,6 +84,11 @@ func (b PromptBackend) Generate(ctx context.Context, request runtime.GenerateReq
 	if result, ok := b.autoExitForCompletedTool(request); ok {
 		return result, nil
 	}
+	if b.Agent.Reasoning != nil {
+		// Every call this step makes, a repair call included, carries the
+		// agent's setting (runtime.CallInfo.Reasoning).
+		ctx = runtime.WithReasoning(ctx, b.Agent.Reasoning.Mode, b.Agent.Reasoning.BudgetTokens)
+	}
 	if messagesCompleter, ok := b.Completer.(MessagesCompleter); ok {
 		return b.generateFromMessages(ctx, messagesCompleter, request)
 	}

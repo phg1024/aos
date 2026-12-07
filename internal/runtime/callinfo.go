@@ -1,6 +1,9 @@
 package runtime
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // CallInfo says whom a model call is for, so a backend that records its
 // calls can attribute them without knowing about processes.
@@ -29,6 +32,47 @@ type CallInfo struct {
 	Elapsed float64
 	// Run is the kernel event that started the run (run.started), if any.
 	Run string
+	// Reasoning is the calling agent's reasoning setting
+	// (agentflow.ReasoningSpec): "" leaves the request as it was,
+	// ReasoningOff asks the chat template for no thinking, and
+	// ReasoningBudget bounds the thinking at ReasoningBudgetTokens.
+	Reasoning             string
+	ReasoningBudgetTokens int
+}
+
+// The reasoning settings an agent may have (CallInfo.Reasoning).
+const (
+	// ReasoningOff asks the server's chat template for no thinking
+	// (chat_template_kwargs enable_thinking false).
+	ReasoningOff = "off"
+	// ReasoningBudget sends the agent's own reasoning_budget_tokens in
+	// place of the run-wide one.
+	ReasoningBudget = "budget"
+)
+
+// WithReasoning sets the call info's reasoning setting on ctx, adding call
+// info if ctx has none; mode "" leaves ctx as it is. budgetTokens is read
+// for ReasoningBudget only.
+func WithReasoning(ctx context.Context, mode string, budgetTokens int) context.Context {
+	if mode == "" {
+		return ctx
+	}
+	info, _ := CallInfoFrom(ctx)
+	info.Reasoning = mode
+	info.ReasoningBudgetTokens = 0
+	if mode == ReasoningBudget {
+		info.ReasoningBudgetTokens = budgetTokens
+	}
+	return WithCallInfo(ctx, info)
+}
+
+// ReasoningSetting names the call's reasoning setting for the record:
+// "off", "budget N", or "" for none.
+func (info CallInfo) ReasoningSetting() string {
+	if info.Reasoning == ReasoningBudget {
+		return fmt.Sprintf("%s %d", ReasoningBudget, info.ReasoningBudgetTokens)
+	}
+	return info.Reasoning
 }
 
 type callInfoKey struct{}

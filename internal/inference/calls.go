@@ -27,12 +27,14 @@ type RequestParams struct {
 	// Temperature is set on every chat-completions call, which always
 	// sends it, and nil on an Anthropic call, which never does. Records
 	// from before it was a pointer hold it either way.
-	Temperature           *float64       `json:"temperature,omitempty"`
-	TopP                  float64        `json:"top_p,omitempty"`
-	MaxTokens             int            `json:"max_tokens,omitempty"`
-	ReasoningBudgetTokens int            `json:"reasoning_budget_tokens,omitempty"`
-	Stream                bool           `json:"stream,omitempty"`
-	StreamOptions         *streamOptions `json:"stream_options,omitempty"`
+	Temperature           *float64 `json:"temperature,omitempty"`
+	TopP                  float64  `json:"top_p,omitempty"`
+	MaxTokens             int      `json:"max_tokens,omitempty"`
+	ReasoningBudgetTokens int      `json:"reasoning_budget_tokens,omitempty"`
+	// ChatTemplateKwargs are sent where the calling agent's reasoning is off.
+	ChatTemplateKwargs map[string]any `json:"chat_template_kwargs,omitempty"`
+	Stream             bool           `json:"stream,omitempty"`
+	StreamOptions      *streamOptions `json:"stream_options,omitempty"`
 	// Thinking, CacheControl and Fallbacks are the Anthropic request's own
 	// fields, recorded as sent.
 	Thinking     *ThinkingParam     `json:"thinking,omitempty"`
@@ -74,13 +76,18 @@ type CallRecord struct {
 	Run string `json:"run,omitempty"`
 	// Step and ElapsedSeconds are the process's step and the seconds its
 	// budget chain had used when the step began (runtime.CallInfo).
-	Step             int     `json:"step,omitempty"`
-	ElapsedSeconds   float64 `json:"elapsed_s,omitempty"`
-	Backend          string  `json:"backend"`
-	Model            string  `json:"model"`
-	PromptTokens     int     `json:"prompt_tokens"`
-	CachedTokens     int     `json:"cached_tokens"`
-	CompletionTokens int     `json:"completion_tokens"`
+	Step           int     `json:"step,omitempty"`
+	ElapsedSeconds float64 `json:"elapsed_s,omitempty"`
+	// ReasoningSetting is, on a start line, the calling agent's reasoning
+	// setting (runtime.CallInfo.ReasoningSetting): "off" or "budget N".
+	// Absent, the agent had none and the call was sent with the run-wide
+	// sampling. What was sent is in Params.
+	ReasoningSetting string `json:"reasoning_setting,omitempty"`
+	Backend          string `json:"backend"`
+	Model            string `json:"model"`
+	PromptTokens     int    `json:"prompt_tokens"`
+	CachedTokens     int    `json:"cached_tokens"`
+	CompletionTokens int    `json:"completion_tokens"`
 	// ReasoningTokens is the part of CompletionTokens the server counts as
 	// reasoning (usage.completion_tokens_details.reasoning_tokens), where it
 	// sends one; absent, nothing says how completion splits.
@@ -192,6 +199,7 @@ func RebuildRequestBody(params RequestParams, messages []ChatMessage) ([]byte, e
 		TopP:                  params.TopP,
 		MaxTokens:             params.MaxTokens,
 		ReasoningBudgetTokens: params.ReasoningBudgetTokens,
+		ChatTemplateKwargs:    params.ChatTemplateKwargs,
 		Stream:                params.Stream,
 		StreamOptions:         params.StreamOptions,
 	})
@@ -234,7 +242,7 @@ func requestHash(payload any) (string, error) {
 }
 
 func paramsOf(payload chatCompletionRequest) RequestParams {
-	return RequestParams{Model: payload.Model, Temperature: &payload.Temperature, TopP: payload.TopP, MaxTokens: payload.MaxTokens, ReasoningBudgetTokens: payload.ReasoningBudgetTokens, Stream: payload.Stream, StreamOptions: payload.StreamOptions}
+	return RequestParams{Model: payload.Model, Temperature: &payload.Temperature, TopP: payload.TopP, MaxTokens: payload.MaxTokens, ReasoningBudgetTokens: payload.ReasoningBudgetTokens, ChatTemplateKwargs: payload.ChatTemplateKwargs, Stream: payload.Stream, StreamOptions: payload.StreamOptions}
 }
 
 // recordStart writes the call's start line before the request is sent.
@@ -326,19 +334,20 @@ func (recorder *callRecorder) start(ctx context.Context, backend string, payload
 	}
 	pending.sha = sha
 	record := CallRecord{
-		Phase:          PhaseStart,
-		Time:           time.Now().UTC(),
-		PID:            info.PID,
-		AgentID:        info.AgentID,
-		Repair:         info.Repair,
-		Run:            info.Run,
-		Step:           info.Step,
-		ElapsedSeconds: info.Elapsed,
-		Backend:        backend,
-		Model:          params.Model,
-		Params:         params,
-		Messages:       messages,
-		RequestSHA256:  sha,
+		Phase:            PhaseStart,
+		Time:             time.Now().UTC(),
+		PID:              info.PID,
+		AgentID:          info.AgentID,
+		Repair:           info.Repair,
+		Run:              info.Run,
+		Step:             info.Step,
+		ElapsedSeconds:   info.Elapsed,
+		ReasoningSetting: info.ReasoningSetting(),
+		Backend:          backend,
+		Model:            params.Model,
+		Params:           params,
+		Messages:         messages,
+		RequestSHA256:    sha,
 	}
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()

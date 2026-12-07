@@ -73,3 +73,38 @@ func TestNoReasoningShownNoSplit(t *testing.T) {
 		t.Fatalf("a split from calls that show no reasoning: %+v", split.Round.Reasoning)
 	}
 }
+
+// Calls are grouped by agent and reasoning setting: an agent's calls sent
+// with a setting form a row per setting, read from the start lines; its
+// calls without one keep the agent's plain name.
+func TestTokenSplitGroupsByReasoningSetting(t *testing.T) {
+	r := profiletest.New()
+	r.Spawn("pid-000001", "", "lead", 0)
+	cursor := 0.5
+	for i := 0; i < 6; i++ {
+		r.ModelTokens("pid-000001", cursor, 2, 3000+100*i, 0, 200)
+		cursor += 2.5
+		r.ModelTokens("pid-000001", cursor, 1, 3000+100*i, 0, 50)
+		r.ReasoningSetting("off")
+		cursor += 1.5
+		r.ModelTokens("pid-000001", cursor, 1.5, 3000+100*i, 0, 120)
+		r.ReasoningSetting("budget 512")
+		cursor += 2
+	}
+	r.Exit("pid-000001", cursor, 0)
+	split := load(t, writeRound(t, r)).Summarize().ModelTokens
+	if split == nil || len(split.ByAgent) != 3 {
+		t.Fatalf("rows = %+v", split)
+	}
+	for i, want := range []struct {
+		agent      string
+		completion int
+	}{{"lead", 1200}, {"lead (thinking off)", 300}, {"lead (thinking budget 512)", 720}} {
+		if row := split.ByAgent[i]; row.Agent != want.agent || row.Calls != 6 || row.CompletionTokens != want.completion {
+			t.Fatalf("row %d = %+v", i, row)
+		}
+	}
+	if split.Round.Calls != 18 {
+		t.Fatalf("round = %+v", split.Round)
+	}
+}

@@ -170,6 +170,8 @@ type options struct {
 	delegator bool
 	// anthropic records through the Anthropic Messages driver.
 	anthropic bool
+	// reasoning is the solver's reasoning setting, as JSON, if any.
+	reasoning string
 }
 
 func replayed(t *testing.T, stateDir string, unpinned bool) replay.Report {
@@ -266,6 +268,9 @@ func recordRunIn(t *testing.T, root string, ctx context.Context, script func(str
 	restart := ""
 	if opts.restart != "" {
 		restart = `"restart":` + opts.restart + `,`
+	}
+	if opts.reasoning != "" {
+		restart += `"reasoning":` + opts.reasoning + `,`
 	}
 	allowed, helper := "", ""
 	if opts.delegator {
@@ -1413,6 +1418,54 @@ func TestReplayOfARecordWithoutBudgetWarning(t *testing.T) {
 	}
 	if report := replayed(t, current, false); !report.Identical() {
 		t.Fatalf("current report = %+v, %+v", report, report.Divergence)
+	}
+}
+
+// A run whose agent has a reasoning setting sends it on every call, says
+// so in run.started, and replays byte for byte: the spec carries the
+// setting, so the replayed bodies hash as recorded. A run without one has
+// no reasoning field, no chat_template_kwargs and the run-wide budget.
+func TestReplayOfAReasoningSetting(t *testing.T) {
+	opts := options{budget: capability.Budget{Seconds: 600}}
+	plain := recordAt(t, newRoot(t), context.Background(), roundTripScript, opts)
+	if got := runStartedData(t, plain)[agentflow.ReasoningField]; got != "" {
+		t.Fatalf("a run without a reasoning setting has reasoning = %q", got)
+	}
+	for _, record := range calls(t, plain) {
+		if record.Phase == inference.PhaseStart && (record.Params.ChatTemplateKwargs != nil || record.ReasoningSetting != "") {
+			t.Fatalf("a plain call's start = %+v", record)
+		}
+	}
+	for _, c := range []struct {
+		setting, recorded string
+		check             func(inference.RequestParams) bool
+	}{
+		{`{"mode":"off"}`, "off", func(p inference.RequestParams) bool { return p.ChatTemplateKwargs["enable_thinking"] == false }},
+		{`{"mode":"budget","budget_tokens":512}`, "budget 512", func(p inference.RequestParams) bool {
+			return p.ChatTemplateKwargs == nil && p.ReasoningBudgetTokens == 512
+		}},
+	} {
+		opts.reasoning = c.setting
+		stateDir := recordAt(t, newRoot(t), context.Background(), roundTripScript, opts)
+		if got := runStartedData(t, stateDir)[agentflow.ReasoningField]; got != agentflow.ReasoningV1 {
+			t.Fatalf("%s: reasoning = %q", c.setting, got)
+		}
+		starts := 0
+		for _, record := range calls(t, stateDir) {
+			if record.Phase != inference.PhaseStart {
+				continue
+			}
+			starts++
+			if !c.check(record.Params) || record.ReasoningSetting != c.recorded {
+				t.Fatalf("%s: call %d start = %+v", c.setting, record.Seq, record)
+			}
+		}
+		if starts == 0 {
+			t.Fatal("the run made no calls")
+		}
+		if report := replayed(t, stateDir, false); !report.Identical() || report.Matched != starts {
+			t.Fatalf("%s: report = %+v, %+v", c.setting, report, report.Divergence)
+		}
 	}
 }
 

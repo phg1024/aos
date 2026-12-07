@@ -13,10 +13,14 @@ from aos_agent import (
     AOSAgent,
     agent_timeout_sec,
     container_base_url,
+    WORKFLOW_TEMPLATE,
     parse_run_summary,
+    reasoning_label,
+    reasoning_setting,
     time_budget_flag,
     time_budget_mode,
     usage_from_ledger,
+    workflow_with_reasoning,
 )
 
 
@@ -141,6 +145,43 @@ class TimeBudgetModeTest(unittest.TestCase):
             self.assertEqual(AOSAgent(logs_dir=logs, time_budget="off")._time_budget, "off")
             with self.assertRaises(ValueError):
                 AOSAgent(logs_dir=logs, time_budget="sometimes")
+
+
+class ReasoningTest(unittest.TestCase):
+    def test_a_setting_goes_on_every_agent(self):
+        template = WORKFLOW_TEMPLATE.read_text()
+        original = json.loads(template)
+        for setting in ({"mode": "off"}, {"mode": "budget", "budget_tokens": 512}):
+            spec = json.loads(workflow_with_reasoning(template, setting))
+            self.assertTrue(spec["agents"])
+            for agent in spec["agents"]:
+                self.assertEqual(agent.pop("reasoning"), setting)
+            self.assertEqual(spec, original)
+
+    def test_absent_leaves_the_workflow_as_it_is(self):
+        template = WORKFLOW_TEMPLATE.read_text()
+        self.assertEqual(workflow_with_reasoning(template, None), template)
+
+    def test_parses_off_and_budgets(self):
+        self.assertIsNone(reasoning_setting(None))
+        self.assertEqual(reasoning_setting(" Off "), {"mode": "off"})
+        self.assertEqual(reasoning_setting("budget:512"), {"mode": "budget", "budget_tokens": 512})
+        for value in ("budget", "budget:0", "budget:-5", "budget:x", "on", "", 512):
+            with self.assertRaises(ValueError):
+                reasoning_setting(value)
+
+    def test_labels(self):
+        self.assertEqual(reasoning_label(None), "default")
+        self.assertEqual(reasoning_label(reasoning_setting("off")), "off")
+        self.assertEqual(reasoning_label(reasoning_setting("budget:512")), "budget:512")
+
+    def test_agent_takes_the_kwarg(self):
+        logs = Path(tempfile.mkdtemp())
+        self.assertIsNone(AOSAgent(logs_dir=logs)._reasoning)
+        self.assertEqual(AOSAgent(logs_dir=logs, reasoning="off")._reasoning, {"mode": "off"})
+        self.assertEqual(AOSAgent(logs_dir=logs, reasoning="budget:512")._reasoning, {"mode": "budget", "budget_tokens": 512})
+        with self.assertRaises(ValueError):
+            AOSAgent(logs_dir=logs, reasoning="budget")
 
 
 class TerminateOnTimeoutTest(unittest.TestCase):

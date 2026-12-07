@@ -74,6 +74,15 @@ MIN_TIME_BUDGET_SEC = 60
 #   off       no AOS time budget; only Harbor's timeout ends the trial
 TIME_BUDGET_MODES = ("strict", "advisory", "off")
 
+# The agents' reasoning setting: the reasoning agent kwarg sets AgentSpec
+# reasoning on every agent of the workflow. Absent, the workflow goes as it
+# is, with the run-wide AOS_LLM_THINKING_BUDGET (2048 by default).
+#   --ak reasoning=off          chat_template_kwargs enable_thinking false;
+#                               the run-wide budget is still sent
+#   --ak reasoning=budget:512   reasoning_budget_tokens 512 in place of the
+#                               run-wide budget
+REASONING_MODES = ("off", "budget:N")
+
 # When Harbor's agent timeout cancels run(), aos is asked to stop with
 # SIGTERM, which it turns into a recorded, retryable exit with a final
 # checkpoint, before Harbor collects the logs. The process is found by its
@@ -96,6 +105,39 @@ def time_budget_mode(value: str | None) -> str:
     if mode not in TIME_BUDGET_MODES:
         raise ValueError(f"time_budget must be one of {', '.join(TIME_BUDGET_MODES)}, not {value!r}")
     return mode
+
+
+def reasoning_setting(value: str | None) -> dict | None:
+    """The AgentSpec reasoning setting from the kwarg ("off", "budget:N");
+    None leaves the workflow as it is."""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text == "off":
+        return {"mode": "off"}
+    mode, _, tokens = text.partition(":")
+    if mode == "budget" and tokens.isdigit() and int(tokens) > 0:
+        return {"mode": "budget", "budget_tokens": int(tokens)}
+    raise ValueError(f"reasoning must be one of {', '.join(REASONING_MODES)} (N above 0), not {value!r}")
+
+
+def reasoning_label(setting: dict | None) -> str:
+    """The setting as the run metadata records it."""
+    if setting is None:
+        return "default"
+    if setting["mode"] == "budget":
+        return f"budget:{setting['budget_tokens']}"
+    return setting["mode"]
+
+
+def workflow_with_reasoning(workflow: str, setting: dict | None) -> str:
+    """The workflow with every agent's reasoning set; unchanged for None."""
+    if setting is None:
+        return workflow
+    spec = json.loads(workflow)
+    for agent in spec.get("agents") or []:
+        agent["reasoning"] = dict(setting)
+    return json.dumps(spec, indent=2) + "\n"
 
 
 def time_budget_flag(timeout: float | None, elapsed: float, mode: str = "strict") -> str:
@@ -214,9 +256,10 @@ def parse_run_summary(output: str) -> dict | None:
 
 
 class AOSAgent(BaseInstalledAgent):
-    def __init__(self, *args, time_budget: str | None = None, **kwargs):
+    def __init__(self, *args, time_budget: str | None = None, reasoning: str | None = None, **kwargs):
         # Checked here, so a bad value fails the job before any trial runs.
         self._time_budget = time_budget_mode(time_budget)
+        self._reasoning = reasoning_setting(reasoning)
         super().__init__(*args, **kwargs)
 
     @staticmethod
@@ -253,7 +296,7 @@ class AOSAgent(BaseInstalledAgent):
         started = time.monotonic()
         timeout = self._trial_timeout_sec(environment)
         workdir = (await self.exec_as_agent(environment, "pwd")).stdout.strip() or "/"
-        workflow = WORKFLOW_TEMPLATE.read_text().replace("__WORKDIR__", workdir)
+        workflow = workflow_with_reasoning(WORKFLOW_TEMPLATE.read_text().replace("__WORKDIR__", workdir), self._reasoning)
         await self._upload_config_text(
             environment, content=workflow, remote_path=REMOTE_WORKFLOW, filename="terminal-bench.json"
         )
@@ -292,6 +335,7 @@ class AOSAgent(BaseInstalledAgent):
             "agent_timeout_sec": timeout,
             "time_budget": self._time_budget,
             "time_budget_flag": budget_flag.strip(),
+            "reasoning": reasoning_label(self._reasoning),
         }
         if "aos_exit=" in output:
             metadata["aos_exit"] = output.rsplit("aos_exit=", 1)[1].strip().splitlines()[0]

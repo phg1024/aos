@@ -51,6 +51,10 @@ var fallbackModels = map[string]bool{
 // ErrModelRefused is a reply that stopped with stop_reason "refusal".
 var ErrModelRefused = errors.New("model declined the request")
 
+// ErrUnsupportedReasoning refuses a call whose agent sets a reasoning mode
+// the driver cannot send.
+var ErrUnsupportedReasoning = errors.New("reasoning setting not supported by this driver")
+
 // ThinkingParam is the Anthropic request's thinking field.
 type ThinkingParam struct {
 	Type    string `json:"type"`
@@ -319,6 +323,11 @@ func (b *AnthropicBackend) complete(ctx context.Context, messages []chatMessage)
 	}
 	params := b.params()
 	info, _ := runtime.CallInfoFrom(ctx)
+	if info.Reasoning != "" {
+		// The Messages API has no chat template; refusing says so rather
+		// than run the agent with its thinking on.
+		return "", fmt.Errorf("%w: reasoning %q is a chat-completions setting; the Anthropic Messages driver cannot send it", ErrUnsupportedReasoning, info.Reasoning)
+	}
 	// What is left of the caller's token budget, less the prompt.
 	if params.MaxTokens, err = b.prompts.replyCap(info, wire, params.MaxTokens); err != nil {
 		return "", err

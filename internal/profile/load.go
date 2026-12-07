@@ -197,6 +197,10 @@ type CallRecord struct {
 	// from it (since fcbe014); the profile keeps only their lengths.
 	Response  string `json:"response,omitempty"`
 	Reasoning string `json:"reasoning,omitempty"`
+	// ReasoningSetting is, on a start line, the calling agent's reasoning
+	// setting ("off", "budget N"); absent for none, and on ledgers from
+	// before the setting existed.
+	ReasoningSetting string `json:"reasoning_setting,omitempty"`
 }
 
 // RunTiming is a run call's own split of its time (tools.RunTiming),

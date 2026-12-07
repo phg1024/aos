@@ -104,6 +104,45 @@ type AgentSpec struct {
 	// its exit's checkpoint (see Engine.supervise). Absent, an exit goes
 	// to the delegator as it is.
 	Restart *supervisor.RestartPolicy `json:"restart,omitempty"`
+	// Reasoning, when set, is the agent's reasoning setting, sent on each
+	// of its model calls (runtime.WithReasoning). Absent, its calls are
+	// sent as before.
+	Reasoning *ReasoningSpec `json:"reasoning,omitempty"`
+}
+
+// ReasoningSpec is an agent's reasoning setting, for the chat-completions
+// driver (the Anthropic driver refuses a call that has one):
+//
+//   - {"mode": "off"} sends chat_template_kwargs {"enable_thinking":
+//     false}, so the chat template opens no thinking. The run-wide
+//     reasoning_budget_tokens (AOS_LLM_THINKING_BUDGET) is still sent as
+//     it is; with no thinking it bounds nothing.
+//   - {"mode": "budget", "budget_tokens": N} sends reasoning_budget_tokens
+//     N on the agent's calls, in place of the run-wide value; other agents
+//     keep the run-wide value.
+type ReasoningSpec struct {
+	Mode         string `json:"mode"`
+	BudgetTokens int    `json:"budget_tokens,omitempty"`
+}
+
+// validateReasoning checks an agent's reasoning setting.
+func validateReasoning(r *ReasoningSpec) error {
+	if r == nil {
+		return nil
+	}
+	switch r.Mode {
+	case runtime.ReasoningOff:
+		if r.BudgetTokens != 0 {
+			return fmt.Errorf("reasoning mode %q takes no budget_tokens", r.Mode)
+		}
+	case runtime.ReasoningBudget:
+		if r.BudgetTokens <= 0 {
+			return fmt.Errorf("reasoning mode %q needs budget_tokens above 0", r.Mode)
+		}
+	default:
+		return fmt.Errorf("unknown reasoning mode %q (%q or %q)", r.Mode, runtime.ReasoningOff, runtime.ReasoningBudget)
+	}
+	return nil
 }
 
 // Validate checks the spec against the spec contract: the rules below, then
@@ -152,6 +191,9 @@ func (s WorkflowSpec) ValidateWithoutContract() error {
 					return fmt.Errorf("%w: agent %s: gpu_entry status: %s", ErrWorkflowSpecInvalid, agent.ID, why)
 				}
 			}
+		}
+		if err := validateReasoning(agent.Reasoning); err != nil {
+			return fmt.Errorf("%w: agent %s: %v", ErrWorkflowSpecInvalid, agent.ID, err)
 		}
 		if agent.ID == s.EntryAgent {
 			hasEntry = true

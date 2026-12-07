@@ -431,6 +431,9 @@ func (r *Round) addModelCalls(rec *Records) {
 				continue
 			}
 			closed[c.Start] = true
+			if setting := reasoningSetting(start); setting != "" {
+				args["reasoning_setting"] = setting
+			}
 			add(c.PID, Activity{Class: ModelCall, Name: c.Model, Start: start.Time, End: c.Time, Args: args})
 		case "start":
 		default:
@@ -449,7 +452,11 @@ func (r *Round) addModelCalls(rec *Records) {
 		if !ok {
 			continue
 		}
-		add(c.PID, Activity{Class: ModelCall, Name: c.Model, Start: c.Time, End: p.End, Args: map[string]any{"in_flight": true, "step": c.Step}})
+		args := map[string]any{"in_flight": true, "step": c.Step}
+		if setting := reasoningSetting(c); setting != "" {
+			args["reasoning_setting"] = setting
+		}
+		add(c.PID, Activity{Class: ModelCall, Name: c.Model, Start: c.Time, End: p.End, Args: args})
 		r.Notes = append(r.Notes, fmt.Sprintf("model call %d of %s was in flight when its process ended", seq, c.PID))
 	}
 }
