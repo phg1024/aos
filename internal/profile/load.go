@@ -42,8 +42,31 @@ import (
 // ErrForbidden refuses a path under a hidden or scores directory.
 var ErrForbidden = errors.New("profile: refusing to read under a hidden or scores directory")
 
-// forbidden reports whether path has a hidden or scores element.
+// forbidden reports whether path, as given or with its symlinks resolved,
+// has a hidden or scores element. The deepest part of path that exists is
+// resolved (a symlink anywhere in a round, to a file or to a directory, is
+// followed); one that exists but does not resolve (dangling, a loop) is
+// forbidden too: where it leads cannot be told.
 func forbidden(path string) bool {
+	if lexicallyForbidden(path) {
+		return true
+	}
+	existing := filepath.Clean(path)
+	for {
+		if _, err := os.Lstat(existing); err == nil {
+			break
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			return false // nothing of it exists: nothing to read
+		}
+		existing = parent
+	}
+	resolved, err := filepath.EvalSymlinks(existing)
+	return err != nil || lexicallyForbidden(resolved)
+}
+
+func lexicallyForbidden(path string) bool {
 	for _, part := range strings.Split(filepath.ToSlash(filepath.Clean(path)), "/") {
 		if part == "hidden" || part == "scores" {
 			return true
@@ -60,13 +83,25 @@ func readFile(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-// exists reports whether a regular file is at path (and may be read).
-func exists(path string) bool {
+// present reports whether a regular file is at path, and refuses one the
+// profiler may not read.
+func present(path string) (bool, error) {
 	if forbidden(path) {
-		return false
+		return false, fmt.Errorf("%w: %s", ErrForbidden, path)
 	}
 	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular(), nil
+}
+
+// isFile and isDir only look; Load decides what may be read.
+func isFile(path string) bool {
+	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
+}
+
+func isDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 // Inputs names the files of one round. Only StateDir is required; the rest
@@ -84,7 +119,8 @@ type Inputs struct {
 
 // RoundInputs finds a round's files under a Ch 14-style round directory:
 // state/, cardwatch.json, budget*/gpu.jsonl and workspace/runs/. A
-// directory with a kernel/ of its own is taken as the state directory.
+// directory with a kernel/ of its own is taken as the state directory. It
+// only finds them; Load refuses any that leads under hidden or scores.
 func RoundInputs(dir string) (Inputs, error) {
 	if forbidden(dir) {
 		return Inputs{}, fmt.Errorf("%w: %s", ErrForbidden, dir)
@@ -97,13 +133,13 @@ func RoundInputs(dir string) (Inputs, error) {
 	if !isDir(in.StateDir) {
 		return Inputs{}, fmt.Errorf("profile: %s has no state directory", dir)
 	}
-	if path := filepath.Join(dir, "cardwatch.json"); exists(path) {
+	if path := filepath.Join(dir, "cardwatch.json"); isFile(path) {
 		in.CardWatch = path
 	}
 	budgets, _ := filepath.Glob(filepath.Join(dir, "budget*", "gpu.jsonl"))
 	sort.Strings(budgets)
 	for _, path := range budgets {
-		if exists(path) {
+		if isFile(path) {
 			in.BudgetFiles = append(in.BudgetFiles, path)
 		}
 	}
@@ -111,14 +147,6 @@ func RoundInputs(dir string) (Inputs, error) {
 		in.RunsDir = runs
 	}
 	return in, nil
-}
-
-func isDir(path string) bool {
-	if forbidden(path) {
-		return false
-	}
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
 }
 
 // KernelEvent is one event of the kernel log (kernel.Event).
@@ -248,7 +276,12 @@ func Load(in Inputs) (*Records, error) {
 	rec := &Records{Inputs: in, Payloads: map[string]payloadInfo{}}
 	state := in.StateDir
 
-	if path := filepath.Join(state, "kernel", "events.json"); exists(path) {
+	events := filepath.Join(state, "kernel", "events.json")
+	ok, err := present(events)
+	if err != nil {
+		return nil, err
+	}
+	if path := events; ok {
 		data, err := readFile(path)
 		if err != nil {
 			return nil, err
@@ -260,7 +293,6 @@ func Load(in Inputs) (*Records, error) {
 		rec.Missing = append(rec.Missing, "kernel event log (state/kernel/events.json)")
 	}
 
-	var err error
 	if rec.Trace, err = readJSONL[TraceRecord](filepath.Join(state, "run", "trace.jsonl"), rec); err != nil {
 		return nil, err
 	}
@@ -311,6 +343,9 @@ func Load(in Inputs) (*Records, error) {
 		sort.Strings(paths)
 		for _, path := range paths {
 			if forbidden(path) {
+				// A run directory under (or leading to) hidden or scores is
+				// passed over, never read.
+				rec.Notes = append(rec.Notes, "run directory passed over (hidden or scores): "+filepath.Base(filepath.Dir(path)))
 				continue
 			}
 			data, err := readFile(path)
@@ -332,11 +367,8 @@ func Load(in Inputs) (*Records, error) {
 // readJSONL reads one record per line; a missing file is nil, a line that
 // does not decode (a torn last line) is skipped and noted.
 func readJSONL[T any](path string, rec *Records) ([]T, error) {
-	if !exists(path) {
-		if forbidden(path) {
-			return nil, fmt.Errorf("%w: %s", ErrForbidden, path)
-		}
-		return nil, nil
+	if ok, err := present(path); err != nil || !ok {
+		return nil, err
 	}
 	data, err := readFile(path)
 	if err != nil {
@@ -371,7 +403,9 @@ func readJSONL[T any](path string, rec *Records) ([]T, error) {
 func loadArtifacts(rec *Records) error {
 	dir := filepath.Join(rec.Inputs.StateDir, "artifacts")
 	path := filepath.Join(dir, "index.json")
-	if !exists(path) {
+	if ok, err := present(path); err != nil {
+		return err
+	} else if !ok {
 		rec.Missing = append(rec.Missing, "artifact index (state/artifacts/index.json)")
 		return nil
 	}
@@ -403,6 +437,9 @@ func loadArtifacts(rec *Records) error {
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
+		if errors.Is(err, ErrForbidden) {
+			return err
+		}
 		if err != nil {
 			rec.Notes = append(rec.Notes, fmt.Sprintf("payload %s skipped: %v", record.ID, err))
 			continue
@@ -421,7 +458,9 @@ func readPayload(dir string, record ArtifactRecord) (payloadInfo, error) {
 		name = record.ID + ".json"
 	}
 	path := filepath.Join(dir, "payloads", name)
-	if !exists(path) {
+	if ok, err := present(path); err != nil {
+		return payloadInfo{}, err
+	} else if !ok {
 		return payloadInfo{}, fs.ErrNotExist
 	}
 	data, err := readFile(path)

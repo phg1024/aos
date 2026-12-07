@@ -28,7 +28,7 @@ svg rect.lane { fill:var(--lane) } svg rect.wait { stroke:var(--muted); stroke-w
 
 <div class="box">
 <p><b>What it does.</b> <code>aos-profile -round DIR</code> loads one round's records and rebuilds every process's life as classed segments. It computes the round's critical path through its delegations and attributes the wall time on and off that path. It reports Amdahl-style counterfactuals and the card's use, writes a Chrome/Perfetto trace (open it at ui.perfetto.dev), and writes a JSON summary.</p>
-<p><b>What it never does.</b> It never opens anything under a <code>hidden/</code> or <code>scores/</code> directory: <code>Load</code> refuses such a path, and a run directory with that name is passed over. It never reads tool output or exit reasons, only names, times, token counts and commands, cut to 120 characters. It never writes inside the state directory.</p>
+<p><b>What it never does.</b> It never opens anything under a <code>hidden/</code> or <code>scores/</code> directory, whether a path names one or a symlink in it leads there. <code>Load</code> refuses such a path, and refuses one that exists but does not resolve. A run directory that is or leads to one is passed over, with a note. It never reads tool output or exit reasons, only names, times, token counts and commands, cut to 120 characters. It never writes inside the state directory.</p>
 </div>
 
 <h2>1. The records, as found</h2>
@@ -145,7 +145,7 @@ model: 16 calls (0 in flight, 1 errors), 1m12s, median 5.00s, p90 6.00s; 93000 p
 <li>a backoff, an in-flight call and a parked process;</li>
 <li>gap rules;</li>
 <li>an artifact-only round;</li>
-<li>hidden/ and scores/ refusals;</li>
+<li>hidden/ and scores/ refusals, including symlinks into them (a record file, a record directory, a payload, a budget file, the state directory) and links that do not resolve;</li>
 <li>torn lines and payloads with a mismatched hash;</li>
 <li>a long trainrun command past the trace's cut;</li>
 <li>the trace export;</li>
@@ -161,12 +161,13 @@ model: 16 calls (0 in flight, 1 errors), 1m12s, median 5.00s, p90 6.00s; 93000 p
 --- PASS: TestTornLinesAndForeignPayloadsAreNoted
 --- PASS: TestTraceExport
 --- PASS: TestALongTrainrunCommandIsFoundPastTheTracesCut
+--- PASS: TestSymlinksIntoScoresOrHiddenAreRefused
 PASS
-ok  	aos/internal/profile	0.235s
+ok  	aos/internal/profile	0.141s
 --- PASS: TestProfileARound
 --- PASS: TestStateFlagsAndRefusals
 PASS
-ok  	aos/cmd/aos-profile	0.210s
+ok  	aos/cmd/aos-profile	0.085s
 </pre>
 </body>
 </html>

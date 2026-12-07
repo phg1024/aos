@@ -374,13 +374,14 @@ func TestTornLinesAndForeignPayloadsAreNoted(t *testing.T) {
 	f.WriteString(`{"seq": 999, "time": "2026-12-06T10:0`)
 	f.Close()
 	// A payload that no longer matches its hash is skipped, not trusted.
-	payload := filepath.Join(dir, "state", "artifacts", "payloads", "art-000014.json")
+	id := trainerRunID(t)
+	payload := filepath.Join(dir, "state", "artifacts", "payloads", id+".json")
 	if err := os.WriteFile(payload, []byte(`{"agent_id":"x"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	r := load(t, dir)
 	notes := strings.Join(r.Notes, "\n")
-	if !strings.Contains(notes, "trace.jsonl: 1 line(s) did not decode") {
+	if !strings.Contains(notes, "trace.jsonl: 1 line(s) did not decode") || !strings.Contains(notes, "payload "+id+" skipped: sha256 does not match") {
 		t.Fatalf("notes %v", r.Notes)
 	}
 	s := r.Summarize()
@@ -457,4 +458,143 @@ func TestALongTrainrunCommandIsFoundPastTheTracesCut(t *testing.T) {
 		r := load(t, writeRound(t, b, cut))
 		near(t, cut+": unmeasured trainrun", r.Summarize().CriticalPath.Classes[profile.ToolGPUUnmeasured], 4)
 	}
+}
+
+// A symlink inside a round that leads into a scores or hidden directory is
+// refused like the path itself; so is one that does not resolve.
+func TestSymlinksIntoScoresOrHiddenAreRefused(t *testing.T) {
+	setup := func(t *testing.T) (string, string) {
+		dir := writeRound(t, profiletest.TwoAgent())
+		scores := filepath.Join(dir, "scores")
+		if err := os.MkdirAll(scores, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir, scores
+	}
+	moveAndLink := func(t *testing.T, path, target string) {
+		t.Helper()
+		if err := os.Rename(path, target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused := func(t *testing.T, in profile.Inputs) {
+		t.Helper()
+		if _, err := profile.Load(in); !errors.Is(err, profile.ErrForbidden) {
+			t.Fatalf("Load = %v, want ErrForbidden", err)
+		}
+	}
+	roundIn := func(t *testing.T, dir string) profile.Inputs {
+		t.Helper()
+		in, err := profile.RoundInputs(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return in
+	}
+	t.Run("a record file", func(t *testing.T) {
+		dir, scores := setup(t)
+		moveAndLink(t, filepath.Join(dir, "state", "run", "trace.jsonl"), filepath.Join(scores, "trace.jsonl"))
+		refused(t, roundIn(t, dir))
+	})
+	t.Run("a record directory", func(t *testing.T) {
+		dir, scores := setup(t)
+		moveAndLink(t, filepath.Join(dir, "state", "kernel"), filepath.Join(scores, "kernel"))
+		refused(t, roundIn(t, dir))
+	})
+	t.Run("an artifact payload", func(t *testing.T) {
+		dir, scores := setup(t)
+		id := trainerRunID(t)
+		moveAndLink(t, filepath.Join(dir, "state", "artifacts", "payloads", id+".json"), filepath.Join(scores, id+".json"))
+		refused(t, roundIn(t, dir))
+	})
+	t.Run("a budget file", func(t *testing.T) {
+		dir, scores := setup(t)
+		if err := profiletest.Budget(filepath.Join(scores, "gpu.jsonl"), [2]float64{8, 16}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "budget"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(scores, "gpu.jsonl"), filepath.Join(dir, "budget", "gpu.jsonl")); err != nil {
+			t.Fatal(err)
+		}
+		in := roundIn(t, dir)
+		if len(in.BudgetFiles) != 1 {
+			t.Fatalf("budget files %v", in.BudgetFiles)
+		}
+		refused(t, in)
+	})
+	t.Run("the state directory, by a hidden link", func(t *testing.T) {
+		dir := t.TempDir()
+		hidden := filepath.Join(dir, "hidden", "r")
+		if err := profiletest.TwoAgent().Write(filepath.Join(hidden, "state")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(hidden, filepath.Join(dir, "round")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := profile.RoundInputs(filepath.Join(dir, "round")); !errors.Is(err, profile.ErrForbidden) {
+			t.Fatalf("RoundInputs = %v", err)
+		}
+		refused(t, profile.Inputs{StateDir: filepath.Join(dir, "round", "state")})
+	})
+	t.Run("a link that does not resolve", func(t *testing.T) {
+		dir, _ := setup(t)
+		dangling := filepath.Join(dir, "cardwatch.json")
+		if err := os.Symlink(filepath.Join(dir, "gone", "cardwatch.json"), dangling); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, profile.Inputs{StateDir: filepath.Join(dir, "state"), CardWatch: dangling})
+		loop := filepath.Join(dir, "state", "run", "calls.jsonl")
+		if err := os.Remove(loop); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(loop, loop); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, roundIn(t, dir))
+	})
+	t.Run("a run directory is passed over, with a note", func(t *testing.T) {
+		dir, scores := setup(t)
+		if err := profiletest.Exit(scores, "ft9", "ok", 5); err != nil {
+			t.Fatal(err)
+		}
+		runs := filepath.Join(dir, "workspace", "runs")
+		if err := profiletest.Exit(runs, "ft1", "ok", 9); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(scores, "ft9"), filepath.Join(runs, "ft9")); err != nil {
+			t.Fatal(err)
+		}
+		r := load(t, dir)
+		if len(r.Card.Exits) != 1 || r.Card.Exits[0].Run != "ft1" || !strings.Contains(strings.Join(r.Notes, "\n"), "passed over (hidden or scores): ft9") {
+			t.Fatalf("exits %+v notes %v", r.Card.Exits, r.Notes)
+		}
+	})
+	t.Run("links that stay inside the round are fine", func(t *testing.T) {
+		dir, _ := setup(t)
+		other := filepath.Join(dir, "elsewhere")
+		if err := os.MkdirAll(other, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		moveAndLink(t, filepath.Join(dir, "state", "run", "trace.jsonl"), filepath.Join(other, "trace.jsonl"))
+		r := load(t, dir)
+		near(t, "wall", r.Summarize().CriticalPath.WallS, 20)
+	})
+}
+
+// trainerRunID is the trainer's agent_run in profiletest.TwoAgent: one of
+// the payloads the profiler reads.
+func trainerRunID(t *testing.T) string {
+	t.Helper()
+	for _, a := range profiletest.TwoAgent().Artifacts {
+		if a.Type == "agent_run" && a.ProducerPID == "pid-000003" {
+			return a.ID
+		}
+	}
+	t.Fatal("no agent_run for pid-000003")
+	return ""
 }
