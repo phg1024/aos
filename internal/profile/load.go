@@ -260,6 +260,8 @@ type payloadInfo struct {
 	// command is (runKind).
 	Command string
 	Kind    string
+	// SpawnedPID is the child a spawn_agent call's result names.
+	SpawnedPID string
 }
 
 // Load reads a round's records. A missing optional file is listed in
@@ -428,8 +430,9 @@ func loadArtifacts(rec *Records) error {
 		return a.ID < b.ID
 	})
 	for _, record := range rec.Artifacts {
+		tool := record.Metadata["tool"]
 		want := record.Type == "agent_run" || record.Type == "delegate_result" ||
-			(record.Type == "tool_result" && record.Metadata["tool"] == "run")
+			(record.Type == "tool_result" && (tool == "run" || tool == "spawn_agent"))
 		if !want {
 			continue
 		}
@@ -476,13 +479,14 @@ func readPayload(dir string, record ArtifactRecord) (payloadInfo, error) {
 		ParentPID string `json:"parent_pid"`
 		Output    struct {
 			Command string `json:"command"`
+			PID     string `json:"pid"`
 		} `json:"output"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return payloadInfo{}, err
 	}
 	return payloadInfo{AgentID: payload.AgentID, PID: payload.PID, ParentPID: payload.ParentPID,
-		Command: shorten(payload.Output.Command), Kind: runKind(payload.Output.Command)}, nil
+		Command: shorten(payload.Output.Command), Kind: runKind(payload.Output.Command), SpawnedPID: payload.Output.PID}, nil
 }
 
 // shorten keeps a command to the length the trace keeps (120 characters),

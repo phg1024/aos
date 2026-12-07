@@ -97,6 +97,11 @@ type DelegationOut struct {
 	StartS   float64  `json:"start_s"`
 	EndS     float64  `json:"end_s"`
 	Implicit bool     `json:"implicit,omitempty"`
+	Via      string   `json:"via,omitempty"`
+	Pairing  string   `json:"pairing,omitempty"`
+	Async    bool     `json:"async,omitempty"`
+	// JoinedS is where an async child's exit ended a wait of its parent's.
+	JoinedS *float64 `json:"joined_s,omitempty"`
 }
 
 // Counterfactual is the round's time if one group were faster, Amdahl
@@ -203,7 +208,13 @@ func (r *Round) Summarize() *Summary {
 		s.Processes = append(s.Processes, ps)
 	}
 	for _, d := range r.Delegations {
-		s.Delegations = append(s.Delegations, DelegationOut{Parent: d.Parent, Children: d.Children, Agent: d.Agent, StartS: rel(d.Start), EndS: rel(d.End), Implicit: d.Implicit})
+		out := DelegationOut{Parent: d.Parent, Children: d.Children, Agent: d.Agent, StartS: rel(d.Start), EndS: rel(d.End), Implicit: d.Implicit,
+			Via: d.Via, Pairing: d.Pairing, Async: d.Async}
+		if !d.JoinedAt.IsZero() {
+			joined := rel(d.JoinedAt)
+			out.JoinedS = &joined
+		}
+		s.Delegations = append(s.Delegations, out)
 	}
 
 	wall := cp.WallS

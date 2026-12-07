@@ -2,7 +2,7 @@
 // records AOS (and a round's driver) already wrote. It reads only; it makes
 // no model call and touches no process.
 //
-//	aos-profile -round DIR [-trace trace.json] [-summary summary.json]
+//	aos-profile -round DIR [-trace trace.json] [-summary summary.json] [-args]
 //	aos-profile -state STATE_DIR [-cardwatch F] [-budget F ...] [-runs DIR] ...
 //
 // -round takes a Ch 14-style round directory (state/, cardwatch.json,
@@ -10,7 +10,8 @@
 // with the driver's files named one by one. It prints a text summary, and
 // writes the Chrome/Perfetto trace (open it at ui.perfetto.dev) and the
 // JSON summary where asked. It refuses any path under a hidden or scores
-// directory.
+// directory. The trace names each tool call but leaves out its arguments,
+// which hold paths and text the agents wrote, unless -args is given.
 package main
 
 import (
@@ -47,6 +48,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	tracePath := fs.String("trace", "", "write the Chrome/Perfetto trace JSON here")
 	summaryPath := fs.String("summary", "", "write the JSON summary here")
 	quiet := fs.Bool("q", false, "do not print the text summary")
+	withArgs := fs.Bool("args", false, "put each call's argument text (paths, agent-written text) on its trace span; off by default")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -91,7 +93,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	summary := round.Summarize()
 	if *tracePath != "" {
-		if err := writeWith(*tracePath, round.WriteTrace); err != nil {
+		write := func(w io.Writer) error { return round.WriteTrace(w, profile.TraceOptions{Args: *withArgs}) }
+		if err := writeWith(*tracePath, write); err != nil {
 			fmt.Fprintln(stderr, "aos-profile:", err)
 			return 1
 		}

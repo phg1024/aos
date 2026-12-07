@@ -395,7 +395,7 @@ func TestTraceExport(t *testing.T) {
 	}
 	r := load(t, dir)
 	var buf bytes.Buffer
-	if err := r.WriteTrace(&buf); err != nil {
+	if err := r.WriteTrace(&buf, profile.TraceOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	var file struct {
@@ -435,9 +435,20 @@ func TestTraceExport(t *testing.T) {
 	if counters != 3 {
 		t.Fatalf("counter events %d, want 3 (idle, busy, idle)", counters)
 	}
-	// The trace keeps calls, not their results.
+	// The trace keeps no tool result, and by default no call's arguments:
+	// only the tool's name.
 	if strings.Contains(buf.String(), "read_file ok") {
 		t.Fatal("a tool result reached the trace")
+	}
+	if strings.Contains(buf.String(), "README.md") || strings.Contains(buf.String(), "train.py") || !strings.Contains(buf.String(), `"name":"read_file"`) {
+		t.Fatalf("arguments in the default trace, or no tool name:\n%s", buf.String())
+	}
+	buf.Reset()
+	if err := r.WriteTrace(&buf, profile.TraceOptions{Args: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"call":"read_file path=README.md"`) {
+		t.Fatal("-args left the call's arguments out")
 	}
 }
 
@@ -597,4 +608,171 @@ func trainerRunID(t *testing.T) string {
 	}
 	t.Fatal("no agent_run for pid-000003")
 	return ""
+}
+
+// blockingSpawn is ch14-b2 round 01's shape: a supervisor starts an auditor
+// with spawn_agent, which blocks until the auditor exits.
+//
+//	pid-000002  model 0.1-1.1; spawn_agent 1.2-101.2; model 101.3-102.3; exit 102.4
+//	pid-000003  spawned at 1.21; model 1.3-100.3; exit 101.1 (code 1)
+func blockingSpawn(handler, namePID bool, spawnAt float64) *profiletest.Builder {
+	b := profiletest.New()
+	b.Spawn("pid-000001", "", "", 0)
+	b.RunSpec("pid-000001", 0)
+	b.Spawn("pid-000002", "pid-000001", "supervisor", 0)
+	b.Model("pid-000002", 0.1, 1.1, 100, 10)
+	b.Checkpoint("pid-000002", 1.15)
+	b.Spawn("pid-000003", "pid-000002", "auditor", spawnAt)
+	b.Model("pid-000003", 1.3, 100.3, 100, 10)
+	b.Checkpoint("pid-000003", 50)
+	b.Exit("pid-000003", 101.1, 1)
+	b.AgentRun("pid-000003", "pid-000002", 101.1)
+	b.SpawnAgent("pid-000002", "pid-000003", "auditor", 1.2, 101.2, 0, handler, namePID)
+	b.Checkpoint("pid-000002", 101.25)
+	b.Model("pid-000002", 101.3, 102.3, 100, 10)
+	b.Exit("pid-000002", 102.4, 0)
+	b.AgentRun("pid-000002", "pid-000001", 102.4)
+	b.Exit("pid-000001", 103, 0)
+	return b
+}
+
+func TestABlockingSpawnAgentIsAChildEdge(t *testing.T) {
+	for _, c := range []struct {
+		name             string
+		handler, namePID bool
+		spawnAt          float64
+		pairing          string
+	}{
+		{"the handler's delegate_result", true, true, 1.21, profile.PairDelegateResult},
+		{"the call's result", false, true, 1.21, profile.PairSpawnResult},
+		{"the child's spawn record", false, false, 1.21, profile.PairSpawnRecord},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := load(t, writeRound(t, blockingSpawn(c.handler, c.namePID, c.spawnAt)))
+			s := r.Summarize()
+			checkTimelines(t, r)
+			if strings.Contains(strings.Join(s.Notes, "\n"), "overlapping activity trimmed") {
+				t.Fatalf("notes %v", s.Notes)
+			}
+			if len(s.Delegations) != 2 {
+				t.Fatalf("delegations %+v", s.Delegations)
+			}
+			d := s.Delegations[1]
+			if d.Parent != "pid-000002" || d.Children[0] != "pid-000003" || d.Via != "spawn_agent" || d.Pairing != c.pairing || d.Async || d.Agent != "auditor" {
+				t.Fatalf("delegation %+v", d)
+			}
+			near(t, "window", d.EndS-d.StartS, 100)
+			cp := s.CriticalPath
+			near(t, "auditor on path", cp.ByProcess["pid-000003"], 101.1-1.21)
+			near(t, "model on path", cp.Classes[profile.ModelCall], 1+99+1)
+			if cp.Classes[profile.ToolOther] != 0 {
+				t.Fatalf("the spawn call stayed a tool on the path: %v", cp.Classes)
+			}
+			near(t, "supervisor waits", s.Processes[1].Classes[profile.WaitChild], 100)
+		})
+	}
+}
+
+// asyncSpawn: spawn_agent returns at 2 while the auditor runs to 41. The
+// supervisor works, then polls; with join, its second poll (36-66) holds the
+// auditor's exit; without, the auditor exits during a model call (40-45).
+func asyncSpawn(join bool) *profiletest.Builder {
+	b := profiletest.New()
+	b.Spawn("pid-000001", "", "", 0)
+	b.Spawn("pid-000002", "pid-000001", "supervisor", 0)
+	b.Model("pid-000002", 0, 1, 100, 10)
+	b.Spawn("pid-000003", "pid-000002", "auditor", 1.01)
+	b.Model("pid-000003", 1.1, 40, 100, 10)
+	b.Exit("pid-000003", 41, 0)
+	b.SpawnAgent("pid-000002", "pid-000003", "auditor", 1, 2, 1.999, true, true)
+	b.Model("pid-000002", 2, 5, 100, 10)
+	poll := "run command=sleep 30; cat audit/STATUS"
+	b.Tool("pid-000002", poll, 5, 35)
+	if join {
+		b.Model("pid-000002", 35, 36, 100, 10)
+		b.Tool("pid-000002", poll, 36, 66)
+	} else {
+		b.Model("pid-000002", 35, 45, 100, 10)
+		b.Tool("pid-000002", poll, 45, 66)
+	}
+	b.Model("pid-000002", 66, 67, 100, 10)
+	b.Exit("pid-000002", 68, 0)
+	b.Exit("pid-000001", 69, 0)
+	return b
+}
+
+func TestAnAsyncSpawnAgentJoinsAtTheParentsWait(t *testing.T) {
+	t.Run("joined: the path follows the child to its exit", func(t *testing.T) {
+		r := load(t, writeRound(t, asyncSpawn(true)))
+		checkTimelines(t, r)
+		s := r.Summarize()
+		d := s.Delegations[1]
+		if !d.Async || d.Via != "spawn_agent" || d.Pairing != profile.PairDelegateResult || d.JoinedS == nil {
+			t.Fatalf("delegation %+v", d)
+		}
+		near(t, "joined at", *d.JoinedS, 41)
+		cp := s.CriticalPath
+		near(t, "auditor on path", cp.ByProcess["pid-000003"], 41-1.01)
+		// The supervisor's own work: 0-1, the poll's rest 41-66, 66-67 and its exit.
+		near(t, "supervisor on path", cp.ByProcess["pid-000002"], 1+25+1+1)
+		near(t, "sleep on path", cp.Classes[profile.WaitSleep], 25)
+		// Its work beside the auditor is off the path, its spawn call included.
+		near(t, "supervisor model off path", s.OffPath[profile.ModelCall], 3+1)
+		near(t, "supervisor sleeps off path", s.OffPath[profile.WaitSleep], 30+5)
+		near(t, "spawn call off path", s.OffPath[profile.ToolOther], 1)
+		// The supervisor's timeline keeps its own work: the call is a tool, not a wait.
+		near(t, "supervisor waits", s.Processes[1].Classes[profile.WaitChild], 0)
+		if !strings.Contains(strings.Join(s.Notes, "\n"), "so the path follows it") {
+			t.Fatalf("notes %v", s.Notes)
+		}
+	})
+	t.Run("not joined: the child runs off the path", func(t *testing.T) {
+		r := load(t, writeRound(t, asyncSpawn(false)))
+		checkTimelines(t, r)
+		s := r.Summarize()
+		if d := s.Delegations[1]; !d.Async || d.JoinedS != nil {
+			t.Fatalf("delegation %+v", d)
+		}
+		near(t, "auditor on path", s.CriticalPath.ByProcess["pid-000003"], 0)
+		near(t, "spawn call on path", s.CriticalPath.Classes[profile.ToolOther], 1)
+		near(t, "auditor off path", s.OffPath[profile.ModelCall], 40-1.1)
+		if !strings.Contains(strings.Join(s.Notes, "\n"), "so it runs off the path") {
+			t.Fatalf("notes %v", s.Notes)
+		}
+	})
+}
+
+// With no record naming the child and its spawn recorded only after the call
+// returned, the child is paired by agent name and order, and is async.
+func TestASpawnAgentPairedByAgentNameAndOrder(t *testing.T) {
+	b := profiletest.New()
+	b.Spawn("pid-000001", "", "", 0)
+	b.Spawn("pid-000002", "pid-000001", "supervisor", 0)
+	b.SpawnAgent("pid-000002", "pid-000003", "auditor", 1, 2, 0, false, false)
+	b.Spawn("pid-000003", "pid-000002", "auditor", 2.5)
+	b.Model("pid-000003", 3, 20, 100, 10)
+	b.Exit("pid-000003", 21, 0)
+	b.Tool("pid-000002", "run command=sleep 30", 2, 32)
+	b.Exit("pid-000002", 33, 0)
+	b.Exit("pid-000001", 34, 0)
+	r := load(t, writeRound(t, b))
+	checkTimelines(t, r)
+	s := r.Summarize()
+	d := s.Delegations[1]
+	if d.Pairing != profile.PairAgentOrder || !d.Async || d.JoinedS == nil || d.Children[0] != "pid-000003" {
+		t.Fatalf("delegation %+v", d)
+	}
+	near(t, "auditor on path", s.CriticalPath.ByProcess["pid-000003"], 21-2.5)
+}
+
+func TestASpawnAgentInAnArtifactOnlyRound(t *testing.T) {
+	r := load(t, writeRound(t, blockingSpawn(true, true, 1.21), "kernel", "trace", "calls"))
+	checkTimelines(t, r)
+	s := r.Summarize()
+	if len(s.Delegations) != 2 || s.Delegations[1].Via != "spawn_agent" || s.Delegations[1].Pairing != profile.PairSpawnResult || s.Delegations[1].Async {
+		t.Fatalf("delegations %+v", s.Delegations)
+	}
+	// The window opens at the supervisor's checkpoint before the auditor's first record.
+	near(t, "window opens", s.Delegations[1].StartS, 1.15)
+	near(t, "auditor on path", s.CriticalPath.ByProcess["pid-000003"], 101.1-1.15)
 }

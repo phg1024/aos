@@ -110,7 +110,25 @@ type Delegation struct {
 	// Implicit is a child no delegate record names (a workflow's entry
 	// agent): its window is its life.
 	Implicit bool `json:"implicit,omitempty"`
+	// Via is the action that started it: "delegate" or "spawn_agent".
+	Via string `json:"via,omitempty"`
+	// Pairing says how parent and child were paired: by a record naming
+	// the child's pid, or by agent name and order.
+	Pairing string `json:"pairing,omitempty"`
+	// Async is a spawn_agent call that returned while its child still ran.
+	// Start and End are the call's; the child is on the path only through
+	// a later wait of the parent's that its exit ends (JoinedAt).
+	Async    bool      `json:"async,omitempty"`
+	JoinedAt time.Time `json:"joined_at,omitzero"`
 }
+
+// Pairings.
+const (
+	PairDelegateResult = "delegate_result names the pid"
+	PairSpawnResult    = "spawn_agent result names the pid"
+	PairSpawnRecord    = "process.spawned names the parent, inside the call"
+	PairAgentOrder     = "agent name and order"
+)
 
 // Interval is a stretch of time.
 type Interval struct {
@@ -200,6 +218,7 @@ func Build(rec *Records) (*Round, error) {
 	r.addMarks(rec)
 	r.buildCard(rec)
 	r.finish()
+	r.resolveJoins()
 	return r, nil
 }
 
@@ -315,6 +334,7 @@ func (r *Round) buildFromRecords(rec *Records) error {
 	} else {
 		r.addIntentTools(rec)
 	}
+	r.foldSpawns(rec)
 	r.addImplicitChildren()
 	return nil
 }
@@ -441,6 +461,7 @@ func (r *Round) addTraceActivities(rec *Records) {
 			if m := fromRE.FindStringSubmatch(t.Detail); m != nil {
 				agent = m[1]
 			}
+			pairing := PairDelegateResult
 			start := time.Time{}
 			list := delegates[t.PID]
 			for i := len(list) - 1; i >= 0; i-- {
@@ -458,7 +479,7 @@ func (r *Round) addTraceActivities(rec *Records) {
 					continue
 				}
 			}
-			r.addDelegation(t.PID, child, agent, start, t.Time)
+			r.addDelegation(t.PID, child, agent, start, t.Time, pairing)
 		}
 	}
 	for pid, call := range tools {
@@ -523,7 +544,7 @@ func (r *Round) addTool(p *Process, name, detail string, start, end time.Time, n
 
 // addDelegation records parent's wait on child, with any predecessor of the
 // child under the same parent and agent that lived inside the window.
-func (r *Round) addDelegation(parent, child, agent string, start, end time.Time) {
+func (r *Round) addDelegation(parent, child, agent string, start, end time.Time, pairing string) {
 	p, ok := r.Processes[parent]
 	if !ok {
 		return
@@ -543,7 +564,7 @@ func (r *Round) addDelegation(parent, child, agent string, start, end time.Time)
 	}
 	sort.Slice(children, func(i, j int) bool { return r.Processes[children[i]].Start.Before(r.Processes[children[j]].Start) })
 	p.Activities = append(p.Activities, Activity{Class: WaitChild, Name: agent, Start: start, End: end, Children: children})
-	r.Delegations = append(r.Delegations, Delegation{Parent: parent, Children: children, Agent: agent, Start: start, End: end})
+	r.Delegations = append(r.Delegations, Delegation{Parent: parent, Children: children, Agent: agent, Start: start, End: end, Via: "delegate", Pairing: pairing})
 }
 
 // addImplicitChildren gives every child no delegation names a window in its
@@ -658,8 +679,9 @@ func (r *Round) buildFromArtifacts(rec *Records) {
 			start = t
 		}
 		c.Start = start
-		r.addDelegation(a.ProducerPID, child, c.AgentID, start, a.CreatedAt)
+		r.addDelegation(a.ProducerPID, child, c.AgentID, start, a.CreatedAt, PairDelegateResult)
 	}
+	r.foldArtifactSpawns(rec, checkpoints)
 	// The root's other children (its entry agent) start with the round.
 	for _, p := range r.Processes {
 		if p.Parent == r.Root {

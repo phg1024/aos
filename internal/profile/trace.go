@@ -30,11 +30,20 @@ const (
 	traceTIDPath = 0
 )
 
+// TraceOptions shape the trace.
+type TraceOptions struct {
+	// Args puts each call's argument text (its first 120 characters, as the
+	// records keep it) on its span. It is off by default: arguments carry
+	// paths and text the agents wrote, which the profile does not need.
+	Args bool
+}
+
 // Trace is the round as trace events: one track per agent process holding
 // its timeline (model calls, tools, waits, runtime and unaccounted time), a
 // critical-path track, instant events for runtime records, and a card-busy
-// counter. Times are microseconds from the round's start.
-func (r *Round) Trace() []TraceEvent {
+// counter. Times are microseconds from the round's start. Spans carry a
+// tool's name, never its arguments, unless opts.Args.
+func (r *Round) Trace(opts TraceOptions) []TraceEvent {
 	us := func(t time.Time) float64 { return float64(t.Sub(r.Start).Microseconds()) }
 	durOf := func(a, b time.Time) *float64 {
 		d := float64(b.Sub(a).Microseconds())
@@ -57,7 +66,7 @@ func (r *Round) Trace() []TraceEvent {
 			for k, v := range s.Args {
 				args[k] = v
 			}
-			if s.Detail != "" {
+			if opts.Args && s.Detail != "" {
 				args["call"] = s.Detail
 			}
 			if len(s.Children) > 0 {
@@ -97,10 +106,10 @@ func (r *Round) Trace() []TraceEvent {
 }
 
 // WriteTrace writes the trace as a JSON object Perfetto opens.
-func (r *Round) WriteTrace(w io.Writer) error {
+func (r *Round) WriteTrace(w io.Writer, opts TraceOptions) error {
 	enc := json.NewEncoder(w)
 	return enc.Encode(map[string]any{
-		"traceEvents":     r.Trace(),
+		"traceEvents":     r.Trace(opts),
 		"displayTimeUnit": "ms",
 		"otherData":       map[string]any{"round_start": r.Start.UTC().Format(time.RFC3339Nano), "source": r.Source},
 	})

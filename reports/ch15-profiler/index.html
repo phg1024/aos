@@ -28,7 +28,7 @@ svg rect.lane { fill:var(--lane) } svg rect.wait { stroke:var(--muted); stroke-w
 
 <div class="box">
 <p><b>What it does.</b> <code>aos-profile -round DIR</code> loads one round's records and rebuilds every process's life as classed segments. It computes the round's critical path through its delegations and attributes the wall time on and off that path. It reports Amdahl-style counterfactuals and the card's use, writes a Chrome/Perfetto trace (open it at ui.perfetto.dev), and writes a JSON summary.</p>
-<p><b>What it never does.</b> It never opens anything under a <code>hidden/</code> or <code>scores/</code> directory, whether a path names one or a symlink in it leads there. <code>Load</code> refuses such a path, and refuses one that exists but does not resolve. A run directory that is or leads to one is passed over, with a note. It never reads tool output or exit reasons, only names, times, token counts and commands, cut to 120 characters. It never writes inside the state directory.</p>
+<p><b>What it never does.</b> It never opens anything under a <code>hidden/</code> or <code>scores/</code> directory, whether a path names one or a symlink in it leads there. <code>Load</code> refuses such a path, and refuses one that exists but does not resolve. A run directory that is or leads to one is passed over, with a note. It never reads tool output or exit reasons. The trace names each tool call but carries no arguments, since those hold node paths and text the agents wrote. <code>-args</code> adds a call's first 120 characters when someone asks for them. It never writes inside the state directory.</p>
 </div>
 
 <h2>1. The records, as found</h2>
@@ -36,7 +36,7 @@ svg rect.lane { fill:var(--lane) } svg rect.wait { stroke:var(--muted); stroke-w
 <table>
 <tr><th>record</th><th>where, writer</th><th>what the profiler takes</th></tr>
 <tr><td>kernel event log</td><td><code>state/kernel/events.json</code>, a JSON array; <code>internal/kernel</code></td><td><code>process.spawned</code> (data.process: pid, parent_pid, role, metadata.agent_id) starts a process. <code>process.transition</code> to blocked or sleeping starts a parked wait. <code>process.exited</code> (code) ends it. <code>tool.started</code> (tool, target up to 200 chars) is a world tool's intent. <code>backend.retry</code> (delay) is a retry. Every other event is a runtime record (memory, ipc, lease, verification, run.started).</td></tr>
-<tr><td>trace</td><td><code>state/run/trace.jsonl</code>; <code>agentflow.TraceToLog</code></td><td><code>tool_call</code> → <code>tool_result</code>/<code>tool_error</code> bounds a tool span (each argument is cut at 117 chars). <code>delegate</code> (to=) → <code>delegate_result</code> (from=, pid=) bounds a delegation window. <code>gate_check</code> is a runtime record.</td></tr>
+<tr><td>trace</td><td><code>state/run/trace.jsonl</code>; <code>agentflow.TraceToLog</code></td><td><code>tool_call</code> → <code>tool_result</code>/<code>tool_error</code> bounds a tool span (each argument is cut at 117 chars). <code>delegate</code> (to=) → <code>delegate_result</code> (from=, pid=) bounds a delegation window. <code>spawn_agent</code> runs through the same delegate handler, so its call holds such a window. <code>gate_check</code> is a runtime record.</td></tr>
 <tr><td>model-call ledger</td><td><code>state/run/calls.jsonl</code>; <code>inference</code> call recorder</td><td>A <code>start</code> line is written before the request is sent; its <code>outcome</code> line names the start and carries latency_ms, prompt, cached and completion tokens, and any error. A start with no outcome is in flight. Older ledgers have one line per call.</td></tr>
 <tr><td>artifact index</td><td><code>state/artifacts/index.json</code> + payloads; <code>internal/artifact</code></td><td><code>checkpoint</code> is one per step and ends a step. <code>memory_segment</code>/<code>working_memory</code>, <code>verification</code>, <code>agent_run</code>, <code>delegate_result</code> and <code>run_spec</code> are runtime records. A run <code>tool_result</code> carries <code>metadata.intent</code> (its <code>tool.started</code>) and the whole command in its payload. A payload whose hash does not match the index is skipped.</td></tr>
 <tr><td>card sampler</td><td><code>R/cardwatch.json</code>; <code>campaign/cardwatch.py</code></td><td>interval_s, samples, active_samples, gpu_seconds_observed, started/stopped. These are <b>counts only, with no sample times</b>.</td></tr>
@@ -53,6 +53,7 @@ svg rect.lane { fill:var(--lane) } svg rect.wait { stroke:var(--muted); stroke-w
 <li><b>unaccounted</b>: the rest of a gap, after its last record. It is always reported on its own and never folded into another class.</li>
 <li><b>step.*</b>: used only for artifact-only rounds. A step runs from one checkpoint to the next (model call, tool and runtime together) and is classed by its tool: step.trainrun, step.sleep or step.other.</li>
 </ul>
+<p><b>spawn_agent.</b> A <code>spawn_agent</code> call is a child edge too. The parent and child are paired by the first record that names the pid: the handler's delegate_result, the call's result, or a <code>process.spawned</code> naming the parent inside the call. Failing those, they are paired by agent name and order. The summary records which pairing was used. A call that returned only once its child had ended was blocking: it becomes waiting.child, and the path follows the child. A call that returned while its child still ran is async. The call stays the parent's own tool time, and the child runs off the path, unless its exit ends a later wait of the parent's (a sleep or poll, a parked stretch, a backoff). In that case the path follows the child from the call to its exit, and then the rest of that wait.</p>
 <p><b>Critical path.</b> An AOS delegation is synchronous: the delegator's step blocks in <code>DelegateHandler</code> until the delegate returns. The round's DAG is therefore a tree of delegation windows. Its edges are listed in the summary's <code>delegations</code>, and a root's wait on its entry agent counts as an implicit edge. The path is the root's timeline with each waiting.child replaced by the delegate's own path through that window (recursively). Where a recovery replaced a delegate, its predecessors in the window are included. The parts of a window outside the delegates' lives are <i>handoffs</i>: the spawn, and taking the result. They are classed like any other gap and reported separately. <b>Off path</b> is each process's time not on the path, by class. <b>Counterfactuals</b> shrink a group's on-path time by N and assume the path stays critical, so each saving is an upper bound. The gpu group includes polls while the card is busy, since a faster card ends them sooner.</p>
 
 <h2>3. A synthetic round</h2>
@@ -142,13 +143,14 @@ model: 16 calls (0 in flight, 1 errors), 1m12s, median 5.00s, p90 6.00s; 93000 p
 <li>a two-agent round with a delegation: path classes, handoffs, off-path waits, DAG edges, the card from budget records, and counterfactuals;</li>
 <li>a sleep-poll loop while the card is busy;</li>
 <li>a missing cardwatch.json and budget files (trainrun counted as unmeasured; exit.json placement);</li>
+<li>a blocking spawn_agent (three pairings), an async one joined at the parent's poll, one left off the path, one paired by agent name and order, and a spawn_agent in an artifact-only round;</li>
 <li>a backoff, an in-flight call and a parked process;</li>
 <li>gap rules;</li>
 <li>an artifact-only round;</li>
 <li>hidden/ and scores/ refusals, including symlinks into them (a record file, a record directory, a payload, a budget file, the state directory) and links that do not resolve;</li>
 <li>torn lines and payloads with a mismatched hash;</li>
 <li>a long trainrun command past the trace's cut;</li>
-<li>the trace export;</li>
+<li>the trace export, with call arguments only under <code>-args</code>;</li>
 <li>the CLI.</li>
 </ul>
 <pre>--- PASS: TestTwoAgentRoundWithADelegation
@@ -162,12 +164,16 @@ model: 16 calls (0 in flight, 1 errors), 1m12s, median 5.00s, p90 6.00s; 93000 p
 --- PASS: TestTraceExport
 --- PASS: TestALongTrainrunCommandIsFoundPastTheTracesCut
 --- PASS: TestSymlinksIntoScoresOrHiddenAreRefused
+--- PASS: TestABlockingSpawnAgentIsAChildEdge
+--- PASS: TestAnAsyncSpawnAgentJoinsAtTheParentsWait
+--- PASS: TestASpawnAgentPairedByAgentNameAndOrder
+--- PASS: TestASpawnAgentInAnArtifactOnlyRound
 PASS
-ok  	aos/internal/profile	0.141s
+ok  	aos/internal/profile	0.215s
 --- PASS: TestProfileARound
 --- PASS: TestStateFlagsAndRefusals
 PASS
-ok  	aos/cmd/aos-profile	0.085s
+ok  	aos/cmd/aos-profile	0.153s
 </pre>
 </body>
 </html>

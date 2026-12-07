@@ -61,6 +61,15 @@ func TestProfileARound(t *testing.T) {
 	if _, err := os.Stat(tracePath + ".tmp"); !os.IsNotExist(err) {
 		t.Fatal("a temporary file was left")
 	}
+	if strings.Contains(string(data), `"call"`) {
+		t.Fatal("the default trace carries call arguments")
+	}
+	if code := run([]string{"-round", dir, "-trace", tracePath, "-args", "-q"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("-args: exit %d: %s", code, stderr.String())
+	}
+	if data, _ = os.ReadFile(tracePath); !strings.Contains(string(data), `"call":"read_file path=README.md"`) {
+		t.Fatal("-args left the arguments out")
+	}
 }
 
 func TestStateFlagsAndRefusals(t *testing.T) {

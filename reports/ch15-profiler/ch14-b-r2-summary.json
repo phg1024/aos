@@ -126,7 +126,9 @@
    ],
    "agent": "trainer",
    "start_s": 195.825,
-   "end_s": 1913.104
+   "end_s": 1913.104,
+   "via": "delegate",
+   "pairing": "delegate_result names the pid"
   },
   {
    "parent": "pid-000002",
@@ -135,7 +137,9 @@
    ],
    "agent": "trainer",
    "start_s": 1976.246,
-   "end_s": 3654.074
+   "end_s": 3654.074,
+   "via": "delegate",
+   "pairing": "delegate_result names the pid"
   },
   {
    "parent": "pid-000002",
@@ -144,7 +148,9 @@
    ],
    "agent": "evaluator",
    "start_s": 3684.851,
-   "end_s": 4394.388
+   "end_s": 4394.388,
+   "via": "delegate",
+   "pairing": "delegate_result names the pid"
   }
  ],
  "critical_path": {

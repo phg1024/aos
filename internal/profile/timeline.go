@@ -203,6 +203,15 @@ func (r *Round) pathIn(pids []string, from, to time.Time, owner string, depth in
 	}
 	sort.SliceStable(marks, func(i, j int) bool { return marks[i].Time.Before(marks[j].Time) })
 	sort.SliceStable(segs, func(i, j int) bool { return segs[i].Start.Before(segs[j].Start) })
+	// Async spawns these processes made whose child's exit a later wait of
+	// theirs waited for: from the call to that exit, the path is the child's.
+	var joins []Delegation
+	for _, d := range r.Delegations {
+		if d.Async && !d.JoinedAt.IsZero() && contains(pids, d.Parent) && !d.Start.Before(from) && d.JoinedAt.Before(to) {
+			joins = append(joins, d)
+		}
+	}
+	sort.Slice(joins, func(i, j int) bool { return joins[i].Start.Before(joins[j].Start) })
 	var out []Segment
 	cursor := from
 	handoff := func(start, end time.Time) {
@@ -220,6 +229,26 @@ func (r *Round) pathIn(pids []string, from, to time.Time, owner string, depth in
 		}
 		if s.Start.After(cursor) {
 			handoff(cursor, s.Start)
+		}
+		if len(joins) > 0 && joins[0].Parent == s.PID && !joins[0].Start.Before(s.Start) && joins[0].Start.Before(s.End) {
+			j := joins[0]
+			joins = joins[1:]
+			if j.Start.After(s.Start) {
+				before := s
+				before.End = j.Start
+				out = append(out, before)
+			}
+			out = append(out, r.pathIn(j.Children, j.Start, j.JoinedAt, s.PID, depth+1)...)
+			cursor = j.JoinedAt
+			for len(joins) > 0 && joins[0].Start.Before(cursor) {
+				joins = joins[1:] // a spawn the joined child's span covers is off the path
+			}
+			if s.End.After(cursor) {
+				s.Start = cursor
+				out = append(out, s)
+				cursor = s.End
+			}
+			continue
 		}
 		if s.Class == WaitChild && len(s.Children) > 0 && depth < 64 {
 			out = append(out, r.pathIn(s.Children, s.Start, s.End, s.PID, depth+1)...)

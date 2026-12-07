@@ -138,6 +138,30 @@ func (b *Builder) Tool(pid, call string, from, to float64) {
 	b.artifact(pid, "tool_result", to, metadata, map[string]any{"tool": name, "output": map[string]string{"command": command}})
 }
 
+// SpawnAgent records a spawn_agent call by parent from from to to, for a
+// child of agent spawned (separately, with Spawn) in between. With
+// handler, it also writes what the delegate handler that spawn_agent runs
+// through records: a delegate trace just after the call starts and a
+// delegate_result naming the child just before it returns (at handlerEnd,
+// or just before to when handlerEnd is 0). With namePID, the call's result
+// artifact names the child's pid, as AOS's spawn_agent output does.
+func (b *Builder) SpawnAgent(parent, child, agent string, from, to, handlerEnd float64, handler, namePID bool) {
+	b.trace(parent, "tool_call", "spawn_agent agent_id="+agent+" goal=work", from)
+	if handler {
+		if handlerEnd == 0 {
+			handlerEnd = to - 0.001
+		}
+		b.trace(parent, "delegate", "to="+agent+" goal=work", from+0.001)
+		b.trace(parent, "delegate_result", fmt.Sprintf("from=%s pid=%s reason=done", agent, child), handlerEnd)
+	}
+	b.trace(parent, "tool_result", "spawn_agent ok", to)
+	output := map[string]string{"agent_id": agent}
+	if namePID {
+		output["pid"] = child
+	}
+	b.artifact(parent, "tool_result", to, map[string]string{"tool": "spawn_agent"}, map[string]any{"tool": "spawn_agent", "output": output})
+}
+
 // Delegate records a delegation's start on the delegator.
 func (b *Builder) Delegate(parent, agent string, at float64) {
 	b.trace(parent, "delegate", "to="+agent+" goal=work", at)

@@ -112,7 +112,9 @@
    ],
    "agent": "trainer",
    "start_s": 15.7,
-   "end_s": 714.3
+   "end_s": 714.3,
+   "via": "delegate",
+   "pairing": "delegate_result names the pid"
   },
   {
    "parent": "pid-000002",
@@ -121,7 +123,9 @@
    ],
    "agent": "evaluator",
    "start_s": 719.5,
-   "end_s": 855.2
+   "end_s": 855.2,
+   "via": "delegate",
+   "pairing": "delegate_result names the pid"
   }
  ],
  "critical_path": {
