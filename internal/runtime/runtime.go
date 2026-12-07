@@ -517,9 +517,13 @@ type RunOptions struct {
 	OnRecovered         func(kernel.Process)
 	ContinueOnToolError bool
 	OnToolCall          func(ToolCall)
-	OnToolResult        func(tools.Result)
-	OnToolError         func(ToolCall, error)
-	OnAssistantMessage  func(string)
+	// OnToolIntent, when set, receives the tool.started event ID of a call
+	// that recorded an intent, once the call has returned and before
+	// OnToolResult or OnToolError reports it.
+	OnToolIntent       func(ToolCall, string)
+	OnToolResult       func(tools.Result)
+	OnToolError        func(ToolCall, error)
+	OnAssistantMessage func(string)
 }
 
 func (r *AgentRuntime) Resume(ctx context.Context, pid, checkpointID string, appended []Message, options RunOptions) (RunResult, error) {
@@ -1198,6 +1202,9 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			toolResult, intent, err := r.executeToolCall(ctx, process, session, checkpointID, *result.Action.ToolCall)
 			if errors.Is(err, errIntentNotRecorded) {
 				return RunResult{}, err
+			}
+			if intent != "" && options.OnToolIntent != nil {
+				options.OnToolIntent(*result.Action.ToolCall, intent)
 			}
 			if err != nil {
 				if options.OnToolError != nil {

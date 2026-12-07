@@ -92,6 +92,9 @@ type AgentRun struct {
 	// Question what it asked; empty for one that exited.
 	Status   string `json:"status,omitempty"`
 	Question string `json:"question,omitempty"`
+	// StartEvent is the kernel event that started this run of the agent:
+	// its spawn, or the resume of a parked process. It is not stored.
+	StartEvent string `json:"-"`
 }
 
 type RunSummary struct {
@@ -538,7 +541,8 @@ func (e *Engine) runAgent(ctx context.Context, spec WorkflowSpec, req RunRequest
 	if err != nil {
 		return AgentRun{}, err
 	}
-	e.emitKernelTrace(agent.ID, process.PID, "start", req.Goal, process.LastEventID)
+	startEvent := process.LastEventID
+	e.emitKernelTrace(agent.ID, process.PID, "start", req.Goal, startEvent)
 	attached, err := e.grantHandles(process.PID, grantor, handles)
 	if err != nil {
 		return AgentRun{}, err
@@ -549,7 +553,9 @@ func (e *Engine) runAgent(ctx context.Context, spec WorkflowSpec, req RunRequest
 		e.closeReplaced(agent.ID, replaces, process.PID)
 		return agentRuntime.RunWithOptions(ctx, process.PID, initial, options)
 	})
-	return e.supervise(ctx, spec, req, agent, parentPID, run, err)
+	run, err = e.supervise(ctx, spec, req, agent, parentPID, run, err)
+	run.StartEvent = startEvent
+	return run, err
 }
 
 // attachedWord tells a delegator what its delegation attached, so one that meant to
@@ -593,12 +599,15 @@ func (e *Engine) resumeAgent(ctx context.Context, spec WorkflowSpec, req RunRequ
 	if err != nil {
 		return AgentRun{}, err
 	}
-	e.emitKernelTrace(agent.ID, process.PID, "resumed", answer, process.LastEventID)
+	startEvent := process.LastEventID
+	e.emitKernelTrace(agent.ID, process.PID, "resumed", answer, startEvent)
 	reply := []runtime.Message{{Role: "user", Content: fmt.Sprintf("Answer from %s (%s), who delegated your task: %s%s", delegator.Metadata["agent_id"], delegator.PID, answer, attached)}}
 	run, err := e.drive(spec, req, agent, process, process.ParentPID, func(agentRuntime *runtime.AgentRuntime, options runtime.RunOptions) (runtime.RunResult, error) {
 		return agentRuntime.Resume(ctx, process.PID, checkpointID, reply, options)
 	})
-	return e.supervise(ctx, spec, req, agent, process.ParentPID, run, err)
+	run, err = e.supervise(ctx, spec, req, agent, process.ParentPID, run, err)
+	run.StartEvent = startEvent
+	return run, err
 }
 
 // drive runs one agent process with start (a fresh run or a resume) and
@@ -651,6 +660,7 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 	}
 	agentRuntime.Backend = backend
 
+	var intent string
 	result, err := start(agentRuntime, runtime.RunOptions{
 		ContinueOnToolError: true,
 		OnRecovered: func(successor kernel.Process) {
@@ -660,13 +670,22 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 			e.emitTrace(agent.ID, current.PID, "message", message)
 		},
 		OnToolCall: func(call runtime.ToolCall) {
+			intent = ""
 			e.emitTrace(agent.ID, current.PID, "tool_call", formatToolCall(call))
 		},
+		// The call's outcome trace names its tool.started intent, which is
+		// recorded after the tool_call trace: trace, intent and outcome
+		// artifact join exactly.
+		OnToolIntent: func(_ runtime.ToolCall, id string) {
+			intent = id
+		},
 		OnToolResult: func(result tools.Result) {
-			e.emitTrace(agent.ID, current.PID, "tool_result", formatToolResult(result))
+			e.emitKernelTrace(agent.ID, current.PID, "tool_result", formatToolResult(result), intent)
+			intent = ""
 		},
 		OnToolError: func(call runtime.ToolCall, err error) {
-			e.emitTrace(agent.ID, current.PID, "tool_error", fmt.Sprintf("%s error=%s", formatToolCall(call), err.Error()))
+			e.emitKernelTrace(agent.ID, current.PID, "tool_error", fmt.Sprintf("%s error=%s", formatToolCall(call), err.Error()), intent)
+			intent = ""
 		},
 	})
 	if errors.Is(err, runtime.ErrAgentBlocked) {
@@ -831,7 +850,9 @@ func (e *Engine) DelegateHandler(spec WorkflowSpec, req RunRequest, agent AgentS
 		if onChild != nil {
 			onChild(childRun)
 		}
-		e.emitTrace(agent.ID, parent.PID, "delegate_result", fmt.Sprintf("from=%s pid=%s reason=%s", childRun.AgentID, childRun.PID, childRun.ExitStatus.Reason))
+		// The child's start (spawn or resume) event pairs the delegation
+		// with the child exactly; the delegate trace is written before it.
+		e.emitKernelTrace(agent.ID, parent.PID, "delegate_result", fmt.Sprintf("from=%s pid=%s reason=%s", childRun.AgentID, childRun.PID, childRun.ExitStatus.Reason), childRun.StartEvent)
 		return runtime.DelegateResult{
 			AgentID:      childRun.AgentID,
 			PID:          childRun.PID,
