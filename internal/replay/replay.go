@@ -428,6 +428,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	// Nor does it delegate, and its runs are answered from the record; the
 	// field is reproduced as recorded.
 	engine.NoDelegateRuns = started.Data[agentflow.DelegateRunsField] == ""
+	// A single agent under a required gate has no verdict from its own run;
+	// before budget_warning its warnings said to exit all the same.
+	engine.NoBudgetWarning = started.Data[agentflow.BudgetWarningField] == ""
 	engine.NoPublishSource = started.Data[agentflow.PublishSourceField] == ""
 	report.LegacyPublishSource = engine.NoPublishSource
 	engine.NoDurationArgs = started.Data[agentflow.DurationArgsField] == ""

@@ -348,6 +348,12 @@ type AgentRuntime struct {
 	// model as a tool error and the process goes on. A nonzero exit claims no pass, and
 	// is not checked.
 	ExitCheck func(kernel.Process) error
+	// VerifierPending, when set, names the verifier whose fresh passing verdict
+	// the work still lacks, or "": the engine sets it for the entry agent under
+	// a required gate (run.started budget_warning). A budget warning then says to
+	// delegate to it now rather than to exit (budgetNotes). A frozen probe arm
+	// (Recall.NoPromptFraming) keeps the old warning.
+	VerifierPending func() string
 	// AttachOnDelegate, when set, names handles a delegation by delegatorPID to
 	// agentID attaches besides those its reply named; of them, only those the
 	// delegator may read are attached (delegationHandles).
@@ -928,7 +934,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			stepNow = r.StepClock(pid, session.Usage.Steps)
 		}
 		_, stepElapsed := account.top().UsedAt(stepNow)
-		session.Messages = append(session.Messages, budgetNotes(account, &session, maxSteps, stepNow)...)
+		session.Messages = append(session.Messages, budgetNotes(account, &session, maxSteps, stepNow, r.verifierPending())...)
 		if r.Bus != nil {
 			session.Messages = append(session.Messages, r.undeliveredNotes(pid, &session)...)
 			// The first step also takes messages handed out before but never
@@ -2455,6 +2461,14 @@ func (r *AgentRuntime) bindArtifactProducers() {
 		_, err := k.Get(pid)
 		return err
 	})
+}
+
+// verifierPending is VerifierPending, or nil for a frozen probe arm.
+func (r *AgentRuntime) verifierPending() func() string {
+	if r.Recall.NoPromptFraming {
+		return nil
+	}
+	return r.VerifierPending
 }
 
 // executeToolCall authorizes and runs call. A world tool first records its

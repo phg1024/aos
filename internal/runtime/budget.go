@@ -198,6 +198,12 @@ func (m *TokenMeter) Total() int     { return int(m.total.Load()) }
 // time and tokens left, the steps left once few are, and once per budget
 // kind, when less than a tenth is left, to commit its best answer now.
 //
+// pending, when set, names the verifier whose fresh passing verdict the work
+// still lacks under a required gate, or "" (AgentRuntime.VerifierPending). A
+// warning given while one is lacking says to delegate to it now instead of
+// to exit: Ch 14's b2 supervisor exited on "commit ... then exit" with time
+// left and no verdict, and the gate refused the round.
+//
 // Time and token notes come every step a budget is set. Every run has a
 // step limit, so a steps note every step would add a message to every run,
 // shifting when compaction cuts and changing every prompt; it comes only in
@@ -206,8 +212,19 @@ func (m *TokenMeter) Total() int     { return int(m.total.Load()) }
 // last step is always in that stretch, so a limit under ten steps still
 // gets the warning. Time is read once, at now, so the notes depend only on
 // that reading, which the step's model calls record.
-func budgetNotes(account *Account, session *Session, maxSteps int, now time.Time) []Message {
+func budgetNotes(account *Account, session *Session, maxSteps int, now time.Time, pending func() string) []Message {
 	var notes []Message
+	asked, verifier := false, ""
+	// then is what a warning tells the agent to do, asked of pending once per step.
+	then := func() string {
+		if pending != nil && !asked {
+			asked, verifier = true, pending()
+		}
+		if verifier != "" {
+			return fmt.Sprintf("Delegate to %s now: the work has no fresh passing verdict from %s, and a run that ends without one is refused.", verifier, verifier)
+		}
+		return "Commit your best answer now: write or submit what you have, then exit."
+	}
 	if maxSteps > 0 {
 		used := session.Usage.Steps - session.StepBase - 1
 		left := maxSteps - used
@@ -215,7 +232,7 @@ func budgetNotes(account *Account, session *Session, maxSteps int, now time.Time
 			notes = append(notes, runtimeNote("tool", framing.BudgetSteps, fmt.Sprintf("budget steps=%d used=%d left=%d (strict: the run is stopped after the last step)", maxSteps, used, left)))
 			if !session.warned("steps") {
 				session.BudgetWarned = append(session.BudgetWarned, "steps")
-				notes = append(notes, runtimeNote("tool", framing.BudgetWarning, fmt.Sprintf("budget warning: %d of %d steps are left, this one included. Commit your best answer now: write or submit what you have, then exit.", left, maxSteps)))
+				notes = append(notes, runtimeNote("tool", framing.BudgetWarning, fmt.Sprintf("budget warning: %d of %d steps are left, this one included. %s", left, maxSteps, then())))
 			}
 		}
 	}
@@ -229,7 +246,7 @@ func budgetNotes(account *Account, session *Session, maxSteps int, now time.Time
 		notes = append(notes, runtimeNote("tool", framing.BudgetTime, note))
 		if left <= float64(time.Limit)*budgetWarningFraction && !session.warned("time") {
 			session.BudgetWarned = append(session.BudgetWarned, "time")
-			notes = append(notes, runtimeNote("tool", framing.BudgetWarning, "budget warning: less than 10% of the time is left. Commit your best answer now: write or submit what you have, then exit."))
+			notes = append(notes, runtimeNote("tool", framing.BudgetWarning, "budget warning: less than 10% of the time is left. "+then()))
 		}
 	}
 	tokens := account.tokensLeft()
@@ -238,7 +255,7 @@ func budgetNotes(account *Account, session *Session, maxSteps int, now time.Time
 		notes = append(notes, runtimeNote("tool", framing.BudgetTokens, fmt.Sprintf("budget tokens=%d used=%d left=%d", tokens.Limit, tokens.Limit-int(left), int(left))))
 		if left <= float64(tokens.Limit)*budgetWarningFraction && !session.warned("tokens") {
 			session.BudgetWarned = append(session.BudgetWarned, "tokens")
-			notes = append(notes, runtimeNote("tool", framing.BudgetWarning, "budget warning: less than 10% of the tokens are left. Commit your best answer now: write or submit what you have, then exit."))
+			notes = append(notes, runtimeNote("tool", framing.BudgetWarning, "budget warning: less than 10% of the tokens are left. "+then()))
 		}
 	}
 	return notes

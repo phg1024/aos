@@ -229,6 +229,48 @@ func (e *Engine) judgeExits(spec WorkflowSpec, policy workflow.VerificationPolic
 	return verdict, nil
 }
 
+// entryVerifierPending is the entry agent's AgentRuntime.VerifierPending
+// under a required gate: the verifier's name while the work has no fresh
+// passing verdict, "" once it has one. It is nil for any other agent or
+// policy, before budget_warning, and for a frozen arm. rootPID is the
+// workflow's root, and entry gives the entry agent's process (a successor,
+// after a Recover).
+//
+// The verdict is judged as the gate judges it (judge), from the kernel's
+// record of exits, the work's hash and the declared evidence, without the
+// gate's own checks, which run commands. A verdict that cannot be judged
+// counts as lacking.
+func (e *Engine) entryVerifierPending(spec WorkflowSpec, req RunRequest, agent AgentSpec, rootPID string, delegated bool, entry func() string) func() string {
+	if e.NoBudgetWarning || spec.Recall.NoPromptFraming || delegated || agent.ID != spec.EntryAgent || spec.Verification == nil || spec.Verification.Verifier == "" {
+		return nil
+	}
+	policy, err := spec.VerificationPolicy()
+	if err != nil || policy != workflow.VerificationRequired {
+		return nil
+	}
+	verifier := spec.Verification.Verifier
+	return func() string {
+		var hashes map[string]WorkHash
+		var err error
+		if !e.NoVerdictRules {
+			if hashes, err = e.recordedWorkHashes(); err != nil {
+				return verifier
+			}
+		}
+		verdict, err := e.judgeExits(spec, policy, rootPID, entry(), hashes)
+		if err != nil {
+			return verifier
+		}
+		if !e.NoVerdictRules {
+			verdict = e.bindWork(spec, req, verdict, hashes)
+		}
+		if verdict, err = e.withEvidence(spec, verdict); err != nil || verdict.Status != VerdictPass {
+			return verifier
+		}
+		return ""
+	}
+}
+
 // gateExit applies a required policy to the root's exit: an entry agent
 // that succeeded still fails the workflow without a fresh passing verdict.
 //

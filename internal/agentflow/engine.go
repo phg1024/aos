@@ -207,6 +207,11 @@ type Engine struct {
 	// (runtime.AgentRuntime.NoDelegateRuns). When it is off, run.started says
 	// so (delegate_runs). A frozen arm (Recall.NoPromptFraming) has neither.
 	NoDelegateRuns bool
+	// NoBudgetWarning gives the entry agent the budget warnings from before
+	// budget_warning: "commit your best answer now ... then exit" even under a
+	// required gate it has no passing verdict for (entryVerifierPending). When
+	// it is off, run.started says so (budget_warning).
+	NoBudgetWarning bool
 	// NoRedelegationClose leaves the old chain open when a delegator
 	// re-delegates. When it is off, run.started says so (redelegation_close).
 	NoRedelegationClose bool
@@ -669,6 +674,7 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		NoPublishProvenance: e.NoPublishProvenance,
 		PublishProvenanceV1: e.PublishProvenanceV1,
 		ExitCheck:           e.exitCheck(spec, agent),
+		VerifierPending:     e.entryVerifierPending(spec, req, agent, parentPID, delegated, func() string { return current.PID }),
 		AttachOnDelegate:    e.evidenceAttach(spec),
 		DelegateHandler: e.DelegateHandler(spec, req, agent, func(child AgentRun) {
 			childRuns = append(childRuns, child)

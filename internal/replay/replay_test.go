@@ -145,6 +145,8 @@ type options struct {
 	noRedelegationClose bool
 	// noDelegateRuns records without the delegate_runs field.
 	noDelegateRuns bool
+	// noBudgetWarning records without the budget_warning field.
+	noBudgetWarning bool
 	// noPublishSource records as AOS did before publish_artifact took a path.
 	noPublishSource bool
 	// noDurationArgs records as AOS did before tools.DurationArg.
@@ -284,6 +286,7 @@ func recordRunIn(t *testing.T, root string, ctx context.Context, script func(str
 
 		NoRedelegationClose: opts.noRedelegationClose,
 		NoDelegateRuns:      opts.noDelegateRuns,
+		NoBudgetWarning:     opts.noBudgetWarning,
 		NoPublishSource:     opts.noPublishSource,
 		NoDurationArgs:      opts.noDurationArgs,
 		NoReadPaging:        opts.noReadPaging,
@@ -1383,6 +1386,26 @@ func TestReplayOfARecordWithoutDelegateRuns(t *testing.T) {
 	current := recordAt(t, newRoot(t), context.Background(), roundTripScript, opts)
 	if got := runStartedData(t, current)[agentflow.DelegateRunsField]; got != agentflow.DelegateRunsV1 {
 		t.Fatalf("delegate_runs = %q", got)
+	}
+	if report := replayed(t, current, false); !report.Identical() {
+		t.Fatalf("current report = %+v, %+v", report, report.Divergence)
+	}
+}
+
+// A run.started with or without budget_warning replays as recorded.
+func TestReplayOfARecordWithoutBudgetWarning(t *testing.T) {
+	opts := options{budget: capability.Budget{Seconds: 600}, noBudgetWarning: true}
+	legacy := recordAt(t, newRoot(t), context.Background(), roundTripScript, opts)
+	if runStartedData(t, legacy)[agentflow.BudgetWarningField] != "" {
+		t.Fatal("the legacy record should have no budget_warning")
+	}
+	if report := replayed(t, legacy, false); !report.Identical() {
+		t.Fatalf("legacy report = %+v, %+v", report, report.Divergence)
+	}
+	opts.noBudgetWarning = false
+	current := recordAt(t, newRoot(t), context.Background(), roundTripScript, opts)
+	if got := runStartedData(t, current)[agentflow.BudgetWarningField]; got != agentflow.BudgetWarningV1 {
+		t.Fatalf("budget_warning = %q", got)
 	}
 	if report := replayed(t, current, false); !report.Identical() {
 		t.Fatalf("current report = %+v, %+v", report, report.Divergence)
