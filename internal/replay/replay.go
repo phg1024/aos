@@ -432,6 +432,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	engine.NoReadPaging = started.Data[agentflow.ReadPagingField] == ""
 	report.LegacyReadPaging = engine.NoReadPaging
 	engine.NoToolArgCheck = started.Data[agentflow.ToolArgsField] == ""
+	// Replay takes single-agent runs only, which delegate to nobody; the
+	// field is reproduced as recorded.
+	engine.NoFailedDelegation = started.Data[agentflow.FailedDelegationField] == ""
 	report.LegacyToolArgs = engine.NoToolArgCheck
 	engine.NoDelegateHandles = started.Data[agentflow.DelegateHandlesField] == ""
 	report.LegacyDelegateHandles = engine.NoDelegateHandles

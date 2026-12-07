@@ -29,6 +29,20 @@ import (
 var ErrMalformedBackendOutput = errors.New("malformed backend output")
 var ErrAgentBlocked = errors.New("agent blocked waiting for input")
 
+// ErrAgentFailed marks an error that ended an agent by its own doing, such
+// as the loop guard or malformed replies, as against a failure of what it
+// runs on (storage, kernel, bus, backend, cancellation, budget). The
+// runtime has already exited the process; errors.Is tells the two apart,
+// and the error's text is the cause's own.
+var ErrAgentFailed = errors.New("agent failed")
+
+// agentFailure is an error ErrAgentFailed matches, worded as its cause.
+type agentFailure struct{ err error }
+
+func (f agentFailure) Error() string        { return f.err.Error() }
+func (f agentFailure) Unwrap() error        { return f.err }
+func (f agentFailure) Is(target error) bool { return target == ErrAgentFailed }
+
 // ErrNotACheckpoint: a restore was asked to use an artifact that is not a
 // checkpoint.
 var ErrNotACheckpoint = errors.New("artifact is not a checkpoint")
@@ -1175,7 +1189,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 					if _, err := r.exitProcess(pid, &exitStatus); err != nil {
 						return RunResult{}, err
 					}
-					return RunResult{PID: pid, ExitStatus: exitStatus, CheckpointID: checkpointID, Session: session}, repeatErr
+					return RunResult{PID: pid, ExitStatus: exitStatus, CheckpointID: checkpointID, Session: session}, agentFailure{repeatErr}
 				}
 				break
 			}
@@ -2939,7 +2953,7 @@ func (r *AgentRuntime) failMalformed(pid, checkpointID string) (RunResult, error
 	if _, err := r.exitProcess(pid, &exitStatus); err != nil {
 		return RunResult{}, err
 	}
-	return RunResult{PID: pid, ExitStatus: exitStatus, CheckpointID: checkpointID}, ErrMalformedBackendOutput
+	return RunResult{PID: pid, ExitStatus: exitStatus, CheckpointID: checkpointID}, agentFailure{ErrMalformedBackendOutput}
 }
 
 func (r *AgentRuntime) failRuntime(pid, checkpointID string, runErr error) (RunResult, error) {

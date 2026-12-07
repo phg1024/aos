@@ -74,7 +74,7 @@ func TestRestartCountSurvivesANewEngine(t *testing.T) {
 	worker := &runtime.FakeBackend{Steps: []runtime.GenerateResult{exit(0, false, "would succeed")}}
 	second := Engine{Kernel: k, Artifacts: store, Tools: tools.NewRuntime(), Factory: fakeFactory{"worker": worker}}
 	agent, _ := spec.Agent("worker")
-	run, err := second.supervise(context.Background(), spec, RunRequest{Goal: "go"}, agent, abandoned.ParentPID,
+	run, err := second.supervise(context.Background(), spec, RunRequest{Goal: "go"}, agent, abandoned.ParentPID, true,
 		AgentRun{AgentID: "worker", PID: abandoned.PID, ExitStatus: *abandoned.ExitStatus}, nil)
 	if err != nil {
 		t.Fatal(err)

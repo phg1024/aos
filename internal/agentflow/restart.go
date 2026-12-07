@@ -48,7 +48,7 @@ const RestartIntensityReason = "restart intensity exceeded"
 // the engine never restarts the delegator itself. A run whose budget is
 // already spent (steps, tokens or a strict time budget, its own or up the
 // chain) is not restarted either; its exit is returned unchanged.
-func (e *Engine) supervise(ctx context.Context, spec WorkflowSpec, req RunRequest, agent AgentSpec, parentPID string, run AgentRun, err error) (AgentRun, error) {
+func (e *Engine) supervise(ctx context.Context, spec WorkflowSpec, req RunRequest, agent AgentSpec, parentPID string, delegated bool, run AgentRun, err error) (AgentRun, error) {
 	if agent.Restart == nil {
 		return run, err
 	}
@@ -94,7 +94,7 @@ func (e *Engine) supervise(ctx context.Context, spec WorkflowSpec, req RunReques
 			return predecessor, getErr
 		}
 		restarted := false
-		run, err = e.drive(spec, req, agent, previous, parentPID, func(agentRuntime *runtime.AgentRuntime, options runtime.RunOptions) (runtime.RunResult, error) {
+		run, err = e.drive(spec, req, agent, previous, parentPID, delegated, func(agentRuntime *runtime.AgentRuntime, options runtime.RunOptions) (runtime.RunResult, error) {
 			track := options.OnRecovered
 			options.OnRecovered = func(successor kernel.Process) {
 				track(successor)

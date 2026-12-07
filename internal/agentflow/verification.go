@@ -205,10 +205,24 @@ func (e *Engine) judgeExits(spec WorkflowSpec, policy workflow.VerificationPolic
 		return Verdict{}, err
 	}
 	verdict.VerifierPID, verdict.VerifierExit = latest.pid, &status
-	if status.Code == 0 {
+	failedDelegation := false
+	if status.Code != 0 && !e.NoFailedDelegation {
+		if failedDelegation, err = e.delegationFailed(latest.pid); err != nil {
+			return Verdict{}, err
+		}
+	}
+	switch {
+	case status.Code == 0:
 		verdict.Status = VerdictPass
 		verdict.Reason = fmt.Sprintf("verifier %s passed: %s", latest.pid, status.Reason)
-	} else {
+	case failedDelegation:
+		// It failed by its own doing (the loop guard) before judging: it
+		// judged nothing, as withEvidence holds of any runtime-ended
+		// verifier where evidence is declared. A step limit stays a
+		// failure where nothing is declared, as it was.
+		verdict.Status = VerdictUnverified
+		verdict.Reason = fmt.Sprintf("verifier %s ended without a judgement (%s). This says nothing about the work: verification is what is missing", latest.pid, status.Reason)
+	default:
 		verdict.Status = VerdictFail
 		verdict.Reason = fmt.Sprintf("verifier %s failed: %s", latest.pid, status.Reason)
 	}
@@ -264,6 +278,21 @@ func gateExitV1(root kernel.ExitStatus, policy workflow.VerificationPolicy, verd
 		gated.Retryable = true
 	}
 	return gated
+}
+
+// delegationFailed reports whether pid's exit was a failed delegation
+// (DelegationFailedEvent).
+func (e *Engine) delegationFailed(pid string) (bool, error) {
+	events, err := e.Kernel.Events()
+	if err != nil {
+		return false, err
+	}
+	for _, event := range events {
+		if event.ProcessID == pid && event.Type == DelegationFailedEvent {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 type exitedRun struct {

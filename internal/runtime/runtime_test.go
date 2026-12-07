@@ -274,7 +274,7 @@ func TestAgentRuntimeRejectsMalformedBackendOutput(t *testing.T) {
 		},
 	}
 
-	if _, err := agentRuntime.Run(context.Background(), process.PID, nil); err != runtime.ErrMalformedBackendOutput {
+	if _, err := agentRuntime.Run(context.Background(), process.PID, nil); !errors.Is(err, runtime.ErrMalformedBackendOutput) || !errors.Is(err, runtime.ErrAgentFailed) {
 		t.Fatalf("expected malformed backend error, got %v", err)
 	}
 

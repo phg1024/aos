@@ -187,6 +187,12 @@ type Engine struct {
 	// made before unknown tool args were refused. When it is off, run.started
 	// says so (tool_args).
 	NoToolArgCheck bool
+	// NoFailedDelegation keeps the engine as it was before failed
+	// delegations: a delegated agent's own failure (runtime.ErrAgentFailed,
+	// the loop guard) ended its delegator and the whole run, and a verifier
+	// the runtime ended without a judgement failed the work. When it is off,
+	// run.started says so (failed_delegation).
+	NoFailedDelegation bool
 	// NoDelegateHandles records a run with the prompt from before a delegation could
 	// carry handles, for replaying one. When it is off, run.started says so
 	// (delegate_handles). A delegation's handles need no switch of their own: replay
@@ -559,12 +565,12 @@ func (e *Engine) runAgent(ctx context.Context, spec WorkflowSpec, req RunRequest
 		return AgentRun{}, err
 	}
 	initial := []runtime.Message{{Role: "user", Content: req.Goal + attached}}
-	run, err := e.drive(spec, req, agent, process, parentPID, func(agentRuntime *runtime.AgentRuntime, options runtime.RunOptions) (runtime.RunResult, error) {
+	run, err := e.drive(spec, req, agent, process, parentPID, grantor != nil, func(agentRuntime *runtime.AgentRuntime, options runtime.RunOptions) (runtime.RunResult, error) {
 		// Only now: a new child that could not start has replaced nothing.
 		e.closeReplaced(agent.ID, replaces, process.PID)
 		return agentRuntime.RunWithOptions(ctx, process.PID, initial, options)
 	})
-	run, err = e.supervise(ctx, spec, req, agent, parentPID, run, err)
+	run, err = e.supervise(ctx, spec, req, agent, parentPID, grantor != nil, run, err)
 	run.StartEvent = startEvent
 	return run, err
 }
@@ -613,10 +619,10 @@ func (e *Engine) resumeAgent(ctx context.Context, spec WorkflowSpec, req RunRequ
 	startEvent := process.LastEventID
 	e.emitKernelTrace(agent.ID, process.PID, "resumed", answer, startEvent)
 	reply := []runtime.Message{{Role: "user", Content: fmt.Sprintf("Answer from %s (%s), who delegated your task: %s%s", delegator.Metadata["agent_id"], delegator.PID, answer, attached)}}
-	run, err := e.drive(spec, req, agent, process, process.ParentPID, func(agentRuntime *runtime.AgentRuntime, options runtime.RunOptions) (runtime.RunResult, error) {
+	run, err := e.drive(spec, req, agent, process, process.ParentPID, true, func(agentRuntime *runtime.AgentRuntime, options runtime.RunOptions) (runtime.RunResult, error) {
 		return agentRuntime.Resume(ctx, process.PID, checkpointID, reply, options)
 	})
-	run, err = e.supervise(ctx, spec, req, agent, process.ParentPID, run, err)
+	run, err = e.supervise(ctx, spec, req, agent, process.ParentPID, true, run, err)
 	run.StartEvent = startEvent
 	return run, err
 }
@@ -624,7 +630,7 @@ func (e *Engine) resumeAgent(ctx context.Context, spec WorkflowSpec, req RunRequ
 // drive runs one agent process with start (a fresh run or a resume) and
 // records how it ended: an exit, or a park in a wait. Once the process has
 // exited, any of its children still parked are closed as abandoned.
-func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, process kernel.Process, parentPID string, start func(*runtime.AgentRuntime, runtime.RunOptions) (runtime.RunResult, error)) (AgentRun, error) {
+func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, process kernel.Process, parentPID string, delegated bool, start func(*runtime.AgentRuntime, runtime.RunOptions) (runtime.RunResult, error)) (AgentRun, error) {
 	var childRuns []AgentRun
 	// current is the process running: process, or the successor a Recover
 	// spawned in its place.
@@ -726,6 +732,17 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		}
 		run.ResultID = record.ID
 		return run, nil
+	}
+	if err != nil && delegated && !e.NoFailedDelegation && errors.Is(err, runtime.ErrAgentFailed) {
+		// The agent failed by its own doing, and the runtime exited it with
+		// a checkpoint: the delegation failed, and the delegator reads why
+		// in a delegate_result, as it would a step limit. Only a failure of
+		// what the agent runs on ends the run. The event marks the exit as
+		// such a failure, for the verdict (judgeExits).
+		if _, recordErr := e.Kernel.RecordEvent(current.PID, DelegationFailedEvent, map[string]string{"reason": err.Error()}); recordErr != nil {
+			return AgentRun{}, recordErr
+		}
+		err = nil
 	}
 	if err != nil {
 		e.abandonChildren(current.PID)

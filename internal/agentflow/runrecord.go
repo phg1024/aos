@@ -84,6 +84,16 @@ const (
 	// ran such calls and ignored the arg.
 	ToolArgsField = "tool_args"
 	ToolArgsV1    = "v1"
+	// FailedDelegationField is the run.started field that says a delegated
+	// agent's own failure comes back to its delegator as a failed delegation,
+	// and a verifier the runtime ended leaves the work unverified:
+	// FailedDelegationV1. Records without it ended the whole run on such a
+	// failure, and failed the work on such a verifier.
+	FailedDelegationField = "failed_delegation"
+	FailedDelegationV1    = "v1"
+	// DelegationFailedEvent is recorded on a delegated agent that failed by
+	// its own doing (runtime.ErrAgentFailed), after its exit.
+	DelegationFailedEvent = "delegation.failed"
 	// DelegateHandlesField is the run.started field that says the prompt offers handles
 	// at a delegation: DelegateHandlesV1. Records without it never offered them.
 	DelegateHandlesField = "delegate_handles"
@@ -228,6 +238,9 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 	}
 	if !e.NoToolArgCheck {
 		data[ToolArgsField] = ToolArgsV1
+	}
+	if !e.NoFailedDelegation {
+		data[FailedDelegationField] = FailedDelegationV1
 	}
 	if !e.NoDelegateHandles {
 		data[DelegateHandlesField] = DelegateHandlesV1
