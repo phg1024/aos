@@ -114,6 +114,11 @@ const (
 	// BudgetWarningV1.
 	BudgetWarningField = "budget_warning"
 	BudgetWarningV1    = "v1"
+	// CompactionOutcomesField is the run.started field that says a run
+	// call's message carried its abnormal outcome, and compaction kept it in
+	// the archive index: CompactionOutcomesV1.
+	CompactionOutcomesField = "compaction_outcomes"
+	CompactionOutcomesV1    = "v1"
 	// ReplyChecksField is the run.started field that says replies were read with
 	// the reply checks: a <think> block stripped before the ladder, a reply holding
 	// two different actions sent to the repair call, and an incomplete flat-shape
@@ -267,6 +272,9 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 	}
 	if !e.NoBudgetWarning {
 		data[BudgetWarningField] = BudgetWarningV1
+	}
+	if !e.NoCompactionOutcomes {
+		data[CompactionOutcomesField] = CompactionOutcomesV1
 	}
 	if !e.NoReplyChecks {
 		data[ReplyChecksField] = ReplyChecksV1

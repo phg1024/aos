@@ -431,6 +431,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	// A single agent under a required gate has no verdict from its own run;
 	// before budget_warning its warnings said to exit all the same.
 	engine.NoBudgetWarning = started.Data[agentflow.BudgetWarningField] == ""
+	// Before compaction_outcomes a run's message carried no outcome, and the
+	// archive index listed none.
+	engine.NoCompactionOutcomes = started.Data[agentflow.CompactionOutcomesField] == ""
 	engine.NoPublishSource = started.Data[agentflow.PublishSourceField] == ""
 	report.LegacyPublishSource = engine.NoPublishSource
 	engine.NoDurationArgs = started.Data[agentflow.DurationArgsField] == ""

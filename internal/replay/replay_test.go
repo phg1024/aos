@@ -147,6 +147,8 @@ type options struct {
 	noDelegateRuns bool
 	// noBudgetWarning records without the budget_warning field.
 	noBudgetWarning bool
+	// noCompactionOutcomes records without the compaction_outcomes field.
+	noCompactionOutcomes bool
 	// noPublishSource records as AOS did before publish_artifact took a path.
 	noPublishSource bool
 	// noDurationArgs records as AOS did before tools.DurationArg.
@@ -287,24 +289,26 @@ func recordRunIn(t *testing.T, root string, ctx context.Context, script func(str
 		NoRedelegationClose: opts.noRedelegationClose,
 		NoDelegateRuns:      opts.noDelegateRuns,
 		NoBudgetWarning:     opts.noBudgetWarning,
-		NoPublishSource:     opts.noPublishSource,
-		NoDurationArgs:      opts.noDurationArgs,
-		NoReadPaging:        opts.noReadPaging,
-		NoToolArgCheck:      opts.noToolArgCheck,
-		NoReplyChecks:       opts.noReplyChecks,
-		NoReplyCap:          opts.noReplyCap,
-		NoSpecContract:      opts.noSpecContract,
-		NoDelegateHandles:   opts.noDelegateHandles,
-		NoDelegateAttach:    opts.noDelegateAttach,
-		NoChainDelivery:     opts.noChain,
-		NoSenderOutcomes:    opts.noOutcomes,
-		Compaction:          opts.compaction,
-		BackendRetry:        runtime.BackendRetryPolicy{Attempts: 3, Base: time.Millisecond, Max: time.Millisecond},
-		Budget:              opts.budget,
-		RunRecord:           map[string]string{"build_version": "test"},
-		NoToolIntents:       opts.noIntents,
-		NoLeaseFencing:      opts.noFencing,
-		NoLeaseClock:        opts.noLeaseClock,
+
+		NoCompactionOutcomes: opts.noCompactionOutcomes,
+		NoPublishSource:      opts.noPublishSource,
+		NoDurationArgs:       opts.noDurationArgs,
+		NoReadPaging:         opts.noReadPaging,
+		NoToolArgCheck:       opts.noToolArgCheck,
+		NoReplyChecks:        opts.noReplyChecks,
+		NoReplyCap:           opts.noReplyCap,
+		NoSpecContract:       opts.noSpecContract,
+		NoDelegateHandles:    opts.noDelegateHandles,
+		NoDelegateAttach:     opts.noDelegateAttach,
+		NoChainDelivery:      opts.noChain,
+		NoSenderOutcomes:     opts.noOutcomes,
+		Compaction:           opts.compaction,
+		BackendRetry:         runtime.BackendRetryPolicy{Attempts: 3, Base: time.Millisecond, Max: time.Millisecond},
+		Budget:               opts.budget,
+		RunRecord:            map[string]string{"build_version": "test"},
+		NoToolIntents:        opts.noIntents,
+		NoLeaseFencing:       opts.noFencing,
+		NoLeaseClock:         opts.noLeaseClock,
 	}
 	_, _ = engine.Run(ctx, spec, agentflow.RunRequest{Goal: "write a.txt, then check it"})
 	return stateDir, workspace
@@ -1410,6 +1414,73 @@ func TestReplayOfARecordWithoutBudgetWarning(t *testing.T) {
 	if report := replayed(t, current, false); !report.Identical() {
 		t.Fatalf("current report = %+v, %+v", report, report.Divergence)
 	}
+}
+
+// failedRunScript is roundTripScript with a run that exits non-zero before
+// the handoff, so the compaction archives an abnormal outcome.
+func failedRunScript(workspace string) []step {
+	script := roundTripScript(workspace)
+	script[1] = tool("run", map[string]any{"command": "cat a.txt && printf x > b.txt && exit 3"})
+	return script
+}
+
+// A record from before compaction_outcomes replays without the outcome tags and the archive
+// index's block of them, and one from after with them, both identically.
+func TestReplayOfARecordWithoutCompactionOutcomes(t *testing.T) {
+	opts := options{budget: capability.Budget{Seconds: 600}, compaction: runtime.CompactionPolicy{MaxMessages: 12, KeepMessages: 4, Handoff: true}, noCompactionOutcomes: true}
+	legacy := recordAt(t, newRoot(t), context.Background(), failedRunScript, opts)
+	if runStartedData(t, legacy)[agentflow.CompactionOutcomesField] != "" {
+		t.Fatal("the legacy record should have no compaction_outcomes")
+	}
+	if tagged := taggedSegmentMessages(t, legacy); tagged != 0 {
+		t.Fatalf("the legacy record's segments hold %d tagged messages", tagged)
+	}
+	if report := replayed(t, legacy, false); !report.Identical() {
+		t.Fatalf("legacy report = %+v, %+v", report, report.Divergence)
+	}
+	opts.noCompactionOutcomes = false
+	current := recordAt(t, newRoot(t), context.Background(), failedRunScript, opts)
+	if got := runStartedData(t, current)[agentflow.CompactionOutcomesField]; got != agentflow.CompactionOutcomesV1 {
+		t.Fatalf("compaction_outcomes = %q", got)
+	}
+	if tagged := taggedSegmentMessages(t, current); tagged != 1 {
+		t.Fatalf("the current record's segments hold %d tagged messages, want 1", tagged)
+	}
+	if report := replayed(t, current, false); !report.Identical() {
+		t.Fatalf("current report = %+v, %+v", report, report.Divergence)
+	}
+}
+
+// taggedSegmentMessages counts the archived messages in a record's memory
+// segments that carry a run outcome.
+func taggedSegmentMessages(t *testing.T, stateDir string) int {
+	t.Helper()
+	store, err := artifact.New(filepath.Join(stateDir, "artifacts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagged := 0
+	for _, record := range records {
+		if record.Type != "memory_segment" {
+			continue
+		}
+		var segment struct {
+			Messages []runtime.Message `json:"messages"`
+		}
+		if err := store.ReadJSON(record.ID, &segment); err != nil {
+			t.Fatal(err)
+		}
+		for _, message := range segment.Messages {
+			if message.Outcome != nil {
+				tagged++
+			}
+		}
+	}
+	return tagged
 }
 
 // A publish by path takes its bytes from the record: the file is gone when it replays,

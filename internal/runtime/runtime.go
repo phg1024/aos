@@ -83,6 +83,11 @@ type Message struct {
 	ArchiveAs string `json:"archive_as,omitempty"`
 	// Mail is the ID of the message this entry holds the body of.
 	Mail string `json:"mail,omitempty"`
+	// Outcome is, on the message that answers a run call that did not end
+	// normally, the runtime's record of how it ended (RunOutcome). Compaction
+	// carries it into the archive index, so the fact outlives the message in
+	// the live history (compaction_outcomes).
+	Outcome *RunFact `json:"outcome,omitempty"`
 }
 
 type ToolCall struct {
@@ -246,6 +251,16 @@ type MemoryRef struct {
 	// Index is what the agent wrote, at handoff, about where things are in
 	// the segment; the runtime checked only its message numbers.
 	Index []IndexLine `json:"agent_index,omitempty"`
+	// Outcomes are the abnormal run outcomes the segment's messages carry
+	// (Message.Outcome), oldest first.
+	Outcomes []ArchivedOutcome `json:"outcomes,omitempty"`
+}
+
+// ArchivedOutcome is an abnormal run outcome in an archived message: the
+// message's number and the runtime's record of the run.
+type ArchivedOutcome struct {
+	Seq int `json:"seq"`
+	RunFact
 }
 
 type ToolAttempt struct {
@@ -336,6 +351,12 @@ type AgentRuntime struct {
 	// (Recall.NoPromptFraming) reads none either. What a delegate_result shows of a
 	// delegate's runs is the engine's (DelegateResult.Runs).
 	NoDelegateRuns bool
+	// NoCompactionOutcomes tags no run call's message with its abnormal
+	// outcome (Message.Outcome), so compaction keeps none in the archive
+	// index (MemoryRef.Outcomes), as before compaction_outcomes (run.started
+	// compaction_outcomes). A frozen probe arm (Recall.NoPromptFraming) tags
+	// none either.
+	NoCompactionOutcomes bool
 	// NoPublishProvenance publishes a file without recording what produced it
 	// (ProducedByMetadata), for replaying a record made before provenance
 	// (run.started publish_provenance).
@@ -1246,6 +1267,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 				}
 				if ctx.Err() != nil {
 					content := fmt.Sprintf("tool_cancelled name=%s reason=%s", result.Action.ToolCall.Name, cancelReason(ctx))
+					var outcome *RunFact
 					if intent != "" {
 						// The call started: record its outcome, with the files a
 						// command changed before it was stopped.
@@ -1265,8 +1287,13 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 						}
 						session.ToolArtifactIDs = append(session.ToolArtifactIDs, artifactRecord.ID)
 						content += cancelledNote(toolResult.Changes)
+						if outcome, recordErr = r.outcomeTag(artifactRecord, pid, result.Action.ToolCall.Args["command"]); recordErr != nil {
+							return RunResult{}, recordErr
+						}
 					}
-					session.Messages = append(session.Messages, runtimeNote("tool", framing.ToolCancelled, content))
+					note := runtimeNote("tool", framing.ToolCancelled, content)
+					note.Outcome = outcome
+					session.Messages = append(session.Messages, note)
 					return stop()
 				}
 				if options.ContinueOnToolError {
@@ -1286,7 +1313,11 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 							Error:     err.Error(),
 						})
 					}
-					session.Messages = append(session.Messages, runtimeNote("tool", framing.ToolError, fmt.Sprintf("tool_error name=%s error=%s try_different_strategy=true", result.Action.ToolCall.Name, err.Error())))
+					note := runtimeNote("tool", framing.ToolError, fmt.Sprintf("tool_error name=%s error=%s try_different_strategy=true", result.Action.ToolCall.Name, err.Error()))
+					if note.Outcome, recordErr = r.outcomeTag(artifactRecord, pid, result.Action.ToolCall.Args["command"]); recordErr != nil {
+						return RunResult{}, recordErr
+					}
+					session.Messages = append(session.Messages, note)
 					break
 				}
 				if intent != "" {
@@ -1317,6 +1348,9 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 				Useful:    useful,
 			})
 			resultMessage := runtimeNote("tool", framing.ToolResult(toolResult.Tool), toolResultMessage(toolResult))
+			if resultMessage.Outcome, err = r.outcomeTag(artifactRecord, pid, result.Action.ToolCall.Args["command"]); err != nil {
+				return RunResult{}, err
+			}
 			if toolResult.Tool == "read_memory" {
 				session.MailboxUnshown = r.bodiesRead(session.MailboxUnshown, resultMessage.Content)
 			}

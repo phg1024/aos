@@ -207,6 +207,9 @@ func (b PromptBackend) HeaderSizes(request runtime.GenerateRequest) map[string]i
 		"working_memory_bytes": len(b.workingMemorySnapshot(request.WorkingMemory)),
 		"archive_index_bytes":  len(b.archiveIndex(request.MemoryRefs)),
 	}
+	if shown, earlier := b.shownOutcomes(request.MemoryRefs); len(shown) > 0 {
+		sizes["outcome_lines"], sizes["outcome_earlier"] = len(shown), len(earlier)
+	}
 	if !b.Recall.NoAgentIndex {
 		shown, counts := b.shownAgentIndexes(request.MemoryRefs)
 		bytes, segments, lines, hidden := 0, 0, 0, 0
@@ -456,8 +459,60 @@ func (b PromptBackend) archiveIndex(refs []runtime.MemoryRef) string {
 		builder.WriteString("\n")
 		builder.WriteString(shown[i])
 	}
+	builder.WriteString(b.archivedOutcomes(refs))
 	builder.WriteString("\n")
 	return builder.String()
+}
+
+// maxShownOutcomes is how many abnormal run outcomes the archive index
+// lists; older ones are one line of message numbers.
+const maxShownOutcomes = 8
+
+// archivedOutcomes is the archive index's block of abnormal run outcomes in
+// archived messages (MemoryRef.Outcomes), newest last, or "" when there are
+// none (compaction_outcomes): the newest maxShownOutcomes, and the message
+// numbers of any older ones. A frozen probe arm shows none.
+func (b PromptBackend) archivedOutcomes(refs []runtime.MemoryRef) string {
+	shown, earlier := b.shownOutcomes(refs)
+	if len(shown) == 0 {
+		return ""
+	}
+	var builder strings.Builder
+	builder.WriteString("Abnormal run outcomes in archived messages (recorded by the runtime, not a summary: run calls that failed, were killed, timed out or were cut off; newest last):\n")
+	if len(earlier) > 0 {
+		seqs := make([]string, 0, len(earlier))
+		for _, outcome := range earlier {
+			seqs = append(seqs, strconv.Itoa(outcome.Seq))
+		}
+		line := fmt.Sprintf("+%d earlier, at messages %s", len(earlier), strings.Join(seqs, ", "))
+		if len(line) > maxOutcomeSeqsLine {
+			line = line[:strings.LastIndex(line[:maxOutcomeSeqsLine], ",")] + ", ..."
+		}
+		builder.WriteString("- " + line + ": read_memory from=N to=N to see one\n")
+	}
+	for _, outcome := range shown {
+		builder.WriteString("- " + outcome.Line() + "\n")
+	}
+	return builder.String()
+}
+
+// maxOutcomeSeqsLine bounds the line of older outcomes' message numbers.
+const maxOutcomeSeqsLine = 160
+
+// shownOutcomes splits the refs' abnormal run outcomes, oldest first, into
+// the newest maxShownOutcomes and the rest.
+func (b PromptBackend) shownOutcomes(refs []runtime.MemoryRef) (shown, earlier []runtime.ArchivedOutcome) {
+	if b.Recall.NoPromptFraming {
+		return nil, nil
+	}
+	var all []runtime.ArchivedOutcome
+	for _, ref := range refs {
+		all = append(all, ref.Outcomes...)
+	}
+	if len(all) > maxShownOutcomes {
+		return all[len(all)-maxShownOutcomes:], all[:len(all)-maxShownOutcomes]
+	}
+	return all, nil
 }
 
 // commonDir is the directory, with its trailing slash, that every path is
@@ -783,11 +838,15 @@ func (b PromptBackend) userPrompt(request runtime.GenerateRequest) string {
 }
 
 // promptRefs are the archive refs as the single-prompt form shows them:
-// without the agent's index when it is turned off.
+// without their abnormal run outcomes, and without the agent's index when it
+// is turned off.
 func (b PromptBackend) promptRefs(refs []runtime.MemoryRef) []runtime.MemoryRef {
 	out := append([]runtime.MemoryRef(nil), refs...)
-	if b.Recall.NoAgentIndex {
-		for i := range out {
+	for i := range out {
+		// The archive index lists them, newest last and capped
+		// (archivedOutcomes); uncapped here they would undo the cap.
+		out[i].Outcomes = nil
+		if b.Recall.NoAgentIndex {
 			out[i].Index = nil
 		}
 	}

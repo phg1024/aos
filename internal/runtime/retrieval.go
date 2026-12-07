@@ -122,7 +122,8 @@ func (r *AgentRuntime) indexMemoryRefs(pid string, session Session) (Session, er
 }
 
 // indexedRef fills ref's index entry from the messages its segment holds:
-// facts the runtime recorded, never a summary.
+// facts the runtime recorded, never a summary. Those include the abnormal
+// run outcomes the messages carry (Message.Outcome).
 func indexedRef(ref MemoryRef, messages []Message, archived time.Time) MemoryRef {
 	ref.FromSeq = messages[0].Seq
 	ref.ToSeq = messages[len(messages)-1].Seq
@@ -131,7 +132,11 @@ func indexedRef(ref MemoryRef, messages []Message, archived time.Time) MemoryRef
 	counts := map[string]int{}
 	var paths []string
 	seen := map[string]bool{}
+	ref.Outcomes = nil
 	for _, message := range messages {
+		if message.Outcome != nil {
+			ref.Outcomes = append(ref.Outcomes, ArchivedOutcome{Seq: message.Seq, RunFact: *message.Outcome})
+		}
 		call, ok := recordedToolCall(message)
 		if !ok {
 			continue

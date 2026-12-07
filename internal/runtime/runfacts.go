@@ -250,3 +250,33 @@ func clip(text string, n int) string {
 	}
 	return text[:cut] + "..."
 }
+
+// outcomeTag is what the message answering a run call carries of record,
+// the call's outcome artifact (Message.Outcome): the fact when the call
+// ended abnormally (RunOutcome), nil when it ended normally or is not a run
+// call that started. pid made the call; command is its command line, for an
+// outcome that does not hold it. Nothing is tagged under
+// NoCompactionOutcomes or in a frozen probe arm (Recall.NoPromptFraming).
+func (r *AgentRuntime) outcomeTag(record artifact.Artifact, pid, command string) (*RunFact, error) {
+	intent := record.Metadata["intent"]
+	if r.NoCompactionOutcomes || r.Recall.NoPromptFraming || record.Metadata["tool"] != "run" || intent == "" {
+		return nil, nil
+	}
+	events := map[string]kernel.Event{intent: {ID: intent, ProcessID: pid, Data: map[string]string{"target": command}}}
+	fact, abnormal, err := RunOutcome(r.Artifacts, record, events)
+	if err != nil || !abnormal {
+		return nil, err
+	}
+	return &fact, nil
+}
+
+// Line is the outcome as the archive index shows it, at most
+// maxRunFactBytes: the message's number, the outcome artifact and the
+// tool.started event, how the run ended, after how long, and its command.
+func (o ArchivedOutcome) Line() string {
+	where := o.Artifact
+	if o.Event != "" {
+		where += ", " + o.Event
+	}
+	return clip(fmt.Sprintf("msg %d (%s): %s after %.0fs: %q", o.Seq, where, o.Outcome, o.Seconds, o.Command), maxRunFactBytes)
+}

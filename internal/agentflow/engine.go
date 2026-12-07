@@ -212,6 +212,10 @@ type Engine struct {
 	// required gate it has no passing verdict for (entryVerifierPending). When
 	// it is off, run.started says so (budget_warning).
 	NoBudgetWarning bool
+	// NoCompactionOutcomes is AgentRuntime.NoCompactionOutcomes: compaction
+	// keeps no abnormal run outcome in the archive index. When it is off,
+	// run.started says so (compaction_outcomes).
+	NoCompactionOutcomes bool
 	// NoRedelegationClose leaves the old chain open when a delegator
 	// re-delegates. When it is off, run.started says so (redelegation_close).
 	NoRedelegationClose bool
@@ -670,6 +674,8 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		NoExitOrigin:     e.NoExitOrigin,
 		NoSenderOutcomes: e.NoSenderOutcomes,
 		NoDelegateRuns:   e.NoDelegateRuns,
+
+		NoCompactionOutcomes: e.NoCompactionOutcomes,
 
 		NoPublishProvenance: e.NoPublishProvenance,
 		PublishProvenanceV1: e.PublishProvenanceV1,

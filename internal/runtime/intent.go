@@ -147,11 +147,11 @@ func (r *AgentRuntime) noteInterrupted(previousPID, pid, checkpointID string, se
 		return err
 	}
 	answered := map[string]bool{}
-	told := map[string]string{}
+	told := map[string]artifact.Artifact{}
 	for _, record := range artifacts {
 		if id := record.Metadata["intent"]; id != "" {
 			if record.Type == ToolInterruptedType {
-				told[id] = record.ID
+				told[id] = record
 			} else {
 				answered[id] = true
 			}
@@ -166,12 +166,12 @@ func (r *AgentRuntime) noteInterrupted(previousPID, pid, checkpointID string, se
 			continue
 		}
 		intent := ToolIntent{EventID: event.ID, PID: event.ProcessID, Tool: event.Data["tool"], Target: event.Data["target"], Time: event.Timestamp}
-		recordID, recorded := told[intent.EventID]
-		if recorded && held[recordID] {
+		record, recorded := told[intent.EventID]
+		if recorded && held[record.ID] {
 			continue
 		}
 		if !recorded {
-			record, err := r.Artifacts.CreateJSON(ToolInterruptedType, pid, map[string]string{
+			record, err = r.Artifacts.CreateJSON(ToolInterruptedType, pid, map[string]string{
 				"tool":   intent.Tool,
 				"intent": intent.EventID,
 				"pid":    intent.PID,
@@ -180,10 +180,13 @@ func (r *AgentRuntime) noteInterrupted(previousPID, pid, checkpointID string, se
 			if err != nil {
 				return err
 			}
-			recordID = record.ID
 		}
-		session.ToolArtifactIDs = append(session.ToolArtifactIDs, recordID)
-		session.Messages = append(session.Messages, runtimeNote("tool", framing.ToolInterrupted, interruptedMessage(intent)))
+		session.ToolArtifactIDs = append(session.ToolArtifactIDs, record.ID)
+		note := runtimeNote("tool", framing.ToolInterrupted, interruptedMessage(intent))
+		if note.Outcome, err = r.outcomeTag(record, intent.PID, intent.Target); err != nil {
+			return err
+		}
+		session.Messages = append(session.Messages, note)
 	}
 	return nil
 }
