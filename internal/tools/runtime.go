@@ -74,6 +74,9 @@ type Request struct {
 	// cut pointing at run. It is for frozen probe arms, which behave as they
 	// did when frozen.
 	NoReadPaging bool
+	// NoEntryStatus has run read no gpu_entry status file (Result.Entry), as
+	// before delegate_runs, and for frozen probe arms.
+	NoEntryStatus bool
 	// gpuWithheld is set by run when gpu_entry or gpu_requires_lease kept the
 	// cards from this run: why (gpuEntryMissing, gpuLeaseMissing).
 	gpuWithheld string
@@ -96,6 +99,11 @@ type Result struct {
 	// error), is where the call's time went. It is recorded, not shown to
 	// the agent.
 	Timing *RunTiming `json:"timing,omitempty"`
+	// Entry, on the result of a run of a gpu_entry that declares a status
+	// file (or the result a cut-off run returns with its error), is what
+	// that file said of this call, read before the call returned. Its
+	// Status is also shown, as the output's entry_status.
+	Entry *EntryOutcome `json:"entry,omitempty"`
 }
 
 // RunTiming splits a run call's time: StartedAt is when the call reached
@@ -509,6 +517,7 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 			return Result{}, err
 		}
 		changes := watchChanges(req.Mounts)
+		entryStatus := r.watchEntryStatus(req, command)
 		isolateProcessGroup(cmd)
 		// Bound the wait for output pipes in case a detached descendant still holds them.
 		cmd.WaitDelay = runWaitDelay
@@ -530,20 +539,23 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		// in the background (`cmd &`, nohup) is killed with the group now, so it
 		// cannot run on past the call's timeout, the agent, or into the gate.
 		leftRunning := stopProcessGroup(cmd)
+		// The entry's status file, now that nothing of the call runs and
+		// before anything of it is returned (EntryOutcome's known limit).
+		entry := entryStatus.read(req, r.evaluator)
 		exitCode := 0
 		if err != nil {
 			// A command cut off may have changed files before it stopped; the
 			// result carries those changes with the error.
 			if ctx.Err() != nil {
 				files := changes()
-				return Result{Tool: req.Tool, Changes: files, Timing: timing()}, fmt.Errorf("%w: %w", ErrToolCancelled, ctx.Err())
+				return Result{Tool: req.Tool, Changes: files, Timing: timing(), Entry: entry}, fmt.Errorf("%w: %w", ErrToolCancelled, ctx.Err())
 			}
 			if cmdCtx.Err() != nil {
 				files := changes()
 				if clamped {
-					return Result{Tool: req.Tool, Changes: files, Timing: timing()}, fmt.Errorf("command execution timed out after %s, this process's limit (asked for %s)", timeout, asked)
+					return Result{Tool: req.Tool, Changes: files, Timing: timing(), Entry: entry}, fmt.Errorf("command execution timed out after %s, this process's limit (asked for %s)", timeout, asked)
 				}
-				return Result{Tool: req.Tool, Changes: files, Timing: timing()}, fmt.Errorf("command execution timed out after %s", timeout)
+				return Result{Tool: req.Tool, Changes: files, Timing: timing(), Entry: entry}, fmt.Errorf("command execution timed out after %s", timeout)
 			}
 			if exitErr, ok := err.(*exec.ExitError); ok {
 				exitCode = exitErr.ExitCode()
@@ -567,6 +579,9 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		if req.gpuWithheld != "" {
 			output["gpu"] = "ran without the card: " + req.gpuWithheld
 		}
+		if entry != nil {
+			output["entry_status"] = entry.Status
+		}
 		if leftRunning {
 			output["background"] = "killed: a run call's processes end when it returns; run long commands in the foreground with a timeout"
 		}
@@ -575,6 +590,7 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 			Summary: fmt.Sprintf("ran command (exit: %d)", exitCode),
 			Output:  output,
 			Changes: changes(),
+			Entry:   entry,
 		}
 		if req.HashOutputs {
 			result.Wrote = redirectHashes(command, mountRoot(req.Mounts))

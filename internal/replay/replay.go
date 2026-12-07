@@ -425,6 +425,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	// Replay refuses a run with more than one agent process, so no replayed run
 	// re-delegates; the field is reproduced as recorded.
 	engine.NoRedelegationClose = started.Data[agentflow.RedelegationCloseField] == ""
+	// Nor does it delegate, and its runs are answered from the record; the
+	// field is reproduced as recorded.
+	engine.NoDelegateRuns = started.Data[agentflow.DelegateRunsField] == ""
 	engine.NoPublishSource = started.Data[agentflow.PublishSourceField] == ""
 	report.LegacyPublishSource = engine.NoPublishSource
 	engine.NoDurationArgs = started.Data[agentflow.DurationArgsField] == ""

@@ -143,6 +143,8 @@ type options struct {
 	noBounds bool
 	// noRedelegationClose records without the redelegation_close field.
 	noRedelegationClose bool
+	// noDelegateRuns records without the delegate_runs field.
+	noDelegateRuns bool
 	// noPublishSource records as AOS did before publish_artifact took a path.
 	noPublishSource bool
 	// noDurationArgs records as AOS did before tools.DurationArg.
@@ -281,6 +283,7 @@ func recordRunIn(t *testing.T, root string, ctx context.Context, script func(str
 		NoBusBounds:   opts.noBounds,
 
 		NoRedelegationClose: opts.noRedelegationClose,
+		NoDelegateRuns:      opts.noDelegateRuns,
 		NoPublishSource:     opts.noPublishSource,
 		NoDurationArgs:      opts.noDurationArgs,
 		NoReadPaging:        opts.noReadPaging,
@@ -1359,6 +1362,27 @@ func TestReplayOfARecordWithoutRedelegationClose(t *testing.T) {
 	current := recordAt(t, newRoot(t), context.Background(), roundTripScript, opts)
 	if got := runStartedData(t, current)[agentflow.RedelegationCloseField]; got != agentflow.RedelegationCloseV1 {
 		t.Fatalf("redelegation_close = %q", got)
+	}
+	if report := replayed(t, current, false); !report.Identical() {
+		t.Fatalf("current report = %+v, %+v", report, report.Divergence)
+	}
+}
+
+// A run.started with or without delegate_runs replays as recorded. A replayed run
+// delegates to nobody, and its runs are answered from the record.
+func TestReplayOfARecordWithoutDelegateRuns(t *testing.T) {
+	opts := options{budget: capability.Budget{Seconds: 600}, noDelegateRuns: true}
+	legacy := recordAt(t, newRoot(t), context.Background(), roundTripScript, opts)
+	if runStartedData(t, legacy)[agentflow.DelegateRunsField] != "" {
+		t.Fatal("the legacy record should have no delegate_runs")
+	}
+	if report := replayed(t, legacy, false); !report.Identical() {
+		t.Fatalf("legacy report = %+v, %+v", report, report.Divergence)
+	}
+	opts.noDelegateRuns = false
+	current := recordAt(t, newRoot(t), context.Background(), roundTripScript, opts)
+	if got := runStartedData(t, current)[agentflow.DelegateRunsField]; got != agentflow.DelegateRunsV1 {
+		t.Fatalf("delegate_runs = %q", got)
 	}
 	if report := replayed(t, current, false); !report.Identical() {
 		t.Fatalf("current report = %+v, %+v", report, report.Divergence)

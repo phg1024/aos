@@ -146,6 +146,13 @@ func (s WorkflowSpec) ValidateWithoutContract() error {
 				return fmt.Errorf("%w: agent %s: %v", ErrWorkflowSpecInvalid, agent.ID, err)
 			}
 		}
+		for _, entry := range []*capability.GPUEntry{agent.Capabilities.GPUEntry, agent.Delegable.GPUEntry} {
+			if entry != nil && entry.Status != nil {
+				if why := entry.Status.Problem(); why != "" {
+					return fmt.Errorf("%w: agent %s: gpu_entry status: %s", ErrWorkflowSpecInvalid, agent.ID, why)
+				}
+			}
+		}
 		if agent.ID == s.EntryAgent {
 			hasEntry = true
 		}

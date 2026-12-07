@@ -35,6 +35,34 @@ type GPUEntry struct {
 	// on the same command line, such as /usr/bin/tail reading its output:
 	// programs that start nothing and cannot use the card.
 	Filters []string `json:"filters,omitempty"`
+	// Status, when set, is where the entry records how a run ended, which the
+	// run tool reads when a call of the entry returns (tools.EntryOutcome).
+	Status *EntryStatus `json:"status,omitempty"`
+}
+
+// EntryStatus declares the entry's own record of how a run ended: the JSON
+// file File in the directory the entry's RunDirFlag names, whose string
+// field Field is the status (Ch 14's trainrun: --run-dir, exit.json,
+// "status"). Normal are the statuses that are a normal end; any other is
+// abnormal.
+type EntryStatus struct {
+	RunDirFlag string   `json:"run_dir_flag"`
+	File       string   `json:"file"`
+	Field      string   `json:"field"`
+	Normal     []string `json:"normal,omitempty"`
+}
+
+// Problem is what is wrong with the declaration, or "".
+func (s EntryStatus) Problem() string {
+	switch {
+	case !strings.HasPrefix(s.RunDirFlag, "-") || strings.ContainsAny(s.RunDirFlag, "= "):
+		return fmt.Sprintf("run_dir_flag %q is not an option such as --run-dir", s.RunDirFlag)
+	case s.File == "" || s.File != filepath.Base(s.File) || s.File == "." || s.File == "..":
+		return fmt.Sprintf("file %q is not a file name", s.File)
+	case s.Field == "":
+		return "field is empty"
+	}
+	return ""
 }
 
 // firstEntry is a, or b when a names none.

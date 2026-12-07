@@ -202,6 +202,11 @@ type Engine struct {
 	// delegator on what its delegation attached. When it is off, run.started says so
 	// (delegate_attach).
 	NoDelegateAttach bool
+	// NoDelegateRuns leaves out the runtime's record of a delegate's run calls
+	// (runtime.DelegateResult.Runs), and the gpu_entry status file a run reads
+	// (runtime.AgentRuntime.NoDelegateRuns). When it is off, run.started says
+	// so (delegate_runs). A frozen arm (Recall.NoPromptFraming) has neither.
+	NoDelegateRuns bool
 	// NoRedelegationClose leaves the old chain open when a delegator
 	// re-delegates. When it is off, run.started says so (redelegation_close).
 	NoRedelegationClose bool
@@ -659,6 +664,7 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		NoReplyCap:       e.NoReplyCap,
 		NoExitOrigin:     e.NoExitOrigin,
 		NoSenderOutcomes: e.NoSenderOutcomes,
+		NoDelegateRuns:   e.NoDelegateRuns,
 
 		NoPublishProvenance: e.NoPublishProvenance,
 		PublishProvenanceV1: e.PublishProvenanceV1,
@@ -855,6 +861,14 @@ func (e *Engine) DelegateHandler(spec WorkflowSpec, req RunRequest, agent AgentS
 			return runtime.DelegateResult{}, err
 		}
 		handles := runtime.SplitHandles(call.Artifacts)
+		// The run calls this delegation makes have outcome artifacts from here on.
+		recordRuns := !e.NoDelegateRuns && !spec.Recall.NoPromptFraming
+		var runsFrom string
+		if recordRuns {
+			if runsFrom, err = e.Artifacts.NextID(); err != nil {
+				return runtime.DelegateResult{}, err
+			}
+		}
 		var childRun AgentRun
 		if parked != nil {
 			childAgent, _ := spec.Agent(call.AgentID)
@@ -876,6 +890,12 @@ func (e *Engine) DelegateHandler(spec WorkflowSpec, req RunRequest, agent AgentS
 				}
 			}
 		}
+		var runs *runtime.RunFacts
+		if recordRuns {
+			if runs, err = e.delegateRuns(parent.PID, call.AgentID, runsFrom); err != nil {
+				return runtime.DelegateResult{}, err
+			}
+		}
 		if onChild != nil {
 			onChild(childRun)
 		}
@@ -892,8 +912,35 @@ func (e *Engine) DelegateHandler(spec WorkflowSpec, req RunRequest, agent AgentS
 			Status:       childRun.Status,
 			Question:     childRun.Question,
 			Attached:     e.attachedWord(spec, handles),
+			Runs:         runs,
 		}, nil
 	}
+}
+
+// delegateRuns is the runtime's record of the run calls made since from by
+// delegator's processes of agentID, and every process under them: the one
+// delegated to, a successor a Recover spawned in its place, and whatever they
+// delegated to in turn.
+func (e *Engine) delegateRuns(delegator, agentID, from string) (*runtime.RunFacts, error) {
+	processes, err := e.Kernel.Processes()
+	if err != nil {
+		return nil, err
+	}
+	pids := map[string]bool{}
+	for _, process := range processes {
+		if process.ParentPID == delegator && process.Metadata["agent_id"] == agentID {
+			pids[process.PID] = true
+		}
+	}
+	for grew := true; grew; {
+		grew = false
+		for _, process := range processes {
+			if !pids[process.PID] && pids[process.ParentPID] {
+				pids[process.PID], grew = true, true
+			}
+		}
+	}
+	return runtime.CollectRunFacts(e.Artifacts, e.Kernel, pids, from)
 }
 
 // DefaultVerifierTask is the verifier's task when the spec words none.

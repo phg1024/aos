@@ -331,6 +331,11 @@ type AgentRuntime struct {
 	// it was before origins were named. It is for replaying a record made
 	// before them (run.started exit_origin).
 	NoExitOrigin bool
+	// NoDelegateRuns has run read no gpu_entry status file (tools.Request.NoEntryStatus), as
+	// before delegate_runs (run.started delegate_runs). A frozen probe arm
+	// (Recall.NoPromptFraming) reads none either. What a delegate_result shows of a
+	// delegate's runs is the engine's (DelegateResult.Runs).
+	NoDelegateRuns bool
 	// NoPublishProvenance publishes a file without recording what produced it
 	// (ProducedByMetadata), for replaying a record made before provenance
 	// (run.started publish_provenance).
@@ -488,6 +493,11 @@ type DelegateResult struct {
 	// Attached is what the delegation attached for that process, comma-separated,
 	// or "none". Empty means the delegator is not told: before delegate_attach.
 	Attached string `json:"attached,omitempty"`
+	// Runs is the runtime's own record of the run calls the delegated process
+	// (and any it delegated to) made during this delegation, beside its
+	// Summary, which is its own word. Nil means the delegator is not told:
+	// before delegate_runs, or a frozen probe arm.
+	Runs *RunFacts `json:"runs,omitempty"`
 }
 
 // DelegateWaiting marks a delegated child parked in a wait: blocked with
@@ -1240,6 +1250,9 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 						if toolResult.Timing != nil {
 							payload["timing"] = toolResult.Timing
 						}
+						if toolResult.Entry != nil {
+							payload["entry"] = toolResult.Entry
+						}
 						artifactRecord, recordErr := r.Artifacts.CreateJSON(ToolCancelledType, pid, payload, latest(), outcomeMetadata(result.Action.ToolCall.Name, intent))
 						if recordErr != nil {
 							return RunResult{}, recordErr
@@ -1391,21 +1404,22 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			session.DelegateArtifactIDs = append(session.DelegateArtifactIDs, delegateArtifact.ID)
 			if delegateResult.Status == DelegateWaiting {
 				session.Messages = append(session.Messages, runtimeNote("tool", framing.DelegateResult, fmt.Sprintf(
-					"delegate_result agent=%s pid=%s%s status=waiting question=%q checkpoint=%s note=%q",
-					delegateResult.AgentID, delegateResult.PID, attachedField(delegateResult), delegateResult.Question, delegateResult.CheckpointID,
+					"delegate_result agent=%s pid=%s%s status=waiting question=%q%s checkpoint=%s note=%q",
+					delegateResult.AgentID, delegateResult.PID, attachedField(delegateResult), delegateResult.Question, delegateResult.Runs.field(), delegateResult.CheckpointID,
 					"The agent paused to ask you this and has not exited. Answer by delegating to "+delegateResult.AgentID+
 						" again with your answer as the goal: that resumes the same process. If you exit without answering, it is closed as abandoned.",
 				)))
 				break
 			}
 			session.Messages = append(session.Messages, runtimeNote("tool", framing.DelegateResult, fmt.Sprintf(
-				"delegate_result agent=%s pid=%s%s exit_code=%d exit_reason=%q exit_retryable=%t summary=%s result_artifact=%s checkpoint=%s",
+				"delegate_result agent=%s pid=%s%s exit_code=%d exit_reason=%q exit_retryable=%t%s summary=%s result_artifact=%s checkpoint=%s",
 				delegateResult.AgentID,
 				delegateResult.PID,
 				attachedField(delegateResult),
 				delegateResult.ExitStatus.Code,
 				delegateResult.ExitStatus.Reason,
 				delegateResult.ExitStatus.Retryable,
+				delegateResult.Runs.field(),
 				delegateResult.Summary,
 				delegateResult.ResultID,
 				delegateResult.CheckpointID,
@@ -2482,6 +2496,7 @@ func (r *AgentRuntime) executeToolCall(ctx context.Context, process kernel.Proce
 			HashOutputs:   call.Name == "run" && !r.NoPublishProvenance && !r.PublishProvenanceV1,
 			LeaseHeld:     r.leaseHeld,
 			NoReadPaging:  r.Recall.NoPromptFraming,
+			NoEntryStatus: r.NoDelegateRuns || r.Recall.NoPromptFraming,
 		})
 		return nil
 	}

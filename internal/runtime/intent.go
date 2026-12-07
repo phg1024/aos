@@ -240,6 +240,9 @@ func toolErrorPayload(tool string, err error, result tools.Result) map[string]an
 	if result.Timing != nil {
 		payload["timing"] = result.Timing
 	}
+	if result.Entry != nil {
+		payload["entry"] = result.Entry
+	}
 	return payload
 }
 
