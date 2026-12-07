@@ -261,7 +261,7 @@ func (b *VLLMBackend) complete(ctx context.Context, messages []chatMessage) (str
 	started := time.Now()
 	var usage *responseUsage
 	reply, err := b.send(ctx, payload, &usage)
-	b.recordOutcome(pending, payload.Model, usage, time.Since(started), reply, err)
+	b.recordOutcome(pending, payload.Model, usage, started, reply, err)
 	if info.Meter != nil && usage != nil {
 		info.Meter.Add(usage.PromptTokens + usage.CompletionTokens)
 	}
@@ -276,6 +276,7 @@ func (b *VLLMBackend) complete(ctx context.Context, messages []chatMessage) (str
 // thinking), which is recorded and never parsed.
 type chatReply struct {
 	text, reasoning string
+	timing          replyTiming
 }
 
 func (b *VLLMBackend) request(messages []chatMessage) chatCompletionRequest {
@@ -350,6 +351,8 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 			return chatReply{}, lastErr
 		}
 
+		var timing replyTiming
+		timing.headers(response.Header)
 		if b.stream {
 			// Reasoning deltas are passed on and recorded apart from the
 			// text, as a non-streamed reply's reasoning_content is: the
@@ -375,11 +378,13 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 						delta := chunk.Choices[0].Delta
 						for _, reasoning := range []string{delta.ReasoningContent, delta.Reasoning, delta.Thinking} {
 							if reasoning != "" {
+								timing.token()
 								b.emit(StreamEvent{Kind: StreamThinking, Text: reasoning})
 								reasoningText.WriteString(reasoning)
 							}
 						}
 						if delta.Content != "" {
+							timing.token()
 							b.emit(StreamEvent{Kind: StreamContent, Text: delta.Content})
 							fullResponse.WriteString(delta.Content)
 						}
@@ -392,12 +397,12 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 				if isRetryableVLLMError(err) && attempt < b.maxRetries-1 {
 					continue
 				}
-				return chatReply{text: fullResponse.String(), reasoning: reasoningText.String()}, err
+				return chatReply{text: fullResponse.String(), reasoning: reasoningText.String(), timing: timing}, err
 			}
 			b.recordUsage(streamUsage)
 			*usage = streamUsage
 			b.emit(StreamEvent{Kind: StreamDone})
-			return chatReply{text: fullResponse.String(), reasoning: reasoningText.String()}, nil
+			return chatReply{text: fullResponse.String(), reasoning: reasoningText.String(), timing: timing}, nil
 		}
 
 		var parsed chatCompletionResponse
@@ -420,7 +425,7 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 		b.recordUsage(parsed.Usage)
 		*usage = parsed.Usage
 		message := parsed.Choices[0].Message
-		return chatReply{text: message.Content, reasoning: firstNonEmpty(message.ReasoningContent, message.Reasoning)}, nil
+		return chatReply{text: message.Content, reasoning: firstNonEmpty(message.ReasoningContent, message.Reasoning), timing: timing}, nil
 	}
 	if lastErr != nil {
 		return chatReply{}, lastErr

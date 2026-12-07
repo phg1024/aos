@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -82,9 +83,17 @@ type CallRecord struct {
 	CompletionTokens int     `json:"completion_tokens"`
 	// CacheCreationTokens are prompt tokens written to the cache, where the
 	// server reports them (Anthropic); they are part of PromptTokens.
-	CacheCreationTokens int    `json:"cache_creation_tokens,omitempty"`
-	LatencyMS           int64  `json:"latency_ms"`
-	Error               string `json:"error,omitempty"`
+	CacheCreationTokens int   `json:"cache_creation_tokens,omitempty"`
+	LatencyMS           int64 `json:"latency_ms"`
+	// FirstTokenMS is the time from sending to the first content or
+	// thinking delta of a streamed reply, on the same clock as LatencyMS
+	// (retried attempts included): queue and prefill before it, decode
+	// after. It is absent on a call that was not streamed or got no token.
+	FirstTokenMS *int64 `json:"first_token_ms,omitempty"`
+	// ServerTiming holds the timing headers the server returned with a
+	// reply (serverTimingHeaders), verbatim; most backends send none.
+	ServerTiming map[string]string `json:"server_timing,omitempty"`
+	Error        string            `json:"error,omitempty"`
 	// ErrorStatus and ErrorType are a failed call's HTTP status and the
 	// provider's error type ("refusal" for a refused reply), where the
 	// server gave them. ErrorFinal says the driver called the failure not
@@ -230,7 +239,7 @@ func (b *VLLMBackend) recordStart(ctx context.Context, payload chatCompletionReq
 }
 
 // recordOutcome writes the outcome line of the call pending started.
-func (b *VLLMBackend) recordOutcome(pending pendingCall, model string, usage *responseUsage, latency time.Duration, reply chatReply, callErr error) {
+func (b *VLLMBackend) recordOutcome(pending pendingCall, model string, usage *responseUsage, started time.Time, reply chatReply, callErr error) {
 	var counts callUsage
 	if usage != nil {
 		counts = callUsage{prompt: usage.PromptTokens, completion: usage.CompletionTokens}
@@ -238,7 +247,52 @@ func (b *VLLMBackend) recordOutcome(pending pendingCall, model string, usage *re
 			counts.cached = usage.PromptTokensDetails.CachedTokens
 		}
 	}
-	b.calls.outcome(pending, b.baseURL, model, counts, latency, reply.text, reply.reasoning, callErr)
+	b.calls.outcome(pending, b.baseURL, model, counts, time.Since(started), reply.timing.since(started), reply.text, reply.reasoning, callErr)
+}
+
+// serverTimingHeaders are the response headers that carry a server's own
+// timing, where a backend or a proxy in front of it sends one.
+var serverTimingHeaders = []string{"Server-Timing", "Openai-Processing-Ms", "X-Envoy-Upstream-Service-Time"}
+
+// replyTiming is what a reply showed of its own timing: when its first
+// streamed token came, and the server's timing headers.
+type replyTiming struct {
+	firstToken time.Time
+	server     map[string]string
+}
+
+// token notes the first streamed token.
+func (t *replyTiming) token() {
+	if t.firstToken.IsZero() {
+		t.firstToken = time.Now()
+	}
+}
+
+// headers keeps the server's timing headers.
+func (t *replyTiming) headers(header http.Header) {
+	for _, name := range serverTimingHeaders {
+		if value := header.Get(name); value != "" {
+			if t.server == nil {
+				t.server = map[string]string{}
+			}
+			t.server[name] = value
+		}
+	}
+}
+
+// callTiming is a reply's timing as the ledger records it.
+type callTiming struct {
+	firstToken *int64
+	server     map[string]string
+}
+
+func (t replyTiming) since(started time.Time) callTiming {
+	timing := callTiming{server: t.server}
+	if !t.firstToken.IsZero() {
+		ms := t.firstToken.Sub(started).Milliseconds()
+		timing.firstToken = &ms
+	}
+	return timing
 }
 
 // callUsage is what the server reported for one call, in the ledger's
@@ -297,7 +351,7 @@ func (recorder *callRecorder) start(ctx context.Context, backend string, payload
 }
 
 // outcome writes the outcome line of the call pending started.
-func (recorder *callRecorder) outcome(pending pendingCall, backend, model string, usage callUsage, latency time.Duration, content, reasoning string, callErr error) {
+func (recorder *callRecorder) outcome(pending pendingCall, backend, model string, usage callUsage, latency time.Duration, timing callTiming, content, reasoning string, callErr error) {
 	if recorder == nil || pending.seq == 0 {
 		return
 	}
@@ -318,6 +372,8 @@ func (recorder *callRecorder) outcome(pending pendingCall, backend, model string
 		CachedTokens:        usage.cached,
 		CacheCreationTokens: usage.cacheWrite,
 		LatencyMS:           latency.Milliseconds(),
+		FirstTokenMS:        timing.firstToken,
+		ServerTiming:        timing.server,
 		Response:            content,
 		Reasoning:           reasoning,
 		RequestSHA256:       pending.sha,

@@ -328,7 +328,7 @@ func (b *AnthropicBackend) complete(ctx context.Context, messages []chatMessage)
 	started := time.Now()
 	reply, err := b.send(ctx, payload)
 	model := firstNonEmpty(reply.model, payload.Model)
-	b.calls.outcome(pending, b.baseURL, model, reply.usage, time.Since(started), reply.text, reply.reasoning, err)
+	b.calls.outcome(pending, b.baseURL, model, reply.usage, time.Since(started), reply.timing.since(started), reply.text, reply.reasoning, err)
 	if info.Meter != nil && reply.counted {
 		info.Meter.Add(reply.usage.prompt + reply.usage.completion)
 	}
@@ -345,6 +345,7 @@ type anthropicReply struct {
 	usage           callUsage
 	// counted is whether the server reported usage.
 	counted bool
+	timing  replyTiming
 }
 
 type anthropicUsage struct {
@@ -493,6 +494,7 @@ func (b *AnthropicBackend) send(ctx context.Context, payload anthropicRequest) (
 		reply.reasoning = strings.Join(reasoning, "\n")
 		stop, details = parsed.StopReason, parsed.StopDetails
 	}
+	reply.timing.headers(response.Header)
 	if err != nil {
 		// A stream cut short is not a completed request: as with the
 		// chat-completions driver, its usage is not counted.
@@ -597,9 +599,11 @@ func (b *AnthropicBackend) readStream(body io.Reader) (anthropicReply, string, *
 			}
 			switch event.Delta.Type {
 			case "text_delta":
+				reply.timing.token()
 				b.emit(StreamEvent{Kind: StreamContent, Text: event.Delta.Text})
 				text.WriteString(event.Delta.Text)
 			case "thinking_delta":
+				reply.timing.token()
 				b.emit(StreamEvent{Kind: StreamThinking, Text: event.Delta.Thinking})
 				reasoning.WriteString(event.Delta.Thinking)
 			}
