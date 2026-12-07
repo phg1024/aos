@@ -73,6 +73,7 @@ import poses  # noqa: E402
 import prepare  # noqa: E402
 import quality  # noqa: E402
 import refcommon  # noqa: E402
+import stagetimes  # noqa: E402
 import tetmesh  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -193,17 +194,22 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, values: dict, buil
         return {**row, "refused_by": kind, "reason": f"{kind}: {reason}",
                 **({"infrastructure": reason} if infrastructure else {})}
 
+    lap = stagetimes.laps(part="check_scene", scene=name)
     why = prepare.frozen_inputs(name, mesh_path, model_path, values)
+    lap("frozen_inputs")
     if why:
         return failed("inputs", why)
     mesh = tetmesh.load(mesh_path)
+    lap("mesh_load")
     drawn = poses.draw(rng, mesh.vertices, mesh.tets, counts)
     cams = [cam for _, cam, _ in drawn["poses"]]
     classes = [cls for cls, _, _ in drawn["poses"]]
     row["poses"] = len(cams)
     fixed = repeat_poses(name, mesh, repeat)
     fixed_cams = [cam for _, cam, _ in fixed]
+    lap("poses")
     test_cams, photo_images = test_split(photos, views) if photos is not None else ([], None)
+    lap("test_split")
     row["test_views"] = len(test_cams)
     limit = prepare.max_bytes(values, name)
     if prepared is not None:
@@ -223,6 +229,7 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, values: dict, buil
         if not prep["passed"]:
             kind = "prepare" if prep["reason"].startswith("prepare:") else "artifact"
             return failed(kind, prep["reason"].split(": ", 1)[1], bool(prep.get("infrastructure")))
+    lap("artifact")
     judge_bar = prepared is not None
     renders = {}
     # The candidate renders the fixed poses, the fresh ones, the fixed ones again, then the test cameras, in one
@@ -240,6 +247,7 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, values: dict, buil
                                       gpu_of(device), nvml, confine, health, RENDER_LIMIT)
         # The child's whole run: setup (load() among it) and every pose. speed times setup alone and bounds it.
         row[f"{who}_seconds"] = round(time.monotonic() - began, 3)
+        lap(f"child_{who}")
         if kind != "ok":
             return failed("frames", f"{who}: {reason}", kind == "infrastructure")
         renders[who] = out
@@ -256,7 +264,9 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, values: dict, buil
                                                                     if k == c and "psnr" in f])
                                                         for c in poses.CLASSES if c in classes}}
     row["frames"] = [{"class": c, **f} for c, f in zip(classes, frames)]
+    lap("compare_fresh")
     pairs = repeats(cand, fixed, len(cams), ref if repeat.get("reference") else None)
+    lap("repeats")
     paired = [r["psnr"] for r in pairs if "psnr" in r]
     row["repeat"] = {"poses": len(fixed), "seed": repeat["seed"], "floor": repeat["floor"],
                      "worst": min(paired) if paired else None, "frames": pairs}
@@ -273,6 +283,7 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, values: dict, buil
         img, gt = np.clip(a.astype(np.float64), 0.0, 1.0), photo_images[i].astype(np.float64) / 255.0
         photo_psnr.append(quality.psnr(img, gt))
         photo_ssim.append(quality.ssim(img, gt))
+    lap("test_views")
     if errors:
         return failed("frames", f"{len(errors)} frames wrong; the first: {errors[0][0]}: {errors[0][1]}")
     if not unchanged:
@@ -369,6 +380,7 @@ def check(candidate: Path, build_dir: Path, frozen: Path, scenes: list, quick: b
     prepare_seconds (the freeze's agent_prepare_seconds by default, and at most), and a hidden scene's row shows no
     number (redacted); photos: {name: test split} for the guard (and with photo_bar, the bar); photo_bar:
     frozen-gate/photo.json, each split held to its test_sha256."""
+    lap = stagetimes.laps(part="check")
     replay = seed is not None
     seed = seed if replay else int.from_bytes(os.urandom(8), "little") >> 1
     report = {"check": "renderqual", "seed": seed, "replay": replay, "quick": quick, "device": device,
@@ -419,8 +431,10 @@ def check(candidate: Path, build_dir: Path, frozen: Path, scenes: list, quick: b
         build.verify(build_dir, candidate)
     except (OSError, ValueError, KeyError) as e:
         return failed(f"the build does not match the candidate: {e}")
+    lap("setup")
     rng = np.random.default_rng(seed)
     nvml = nvml if nvml is not None else open_nvml(device)
+    lap("nvml")
     for name, mesh_path, model_path in scenes:
         work = Path(tempfile.mkdtemp(prefix=f"renderqual-{name}-", dir=workdir))
         try:
@@ -435,6 +449,7 @@ def check(candidate: Path, build_dir: Path, frozen: Path, scenes: list, quick: b
             report["scenes"][name] = {"passed": False, "refused_by": "error", "reason": f"{type(e).__name__}: {e}"}
         finally:
             prepare.remove(work)
+            lap(f"scene_{name}")
         if not gate and name not in values["visible"]:
             report["scenes"][name] = redacted(report["scenes"][name])
     bad = [n for n, r in report["scenes"].items() if not r["passed"]]
@@ -492,6 +507,7 @@ def main(argv=None) -> int:
                    prepare_seconds=args.prepare_seconds, photos=dict(args.photos),
                    photo_bar=Path(args.photo_bar) if args.photo_bar else None)
     refcommon.report_to(report, args.report)
+    stagetimes.write(args.report)
     return 0 if report["passed"] else 1
 
 

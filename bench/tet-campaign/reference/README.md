@@ -140,3 +140,13 @@ gate, each must score at least the scene's worst fresh pose in the gate's render
 less 3 dB; it reports each scene's speedup and their geometric mean, the campaign's headline. Peak GPU memory must stay under 8,000 MiB, in prepare too.
 Every child that runs candidate code is confined (`landlock.py`): it reads only what it is given, writes
 only its own directory, has no network, and sees no other process.
+
+## Stage times (measurement only)
+
+With `AOS_TET_STAGE_TIMES=1` in their environment, `prepare.py`, `renderqual.py` and `bench.py --gate` note
+when each of their stages starts and ends (`stagetimes.py`): the prepare's child, its two artifact checks,
+the resave and the tree hash; `prepared()`'s report, binding, hash and check; renderqual's poses, test
+split, artifact, two children and scoring per scene; speed's artifact, frames, spot check and drift check.
+They write the times to `<report>.stages.json` beside the report, never into it. Unset, nothing is noted
+or written, and each check runs and reports as before. `../campaign/stagerun.py` runs one kept candidate
+through the gate's card checks this way, with 1 Hz CPU, process and card samplers.

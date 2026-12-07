@@ -38,6 +38,7 @@ import artifact  # noqa: E402
 import childrun  # noqa: E402
 import landlock  # noqa: E402
 import refcommon  # noqa: E402
+import stagetimes  # noqa: E402
 import tetmesh  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -80,8 +81,10 @@ def prepare_scene(name: str, mesh_path: Path, model_path: Path, build_dir: Path,
     """The candidate's prepare of one scene, its artifact checked and written afresh to out, read-only:
     {"passed", "reason", ["infrastructure"], "prepare_seconds", "budget_seconds", "artifact", "artifact_dir",
     "artifact_sha256", "candidate_sha256", "build_sha256"}."""
+    lap = stagetimes.laps(part="prepare_scene", scene=name)
     row = {"passed": False, "reason": "", "prepare_seconds": None, "budget_seconds": seconds,
            **(binding(candidate, build_dir) if candidate is not None else {})}
+    lap("binding")
 
     def failed(reason: str, infrastructure: bool = False) -> dict:
         return {**row, "reason": reason, **({"infrastructure": reason} if infrastructure else {})}
@@ -92,12 +95,14 @@ def prepare_scene(name: str, mesh_path: Path, model_path: Path, build_dir: Path,
         run = childrun.prepare(python, {"build": str(build_dir), "mesh": str(mesh_path), "params": str(model_path),
                                         "device": device, "out": str(work), "artifact": str(work / "artifact")},
                                [HERE, build_dir, mesh_path, model_path], work, gpu, nvml, confine, seconds)
+        lap("child")
         row["prepare_seconds"] = run.get("prepare_seconds")
         row["prepare"] = {k: run.get(k) for k in ("status", "killed_by_parent", "seconds")}
         kind, reason = childrun.classify(run, health)
         if kind != "ok":
             return failed(f"prepare: {reason}", kind == "infrastructure")
         check = artifact.check(work / "artifact", limit_bytes)
+        lap("check")
         row["artifact"] = {k: v for k, v in check.items() if k not in ("passed", "reason")}
         if not check["passed"]:
             return failed(f"artifact: {check['reason']}")
@@ -105,13 +110,18 @@ def prepare_scene(name: str, mesh_path: Path, model_path: Path, build_dir: Path,
             artifact.resave(work / "artifact", out)
         except (OSError, ValueError) as e:
             return failed(f"artifact: not written afresh: {e}")
+        lap("resave")
         again = artifact.check(out, limit_bytes)
+        lap("check_again")
         if not again["passed"]:
             return failed(f"artifact: written afresh: {again['reason']}")
         refcommon.read_only(out)
-        return {**row, "passed": True, "artifact_dir": str(out), "artifact_sha256": refcommon.tree_hash(out)}
+        sha = refcommon.tree_hash(out)
+        lap("tree_hash")
+        return {**row, "passed": True, "artifact_dir": str(out), "artifact_sha256": sha}
     finally:
         remove(work)
+        lap("cleanup")
 
 
 def prepared(name: str, report_path: Path, limit_bytes: int, candidate: Path | None = None,
@@ -119,20 +129,25 @@ def prepared(name: str, report_path: Path, limit_bytes: int, candidate: Path | N
     """(the artifact's directory, the row renderqual and bench keep) from a prepare check's report; ValueError
     unless it passed for this scene, was made from this candidate (and, unless it is a kept artifact a re-gate
     hands over, this build), and its artifact still hashes as it says and passes the format check."""
+    lap = stagetimes.laps(part="prepared", scene=name)
     report = json.loads(Path(report_path).read_text())
     if report.get("scene") != name or not report.get("passed"):
         raise ValueError(f"{report_path} is not a passed prepare of {name}")
+    lap("read_report")
     if candidate is not None:
         bound = binding(candidate, build_dir)
+        lap("binding")
         if report.get("candidate_sha256") != bound["candidate_sha256"]:
             raise ValueError(f"{name}'s artifact was prepared from another candidate")
         if not report.get("kept") and report.get("build_sha256") != bound["build_sha256"]:
             raise ValueError(f"{name}'s artifact was prepared by another build")
     out = Path(report["artifact_dir"])
     got = refcommon.tree_hash(out)
+    lap("tree_hash")
     if got != report.get("artifact_sha256"):
         raise ValueError(f"{name}'s artifact hashes to {got[:12]}, not its prepare's {str(report.get('artifact_sha256'))[:12]}")
     check = artifact.check(out, limit_bytes)
+    lap("check")
     if not check["passed"]:
         raise ValueError(f"{name}'s artifact: {check['reason']}")
     row = {k: report.get(k) for k in ("prepare_seconds", "budget_seconds", "artifact", "artifact_sha256", "kept")}
@@ -147,15 +162,18 @@ def node_healthy() -> bool:
 def check(candidate: Path, build_dir: Path, frozen: Path, scene: tuple, out: Path, device: str = "cuda",
           confine=landlock.confine, python: str = sys.executable, nvml=None, health=node_healthy) -> dict:
     name, mesh_path, model_path = scene
+    lap = stagetimes.laps(part="check", scene=name)
     report = {"check": f"prepare-{name}", "scene": name, "passed": False, "reason": "", "infrastructure": None}
     try:
         values = freeze(frozen)
         report["freeze_sha256"] = values["sha256"]
         why = frozen_inputs(name, Path(mesh_path), Path(model_path), values)
+        lap("frozen_inputs")
         if why:
             return {**report, "reason": why}
         import build
         build.verify(build_dir, candidate)
+        lap("build_verify")
         if Path(out).exists() or Path(out).is_symlink():
             return {**report, "reason": f"{out} exists"}
         Path(out).parent.mkdir(parents=True, exist_ok=True)
@@ -163,6 +181,7 @@ def check(candidate: Path, build_dir: Path, frozen: Path, scene: tuple, out: Pat
         if nvml is None and device == "cuda":
             import memcap
             nvml = memcap.Nvml()
+        lap("nvml")
         row = prepare_scene(name, Path(mesh_path).resolve(), Path(model_path).resolve(), Path(build_dir).resolve(),
                             Path(out), float(values["prepare_seconds"]), max_bytes(values, name), device, confine,
                             python, nvml, health, gpu, candidate=Path(candidate))
@@ -190,6 +209,7 @@ def main(argv=None) -> int:
     report = check(Path(args.candidate), Path(args.build), Path(args.frozen), args.scene, Path(args.out),
                    args.device)
     refcommon.report_to(report, args.report)
+    stagetimes.write(args.report)
     return 0 if report["passed"] else 1
 
 

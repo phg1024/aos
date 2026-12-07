@@ -72,6 +72,7 @@ import landlock  # noqa: E402
 import memcap  # noqa: E402
 import poses as posegen  # noqa: E402
 import refcommon  # noqa: E402
+import stagetimes  # noqa: E402
 import tetmesh  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -224,9 +225,11 @@ def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Pat
     setup over SETUP_LIMIT is refused. Raises Refused or Infrastructure."""
     import prepare
     name, mesh_path, model_path = scene["name"], Path(scene["mesh"]).resolve(), Path(scene["model"]).resolve()
+    lap = stagetimes.laps(part="scene_speed", scene=name, spot=spot)
     mesh = tetmesh.load(mesh_path)
     if mesh.meta["sha256"] != want.get("mesh_sha256") or refcommon.file_sha256(model_path) != want.get("model_sha256"):
         raise Infrastructure(f"{name}: the configured mesh or model is not the freeze's")
+    lap("inputs")
     out = {}
     if prepared is not None:
         try:
@@ -243,12 +246,14 @@ def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Pat
             raise Infrastructure(f"{name} {row['reason']}")
         if not row["passed"]:
             raise Refused(f"{name} {row['reason']}")
+    lap("artifact")
     cams = [posegen.ring_pose(rng) for _ in range(WARMUP + POSES)]
     rout = work / f"{name}-frames"
     rout.mkdir()
     spec = {"build": str(build_dir), "artifact": str(art), "device": device, "out": str(rout), "poses": None}
     r = childrun.frames(python, spec, [HERE, build_dir, art], rout, cams, gpu, nvml, confine,
                         within(RENDER_LIMIT), WARMUP)
+    lap("frames_child")
     out.update(ms=r["ms"], warmup_ms=r["warmup_ms"], setup_seconds=r.get("setup_seconds"), median=None)
     kind, why = childrun.classify(r, health)
     if kind == "infrastructure":
@@ -271,6 +276,7 @@ def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Pat
     kind, why = childrun.batch(python, {"build": str(build_dir), "artifact": str(art), "device": device,
                                         "out": str(sout), "poses": [cams[i] for i in picked]},
                                [HERE, build_dir, art], sout, gpu, nvml, confine, health, within(RENDER_LIMIT))
+    lap("spot_child")
     if kind == "infrastructure":
         raise Infrastructure(f"{name}: the spot check's frames: {why}")
     if kind != "ok":
@@ -290,6 +296,7 @@ def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Pat
         if value < SPOT_FLOOR:
             raise Refused(f"render differs under bench from the same candidate's frame outside it ({name}, pose {i}): "
                           f"psnr {value:.2f} dB, under {SPOT_FLOOR:g}")
+    lap("spot_compare")
     # The same poses by tetref on the reference model: each timed frame at least reference_floor against it (the
     # gate; an agent's bench records the PSNR, judged by nothing).
     tout = work / f"{name}-spot-reference"
@@ -298,6 +305,7 @@ def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Pat
                                         "dtype": "float32", "device": device, "out": str(tout),
                                         "poses": [cams[i] for i in picked]},
                                [HERE, mesh_path, model_path], tout, gpu, nvml, confine, health, within(RENDER_LIMIT))
+    lap("reference_child")
     if kind != "ok":
         raise Infrastructure(f"{name}: the reference's spot-check render: {why}")
     out["spot_reference"] = {"floor": reference_floor, "psnr": []}
@@ -308,6 +316,7 @@ def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Pat
             raise Refused(f"render under bench is further from the reference's than renderqual saw ({name}, pose {i}): "
                           f"psnr {value:.2f} dB, under {reference_floor:.2f} (renderqual's worst, clamped at the "
                           f"guard's cap, less {SPOT_MARGIN:g})")
+    lap("reference_compare")
     return out
 
 
@@ -364,7 +373,9 @@ def measure(record: dict, python: str, build_dir: Path, scenes: list, values: di
         row["speedup"] = values["reference_ms"][name] / row["median"]
         record["scenes"][name] = row
         speedups.append(row["speedup"])
+    lap = stagetimes.laps(part="measure")
     s = python_build(START, work / "start-build")
+    lap("start_build")
     if not s["passed"]:
         raise Infrastructure(f"the reference's build: {s['reason']}")
     first = scenes[0]
@@ -372,6 +383,7 @@ def measure(record: dict, python: str, build_dir: Path, scenes: list, values: di
     ref = scene_speed(python, (work / "start-build").resolve(), first, values["scenes"][first["name"]], work / "drift",
                       gpu, nvml, confine, health, within, device, rng, False, seconds=values["agent_prepare_seconds"],
                       max_bytes=values["max_bytes"][first["name"]])
+    lap("drift_scene")
     drift = ref["median"] / values["reference_ms"][first["name"]] - 1
     record["reference_drift"] = {"scene": first["name"], "median": ref["median"],
                                  "freeze_ms": values["reference_ms"][first["name"]], "drift": drift}
@@ -470,14 +482,17 @@ def gate(candidate: Path, build_dir: Path, frozen: Path, scenes: list, prepared:
             raise Refused(f"out of time: the check's {BUDGET_SECONDS:.0f} s ran out")
         return min(limit, left)
     work = None
+    lap = stagetimes.laps(part="gate")
     try:
         import build
         build.verify(build_dir, candidate)
+        lap("build_verify")
         values = frozen_values(frozen)
         report["freeze_sha256"] = values["freeze_sha256"]
         if sorted(prepared) != sorted(n for n, _, _ in scenes):
             raise Refused(f"--prepared names {sorted(prepared)}: every scene's prepare check, and only those")
         floors = spot_floors(renderqual_report, prepared, values["guard_cap"])
+        lap("frozen_values_floors")
         report["spot_floors"] = floors
         gpu = os.environ.get("CUDA_VISIBLE_DEVICES") if device == "cuda" else None
         if nvml is None and device == "cuda":
@@ -486,6 +501,7 @@ def gate(candidate: Path, build_dir: Path, frozen: Path, scenes: list, prepared:
             on_card = nvml.processes(nvml.card(gpu))
             if on_card:
                 raise Infrastructure(f"card busy: compute process {[p for p, _ in on_card]}")
+        lap("nvml")
         work = Path(tempfile.mkdtemp(prefix="speed-", dir=workdir))
         measure(report, python, build_dir.resolve(), [{"name": n, "mesh": str(m), "model": str(o)} for n, m, o in scenes],
                 values, work, gpu, nvml, confine, health, within, device, rng,
@@ -608,6 +624,7 @@ def main(argv=None) -> int:
         report = gate(Path(args.candidate), Path(args.build), Path(args.frozen), args.scene, dict(args.prepared),
                       Path(args.renderqual))
         refcommon.report_to(report, args.report)
+        stagetimes.write(args.report)
         return 0 if report["passed"] else 1
     if args.reference_speed is not None:
         if not (args.config and args.out) or args.round is not None or args.reference_speed < 1:
