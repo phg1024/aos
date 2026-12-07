@@ -81,6 +81,9 @@ func writeReplayReport(w io.Writer, report replay.Report, build map[string]strin
 	if report.LegacyReadPaging {
 		fmt.Fprintln(w, "  the record predates read_file's pages; replayed with its prompt")
 	}
+	if report.LegacyToolArgs {
+		fmt.Fprintln(w, "  the record predates the refusal of unknown tool args; replayed running such calls")
+	}
 	if report.LegacyDelegateHandles {
 		fmt.Fprintln(w, "  the record predates handles at a delegation; replayed with its prompt")
 	}

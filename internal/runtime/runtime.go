@@ -304,6 +304,10 @@ type AgentRuntime struct {
 	// for replaying a record made before it. Run, web_search and web_fetch need no
 	// such switch: a replay answers them from the record.
 	NoDurationArgs bool
+	// NoToolArgCheck runs a tool call whatever args it holds, ignoring those
+	// its tool does not read, as calls ran before ErrUnknownToolArgs. It is
+	// for replaying a record made before the check.
+	NoToolArgCheck bool
 	// NoReplyCap caps a call's reply at what is left of the token budget,
 	// prompt included, as calls were capped before the driver subtracted the
 	// prompt it sends (CallInfo.TokensLeft). It is for replaying a record
@@ -2432,6 +2436,11 @@ func (r *AgentRuntime) bindArtifactProducers() {
 func (r *AgentRuntime) executeToolCall(ctx context.Context, process kernel.Process, session Session, checkpointID string, call ToolCall) (tools.Result, string, error) {
 	if err := r.authorize(process, call.Name, call.Name); err != nil {
 		return tools.Result{}, "", err
+	}
+	if !r.NoToolArgCheck {
+		if err := checkToolArgs(call); err != nil {
+			return tools.Result{}, "", err
+		}
 	}
 	if isRuntimeTool(call.Name) {
 		result, err := r.executeRuntimeTool(ctx, process, session, checkpointID, call)

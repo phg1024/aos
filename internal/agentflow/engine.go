@@ -183,6 +183,10 @@ type Engine struct {
 	// replaying one; the backends take it from their factory. When it is off,
 	// run.started says so (read_paging).
 	NoReadPaging bool
+	// NoToolArgCheck is AgentRuntime.NoToolArgCheck, for replaying a record
+	// made before unknown tool args were refused. When it is off, run.started
+	// says so (tool_args).
+	NoToolArgCheck bool
 	// NoDelegateHandles records a run with the prompt from before a delegation could
 	// carry handles, for replaying one. When it is off, run.started says so
 	// (delegate_handles). A delegation's handles need no switch of their own: replay
@@ -645,6 +649,7 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		NoDelegateAttach: e.NoDelegateAttach,
 		NoPublishSource:  e.NoPublishSource,
 		NoDurationArgs:   e.NoDurationArgs,
+		NoToolArgCheck:   e.NoToolArgCheck,
 		NoReplyCap:       e.NoReplyCap,
 		NoExitOrigin:     e.NoExitOrigin,
 		NoSenderOutcomes: e.NoSenderOutcomes,

@@ -101,6 +101,9 @@ type Report struct {
 	// LegacyReadPaging means the record predates read_file's pages, and it
 	// replayed with the prompt that named path alone.
 	LegacyReadPaging bool `json:"legacy_read_paging,omitempty"`
+	// LegacyToolArgs means the record predates the refusal of unknown tool
+	// args, and it replayed running such calls as they ran.
+	LegacyToolArgs bool `json:"legacy_tool_args,omitempty"`
 	// LegacyReplyChecks means the record predates reply_checks, and its replies
 	// were read as they were then.
 	LegacyReplyChecks bool `json:"legacy_reply_checks,omitempty"`
@@ -428,6 +431,8 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	report.LegacyDurationArgs = engine.NoDurationArgs
 	engine.NoReadPaging = started.Data[agentflow.ReadPagingField] == ""
 	report.LegacyReadPaging = engine.NoReadPaging
+	engine.NoToolArgCheck = started.Data[agentflow.ToolArgsField] == ""
+	report.LegacyToolArgs = engine.NoToolArgCheck
 	engine.NoDelegateHandles = started.Data[agentflow.DelegateHandlesField] == ""
 	report.LegacyDelegateHandles = engine.NoDelegateHandles
 	// Before delegate_attach a reply's artifacts were read in one place only.

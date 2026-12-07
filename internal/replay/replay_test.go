@@ -149,6 +149,8 @@ type options struct {
 	noDurationArgs bool
 	// noReadPaging records with the prompt from before read_file's pages.
 	noReadPaging bool
+	// noToolArgCheck records running tool calls whatever args they hold.
+	noToolArgCheck bool
 	// noReplyChecks and noReplyCap record as AOS did before the reply checks
 	// and the reply cap.
 	noReplyChecks, noReplyCap bool
@@ -282,6 +284,7 @@ func recordRunIn(t *testing.T, root string, ctx context.Context, script func(str
 		NoPublishSource:     opts.noPublishSource,
 		NoDurationArgs:      opts.noDurationArgs,
 		NoReadPaging:        opts.noReadPaging,
+		NoToolArgCheck:      opts.noToolArgCheck,
 		NoReplyChecks:       opts.noReplyChecks,
 		NoReplyCap:          opts.noReplyCap,
 		NoSpecContract:      opts.noSpecContract,
@@ -1520,6 +1523,33 @@ func TestReplayOfARecordWithoutReadPaging(t *testing.T) {
 	}
 	report = replayed(t, current, false)
 	if !report.Identical() || report.LegacyReadPaging {
+		t.Fatalf("current report = %+v, %+v", report, report.Divergence)
+	}
+}
+
+// A record from before unknown tool args were refused replays as it ran: the
+// call with an arg read_file does not read ran, and the record holds what it
+// read. A current record holds the refusal instead.
+func TestReplayOfARecordWithoutToolArgCheck(t *testing.T) {
+	script := func(workspace string) []step {
+		return []step{tool("read_file", map[string]any{"path": filepath.Join(workspace, "missing.txt"), "start_line": "1"}), exit("done")}
+	}
+	opts := options{budget: capability.Budget{Seconds: 600}, noToolArgCheck: true}
+	legacy := recordAt(t, newRoot(t), context.Background(), script, opts)
+	if runStartedData(t, legacy)[agentflow.ToolArgsField] != "" || recordHolds(t, legacy, `does not read \"start_line\"`) {
+		t.Fatal("the legacy record should have no tool_args and no refusal")
+	}
+	report := replayed(t, legacy, false)
+	if !report.Identical() || !report.LegacyToolArgs {
+		t.Fatalf("legacy report = %+v, %+v", report, report.Divergence)
+	}
+	opts.noToolArgCheck = false
+	current := recordAt(t, newRoot(t), context.Background(), script, opts)
+	if got := runStartedData(t, current)[agentflow.ToolArgsField]; got != agentflow.ToolArgsV1 || !recordHolds(t, current, `does not read \"start_line\"`) {
+		t.Fatalf("tool_args = %q, or the current record lacks the refusal", got)
+	}
+	report = replayed(t, current, false)
+	if !report.Identical() || report.LegacyToolArgs {
 		t.Fatalf("current report = %+v, %+v", report, report.Divergence)
 	}
 }
