@@ -54,7 +54,10 @@ class Fake(BaseHTTPRequestHandler):
             return
         off = (sent.get("chat_template_kwargs") or {}).get("enable_thinking") is False
         reasoning = "" if off else "r" * 400
-        content = '{"type": "tool"}' if "Reply with exactly one JSON" in json.dumps(sent["messages"]) else "12"
+        text = json.dumps(sent["messages"])
+        content = '{"type": "tool"}' if "Reply with exactly one JSON" in text else "12"
+        if "Start with" in text:
+            content = "The final number is 34." if sent.get("reasoning_budget_tokens") is None else "35"
         self.reply(200, {"choices": [{"message": {"content": content, "reasoning_content": reasoning},
                                       "finish_reason": "stop"}],
                          "usage": {"prompt_tokens": 30, "completion_tokens": 5 + len(reasoning) // 4}})
@@ -113,6 +116,28 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(Fake.seen, [])
         self.assertEqual(len(printed.splitlines()), 10)
+        code, printed = self.run_probe("--dry-run", "--long")
+        self.assertEqual(len(printed.splitlines()), 6)
+
+    def test_the_long_mode_checks_the_answer(self):
+        self.assertEqual(probe.long_answer(), 34)
+        self.assertIn("Start with 43.", probe.LONG)
+        for name, prompt, knob in probe.LONG_CALLS:
+            sent = probe.body("m", prompt, knob)
+            self.assertEqual(sent["max_tokens"], probe.LONG_MAX_TOKENS, name)
+            self.assertEqual({k: v for k, v in sent.items() if k not in ("reasoning_budget_tokens", "thinking_token_budget")},
+                             probe.body("m", "long", {}), name)
+        code, _ = self.run_probe("--key-file", str(self.dir / "key"), "--long")
+        self.assertEqual(code, 0)
+        rows = {r["call"]: r for r in map(json.loads, (self.dir / "p.jsonl").read_text().splitlines()) if "call" in r}
+        self.assertEqual(list(rows), [c[0] for c in probe.LONG_CALLS])
+        self.assertTrue(rows["long-base-a"]["answer_ok"])
+        self.assertFalse(rows["long-reasoning_budget_tokens-256-a"]["answer_ok"])
+        self.assertTrue(rows["long-thinking_token_budget-256-b"]["answer_ok"])
+        self.assertEqual(rows["long-base-b"]["reasoning_chars"], 400)
+        self.assertEqual(len(Fake.seen), 9)
+        self.assertEqual(probe.last_integer("1,234 then -5 and 34."), 34)
+        self.assertIsNone(probe.last_integer("none"))
 
     def test_usage(self):
         self.assertEqual(self.run_probe()[0], 2)
