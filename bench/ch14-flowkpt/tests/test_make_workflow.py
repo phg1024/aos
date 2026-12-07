@@ -113,6 +113,22 @@ class WorkflowTest(unittest.TestCase):
             for word in ("trap", "leak", "history", "random split"):
                 self.assertNotIn(word, text.lower(), word)
 
+    def test_arm_b_supervisor_writes_named_files_only(self):
+        """ch14-b round 2: plan/RESULT.md, written after the evaluator's pass, made the verdict stale, because the
+        supervisor's {WS}/plan was a directory scope AOS binds. Its write paths are now named files, which AOS
+        leaves out of the work as it does CANDIDATE.json; the prompts name them and say what binds the pass."""
+        b = {x["id"]: x for x in mw.template("B", 1800, 3600)["agents"]}
+        self.assertEqual(b["supervisor"]["capabilities"]["write_paths"], [*mw.PLAN_FILES, mw.CANDIDATE_JSON])
+        self.assertEqual([os.path.basename(f) for f in mw.PLAN_FILES], ["PLAN.md", "NOTES.md", "RESULT.md"])
+        for f in mw.PLAN_FILES:
+            self.assertIn(f, b["supervisor"]["system_prompt"])
+        self.assertNotIn("Write your plan in", b["supervisor"]["system_prompt"])
+        self.assertIn("covers only the checkpoints the evaluator read with read_artifact", b["supervisor"]["system_prompt"])
+        self.assertIn("read_artifact the candidate's own artifact", b["evaluator"]["system_prompt"])
+        a = mw.template("A", 1800, 3600)["agents"][0]
+        self.assertEqual(a["capabilities"]["write_paths"], [mw.WS, mw.BUDGET_DIR], "arm A unchanged")
+        self.assertNotIn("read_artifact the candidate's own artifact", a["system_prompt"])
+
     def test_render(self):
         d = tempfile.mkdtemp()
         try:

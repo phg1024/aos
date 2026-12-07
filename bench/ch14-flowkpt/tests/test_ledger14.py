@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -169,7 +170,8 @@ class LedgerTest(unittest.TestCase):
 
         def end(aos_exit, n):
             aosrecord.write(r, aos_exit, aosrecord.PASS if aos_exit == 0 else aosrecord.verdict(
-                "fail", "verifier failed", verifier_exit={"code": 1, "reason": "NME too high", "origin": "agent"}))
+                "fail", "verifier failed", verifier_exit={"code": 1, "reason": "NME too high", "origin": "agent"}),
+                verified=("k",))
             ledger.main(["start", self.c, str(n), "1"])
             v, sc = os.path.join(self.dir, f"v{n}.json"), os.path.join(self.dir, f"s{n}.json")
             with open(v, "w") as f:
@@ -243,7 +245,7 @@ class LedgerTest(unittest.TestCase):
             r = os.path.join(self.dir, f"round{i}")
             os.makedirs(r)
             if record is not None:
-                aosrecord.write(r, record[0], record[1])
+                aosrecord.write(r, record[0], record[1], verified=("k",))
             ledger.main(["start", self.c, str(n["round"]), str(n["attempt"])])
             v, sc = os.path.join(r, "v.json"), os.path.join(r, "s.json")
             with open(v, "w") as f:
@@ -279,6 +281,108 @@ class LedgerTest(unittest.TestCase):
         ledger.main(["start", self.c, str(n["round"]), str(n["attempt"])])
         self.assertEqual(ledger.main(["end", self.c, str(n["round"]), str(n["attempt"]), "--verdict", v, "--scores", sc,
                                       "--best", self.best, "--gpu-seconds", "10", "--aos-exit", "1"]), 2)
+
+    def test_the_candidate_is_what_the_evaluator_verified(self):
+        """Book, after ch14-b round 2: AOS binds the verdict to the team's work, not to CANDIDATE.json, so a
+        supervisor could switch the checkpoint after the pass. The ledger binds it: the checkpoint the gate judged
+        must be one the verifier's own process read with read_artifact, by aos's record of its calls."""
+        why = "the candidate is not what the evaluator verified: its checkpoint {} is not one the evaluator read with read_artifact"
+        r = os.path.join(self.dir, "bound")
+        aosrecord.write(r, 0, aosrecord.PASS, verified=("k", "f" * 64))
+        for sha, status, verified in (("k", "passed", True), ("F" * 64, "passed", True), (None, "passed", None),
+                                      ("other", "refused", False), ("0123456789abcdef", "refused", False)):
+            with self.subTest(sha=sha):
+                got = ledger.aos_outcome(r, 0, "B", sha)
+                self.assertEqual((got["status"], got["candidate_verified"], got["verdict"]), (status, verified, "pass"))
+                self.assertEqual(got["reason"], why.format(str(sha)[:12]) if status == "refused" else "")
+        self.assertEqual(ledger.aos_outcome(r, 0, "A", "other")["status"], "ran", "arm A: the gate decides")
+        # Not a read by the verifier: another role's read of the same model, a read of something not a model,
+        # a model typed in rather than read from a file.
+        for name, add in (("theirs", lambda d: aosrecord.read_model(d, "k", reader="pid-000002")),
+                          ("report", lambda d: aosrecord.read_model(d, "k", kind="published.report")),
+                          ("typed", lambda d: aosrecord.read_model(d, "k", source="typed"))):
+            with self.subTest(name):
+                d = os.path.join(self.dir, name)
+                add(d)
+                aosrecord.write(d, 0, aosrecord.PASS)
+                self.assertEqual(ledger.aos_outcome(d, 0, "B", "k")["reason"], why.format("k"))
+        # A read whose payload is not what the index hashed: no readable record of what the evaluator read.
+        d = os.path.join(self.dir, "tampered-read")
+        rid = aosrecord.read_model(d, "k")
+        aosrecord.write(d, 0, aosrecord.PASS)
+        with open(os.path.join(d, "state", "artifacts", "payloads", rid + ".json"), "ab") as f:
+            f.write(b" ")
+        got = ledger.aos_outcome(d, 0, "B", "k")
+        self.assertEqual((got["status"], got["reason"]),
+                         ("infrastructure", "aos left no readable record of what the evaluator read (ValueError)"))
+        # Through end: the gate accepted a checkpoint the evaluator never read. Refused, counted; the evaluator
+        # did pass.
+        self.init("--dry-rounds", "0")
+        path = os.path.join(self.c, "ledger.jsonl")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(text.replace('"arm": "A"', '"arm": "B"', 1))
+        for n, (sha, status) in enumerate((("other", "refused"), ("k", "accepted")), 1):
+            ledger.main(["start", self.c, str(n), "1"])
+            v, sc = os.path.join(self.dir, f"v{n}.json"), os.path.join(self.dir, f"s{n}.json")
+            with open(v, "w") as f:
+                json.dump({"status": "accepted", "reason": "", "predictor_sha256": "p", "checkpoint_sha256": sha}, f)
+            with open(sc, "w") as f:
+                json.dump({"gate": 0.05}, f)
+            self.assertEqual(ledger.main(["end", self.c, str(n), "1", "--verdict", v, "--scores", sc, "--best", self.best,
+                                          "--gpu-seconds", "10", "--aos-exit", "0", "--round-dir", r]), 0)
+            e = ledger.State(ledger.read(self.c)).ends[-1]
+            self.assertEqual((e["status"], e["evaluator_passed"], e["candidate_verified"], e["aos_verdict"]),
+                             (status, True, status == "accepted", "pass"))
+            self.assertEqual(e["reason"], why.format(sha) if status == "refused" else "")
+            self.assertEqual(e["new_best"], status == "accepted")
+        ledger.main(["md", self.c])
+        with open(os.path.join(self.c, "ledger.md")) as f:
+            self.assertIn(why.format("other"), f.read())
+
+    def test_ch14_b_round_2_replayed(self):
+        """ch14-b round 2's real record, trimmed (tests/fixtures/ch14-b-r2: the workflow_summary and every
+        read_artifact result of a published model, payloads cut to what the ledger reads, node paths replaced,
+        their sha256 recomputed; the gate's verdict without scores). The evaluator (pid-000005) passed the
+        candidate; the supervisor then wrote plan/RESULT.md, and the verdict went stale. The record says so, and
+        it also holds what the new rule needs: the verifier's own reads include the candidate's checkpoint."""
+        r = os.path.join(HERE, "fixtures", "ch14-b-r2")
+        with open(os.path.join(r, "gate-verdict.json")) as f:
+            gate = json.load(f)
+        with open(os.path.join(r, "workspace", "CANDIDATE.json")) as f:
+            cand = json.load(f)
+        self.assertEqual(gate["checkpoint_sha256"], cand["checkpoint_sha256"])
+        got = ledger.aos_outcome(r, 1, "B", gate["checkpoint_sha256"])
+        self.assertEqual((got["status"], got["verdict"], got["reason"]),
+                         ("refused", "stale", "the verdict went stale: the work changed after the evaluator passed it"))
+        v = ledger.aos_summary(r)["verification"]
+        # What changed after the pass: one file of 1,965 bytes, RESULT.md's size in Eval's listing of plan/.
+        self.assertEqual((v["work_at_gate"]["files"] - v["work_at_verify"]["files"],
+                          v["work_at_gate"]["bytes"] - v["work_at_verify"]["bytes"]), (1, 1965))
+        verified = ledger.verified_checkpoints(r, v["verifier_pid"])
+        self.assertIn(gate["checkpoint_sha256"], verified)
+        self.assertEqual(len(verified), 2, "the two models the evaluator read; the supervisor's reads and a typed model are not counted")
+        # The same run under today's rules: the note is not the work, so the verdict is a pass, and the gate's
+        # checkpoint is bound; a checkpoint the evaluator never read is refused.
+        d = os.path.join(self.dir, "r2-pass")
+        shutil.copytree(r, d)
+        summary_id = [i for i, a in ledger.aos_index(d).items() if a["type"] == "workflow_summary"][0]
+        summary = ledger.aos_payload(d, ledger.aos_index(d), summary_id)
+        summary["exit_status"] = {"code": 0, "reason": "workflow completed", "origin": "engine"}
+        summary["verification"].update(status="pass", reason="verifier pid-000005 exited 0")
+        index = ledger.aos_index(d)
+        raw = json.dumps(summary).encode()
+        with open(os.path.join(d, "state", "artifacts", "payloads", summary_id + ".json"), "wb") as f:
+            f.write(raw)
+        index[summary_id]["sha256"] = hashlib.sha256(raw).hexdigest()
+        with open(os.path.join(d, "state", "artifacts", "index.json"), "w") as f:
+            json.dump(index, f)
+        got = ledger.aos_outcome(d, 0, "B", gate["checkpoint_sha256"])
+        self.assertEqual((got["status"], got["candidate_verified"]), ("passed", True))
+        got = ledger.aos_outcome(d, 0, "B", "0" * 64)
+        self.assertEqual((got["status"], got["candidate_verified"]), ("refused", False))
+        self.assertTrue(got["reason"].startswith("the candidate is not what the evaluator verified"))
 
     def end_with_watch(self, watch, status="accepted", gate=0.1, claimed="100"):
         n = self.nxt()

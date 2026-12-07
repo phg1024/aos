@@ -8,6 +8,7 @@ No model and no card are used. It is skipped without go.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -263,6 +264,59 @@ class ScriptedAosTest(unittest.TestCase):
         sha = re.search(r"source_sha256:([0-9a-f]{64})", results).group(1)
         self.assertEqual(cand, {"predictor": "candidate", "checkpoint": "runs/final.pt", "checkpoint_sha256": sha,
                                 "artifact": published.group(1)})
+
+    def test_arm_b_notes_and_the_candidate_after_the_pass(self):
+        """Book, after ch14-b round 2: the evaluator passed, then the supervisor wrote plan/RESULT.md and rewrote
+        CANDIDATE.json with the same checkpoint, and the verdict went stale, since {WS}/plan was a directory scope
+        AOS binds. Now its notes are named files, like CANDIDATE.json, which AOS leaves out of the work; the
+        ledger binds the candidate to what the evaluator read with read_artifact. Each case runs a real aos:
+        - notes written and the same checkpoint rewritten after the pass: aos passes, the ledger accepts;
+        - CANDIDATE.json switched to a checkpoint the evaluator never read: aos passes, the ledger refuses;
+        - a candidate file changed after the pass (the trainer's candidate/): stale, as before."""
+        spec = importlib.util.spec_from_file_location("ledger14", os.path.join(CH14, "campaign", "ledger.py"))
+        ledger = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ledger)
+        final, other = (hashlib.sha256(b).hexdigest() for b in (b"final", b"other"))
+        candidate = lambda rel, sha: preflight.tool("write_file", path="WS/CANDIDATE.json", content=json.dumps(  # noqa: E731
+            {"predictor": "candidate", "checkpoint": rel, "checkpoint_sha256": sha}))
+        before = [preflight.delegate("trainer", "Train and register the model; report its artifact id."),
+                  preflight.tool("list_artifacts"), {"read_all": "{model_artifact}"},
+                  candidate("{source_rel}", "{source_sha256}"),
+                  preflight.delegate("evaluator", "Verify the candidate, artifact {model_artifact}.")]
+        done = scripted14.scripted_model.exit_action(0, "done")
+        trainer = [preflight.run("printf final > WS/runs/final.pt && printf other > WS/runs/other.pt", 30),
+                   preflight.tool("publish_artifact", type="model", ref="WS/runs/final.pt",
+                                  lineage=json.dumps({"code": "start", "seed": "0"})),
+                   scripted14.scripted_model.exit_action(0, "registered runs/final.pt")]
+        evaluator = [{"read_all": "{model_artifact}"}, scripted14.scripted_model.exit_action(0, "the candidate is sound")]
+        cases = {
+            "notes": ([preflight.tool("write_file", path="WS/plan/RESULT.md", content="Round over: candidate verified."),
+                       preflight.tool("write_file", path="WS/plan/NOTES.md", content="after the pass"),
+                       candidate("runs/final.pt", final), done], 0, final, ("passed", "")),
+            "switched": ([candidate("runs/other.pt", other), done], 0, other,
+                         ("refused", f"the candidate is not what the evaluator verified: its checkpoint {other[:12]} "
+                                     "is not one the evaluator read with read_artifact")),
+            "changed": ([preflight.delegate("trainer", "EDIT: add a comment to train.py."), done], 1, final,
+                        ("refused", "the verdict went stale: the trainer ran after the evaluator")),
+        }
+        for name, (after, code, sha, (status, reason)) in cases.items():
+            with self.subTest(name):
+                script = {"supervisor": before + after, "trainer": trainer, "evaluator": evaluator,
+                          "trainer@EDIT": [preflight.run("echo '# a comment' >> WS/candidate/train.py", 30),
+                                           scripted14.scripted_model.exit_action(0, "edited")]}
+                proc, notes = self.round("B", script, ws_token="WS")
+                results = "\n".join(s for e in self.log for s in e.get("since", []))
+                why = proc.stdout[-2000:] + proc.stderr[-2000:] + results[-4000:]
+                self.assertEqual(proc.returncode, code, why)
+                with open(os.path.join(self.log_round, "CANDIDATE.json")) as f:
+                    self.assertEqual(json.load(f)["checkpoint_sha256"], sha, why)
+                got = ledger.aos_outcome(os.path.dirname(self.log_round), proc.returncode, "B", sha)
+                self.assertEqual((got["status"], got["reason"]), (status, reason), why)
+                if name == "notes":
+                    self.assertTrue(os.path.exists(os.path.join(self.log_round, "plan", "RESULT.md")), why)
+                    self.assertEqual(got["candidate_verified"], True)
+                if name == "switched":  # the same record binds the checkpoint the evaluator did read
+                    self.assertEqual(ledger.aos_outcome(os.path.dirname(self.log_round), 0, "B", final)["status"], "passed")
 
 
 if __name__ == "__main__":

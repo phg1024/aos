@@ -1,0 +1,6 @@
+{
+ "artifact": "art-000384",
+ "checkpoint": "runs/ft2/checkpoints/step_00001200.pt",
+ "checkpoint_sha256": "145cb65af0922d4afcfda40df3c955140f21c0b4a730684e865513911b8e3b0e",
+ "predictor": "candidate"
+}

@@ -1,0 +1,10 @@
+{
+ "output": {
+  "artifact_id": "art-000685",
+  "offset": "0",
+  "source": "typed",
+  "total_bytes": "1639"
+ },
+ "summary": "read artifact",
+ "tool": "read_artifact"
+}

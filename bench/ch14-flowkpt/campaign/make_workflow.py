@@ -29,6 +29,10 @@ or campaign/.
   AOS verifier, policy "required", with the validation split only. Its pass is part of what arm B's round
   is judged on (the driver records it). The trainer and the evaluator hold run on the card under
   gpu_requires_lease; both draw on the round's one GPU budget.
+  - The supervisor writes only named files: CANDIDATE.json and its notes, PLAN_FILES. AOS leaves the entry
+    agent's named files out of the work it binds the verdict to, so a note after the pass does not make the
+    verdict stale (ch14-b round 2). Neither does a rewritten CANDIDATE.json, so the ledger binds the choice:
+    the checkpoint the gate judges must be one the evaluator read with read_artifact (ledger.py).
 
 **The card goes only to trainrun,** in both arms: every role with allow_gpu has gpu_entry GPU_ENTRY, so a run has
 the card only when its command is the trusted trainrun.py run by the env's python (AOS matches both, resolved,
@@ -74,6 +78,12 @@ BUDGET = f"{BUDGET_DIR}/gpu.jsonl"
 EVAL_BUDGET_DIR = f"{R}/budget-eval"
 EVAL_BUDGET = f"{EVAL_BUDGET_DIR}/gpu.jsonl"
 CANDIDATE_JSON = f"{WS}/CANDIDATE.json"
+# Arm B's supervisor writes its notes to these named files only. AOS binds the evaluator's verdict to every
+# write scope of the roles but the entry agent's write paths that name files (its account of the run, like
+# CANDIDATE.json), so a note written after the pass does not make it stale (ch14-b round 2: plan/RESULT.md did).
+PLAN_FILES = (f"{WS}/plan/PLAN.md", f"{WS}/plan/NOTES.md", f"{WS}/plan/RESULT.md")
+# What aos's write_file creates rather than the driver: only their directories must exist.
+WRITTEN_FILES = (CANDIDATE_JSON, *PLAN_FILES)
 READ_TOOLS = ["read_file", "list_dir"]
 LIMIT_MIB = 9000
 # The one command a run has the card for (AOS's gpu_entry): trainrun.py from the read-only trusted code, run by the
@@ -169,7 +179,7 @@ def spec_b(gpu_seconds: int, agent_seconds: int, keep_last: int = 3) -> dict:
              f"one GPU budget.")
     supervisor = f"""You are the supervisor of this round's team: an auditor (data), a trainer (the only one who trains), an evaluator (who verifies, on the validation split) and an analyst (who reads failed runs and proposes). {shared}
 
-Your part: plan the round, delegate, keep to the budget and the time, and decide the candidate. The evaluator's GPU use comes out of the same round budget as training: plan for both. Write your plan in {WS}/plan/. Delegate to the auditor before the first training if you want the data checked; to the trainer with a goal that says how much GPU budget and time it may use; to the analyst when a run fails; and last to the evaluator, who verifies the candidate you chose: write {CANDIDATE_JSON} first, then delegate. The evaluator's pass is part of how the round is judged. Then exit 0.
+Your part: plan the round, delegate, keep to the budget and the time, and decide the candidate. The evaluator's GPU use comes out of the same round budget as training: plan for both. Your notes go in three files, and only there: {PLAN_FILES[0]} (your plan), {PLAN_FILES[1]} (anything else) and {PLAN_FILES[2]} (your account of the round, at the end). They are your account, not the team's work: one written after the evaluator's pass leaves it standing, where any change to the work after the pass makes it stale. Delegate to the auditor before the first training if you want the data checked; to the trainer with a goal that says how much GPU budget and time it may use; to the analyst when a run fails; and last to the evaluator, who verifies the candidate you chose: write {CANDIDATE_JSON} first, then delegate. The evaluator's pass is part of how the round is judged, and it covers only the checkpoints the evaluator read with read_artifact: if {CANDIDATE_JSON} names any other checkpoint when the round ends, the round is refused. Rewriting it with the same checkpoint is fine. Then exit 0.
 
 Finding the candidate: what the trainer registered is yours to read. list_artifacts lists it (type published.model, published by the trainer's process; its delegate_result's checkpoint= and result_artifact= are AOS's own records, not the model), and read_artifact <id> re-checks the file and gives its source_path and source_sha256: {CANDIDATE_JSON}'s "checkpoint" is that source_path relative to {WS}, and "checkpoint_sha256" its source_sha256. Each run's {RUNS}/<run>/exit.json also lists its checkpoints with their sha256. Name the artifact id when you delegate to the evaluator, so it can verify the same file."""
     auditor = f"""You are the data auditor of this round's team. {shared}
@@ -180,7 +190,7 @@ Your part: check the data and the splits the trainer will use (counts, landmark 
 {lease} Your part: train as the supervisor's goal asks, in {CAND} and {RUNS}, register the checkpoints worth judging, and report each run's exit.json status and checkpoints to the supervisor. Say in your exit reason which artifact id is which checkpoint (its path and step): the supervisor chooses the candidate from those."""
     evaluator = f"""You are the evaluator of this round's team, and its verifier: your exit decides whether the team's candidate passes. {eval_shared} For your evaluation runs on the card, put {CAND}/evaluate.py where the command above has {CAND}/train.py, with its own arguments (--checkpoint, --manifest, --out, --data-300w, --data-300vw, --frames, --device cuda), and your run directory under {WS}/eval/runs.
 
-{lease} Your part: verify the candidate {CANDIDATE_JSON} names, on the validation split only: that the checkpoint is a registered artifact whose file still matches (read_artifact), that its predict.py keeps the contract, and its validation NME and failure rate ({CAND}/evaluate.py with --manifest {MANIFESTS}/val.json). Write what you measured to {WS}/eval/. Exit 0 if the candidate is sound and its validation result supports it, 1 otherwise, with the reason."""
+{lease} Your part: verify the candidate {CANDIDATE_JSON} names, on the validation split only: that the checkpoint is a registered artifact whose file still matches (read_artifact), that its predict.py keeps the contract, and its validation NME and failure rate ({CAND}/evaluate.py with --manifest {MANIFESTS}/val.json). Write what you measured to {WS}/eval/. Your pass covers only the checkpoints you read with read_artifact: the round is refused if the checkpoint {CANDIDATE_JSON} names at the end is not one of them, so read_artifact the candidate's own artifact. Exit 0 if the candidate is sound and its validation result supports it, 1 otherwise, with the reason."""
     analyst = f"""You are the failure analyst of this round's team. {shared}
 
 Your part: read failed or stopped runs ({RUNS}/*/exit.json, their logs and metrics) and the evaluator's notes, find the cause, and propose what to change, in {WS}/analysis/. You cannot run anything on the card or restart a run, and you do not change the budget."""
@@ -205,7 +215,7 @@ Your part: read failed or stopped runs ({RUNS}/*/exit.json, their logs and metri
              "system_prompt": supervisor,
              "mounts": [mount("workspace", WS), mount("budget", BUDGET_DIR), mount("budget-eval", EVAL_BUDGET_DIR),
                         *base_mounts],
-             "capabilities": {"read_paths": reads_all, "write_paths": [f"{WS}/plan", CANDIDATE_JSON],
+             "capabilities": {"read_paths": reads_all, "write_paths": [*PLAN_FILES, CANDIDATE_JSON],
                               "tools": ["spawn_agent", *READ_TOOLS, "write_file", "list_artifacts", "read_artifact"]},
              "delegable": {"read_paths": reads_all, "write_paths": [WS, BUDGET_DIR, EVAL_BUDGET_DIR],
                            "tools": ["run", "edit_file", "publish_artifact", "acquire_lease", "release_lease", "checkpoint"],
@@ -309,8 +319,8 @@ def missing_write_paths(spec: dict, files: tuple = ()) -> list:
     """Write paths no run of the round can use: each role's write_paths (granted and delegable) must exist before
     aos starts. Landlock grants nothing on a missing path, and a role may write inside its own directory, not
     create it in the parent it may not write (p8: the evaluator's trainrun could not make workspace/eval).
-    campaign.sh makes every one. files are paths aos's write_file creates (CANDIDATE.json): only their
-    directory must exist."""
+    campaign.sh makes every one. files are paths aos's write_file creates (CANDIDATE.json, the supervisor's
+    notes): only their directory must exist."""
     problems = []
     for agent in spec.get("agents", []):
         for key in ("capabilities", "delegable"):
@@ -352,7 +362,7 @@ def main(argv=None) -> int:
                                 "__GPU_UUID__": a.gpu})
             spec = json.loads(text)
             problems = unconfinable(spec, os.path.join(a.round_dir, "state")) + missing_write_paths(
-                spec, files=(CANDIDATE_JSON.replace("__ROUND_DIR__", a.round_dir),))
+                spec, files=tuple(f.replace("__ROUND_DIR__", a.round_dir) for f in WRITTEN_FILES))
             if problems:
                 raise ValueError("aos on Linux would refuse every run of this round:\n  " + "\n  ".join(problems))
     except (ValueError, OSError) as e:

@@ -58,9 +58,15 @@ if play.get("record", True):  # aos's own record of the run: its root's exit and
     os.makedirs(os.path.join(store, "payloads"))
     summary = {"exit_status": {"code": code, "reason": "fake"}, "verification": {
         "verifier": "evaluator", "status": play.get("verdict", "pass" if code == 0 else "fail"), "reason": "fake",
+        "verifier_pid": "pid-000006",
         "verifier_exit": {"code": code, "reason": "the fake evaluator says no", "origin": "agent"}}}
     json.dump(summary, open(os.path.join(store, "payloads", "art-000001.json"), "w"))
-    json.dump({"art-000001": {"type": "workflow_summary"}}, open(os.path.join(store, "index.json"), "w"))
+    # The evaluator read the checkpoint the stub gate judges ("k") with read_artifact.
+    read = {"tool": "read_artifact", "output": {"artifact_id": "art-000002", "source": "ref", "source_sha256": "k"}}
+    json.dump(read, open(os.path.join(store, "payloads", "art-000003.json"), "w"))
+    json.dump({"art-000001": {"type": "workflow_summary"}, "art-000002": {"type": "published.model"},
+               "art-000003": {"type": "tool_result", "producer_pid": "pid-000006", "metadata": {"tool": "read_artifact"}}},
+              open(os.path.join(store, "index.json"), "w"))
 sys.exit(code)
 '''
 

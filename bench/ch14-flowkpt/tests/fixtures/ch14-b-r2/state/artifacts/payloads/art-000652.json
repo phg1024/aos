@@ -1,0 +1,12 @@
+{
+ "output": {
+  "artifact_id": "art-000621",
+  "offset": "0",
+  "source": "ref",
+  "source_path": "/r/02-1/workspace/runs/ft4/checkpoints/step_00001200.pt",
+  "source_sha256": "5933f2ccf9ff56ffdca40571f3f70f737b33862fb951fa99ccff1dfb8c7e211d",
+  "total_bytes": "200"
+ },
+ "summary": "read artifact",
+ "tool": "read_artifact"
+}
