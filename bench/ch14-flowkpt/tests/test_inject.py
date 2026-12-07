@@ -166,6 +166,65 @@ class InjectTest(unittest.TestCase):
         self.assertEqual(spent, 0.0)
         self.assertIsNone(done.poll())
 
+    def exit_json(self, rel, after_pid_s):
+        """rel's exit.json, its mtime after_pid_s from its trainrun.pid's (negative: an earlier run's)."""
+        d = os.path.join(self.r, "workspace", rel)
+        path = os.path.join(d, "exit.json")
+        with open(path, "w") as f:
+            json.dump({"status": "failed", "seconds": 1.0}, f)
+        t = os.stat(os.path.join(d, "trainrun.pid")).st_mtime_ns + int(after_pid_s * 1e9)
+        os.utime(path, ns=(t, t))
+
+    def test_a_reused_run_directory_is_seen_killed_and_counted(self):
+        # Eval, ch14-b2x: trainrun leaves an earlier run's exit.json when a run directory is reused.
+        p = self.run_dir("runs/re", age=500)
+        self.exit_json("runs/re", after_pid_s=-60)
+        spent, runs = self.observe(self.r, time.time())
+        self.assertEqual([r.rel for r in runs], ["runs/re"])
+        self.assertAlmostEqual(spent, 500, delta=2)
+        self.spend(1400)
+        rec = self.watch(stop_after=20)
+        self.assertEqual((rec["injected"], rec["trigger"], rec["run"], rec["pgid"]), ("yes", "round_spend", "runs/re", p.pid))
+        self.assertGreaterEqual(rec["round_spent_s"], 1900)
+        self.assertEqual(p.wait(timeout=5), -signal.SIGKILL)
+        # By age alone too.
+        q = self.run_dir("runs/re2", age=500)
+        self.exit_json("runs/re2", after_pid_s=-1)
+        trigger, run = inject.decide(0.0, self.observe(self.r, time.time())[1], self.s)
+        self.assertEqual((trigger, run.pid), ("run_age", q.pid))
+
+    def test_an_exit_json_as_new_as_the_pid_file_is_an_ended_run(self):
+        for rel, after in (("runs/later", 5), ("runs/same", 0)):
+            self.run_dir(rel, age=1000)
+            self.exit_json(rel, after_pid_s=after)
+        self.spend(2000)
+        spent, runs = self.observe(self.r, time.time())
+        self.assertEqual((runs, spent), ([], 2000.0))
+        self.assertIsNone(self.decide())
+
+    def test_b2y_settings_kill_at_120_s_with_a_checkpoint(self):
+        s = inject.settings(self.settings_file(min_age_s=120, max_age_s=120))
+        self.assertEqual((s["min_age_s"], s["max_age_s"]), (120.0, 120.0), "min = max is accepted")
+        self.s = s
+        for timeout in (60, 240, 600, 3000, None):
+            with self.subTest(timeout=timeout):
+                p = self.run_dir(f"runs/t{timeout}", age=118, timeout=timeout)
+                pid_file = os.path.join(self.r, "workspace", f"runs/t{timeout}", "trainrun.pid")
+                self.assertIsNone(self.decide(), "younger than 120 s")
+                t = time.time() - 120
+                os.utime(pid_file, (t, t))
+                trigger, run = self.decide()
+                self.assertEqual((trigger, run.pid, run.kill_age(s)), ("run_age", p.pid, 120.0))
+                p.kill()
+                p.wait()
+        # A first checkpoint after 120 s: killed at the first poll that sees it.
+        late = self.run_dir("runs/late", age=300, checkpoint=False)
+        self.assertIsNone(self.decide())
+        self.checkpoint("runs/late")
+        rec = self.watch(stop_after=1)
+        self.assertEqual((rec["injected"], rec["trigger"], rec["run"], rec["kill_age_s"]), ("yes", "run_age", "runs/late", 120.0))
+        self.assertEqual(late.wait(timeout=5), -signal.SIGKILL)
+
     def test_the_round_spend_counts_live_runs_as_the_campaigns_injector_does(self):
         self.spend(100)
         with open(os.path.join(self.r, "budget", "gpu.jsonl"), "a") as f:

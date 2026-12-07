@@ -12,9 +12,13 @@ Why a second injector (Book, after ch14-b2): the campaign's own (mode "fraction"
 only when a trainrun is alive as the round's GPU spend reaches fault_fraction x the round's budget. Arm B's
 rounds in ch14-b2 never spent that much (at most 1521 of 3600 s), so it never fired there.
 
-**What it watches.** Every R/workspace/**/trainrun.pid whose run has no exit.json and whose group is alive, as the
-campaign's injector does. A run's age is the seconds since its trainrun.pid was written: trainrun writes it as
-its command starts. The round's spend is the budget files' total plus every live run's age, as before.
+**What it watches.** Every R/workspace/**/trainrun.pid whose group is alive and whose run has not ended: no
+exit.json beside it, or one older than the trainrun.pid. trainrun writes trainrun.pid as its command starts and
+exit.json as it ends, and does not remove an old exit.json when a run directory is reused (Eval, after ch14-b2x:
+r3-eval9000 ran twice), so the second run of a reused directory is live with the first run's exit.json beside it.
+exit.json records no pid, so the test is the two files' mtimes; an exit.json as new as the trainrun.pid is an
+ended run. The campaign's injector skips any directory with an exit.json. A run's age is the seconds since its
+trainrun.pid was written. The round's spend is the budget files' total plus every live run's age, as before.
 
 **Which runs it may kill: training runs with a checkpoint.** A run is a training run unless it is under
 R/workspace/eval (arm B's evaluator) or its command names evaluate.py or predict.py. It is killed only once its
@@ -149,14 +153,24 @@ class Run:
         return not self.not_training and bool(self.checkpoints)
 
 
+def ended(pid_file: str) -> bool:
+    """Whether the run of pid_file has ended: its exit.json is at least as new as pid_file. An exit.json older than
+    pid_file is an earlier run's, in a reused run directory."""
+    try:
+        exit_mtime = os.stat(os.path.join(os.path.dirname(pid_file), "exit.json")).st_mtime_ns
+    except FileNotFoundError:
+        return False
+    return exit_mtime >= os.stat(pid_file).st_mtime_ns
+
+
 def observe(round_dir: str, now: float, cmdline=proc_cmdline, parent=proc_parent, is_alive=alive) -> tuple:
     """(the round's spend, the live runs, oldest first)."""
     ws = os.path.join(round_dir, "workspace")
     runs = []
     for p in glob.glob(os.path.join(ws, "**", "trainrun.pid"), recursive=True):
-        if os.path.exists(os.path.join(os.path.dirname(p), "exit.json")):
-            continue
         try:
+            if ended(p):
+                continue
             with open(p) as f:
                 rec = json.load(f)
             if not is_alive(int(rec["pgid"])):
