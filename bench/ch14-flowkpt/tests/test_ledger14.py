@@ -289,23 +289,32 @@ class LedgerTest(unittest.TestCase):
         why = "the candidate is not what the evaluator verified: its checkpoint {} is not one the evaluator read with read_artifact"
         r = os.path.join(self.dir, "bound")
         aosrecord.write(r, 0, aosrecord.PASS, verified=("k", "f" * 64))
+        read = sorted(["k", "f" * 64])
         for sha, status, verified in (("k", "passed", True), ("F" * 64, "passed", True), (None, "passed", None),
                                       ("other", "refused", False), ("0123456789abcdef", "refused", False)):
             with self.subTest(sha=sha):
                 got = ledger.aos_outcome(r, 0, "B", sha)
                 self.assertEqual((got["status"], got["candidate_verified"], got["verdict"]), (status, verified, "pass"))
                 self.assertEqual(got["reason"], why.format(str(sha)[:12]) if status == "refused" else "")
+                self.assertEqual(got.get("verified_checkpoints"), None if sha is None else read)
+        self.assertEqual(ledger.aos_outcome(r, 0, "B", "")["reason"],
+                         "the candidate is not what the evaluator verified: the gate named no checkpoint")
         self.assertEqual(ledger.aos_outcome(r, 0, "A", "other")["status"], "ran", "arm A: the gate decides")
-        # Not a read by the verifier: another role's read of the same model, a read of something not a model,
+        # Book: an empty set never accepts. The verifier passed having read no model; or what it read was not a
+        # registered checkpoint it read: another role's read of the same model, a read of something not a model,
         # a model typed in rather than read from a file.
-        for name, add in (("theirs", lambda d: aosrecord.read_model(d, "k", reader="pid-000002")),
+        none = "the candidate is not what the evaluator verified: the evaluator read no registered checkpoint with read_artifact"
+        for name, add in (("no read", lambda d: None),
+                          ("theirs", lambda d: aosrecord.read_model(d, "k", reader="pid-000002")),
                           ("report", lambda d: aosrecord.read_model(d, "k", kind="published.report")),
                           ("typed", lambda d: aosrecord.read_model(d, "k", source="typed"))):
             with self.subTest(name):
                 d = os.path.join(self.dir, name)
                 add(d)
                 aosrecord.write(d, 0, aosrecord.PASS)
-                self.assertEqual(ledger.aos_outcome(d, 0, "B", "k")["reason"], why.format("k"))
+                for sha in ("k", ""):
+                    got = ledger.aos_outcome(d, 0, "B", sha)
+                    self.assertEqual((got["status"], got["reason"], got["verified_checkpoints"]), ("refused", none, []))
         # A read whose payload is not what the index hashed: no readable record of what the evaluator read.
         d = os.path.join(self.dir, "tampered-read")
         rid = aosrecord.read_model(d, "k")
@@ -337,9 +346,12 @@ class LedgerTest(unittest.TestCase):
                              (status, True, status == "accepted", "pass"))
             self.assertEqual(e["reason"], why.format(sha) if status == "refused" else "")
             self.assertEqual(e["new_best"], status == "accepted")
+            self.assertEqual(e["verified_checkpoints"], read)
         ledger.main(["md", self.c])
         with open(os.path.join(self.c, "ledger.md")) as f:
-            self.assertIn(why.format("other"), f.read())
+            md = f.read()
+        self.assertIn(why.format("other"), md)
+        self.assertNotIn("f" * 64, md, "ledger.md shows the reason, not the verified list")
 
     def test_ch14_b_round_2_replayed(self):
         """ch14-b round 2's real record, trimmed (tests/fixtures/ch14-b-r2: the workflow_summary and every
@@ -379,7 +391,7 @@ class LedgerTest(unittest.TestCase):
         with open(os.path.join(d, "state", "artifacts", "index.json"), "w") as f:
             json.dump(index, f)
         got = ledger.aos_outcome(d, 0, "B", gate["checkpoint_sha256"])
-        self.assertEqual((got["status"], got["candidate_verified"]), ("passed", True))
+        self.assertEqual((got["status"], got["candidate_verified"], got["verified_checkpoints"]), ("passed", True, sorted(verified)))
         got = ledger.aos_outcome(d, 0, "B", "0" * 64)
         self.assertEqual((got["status"], got["candidate_verified"]), ("refused", False))
         self.assertTrue(got["reason"].startswith("the candidate is not what the evaluator verified"))

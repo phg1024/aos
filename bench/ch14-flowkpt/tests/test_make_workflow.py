@@ -123,6 +123,7 @@ class WorkflowTest(unittest.TestCase):
         for f in mw.PLAN_FILES:
             self.assertIn(f, b["supervisor"]["system_prompt"])
         self.assertNotIn("Write your plan in", b["supervisor"]["system_prompt"])
+        self.assertIn(f"These three are the only files you may write in {mw.WS}/plan/", b["supervisor"]["system_prompt"])
         self.assertIn("covers only the checkpoints the evaluator read with read_artifact", b["supervisor"]["system_prompt"])
         self.assertIn("read_artifact the candidate's own artifact", b["evaluator"]["system_prompt"])
         a = mw.template("A", 1800, 3600)["agents"][0]

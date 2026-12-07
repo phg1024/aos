@@ -24,7 +24,7 @@
    "checkpoint": "art-000905",
    "code": 0,
    "origin": "agent",
-   "reason": "VERDICT: PASS. Verified candidate runs/ft2/checkpoints/step_00001200.pt (sha256 145cb65af0922d4afcfda40df3c955140f21c0b4a730684e865513911b8e3b0e) on the FULL validation split. (1) Identity: latest published.model from trainer is art-000384, read to its end in this process via read_artifact; source_path matches CANDIDATE.json and hash check ok (on-disk re-hash matched). (2) Scoring via trainrun (eval/runs/val_full): status ok, exit 0, 160.0s, peak 1242 MiB, no memcap; manifest val.json (sha256 b8a33beb...b6b0), fp32, seed 0, n=9766 (full split, not a subset). (3) Results, NME / failure(NME>0.08): all 9766 -> 0.035834 / 0.002662 (AUC 0.552572); 300vw/val 9418 -> 0.035251 / 0.000956; 300w/helen_train 239 -> 0.050640 / 0.033473; 300w/lfpw_train 78 -> 0.052031 / 0.089744; 300w/afw 31 -> 0.057747 / 0.064516. All 9766 per-item predictions finite (eval/per_item_val.json). Full-split 0.035834 is consistent with the 1000-item monitor 0.035570/0.001 vs starting best 0.045742/0.019, so the gain is not a subset artefact. (4) predict.py contract smoke test through trainrun (eval/runs/smoke_predict): PASS - wrote smoke.npy float32 (8,68,2), all finite, in-bounds, nothing outside OUT. GPU used by evaluator ~200s, within the 1200s cap. Full details in /r/02-1/workspace/eval/REPORT.md; machine-readable numbers in eval/scores_val_full.json and eval/runs/val_full/exit.json.",
+   "reason": "[the evaluator's own exit reason, left out of the fixture: it holds scores]",
    "retryable": false
   },
   "verifier_pid": "pid-000005",

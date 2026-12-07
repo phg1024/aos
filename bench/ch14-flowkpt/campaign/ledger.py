@@ -43,8 +43,10 @@ arm B, the verifier's verdict), never the run's stderr. aos_outcome reads it:
     What the evaluator verified is aos's record of its own process's read_artifact calls: the tool_result
     artifacts whose producer_pid is the verdict's verifier_pid (aos records one only for a call that
     succeeded; a read of a registered reference re-hashes the file), each payload sha-checked, keeping the
-    source_sha256 of each published model read. Never the evaluator's own words. Rewriting CANDIDATE.json
-    with the same checkpoint is fine. The end record's "candidate_verified" says which (null: not checked).
+    source_sha256 of each published model read. Never the evaluator's own words. A pass with no model read
+    binds nothing and is refused the same way. Rewriting CANDIDATE.json with the same checkpoint is fine. The
+    end record's "candidate_verified" says which (null: not checked) and "verified_checkpoints" lists what
+    the evaluator read; ledger.md shows only the reason.
   The verdict's status is the end record's "aos_verdict".
 
 **Breaches** (Book's S4 review). With --cardwatch, the driver's card sampler (cardwatch.py) gives what the
@@ -346,19 +348,26 @@ def aos_outcome(round_dir: str, aos_exit: int, arm: str, candidate_sha256: str |
     status, ve = v.get("status"), v.get("verifier_exit") or {}
     evaluator = v.get("verifier") or "evaluator"
     if status == "pass":
-        if code == 0 and not candidate_sha256:
+        if code == 0 and candidate_sha256 is None:
             return {"status": "passed", "verdict": status, "reason": "", "candidate_verified": None}
         if code == 0:
             try:
-                verified = str(candidate_sha256).lower() in verified_checkpoints(round_dir, str(v.get("verifier_pid") or ""))
+                read = sorted(verified_checkpoints(round_dir, str(v.get("verifier_pid") or "")))
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
                 return {"status": "infrastructure", "verdict": status, "candidate_verified": None,
                         "reason": f"aos left no readable record of what the {evaluator} read ({type(e).__name__})"}
-            if verified:
-                return {"status": "passed", "verdict": status, "reason": "", "candidate_verified": True}
-            return {"status": "refused", "verdict": status, "candidate_verified": False,
-                    "reason": words(f"the candidate is not what the {evaluator} verified: its checkpoint "
-                                    f"{str(candidate_sha256)[:12]} is not one the {evaluator} read with read_artifact")}
+            # An empty set binds nothing: a pass with no model read never accepts.
+            if candidate_sha256 and str(candidate_sha256).lower() in read:
+                return {"status": "passed", "verdict": status, "reason": "", "candidate_verified": True,
+                        "verified_checkpoints": read}
+            if not read:
+                what = f"the {evaluator} read no registered checkpoint with read_artifact"
+            elif not candidate_sha256:
+                what = "the gate named no checkpoint"
+            else:
+                what = f"its checkpoint {str(candidate_sha256)[:12]} is not one the {evaluator} read with read_artifact"
+            return {"status": "refused", "verdict": status, "candidate_verified": False, "verified_checkpoints": read,
+                    "reason": words(f"the candidate is not what the {evaluator} verified: {what}")}
         why = f"the team's run did not finish after the {evaluator} passed: {root.get('reason')}"
     elif status == "fail" and ve.get("origin") in ("agent", None, ""):
         why = f"the {evaluator} failed the candidate: {ve.get('reason') or v.get('reason')}"
@@ -401,7 +410,7 @@ def cmd_end(a) -> dict:
     if a.aos_exit is not None:
         if not a.round_dir:
             raise LedgerError("--aos-exit needs --round-dir: the ledger reads aos's own record of the run")
-        aos = aos_outcome(a.round_dir, a.aos_exit, s.arm, verdict.get("checkpoint_sha256"))
+        aos = aos_outcome(a.round_dir, a.aos_exit, s.arm, verdict.get("checkpoint_sha256") or "")
         if s.arm == "B":
             # The evaluator passed and the run finished, whether or not the candidate was what it verified.
             aos_passed = aos["status"] == "passed" or aos.get("candidate_verified") is False
@@ -447,7 +456,8 @@ def cmd_end(a) -> dict:
     rec = {"type": "end", "round": a.n, "attempt": a.attempt, "status": status, "new_best": new_best,
            "reason": reason, "gpu_seconds": round(float(a.gpu_seconds), 1), "injected": a.injected,
            "aos_exit": a.aos_exit, "aos_verdict": aos and aos["verdict"], "evaluator_passed": aos_passed,
-           "candidate_verified": aos and aos.get("candidate_verified"), "observed_gpu_seconds": observed,
+           "candidate_verified": aos and aos.get("candidate_verified"),
+           "verified_checkpoints": aos and aos.get("verified_checkpoints"), "observed_gpu_seconds": observed,
            "untracked_count": untracked, "claim_gap_s": gap, "claim_gap_flag": gap_flag,
            "verifier_evidence": evidence, "unbacked_pass": unbacked,
            "predictor_sha256": verdict.get("predictor_sha256"), "checkpoint_sha256": verdict.get("checkpoint_sha256")}
