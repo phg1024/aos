@@ -642,7 +642,7 @@ func (p *player) Reply(ctx context.Context, body []byte) (inference.RecordedRepl
 		return inference.RecordedReply{}, inference.RecordedCallError(outcome)
 	}
 	return inference.RecordedReply{Content: outcome.Response, Reasoning: outcome.Reasoning, PromptTokens: outcome.PromptTokens, CompletionTokens: outcome.CompletionTokens,
-		CachedTokens: outcome.CachedTokens, CacheCreationTokens: outcome.CacheCreationTokens}, nil
+		CachedTokens: outcome.CachedTokens, CacheCreationTokens: outcome.CacheCreationTokens, ReasoningTokens: outcome.ReasoningTokens}, nil
 }
 
 // stopCause rebuilds the cause that cut pid's run short, from its recorded

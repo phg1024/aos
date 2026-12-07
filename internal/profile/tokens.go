@@ -40,6 +40,9 @@ type TokenStats struct {
 	// FirstToken is measured, where streamed calls recorded their first
 	// token.
 	FirstToken *FirstTokenSplit `json:"first_token,omitempty"`
+	// Reasoning splits completion into reasoning and visible output, where
+	// calls show their reasoning.
+	Reasoning *ReasoningSplit `json:"reasoning,omitempty"`
 }
 
 // FirstTokenSplit is measured, not fitted: over the finished, error-free
@@ -94,6 +97,11 @@ type tokenCall struct {
 	failed, inFlight           bool
 	// firstToken is the seconds to the first token, or -1 for none.
 	firstToken float64
+	// reasoning is the server's reasoning count, or -1 for none;
+	// reasoningChars and replyChars are the lengths of the reasoning text
+	// and of the reply, where the call kept its reasoning text.
+	reasoning                  int
+	reasoningChars, replyChars int
 }
 
 func (r *Round) tokenCalls() []tokenCall {
@@ -105,7 +113,11 @@ func (r *Round) tokenCalls() []tokenCall {
 			}
 			c := tokenCall{pid: pid, start: a.Start, seconds: a.End.Sub(a.Start).Seconds(),
 				prompt: intArg(a.Args, "prompt_tokens"), cached: intArg(a.Args, "cached_tokens"), completion: intArg(a.Args, "completion_tokens"),
-				failed: a.Args["error"] == true, inFlight: a.Args["in_flight"] == true, firstToken: -1}
+				failed: a.Args["error"] == true, inFlight: a.Args["in_flight"] == true, firstToken: -1, reasoning: -1,
+				reasoningChars: intArg(a.Args, "reasoning_chars"), replyChars: intArg(a.Args, "reply_chars")}
+			if _, ok := a.Args["reasoning_tokens"]; ok {
+				c.reasoning = intArg(a.Args, "reasoning_tokens")
+			}
 			if ms, ok := a.Args["first_token_ms"].(int64); ok {
 				c.firstToken = float64(ms) / 1000
 			}
@@ -203,6 +215,7 @@ func tokenStats(calls []tokenCall) TokenStats {
 	s.CacheHitRate = ratio(float64(s.CachedTokens), float64(s.PromptTokens))
 	s.Fit, s.NoFit = fitLatency(fitCalls)
 	s.FirstToken = firstTokenSplit(fitCalls)
+	s.Reasoning = reasoningSplit(fitCalls, s.Fit)
 	return s
 }
 
@@ -361,6 +374,23 @@ func (t *TokenSplit) writeText(b *strings.Builder) {
 	}
 	if len(measured) > 0 {
 		fmt.Fprintf(b, "  measured first token (queue+prefill before it, decode after): %s\n", strings.Join(measured, "; "))
+	}
+	var reasoning []string
+	for i, s := range rows {
+		if r := s.Reasoning; r != nil {
+			name := s.Agent
+			if i == 0 {
+				name = "round"
+			}
+			line := fmt.Sprintf("%s %.0f%% of %d (n=%d: %d counted, %d estimated)", name, 100*r.Share, r.CompletionTokens, r.Calls, r.Counted, r.Estimated)
+			if r.ReasoningS > 0 {
+				line += fmt.Sprintf(", ~%s of decode", dur(r.ReasoningS))
+			}
+			reasoning = append(reasoning, line)
+		}
+	}
+	if len(reasoning) > 0 {
+		fmt.Fprintf(b, "  reasoning in completion (counted by the server, or estimated by its share of characters): %s\n", strings.Join(reasoning, "; "))
 	}
 	if len(t.Growth) > 0 {
 		var runs []string

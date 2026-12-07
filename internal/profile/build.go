@@ -416,6 +416,9 @@ func (r *Round) addModelCalls(rec *Records) {
 		if len(c.ServerTiming) > 0 {
 			args["server_timing"] = c.ServerTiming
 		}
+		if c.Phase != "start" {
+			reasoningArgs(args, c)
+		}
 		switch c.Phase {
 		case "outcome":
 			start, ok := starts[c.Start]

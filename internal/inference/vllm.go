@@ -50,6 +50,9 @@ type RecordedReply struct {
 	CompletionTokens    int
 	CachedTokens        int
 	CacheCreationTokens int
+	// ReasoningTokens is the recorded reasoning count, nil where the record
+	// has none.
+	ReasoningTokens *int
 }
 
 type VLLMBackend struct {
@@ -148,6 +151,13 @@ type responseUsage struct {
 	PromptTokensDetails *struct {
 		CachedTokens int `json:"cached_tokens"`
 	} `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *completionDetails `json:"completion_tokens_details,omitempty"`
+}
+
+// completionDetails is the split of completion tokens an OpenAI-compatible
+// server may send; ReasoningTokens is nil where it sends no count.
+type completionDetails struct {
+	ReasoningTokens *int `json:"reasoning_tokens,omitempty"`
 }
 
 type chatMessage struct {
@@ -307,6 +317,9 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 			return chatReply{text: reply.Content}, err
 		}
 		recorded := &responseUsage{PromptTokens: reply.PromptTokens, CompletionTokens: reply.CompletionTokens}
+		if reply.ReasoningTokens != nil {
+			recorded.CompletionTokensDetails = &completionDetails{ReasoningTokens: reply.ReasoningTokens}
+		}
 		if reply.CachedTokens > 0 {
 			recorded.PromptTokensDetails = &struct {
 				CachedTokens int `json:"cached_tokens"`

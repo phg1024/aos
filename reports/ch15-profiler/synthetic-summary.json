@@ -425,6 +425,14 @@
     "prefill_share": -0.051,
     "decode_share": 0.252,
     "caveat": "a negative coefficient: the calls do not follow this model, so the split is not meaningful"
+   },
+   "reasoning": {
+    "calls": 15,
+    "counted": 8,
+    "estimated": 7,
+    "completion_tokens": 5180,
+    "reasoning_tokens": 3525,
+    "reasoning_share": 0.681
    }
   },
   "by_agent": [
@@ -440,7 +448,15 @@
     "cached_tokens": 0,
     "completion_tokens": 1630,
     "cache_hit_rate": 0,
-    "no_fit": "5 finished calls; a fit needs 8"
+    "no_fit": "5 finished calls; a fit needs 8",
+    "reasoning": {
+     "calls": 5,
+     "counted": 4,
+     "estimated": 1,
+     "completion_tokens": 1630,
+     "reasoning_tokens": 1035,
+     "reasoning_share": 0.635
+    }
    },
    {
     "agent": "trainer",
@@ -454,7 +470,15 @@
     "cached_tokens": 0,
     "completion_tokens": 2450,
     "cache_hit_rate": 0,
-    "no_fit": "7 finished calls; a fit needs 8"
+    "no_fit": "7 finished calls; a fit needs 8",
+    "reasoning": {
+     "calls": 7,
+     "counted": 3,
+     "estimated": 4,
+     "completion_tokens": 2450,
+     "reasoning_tokens": 1710,
+     "reasoning_share": 0.698
+    }
    },
    {
     "agent": "evaluator",
@@ -468,7 +492,15 @@
     "cached_tokens": 0,
     "completion_tokens": 1100,
     "cache_hit_rate": 0,
-    "no_fit": "3 finished calls; a fit needs 8"
+    "no_fit": "3 finished calls; a fit needs 8",
+    "reasoning": {
+     "calls": 3,
+     "counted": 1,
+     "estimated": 2,
+     "completion_tokens": 1100,
+     "reasoning_tokens": 780,
+     "reasoning_share": 0.709
+    }
    }
   ],
   "prompt_growth": [

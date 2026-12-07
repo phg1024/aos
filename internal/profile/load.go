@@ -189,6 +189,14 @@ type CallRecord struct {
 	FirstTokenMS *int64            `json:"first_token_ms,omitempty"`
 	ServerTiming map[string]string `json:"server_timing,omitempty"`
 	Error        string            `json:"error,omitempty"`
+	// ReasoningTokens is the server's count of reasoning in completion,
+	// where it sends one; ledgers from before the calls ledger read it
+	// have none.
+	ReasoningTokens *int `json:"reasoning_tokens,omitempty"`
+	// Response and Reasoning are the reply and the thinking kept apart
+	// from it (since fcbe014); the profile keeps only their lengths.
+	Response  string `json:"response,omitempty"`
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 // RunTiming is a run call's own split of its time (tools.RunTiming),

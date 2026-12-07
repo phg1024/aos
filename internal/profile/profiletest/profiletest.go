@@ -127,6 +127,14 @@ func (b *Builder) FirstToken(ms int64) {
 	last.ServerTiming = map[string]string{"Server-Timing": "prefill;dur=1"}
 }
 
+// Reasoning gives the last call's outcome what it showed of its
+// reasoning: the server's count (nil for none), the reasoning text kept
+// apart, and the reply.
+func (b *Builder) Reasoning(tokens *int, reasoning, response string) {
+	last := &b.Calls[len(b.Calls)-1]
+	last.ReasoningTokens, last.Reasoning, last.Response = tokens, reasoning, response
+}
+
 // ModelError records a failed call; with retry > 0, the runtime's
 // backend.retry event and its delay follow it.
 func (b *Builder) ModelError(pid string, from, to float64, retry time.Duration) {

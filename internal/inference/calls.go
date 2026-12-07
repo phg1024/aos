@@ -81,6 +81,10 @@ type CallRecord struct {
 	PromptTokens     int     `json:"prompt_tokens"`
 	CachedTokens     int     `json:"cached_tokens"`
 	CompletionTokens int     `json:"completion_tokens"`
+	// ReasoningTokens is the part of CompletionTokens the server counts as
+	// reasoning (usage.completion_tokens_details.reasoning_tokens), where it
+	// sends one; absent, nothing says how completion splits.
+	ReasoningTokens *int `json:"reasoning_tokens,omitempty"`
 	// CacheCreationTokens are prompt tokens written to the cache, where the
 	// server reports them (Anthropic); they are part of PromptTokens.
 	CacheCreationTokens int   `json:"cache_creation_tokens,omitempty"`
@@ -246,6 +250,10 @@ func (b *VLLMBackend) recordOutcome(pending pendingCall, model string, usage *re
 		if usage.PromptTokensDetails != nil {
 			counts.cached = usage.PromptTokensDetails.CachedTokens
 		}
+		if usage.CompletionTokensDetails != nil && usage.CompletionTokensDetails.ReasoningTokens != nil {
+			reasoning := *usage.CompletionTokensDetails.ReasoningTokens
+			counts.reasoning = &reasoning
+		}
 	}
 	b.calls.outcome(pending, b.baseURL, model, counts, time.Since(started), reply.timing.since(started), reply.text, reply.reasoning, callErr)
 }
@@ -299,6 +307,8 @@ func (t replyTiming) since(started time.Time) callTiming {
 // terms: prompt includes cached and cacheWrite.
 type callUsage struct {
 	prompt, completion, cached, cacheWrite int
+	// reasoning is the server's reasoning count, nil where it sent none.
+	reasoning *int
 }
 
 // start writes a call's start line: payload is the exact body, messages
@@ -369,6 +379,7 @@ func (recorder *callRecorder) outcome(pending pendingCall, backend, model string
 		Model:               model,
 		PromptTokens:        usage.prompt,
 		CompletionTokens:    usage.completion,
+		ReasoningTokens:     usage.reasoning,
 		CachedTokens:        usage.cached,
 		CacheCreationTokens: usage.cacheWrite,
 		LatencyMS:           latency.Milliseconds(),
