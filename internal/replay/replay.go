@@ -98,6 +98,9 @@ type Report struct {
 	// LegacyDurationArgs means the record predates tools.DurationArg, and it replayed
 	// with the older prompt and acquire_lease's older reading of ttl.
 	LegacyDurationArgs bool `json:"legacy_duration_args,omitempty"`
+	// LegacyReadPaging means the record predates read_file's pages, and it
+	// replayed with the prompt that named path alone.
+	LegacyReadPaging bool `json:"legacy_read_paging,omitempty"`
 	// LegacyReplyChecks means the record predates reply_checks, and its replies
 	// were read as they were then.
 	LegacyReplyChecks bool `json:"legacy_reply_checks,omitempty"`
@@ -383,6 +386,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			NoBusBounds:       started.Data[agentflow.BusBoundsField] == "",
 			NoPublishSource:   started.Data[agentflow.PublishSourceField] == "",
 			NoDurationArgs:    started.Data[agentflow.DurationArgsField] == "",
+			NoReadPaging:      started.Data[agentflow.ReadPagingField] == "",
 			NoDelegateHandles: started.Data[agentflow.DelegateHandlesField] == "",
 			NoDelegateAttach:  started.Data[agentflow.DelegateAttachField] == "",
 			NoReplyChecks:     started.Data[agentflow.ReplyChecksField] == "",
@@ -422,6 +426,8 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	report.LegacyPublishSource = engine.NoPublishSource
 	engine.NoDurationArgs = started.Data[agentflow.DurationArgsField] == ""
 	report.LegacyDurationArgs = engine.NoDurationArgs
+	engine.NoReadPaging = started.Data[agentflow.ReadPagingField] == ""
+	report.LegacyReadPaging = engine.NoReadPaging
 	engine.NoDelegateHandles = started.Data[agentflow.DelegateHandlesField] == ""
 	report.LegacyDelegateHandles = engine.NoDelegateHandles
 	// Before delegate_attach a reply's artifacts were read in one place only.

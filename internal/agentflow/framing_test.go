@@ -109,18 +109,18 @@ func TestSystemPromptSaysHowToolsReadADuration(t *testing.T) {
 		"web_search(query, timeout?) (timeout: whole seconds, or a Go duration such as 5m; default 30s)\n",
 		"web_fetch(url, offset?, timeout?) (timeout: whole seconds, or a Go duration such as 5m; default 60s)\n",
 		"acquire_lease(resource, ttl?) (ttl: whole seconds, or a Go duration such as 5m; default 10m)\n",
-		"read_file(path)\n",
+		"read_file(path, offset?, limit?) (offset, limit: bytes; a read returns at most 64 KiB, and one that stops before the end of the file gives next_offset, the offset to read on from)\n",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("lacks %q:\n%s", want, prompt)
 		}
 	}
 	for name, off := range map[string]PromptBackend{
-		"replaying":    {Workflow: spec, Agent: spec.Agents[0], NoDurationArgs: true},
+		"replaying":    {Workflow: spec, Agent: spec.Agents[0], NoDurationArgs: true, NoReadPaging: true},
 		"a frozen arm": {Workflow: spec, Agent: spec.Agents[0], Recall: runtime.RecallOff()},
 	} {
 		prompt = off.systemPrompt()
-		for _, want := range []string{"run(command, timeout?)\n", "web_search(query, timeout?)\n", "web_fetch(url, offset?, timeout?)\n", "acquire_lease(resource, ttl?)\n"} {
+		for _, want := range []string{"run(command, timeout?)\n", "web_search(query, timeout?)\n", "web_fetch(url, offset?, timeout?)\n", "acquire_lease(resource, ttl?)\n", "read_file(path)\n"} {
 			if !strings.Contains(prompt, want) {
 				t.Fatalf("%s lacks %q:\n%s", name, want, prompt)
 			}

@@ -60,6 +60,9 @@ type PromptBackend struct {
 	// NoDurationArgs leaves out how tools read a duration, for replaying a record
 	// made before tools.DurationArg.
 	NoDurationArgs bool
+	// NoReadPaging leaves read_file's offset and limit out of the prompt, for
+	// replaying a record made before read_file read in pages.
+	NoReadPaging bool
 	// NoDelegateHandles leaves handles at a delegation out of the prompt, for
 	// replaying a record made before them.
 	NoDelegateHandles bool
@@ -134,6 +137,12 @@ func (b PromptBackend) offersDelegateHandles() bool { return b.handles() && !b.N
 // frozen probe arm's prompt stays as it was, as it does for framing.
 func (b PromptBackend) describesDurations() bool {
 	return !b.NoDurationArgs && !b.Recall.NoPromptFraming
+}
+
+// describesReadPaging is whether the prompt offers read_file's pages. A frozen
+// probe arm's prompt stays as it was.
+func (b PromptBackend) describesReadPaging() bool {
+	return !b.NoReadPaging && !b.Recall.NoPromptFraming
 }
 
 // promptContent is a history message as the prompt shows it. Turns the
@@ -643,6 +652,8 @@ func (b PromptBackend) systemPrompt() string {
 			builder.WriteString("message_agent(to, body, artifacts?) (artifacts: comma-separated IDs of artifacts you may read, which the receiver may then read; an ID in the body grants nothing)")
 		} else if tool == "spawn_agent" && b.offersDelegateHandles() {
 			builder.WriteString("spawn_agent(agent_id, goal, artifacts?) (artifacts: as on a delegate action)")
+		} else if tool == "read_file" && b.describesReadPaging() {
+			builder.WriteString("read_file(path, offset?, limit?) (offset, limit: bytes; a read returns at most 64 KiB, and one that stops before the end of the file gives next_offset, the offset to read on from)")
 		} else if tool == "publish_artifact" && !b.NoPublishSource {
 			builder.WriteString(`publish_artifact(type, body | path | ref, parents?, lineage?) (body: text you type, stored as typed; path: a text file you may read, up to 1 MiB, stored byte for byte with its sha256; ref: a file you may read of any size or kind, such as a model checkpoint, recorded by path, size and sha256 and not copied, and a read of it fails if the file has changed since; a reader is told which it was; parents: comma-separated IDs of artifacts you may read that this one comes from; lineage: a JSON object of at most 20 strings, under keys of a-z, 0-9 and _, such as {"dataset":"art-000012","step":"1200"})`)
 		} else {

@@ -308,23 +308,22 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		if err := r.readDenied(path, req); err != nil {
 			return Result{}, err
 		}
+		offset, err := ByteArg(req.Args["offset"], 0, 0)
+		if err != nil {
+			return Result{}, fmt.Errorf("read_file offset must be a non-negative byte offset: %w", err)
+		}
+		limit, err := ByteArg(req.Args["limit"], MaxToolOutputBytes, 1)
+		if err != nil {
+			return Result{}, fmt.Errorf("read_file limit must be a positive number of bytes: %w", err)
+		}
 		contentBytes, err := os.ReadFile(path)
 		if err != nil {
 			return Result{}, err
 		}
-		content, truncated := capToolOutput(string(contentBytes), "use run with head, tail, sed -n, or a script to inspect the rest")
-		output := map[string]string{
-			"path":    path,
-			"content": content,
-		}
-		if truncated {
-			output["truncated"] = "true"
-			output["size_bytes"] = fmt.Sprintf("%d", len(contentBytes))
-		}
 		return Result{
 			Tool:    req.Tool,
 			Summary: "read file",
-			Output:  output,
+			Output:  readFilePage(path, string(contentBytes), offset, min(limit, MaxToolOutputBytes)),
 		}, nil
 	case "edit_file":
 		path, err := requiredPath(req)
@@ -740,6 +739,63 @@ func mountRoot(mounts []capability.Mount) string {
 		return "."
 	}
 	return filepath.Clean(mounts[0].HostPath)
+}
+
+// readFilePage is one page of a file read: at most limit bytes from
+// offset, both moved back to a rune's start (a page always holds at least
+// one rune). A whole file read from its start is path and content, as it
+// always was. A page that leaves bytes after it says how to read on,
+// in its content and in next_offset; any paged read reports offset and
+// size_bytes.
+func readFilePage(path, text string, offset, limit int) map[string]string {
+	offset = min(offset, len(text))
+	for offset > 0 && offset < len(text) && !utf8.RuneStart(text[offset]) {
+		offset--
+	}
+	end := len(text)
+	if limit < len(text)-offset {
+		end = offset + limit
+		for end > offset && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		if end == offset {
+			_, size := utf8.DecodeRuneInString(text[offset:])
+			end = offset + size
+		}
+	}
+	output := map[string]string{"path": path, "content": text[offset:end]}
+	if offset == 0 && end == len(text) {
+		return output
+	}
+	output["offset"] = strconv.Itoa(offset)
+	output["size_bytes"] = strconv.Itoa(len(text))
+	if end < len(text) {
+		output["truncated"] = "true"
+		output["next_offset"] = strconv.Itoa(end)
+		output["content"] += fmt.Sprintf("\n[truncated: showing bytes %d-%d of %d; call read_file again with offset=%d to continue]", offset, end, len(text), end)
+	}
+	return output
+}
+
+// ByteArg reads a byte count or offset argument: empty is fallback, and
+// anything but a whole number of at least least is an error. A number too
+// large to hold is the largest int.
+func ByteArg(raw string, fallback, least int) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
+		return int(^uint(0) >> 1), nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if n < least {
+		return 0, fmt.Errorf("got %d", n)
+	}
+	return n, nil
 }
 
 // capToolOutput truncates s to MaxToolOutputBytes on a UTF-8 boundary and

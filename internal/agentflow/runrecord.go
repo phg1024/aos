@@ -74,6 +74,11 @@ const (
 	// without it fell back to the default for a bare number or an unreadable value.
 	DurationArgsField = "duration_args"
 	DurationArgsV1    = "v1"
+	// ReadPagingField is the run.started field that says the prompt offers
+	// read_file's offset and limit: ReadPagingV1. Records without it read a
+	// file whole, cut at 64 KiB, and their prompt named path alone.
+	ReadPagingField = "read_paging"
+	ReadPagingV1    = "v1"
 	// DelegateHandlesField is the run.started field that says the prompt offers handles
 	// at a delegation: DelegateHandlesV1. Records without it never offered them.
 	DelegateHandlesField = "delegate_handles"
@@ -212,6 +217,9 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 	}
 	if !e.NoDurationArgs {
 		data[DurationArgsField] = DurationArgsV1
+	}
+	if !e.NoReadPaging {
+		data[ReadPagingField] = ReadPagingV1
 	}
 	if !e.NoDelegateHandles {
 		data[DelegateHandlesField] = DelegateHandlesV1

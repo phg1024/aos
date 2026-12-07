@@ -42,6 +42,8 @@ type StaticBackendFactory struct {
 	NoPublishSource bool
 	// NoDurationArgs is PromptBackend.NoDurationArgs for every backend.
 	NoDurationArgs bool
+	// NoReadPaging is PromptBackend.NoReadPaging for every backend.
+	NoReadPaging bool
 	// NoReplyChecks is PromptBackend.NoReplyChecks for every backend.
 	NoReplyChecks bool
 	// NoDelegateHandles is PromptBackend.NoDelegateHandles for every backend.
@@ -65,6 +67,7 @@ func (f StaticBackendFactory) BackendFor(agent AgentSpec, workflow WorkflowSpec)
 		NoBusBounds:       f.NoBusBounds,
 		NoPublishSource:   f.NoPublishSource,
 		NoDurationArgs:    f.NoDurationArgs,
+		NoReadPaging:      f.NoReadPaging,
 		NoDelegateHandles: f.NoDelegateHandles,
 		NoDelegateAttach:  f.NoDelegateAttach,
 		NoReplyChecks:     f.NoReplyChecks,
@@ -176,6 +179,10 @@ type Engine struct {
 	// NoDurationArgs is AgentRuntime.NoDurationArgs, for replaying a record made
 	// before tools.DurationArg. When it is off, run.started says so (duration_args).
 	NoDurationArgs bool
+	// NoReadPaging records a run whose prompt predates read_file's pages, for
+	// replaying one; the backends take it from their factory. When it is off,
+	// run.started says so (read_paging).
+	NoReadPaging bool
 	// NoDelegateHandles records a run with the prompt from before a delegation could
 	// carry handles, for replaying one. When it is off, run.started says so
 	// (delegate_handles). A delegation's handles need no switch of their own: replay

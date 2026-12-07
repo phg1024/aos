@@ -147,6 +147,8 @@ type options struct {
 	noPublishSource bool
 	// noDurationArgs records as AOS did before tools.DurationArg.
 	noDurationArgs bool
+	// noReadPaging records with the prompt from before read_file's pages.
+	noReadPaging bool
 	// noReplyChecks and noReplyCap record as AOS did before the reply checks
 	// and the reply cap.
 	noReplyChecks, noReplyCap bool
@@ -272,13 +274,14 @@ func recordRunIn(t *testing.T, root string, ctx context.Context, script func(str
 		t.Fatal(err)
 	}
 	engine := agentflow.Engine{Kernel: k, Artifacts: store, Bus: bus, Leases: leases, Tools: toolRuntime,
-		Factory:       agentflow.StaticBackendFactory{Completer: backend, Skills: skills.NewRegistry(nil), NoPublishSource: opts.noPublishSource, NoDurationArgs: opts.noDurationArgs, NoDelegateHandles: opts.noDelegateHandles, NoDelegateAttach: opts.noDelegateAttach, NoPeerFraming: opts.noFraming, NoBusBounds: opts.noBounds, NoReplyChecks: opts.noReplyChecks},
+		Factory:       agentflow.StaticBackendFactory{Completer: backend, Skills: skills.NewRegistry(nil), NoPublishSource: opts.noPublishSource, NoDurationArgs: opts.noDurationArgs, NoReadPaging: opts.noReadPaging, NoDelegateHandles: opts.noDelegateHandles, NoDelegateAttach: opts.noDelegateAttach, NoPeerFraming: opts.noFraming, NoBusBounds: opts.noBounds, NoReplyChecks: opts.noReplyChecks},
 		NoPeerFraming: opts.noFraming,
 		NoBusBounds:   opts.noBounds,
 
 		NoRedelegationClose: opts.noRedelegationClose,
 		NoPublishSource:     opts.noPublishSource,
 		NoDurationArgs:      opts.noDurationArgs,
+		NoReadPaging:        opts.noReadPaging,
 		NoReplyChecks:       opts.noReplyChecks,
 		NoReplyCap:          opts.noReplyCap,
 		NoSpecContract:      opts.noSpecContract,
@@ -1493,6 +1496,32 @@ func recordHolds(t *testing.T, dir, text string) bool {
 		t.Fatal(err)
 	}
 	return found
+}
+
+// A record from before read_file's pages replays with its older prompt; a
+// current one says read_paging and replays with the new prompt.
+func TestReplayOfARecordWithoutReadPaging(t *testing.T) {
+	script := func(workspace string) []step {
+		return []step{tool("read_file", map[string]any{"path": filepath.Join(workspace, "missing.txt")}), exit("done")}
+	}
+	opts := options{budget: capability.Budget{Seconds: 600}, noReadPaging: true}
+	legacy := recordAt(t, newRoot(t), context.Background(), script, opts)
+	if runStartedData(t, legacy)[agentflow.ReadPagingField] != "" || recordHolds(t, legacy, "read_file(path, offset?") {
+		t.Fatal("the legacy record should have no read_paging and the older prompt")
+	}
+	report := replayed(t, legacy, false)
+	if !report.Identical() || !report.LegacyReadPaging {
+		t.Fatalf("legacy report = %+v, %+v", report, report.Divergence)
+	}
+	opts.noReadPaging = false
+	current := recordAt(t, newRoot(t), context.Background(), script, opts)
+	if got := runStartedData(t, current)[agentflow.ReadPagingField]; got != agentflow.ReadPagingV1 || !recordHolds(t, current, "read_file(path, offset?, limit?)") {
+		t.Fatalf("read_paging = %q, or the current record lacks the new prompt", got)
+	}
+	report = replayed(t, current, false)
+	if !report.Identical() || report.LegacyReadPaging {
+		t.Fatalf("current report = %+v, %+v", report, report.Divergence)
+	}
 }
 
 // A record from before tools.DurationArg replays as it ran: the older prompt, and a
