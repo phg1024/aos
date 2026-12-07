@@ -114,6 +114,37 @@ func TestADelegateResultCarriesTheRuntimesRecordOfItsRuns(t *testing.T) {
 	}
 }
 
+// A run call the runtime suppressed as an unsuccessful repeat never ran, and adds neither to runs= nor to
+// abnormal.
+func TestASuppressedRepeatIsNotARun(t *testing.T) {
+	f := newRestartFixture(t)
+	coordinator := &script{replies: []func(runtime.GenerateRequest) runtime.GenerateResult{delegateStep("worker"), exitStep(0, false, "done")}}
+	worker := &script{replies: []func(runtime.GenerateRequest) runtime.GenerateResult{
+		runCommand("exit 9"), runCommand("exit 9"), exitStep(0, false, "all fine"),
+	}}
+	summary, _ := f.run(t, context.Background(), f.runsSpec(), scripts{"coordinator": coordinator, "worker": worker})
+	if summary.ExitStatus.Code != 0 {
+		t.Fatalf("exit %+v", summary.ExitStatus)
+	}
+	suppressed := 0
+	records, err := f.store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		if record.Type == "tool_error" && record.Metadata["tool"] == "run" && record.Metadata["intent"] == "" {
+			suppressed++
+		}
+	}
+	if suppressed != 1 || len(f.events(t, runtime.ToolStartedEvent)) != 1 {
+		t.Fatalf("want one call run and one suppressed: %d suppressed", suppressed)
+	}
+	told := delegateResults(coordinator)
+	if len(told) != 1 || !strings.Contains(told[0], ` runs=1 abnormal=1 abnormal_runs=[`) || strings.Contains(told[0], "suppressed") {
+		t.Fatalf("told %q", told)
+	}
+}
+
 // Before delegate_runs, a delegate_result is as it was, and run.started does not name the field.
 func TestNoDelegateRunsLeavesTheResultAsItWas(t *testing.T) {
 	f := newRestartFixture(t)

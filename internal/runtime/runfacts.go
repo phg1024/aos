@@ -136,7 +136,8 @@ func RunOutcome(store *artifact.Store, record artifact.Artifact, events map[stri
 
 // CollectRunFacts is RunFacts over the run calls of the processes in pids
 // whose outcome artifact is from on: from's sequence or later (from is an
-// ID artifact.Store.NextID gave before the calls).
+// ID artifact.Store.NextID gave before the calls). Only calls that started
+// count: a repeat the runtime suppressed has a tool_error and no intent.
 func CollectRunFacts(store *artifact.Store, k *kernel.Kernel, pids map[string]bool, from string) (*RunFacts, error) {
 	start, ok := artifactSequence(from)
 	if !ok {
@@ -149,7 +150,9 @@ func CollectRunFacts(store *artifact.Store, k *kernel.Kernel, pids map[string]bo
 	var outcomes []artifact.Artifact
 	for _, record := range records {
 		seq, ok := artifactSequence(record.ID)
-		if !ok || seq < start || record.Metadata["tool"] != "run" {
+		// A call with no intent never ran: the runtime suppressed it as a
+		// repeat before it started.
+		if !ok || seq < start || record.Metadata["tool"] != "run" || record.Metadata["intent"] == "" {
 			continue
 		}
 		switch record.Type {

@@ -98,6 +98,10 @@ func TestCollectedRunFacts(t *testing.T) {
 	if _, err := w.store.CreateJSON("tool_result", "p-1", ran("read_file", "9", nil), nil, map[string]string{"tool": "read_file"}); err != nil {
 		t.Fatal(err)
 	}
+	// A repeat the runtime suppressed never started: its tool_error has no intent.
+	if _, err := w.store.CreateJSON("tool_error", "p-1", map[string]string{"tool": "run", "error": "repeated unsuccessful tool call suppressed"}, nil, map[string]string{"tool": "run"}); err != nil {
+		t.Fatal(err)
+	}
 	long := strings.Repeat("x", 300) + "\nsecond line"
 	for i := 0; i < 10; i++ {
 		w.outcome(t, "p-2", "tool_result", "", ran(fmt.Sprintf("run %d %s", i, long), "9", nil))
