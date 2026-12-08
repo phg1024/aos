@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Ch 16 phase 1: model slot limiter (G2) and slot attribution (G10)</title>
+<style>
+body{font:15px/1.5 -apple-system,system-ui,sans-serif;max-width:1040px;margin:2em auto;padding:0 1em;color:#1d1d1f}
+h1{font-size:1.5em}h2{font-size:1.15em;margin-top:1.8em}
+code,pre{font:13px ui-monospace,Menlo,monospace}pre{background:#f6f6f6;padding:.8em;overflow:auto}
+table{border-collapse:collapse;margin:.6em 0}td,th{border-bottom:1px solid #ddd;padding:.25em .7em;text-align:left;vertical-align:top}
+.lbl{font-size:12px;fill:#333}.tick{font-size:11px;fill:#666}.key{margin-right:1.2em;white-space:nowrap}
+.sw{display:inline-block;width:12px;height:12px;border-radius:2px;vertical-align:-1px;margin-right:4px}
+</style></head><body>
+<h1>Ch 16 phase 1: the model slot limiter (G2) and slot attribution in the profiler (G10)</h1>
+<p>Design: <code>docs/design/ch16-migration.md</code> (580f8d9), sections 4 and 5. Built on the Mac; unit tests only. No node work and no model calls.</p>
+
+<h2>What changed</h2>
+<table>
+<tr><th>Piece</th><th>Where</th><th>What it does</th></tr>
+<tr><td>Slot limiter</td><td><code>internal/inference/slots.go</code></td><td><code>SlotLimiter</code>: N slots per backend. A call takes one before it is sent and gives it back when its reply is read or it fails. Waiters are admitted in arrival order. A waiter whose context ends leaves the queue holding no slot; if a slot was handed to it at that moment, it passes the slot on. A nil limiter admits every call at once.</td></tr>
+<tr><td>Switch</td><td><code>AOS_LLM_SLOTS</code> → <code>BackendConfig.Slots</code></td><td>Unset or not a positive integer: no limiter, and nothing new in any record. Both drivers (chat completions and Anthropic Messages) take it.</td></tr>
+<tr><td>Ledger, start line</td><td><code>CallRecord.QueuedMS</code>, <code>QueuedBehind</code></td><td><code>queued_ms</code>: the wait for a slot (0 when one was free). <code>queued_behind</code>: the seq of the call whose release let it in. The start line is now written once the call holds its slot, so its <code>time</code> is the send and <code>latency_ms</code> no longer contains a queue.</td></tr>
+<tr><td>Ledger, outcome line</td><td><code>CallRecord.Timings</code></td><td>llama.cpp's <code>timings</code> object (<code>prompt_n</code>, <code>prompt_ms</code>, <code>predicted_n</code>, <code>predicted_ms</code>), from a plain reply or the last streamed chunk. Recorded only with the limiter on. latency − prompt_ms − predicted_ms is the time outside the server's compute.</td></tr>
+<tr><td><code>run.started</code></td><td><code>cmd/aos/record.go</code></td><td><code>"slots": "N"</code> with the limiter set, for either driver; absent otherwise. (Fault arming joins it with G9.)</td></tr>
+<tr><td>Profiler class</td><td><code>internal/profile</code></td><td><code>waiting.model_slot</code>: the span <code>[time − queued_ms, time]</code> before a call's start line. It is in each process's classes, so each agent's model, slot-wait, tool and child-wait time is broken out.</td></tr>
+<tr><td>Critical path</td><td><code>timeline.go</code> (<code>slotPath</code>, <code>waitedChildren</code>)</td><td>A slot wait on the path is replaced by the holder's model call over the wait. If the holder was itself queued, the path follows its <code>queued_behind</code> in turn. Stretches no holder call covers stay <code>waiting.model_slot</code>; the holder's tools never stand in. A wait on delegates whose lives overlap follows the one that ended last. Sequential delegates, the only kind AOS has today, are handled as before.</td></tr>
+<tr><td>Summary</td><td><code>Summary.ModelSlot</code> (<code>model_slot</code>)</td><td>Calls admitted, calls that queued, total and longest wait, busy time (the union of model calls) and utilization, and, over timed calls, server compute against the residual. Present only when the ledger has the limiter's fields. The text report gains a <code>model slot:</code> line, and the counterfactuals a <code>model_slot</code> group when a slot wait stays on the path.</td></tr>
+</table>
+
+<h2>Off means unchanged</h2>
+<p>Without <code>AOS_LLM_SLOTS</code>, the limiter is nil:</p>
+<ul>
+<li>the call path is the same;</li>
+<li>the ledger has no <code>queued_ms</code>, <code>queued_behind</code> or <code>timings</code>, even from a server that sends timings (tested);</li>
+<li><code>run.started</code> has no <code>slots</code>;</li>
+<li>the profile of an old ledger has no slot class, no <code>model_slot</code> block and no new counterfactual (tested on the two-agent fixture).</li>
+</ul>
+<p>The replay package's tests pass unchanged.</p>
+
+<h2>A worked example (synthetic round, from the profiler's test)</h2>
+<p>A supervisor delegates once to two workers that run at once against one slot. The ledger is written as the driver writes it: worker 4's first call waited 4.0 s behind call A, and worker 3's second call waited 3.1 s behind call B.</p>
+<svg viewBox="0 0 1000 200" width="100%" role="img" aria-label="slot timeline of the synthetic round"><defs><pattern id="hw" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="#c8c8c8" opacity="0.5"/><rect width="2" height="6" fill="#8a8a8a"/></pattern></defs><text x="182" y="26" text-anchor="end" class="lbl">slot (calls in flight)</text><rect x="190" y="10" width="790" height="22" fill="#f4f4f4"/><rect x="195.1" y="10" width="40.8" height="22" rx="2" fill="#2a78d6" stroke="#fff" stroke-width="2"><title>supervisor holds the slot 0.1–0.9 s</title></rect><rect x="246.1" y="10" width="203.9" height="22" rx="2" fill="#e8590c" stroke="#fff" stroke-width="2"><title>worker 3 holds the slot 1.1–5.1 s</title></rect><rect x="449.9" y="10" width="203.9" height="22" rx="2" fill="#1a9e77" stroke="#fff" stroke-width="2"><title>worker 4 holds the slot 5.1–9.1 s</title></rect><rect x="653.8" y="10" width="40.8" height="22" rx="2" fill="#e8590c" stroke="#fff" stroke-width="2"><title>worker 3 holds the slot 9.1–9.9 s</title></rect><rect x="852.6" y="10" width="45.9" height="22" rx="2" fill="#1a9e77" stroke="#fff" stroke-width="2"><title>worker 4 holds the slot 13.0–13.9 s</title></rect><rect x="913.7" y="10" width="40.8" height="22" rx="2" fill="#2a78d6" stroke="#fff" stroke-width="2"><title>supervisor holds the slot 14.2–15.0 s</title></rect><text x="182" y="60" text-anchor="end" class="lbl">supervisor pid-000002</text><rect x="190" y="44" width="790" height="22" fill="#f4f4f4"/><rect x="195.1" y="44" width="40.8" height="22" rx="2" fill="#2a78d6" stroke="#fff" stroke-width="2"><title>model.call 0.1–0.9 s</title></rect><rect x="241.0" y="44" width="667.7" height="22" rx="2" fill="#e2e2e2" stroke="#fff" stroke-width="2"><title>waiting.child 1.0–14.1 s</title></rect><rect x="913.7" y="44" width="40.8" height="22" rx="2" fill="#2a78d6" stroke="#fff" stroke-width="2"><title>model.call 14.2–15.0 s</title></rect><text x="182" y="94" text-anchor="end" class="lbl">worker pid-000003</text><rect x="190" y="78" width="790" height="22" fill="#f4f4f4"/><rect x="246.1" y="78" width="203.9" height="22" rx="2" fill="#e8590c" stroke="#fff" stroke-width="2"><title>model.call 1.1–5.1 s</title></rect><rect x="449.9" y="78" width="45.9" height="22" rx="2" fill="#9aa5b1" stroke="#fff" stroke-width="2"><title>tool 5.1–6.0 s</title></rect><rect x="495.8" y="78" width="158.0" height="22" rx="2" fill="url(#hw)" stroke="#fff" stroke-width="2"><title>waiting.model_slot 6.0–9.1 s</title></rect><rect x="653.8" y="78" width="40.8" height="22" rx="2" fill="#e8590c" stroke="#fff" stroke-width="2"><title>model.call 9.1–9.9 s</title></rect><text x="182" y="128" text-anchor="end" class="lbl">worker pid-000004</text><rect x="190" y="112" width="790" height="22" fill="#f4f4f4"/><rect x="246.1" y="112" width="203.9" height="22" rx="2" fill="url(#hw)" stroke="#fff" stroke-width="2"><title>waiting.model_slot 1.1–5.1 s</title></rect><rect x="449.9" y="112" width="203.9" height="22" rx="2" fill="#1a9e77" stroke="#fff" stroke-width="2"><title>model.call 5.1–9.1 s</title></rect><rect x="653.8" y="112" width="198.8" height="22" rx="2" fill="#9aa5b1" stroke="#fff" stroke-width="2"><title>tool 9.1–13.0 s</title></rect><rect x="852.6" y="112" width="45.9" height="22" rx="2" fill="#1a9e77" stroke="#fff" stroke-width="2"><title>model.call 13.0–13.9 s</title></rect><text x="190.0" y="160" text-anchor="middle" class="tick">0 s</text><text x="342.9" y="160" text-anchor="middle" class="tick">3 s</text><text x="495.8" y="160" text-anchor="middle" class="tick">6 s</text><text x="648.7" y="160" text-anchor="middle" class="tick">9 s</text><text x="801.6" y="160" text-anchor="middle" class="tick">12 s</text><text x="954.5" y="160" text-anchor="middle" class="tick">15 s</text></svg>
+<p><span class="key"><span class="sw" style="background:#2a78d6"></span>supervisor</span><span class="key"><span class="sw" style="background:#e8590c"></span>worker 3</span><span class="key"><span class="sw" style="background:#1a9e77"></span>worker 4</span><span class="key"><span class="sw" style="background:#9aa5b1"></span>tool</span><span class="key"><span class="sw" style="background:repeating-linear-gradient(45deg,#8a8a8a 0 2px,#ddd 2px 6px)"></span>waiting.model_slot</span><span class="key"><span class="sw" style="background:#e2e2e2"></span>waiting.child</span></p>
+<p>The top lane is the slot: who held it, when. It is the chapter's planned Gantt figure, in miniature.</p>
+<ul>
+<li>The critical path follows worker 4, which ended last.</li>
+<li>Its 4.0 s wait is replaced by worker 3's call A, which held the slot.</li>
+<li>So the path is model calls A → B → D, with worker 4's tool between B and D.</li>
+<li>No slot wait stays on it. Both waits, 7.1 s in all, are off the path, and the summary still counts them.</li>
+</ul>
+<pre>critical path (16 segments; 0.12s of it handoffs between delegator and delegate)
+               class  on path   share  off path
+          model.call      10s   67.7%     0.80s
+          tool.other    3.90s   25.2%     0.90s
+  waiting.model_slot    0.00s    0.0%     7.10s
+  ...
+model slot: busy 11s of 16s (72.9%); 2 of 6 calls waited for it, 7.10s in all, longest 4.00s;
+            over 1 timed calls, server compute 3.90s and 0.10s outside it</pre>
+
+<h2>Tests (Mac, keys unset, packages listed only)</h2>
+<table>
+<tr><th>Package</th><th>New tests</th><th>Result</th></tr>
+<tr><td><code>internal/inference</code></td><td>FIFO order and releaser seq (fake clock); two slots; cancelled waiter, including the handover race; ledger with one slot, streamed and not (queue on the start line, latency without it, timings kept); no limiter, no fields; env switch. <code>-race</code> run on the slot tests.</td><td>ok</td></tr>
+<tr><td><code>internal/profile</code></td><td>slot wait attributed to the holder; concurrent delegates follow the last to end; an uncovered wait stays on the path and the holder's tools do not stand in; no limiter, no slot output.</td><td>ok</td></tr>
+<tr><td><code>cmd/aos</code></td><td><code>run.started</code> records <code>slots</code> for both drivers, and only when set.</td><td>ok</td></tr>
+<tr><td><code>cmd/aos-profile</code>, <code>internal/replay</code></td><td>(existing)</td><td>ok</td></tr>
+</table>
+
+<h2>Not in this phase</h2>
+<ul>
+<li>Concurrent agents (G1). Until then, one process makes one call at a time, so the limiter only shows a queue when several processes share a backend. With G1, F3's workers will.</li>
+<li>Whether Strata's replies carry <code>timings</code>: one probe for Eval, when runs are scheduled.</li>
+<li>The N-slot counterfactual replay (design §5.3). It is a model, not a measurement, and is labelled so; it is not built yet.</li>
+</ul>
+</body></html>

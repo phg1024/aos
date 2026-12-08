@@ -44,3 +44,16 @@ func TestBackendRecordShowsTheTimeoutFromTheEnvironment(t *testing.T) {
 		t.Errorf("the older variable won: %s", got)
 	}
 }
+
+// The slot limiter is in the run's record wherever it is set, for either
+// driver, and absent where it is not, so a record without it ran with none.
+func TestBackendRecordShowsTheSlotLimiter(t *testing.T) {
+	for _, kind := range []inference.BackendKind{inference.BackendVLLM, inference.BackendAnthropic} {
+		if got := backendRecord(inference.BackendConfig{Kind: kind, Slots: 1})["slots"]; got != "1" {
+			t.Errorf("%s: slots %q", kind, got)
+		}
+		if _, ok := backendRecord(inference.BackendConfig{Kind: kind})["slots"]; ok {
+			t.Errorf("%s: slots recorded without a limiter", kind)
+		}
+	}
+}

@@ -25,6 +25,7 @@ var Groups = []Group{
 	{"waiting", []string{WaitSleep, WaitBlocked, WaitBackoff, WaitChild}},
 	{"runtime", []string{RuntimePrefix}},
 	{"step_unsplit", []string{StepPrefix}},
+	{"model_slot", []string{WaitModelSlot}},
 }
 
 func (g Group) has(class string) bool {
@@ -72,6 +73,31 @@ type Summary struct {
 	Model           ModelSummary       `json:"model"`
 	// ModelTokens looks inside model time by tokens; an estimate.
 	ModelTokens *TokenSplit `json:"model_tokens,omitempty"`
+	// ModelSlot is the backend's slots in use, where a slot limiter was
+	// on; absent otherwise.
+	ModelSlot *SlotSummary `json:"model_slot,omitempty"`
+}
+
+// SlotSummary is the use of the backend's slots over the round, from the
+// calls a slot limiter admitted.
+type SlotSummary struct {
+	// Calls the limiter admitted, and Queued those of them that waited.
+	Calls  int `json:"calls"`
+	Queued int `json:"queued"`
+	// WaitS is their waits summed, MaxWaitS the longest.
+	WaitS    float64 `json:"wait_s"`
+	MaxWaitS float64 `json:"max_wait_s"`
+	// BusyS is the time any model call was in flight; Utilization is it
+	// over the round's wall time. With one slot it is the slot's use.
+	BusyS       float64 `json:"busy_s"`
+	Utilization float64 `json:"utilization"`
+	// TimedCalls are the finished calls with the server's compute timing;
+	// over them, ServerComputeS is its prompt and predicted time, and
+	// ResidualS their latency less it: network, and any other client's
+	// work at the server.
+	TimedCalls     int     `json:"timed_calls,omitempty"`
+	ServerComputeS float64 `json:"server_compute_s,omitempty"`
+	ResidualS      float64 `json:"residual_s,omitempty"`
 }
 
 // ProcessSummary is one process's share.
@@ -298,6 +324,7 @@ func (r *Round) Summarize() *Summary {
 	}
 	sort.Float64s(latencies)
 	s.ModelTokens = r.TokenSplit()
+	s.ModelSlot = r.slotSummary()
 	s.Model.WallS = round3(s.Model.WallS)
 	s.Model.MedianS = round3(quantile(latencies, 0.5))
 	s.Model.P90S = round3(quantile(latencies, 0.9))
@@ -382,11 +409,57 @@ func (s *Summary) WriteText(w io.Writer) error {
 	if s.ModelTokens != nil {
 		s.ModelTokens.writeText(b)
 	}
+	if m := s.ModelSlot; m != nil {
+		fmt.Fprintf(b, "model slot: busy %s of %s (%.1f%%); %d of %d calls waited for it, %s in all, longest %s",
+			dur(m.BusyS), dur(s.Round.WallS), 100*m.Utilization, m.Queued, m.Calls, dur(m.WaitS), dur(m.MaxWaitS))
+		if m.TimedCalls > 0 {
+			fmt.Fprintf(b, "; over %d timed calls, server compute %s and %s outside it", m.TimedCalls, dur(m.ServerComputeS), dur(m.ResidualS))
+		}
+		fmt.Fprintln(b)
+	}
 	for _, note := range s.Notes {
 		fmt.Fprintf(b, "note: %s\n", note)
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// slotSummary is the slot's use, or nil where no limiter admitted a call.
+func (r *Round) slotSummary() *SlotSummary {
+	if len(r.slotCalls) == 0 {
+		return nil
+	}
+	m := &SlotSummary{Calls: len(r.slotCalls)}
+	for _, c := range r.slotCalls {
+		wait := c.queued.Seconds()
+		if wait > 0 {
+			m.Queued++
+		}
+		m.WaitS += wait
+		m.MaxWaitS = math.Max(m.MaxWaitS, wait)
+		if c.finished && c.compute != nil {
+			compute := (c.compute.PromptMS + c.compute.PredictedMS) / 1000
+			m.TimedCalls++
+			m.ServerComputeS += compute
+			m.ResidualS += c.latency.Seconds() - compute
+		}
+	}
+	var calls []Interval
+	for _, pid := range r.Order {
+		for _, a := range r.Processes[pid].Activities {
+			if a.Class == ModelCall {
+				calls = append(calls, Interval{a.Start, a.End})
+			}
+		}
+	}
+	window := Interval{r.Start, r.End}
+	for _, busy := range union(calls) {
+		m.BusyS += intersect(busy, window)
+	}
+	m.Utilization = ratio(m.BusyS, r.Wall())
+	m.WaitS, m.MaxWaitS, m.BusyS = round3(m.WaitS), round3(m.MaxWaitS), round3(m.BusyS)
+	m.ServerComputeS, m.ResidualS = round3(m.ServerComputeS), round3(m.ResidualS)
+	return m
 }
 
 func factorName(f float64) string {

@@ -57,6 +57,17 @@ func buildRecord() map[string]string {
 // the server's own default applies, and a context window of zero is
 // unknown.
 func backendRecord(config inference.BackendConfig) map[string]string {
+	record := backendSettings(config)
+	if config.Slots > 0 {
+		// The slot limiter (inference.SlotsEnv): recorded only where set,
+		// so a record without it ran with none.
+		record["slots"] = strconv.Itoa(config.Slots)
+	}
+	return record
+}
+
+// backendSettings is backendRecord without the slot limiter.
+func backendSettings(config inference.BackendConfig) map[string]string {
 	orServer := func(value string, set bool) string {
 		if !set {
 			return "server default"

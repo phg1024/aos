@@ -135,6 +135,20 @@ func (b *Builder) Reasoning(tokens *int, reasoning, response string) {
 	last.ReasoningTokens, last.Reasoning, last.Response = tokens, reasoning, response
 }
 
+// Queued marks the last call as admitted by a slot limiter: its start line
+// records the wait (ms) and the start seq of the call it waited behind (0
+// for none), as the driver does. The start line's time stays the send.
+func (b *Builder) Queued(ms int64, behind int) {
+	last := b.Calls[len(b.Calls)-1]
+	start := &b.Calls[last.Start-1]
+	start.QueuedMS, start.QueuedBehind = &ms, behind
+}
+
+// ServerTimings gives the last call's outcome the server's compute timing.
+func (b *Builder) ServerTimings(promptMS, predictedMS float64) {
+	b.Calls[len(b.Calls)-1].Timings = &inference.ServerTimings{PromptMS: promptMS, PredictedMS: predictedMS}
+}
+
 // ReasoningSetting marks the last call as sent with its agent's reasoning
 // setting ("off", "budget N"), on its start line as the driver records it.
 func (b *Builder) ReasoningSetting(setting string) {

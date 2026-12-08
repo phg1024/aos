@@ -181,6 +181,11 @@ func runtimeSegments(pid string, from, to time.Time, marks []Mark) []Segment {
 // replaced by that delegate's own path through the window. The stretches
 // of a window outside its delegates' lives are handoffs, classed like any
 // gap by the runtime records in them.
+//
+// Where delegates ran at once, a wait on them follows the one that ended
+// last (waitedChildren). A model call's wait for a backend slot is
+// replaced by the call that held the slot (slotPath): the edge is the
+// slot, not the caller's own work.
 func (r *Round) CriticalPath() []Segment {
 	return r.pathIn([]string{r.Root}, r.Start, r.End, r.Root, 0)
 }
@@ -251,7 +256,9 @@ func (r *Round) pathIn(pids []string, from, to time.Time, owner string, depth in
 			continue
 		}
 		if s.Class == WaitChild && len(s.Children) > 0 && depth < 64 {
-			out = append(out, r.pathIn(s.Children, s.Start, s.End, s.PID, depth+1)...)
+			out = append(out, r.pathIn(r.waitedChildren(s), s.Start, s.End, s.PID, depth+1)...)
+		} else if s.Class == WaitModelSlot {
+			out = append(out, r.slotPath(s, depth)...)
 		} else {
 			out = append(out, s)
 		}
@@ -260,6 +267,84 @@ func (r *Round) pathIn(pids []string, from, to time.Time, owner string, depth in
 	if to.After(cursor) {
 		handoff(cursor, to)
 	}
+	return out
+}
+
+// waitedChildren are the children a wait's path goes through: all of them
+// where their lives do not overlap (one after another, as synchronous
+// delegation runs them), else the one that ended last by the wait's end,
+// which is what the wait ended on.
+func (r *Round) waitedChildren(s Segment) []string {
+	if len(s.Children) < 2 {
+		return s.Children
+	}
+	var lives []Interval
+	for _, c := range s.Children {
+		if p, ok := r.Processes[c]; ok {
+			lives = append(lives, Interval{p.Start, p.End})
+		}
+	}
+	sort.Slice(lives, func(i, j int) bool { return lives[i].Start.Before(lives[j].Start) })
+	concurrent := false
+	for i := 1; i < len(lives); i++ {
+		if lives[i].Start.Before(lives[i-1].End) {
+			concurrent = true
+		}
+	}
+	if !concurrent {
+		return s.Children
+	}
+	last, lastEnd := "", time.Time{}
+	for _, c := range s.Children {
+		p, ok := r.Processes[c]
+		if !ok || p.End.After(s.End) {
+			continue
+		}
+		if last == "" || p.End.After(lastEnd) {
+			last, lastEnd = c, p.End
+		}
+	}
+	if last == "" {
+		return s.Children
+	}
+	return []string{last}
+}
+
+// slotPath is the path through a slot wait: the timeline of the call it
+// waited behind, over the wait, and where that call was itself waiting for
+// the slot, the call it waited behind, and so on. Stretches no holder
+// call covers stay the wait itself.
+func (r *Round) slotPath(s Segment, depth int) []Segment {
+	behind := intArg(s.Args, "queued_behind")
+	holder, ok := r.callPID[behind]
+	if behind == 0 || !ok || depth >= 64 {
+		return []Segment{s}
+	}
+	var out []Segment
+	cursor := s.Start
+	rest := func(end time.Time) {
+		if end.After(cursor) {
+			gap := s
+			gap.Start, gap.End = cursor, end
+			out = append(out, gap)
+		}
+	}
+	for _, h := range r.Timeline(holder) {
+		h, ok := clip(h, cursor, s.End)
+		if !ok || (h.Class != ModelCall && h.Class != WaitModelSlot) {
+			// Only the holder's call, and its own wait for the slot, held
+			// the slot up.
+			continue
+		}
+		rest(h.Start)
+		if h.Class == WaitModelSlot {
+			out = append(out, r.slotPath(h, depth+1)...)
+		} else {
+			out = append(out, h)
+		}
+		cursor = h.End
+	}
+	rest(s.End)
 	return out
 }
 

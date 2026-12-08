@@ -83,6 +83,13 @@ type CallRecord struct {
 	// Absent, the agent had none and the call was sent with the run-wide
 	// sampling. What was sent is in Params.
 	ReasoningSetting string `json:"reasoning_setting,omitempty"`
+	// QueuedMS is, on a start line, the time the call waited for a slot
+	// of the backend's slot limiter (SlotsEnv) before it was sent; the
+	// line's Time is when it was sent. QueuedBehind is the seq of the
+	// call whose release let it in, absent when a slot was free. Both are
+	// absent where no limiter was set.
+	QueuedMS         *int64 `json:"queued_ms,omitempty"`
+	QueuedBehind     int    `json:"queued_behind,omitempty"`
 	Backend          string `json:"backend"`
 	Model            string `json:"model"`
 	PromptTokens     int    `json:"prompt_tokens"`
@@ -104,7 +111,11 @@ type CallRecord struct {
 	// ServerTiming holds the timing headers the server returned with a
 	// reply (serverTimingHeaders), verbatim; most backends send none.
 	ServerTiming map[string]string `json:"server_timing,omitempty"`
-	Error        string            `json:"error,omitempty"`
+	// Timings is the server's own compute timing for the reply
+	// (ServerTimings), recorded where the slot limiter is on and the
+	// server sent one.
+	Timings *ServerTimings `json:"timings,omitempty"`
+	Error   string         `json:"error,omitempty"`
 	// ErrorStatus and ErrorType are a failed call's HTTP status and the
 	// provider's error type ("refusal" for a refused reply), where the
 	// server gave them. ErrorFinal says the driver called the failure not
@@ -229,6 +240,8 @@ type pendingCall struct {
 	seq  int
 	sha  string
 	info runtime.CallInfo
+	// limited is whether a slot limiter admitted the call.
+	limited bool
 }
 
 // requestHash is the hash of payload's exact body.
@@ -246,8 +259,8 @@ func paramsOf(payload chatCompletionRequest) RequestParams {
 }
 
 // recordStart writes the call's start line before the request is sent.
-func (b *VLLMBackend) recordStart(ctx context.Context, payload chatCompletionRequest) pendingCall {
-	return b.calls.start(ctx, b.baseURL, payload, paramsOf(payload), payload.Messages)
+func (b *VLLMBackend) recordStart(ctx context.Context, payload chatCompletionRequest, admission Admission) pendingCall {
+	return b.calls.start(ctx, b.baseURL, payload, paramsOf(payload), payload.Messages, admission)
 }
 
 // recordOutcome writes the outcome line of the call pending started.
@@ -275,6 +288,8 @@ var serverTimingHeaders = []string{"Server-Timing", "Openai-Processing-Ms", "X-E
 type replyTiming struct {
 	firstToken time.Time
 	server     map[string]string
+	// compute is the server's timings object, where the reply had one.
+	compute *ServerTimings
 }
 
 // token notes the first streamed token.
@@ -300,10 +315,11 @@ func (t *replyTiming) headers(header http.Header) {
 type callTiming struct {
 	firstToken *int64
 	server     map[string]string
+	compute    *ServerTimings
 }
 
 func (t replyTiming) since(started time.Time) callTiming {
-	timing := callTiming{server: t.server}
+	timing := callTiming{server: t.server, compute: t.compute}
 	if !t.firstToken.IsZero() {
 		ms := t.firstToken.Sub(started).Milliseconds()
 		timing.firstToken = &ms
@@ -320,11 +336,11 @@ type callUsage struct {
 }
 
 // start writes a call's start line: payload is the exact body, messages
-// its message list as recorded (system first). A nil recorder writes
-// nothing.
-func (recorder *callRecorder) start(ctx context.Context, backend string, payload any, params RequestParams, messages []chatMessage) pendingCall {
+// its message list as recorded (system first), admission how it got its
+// slot. A nil recorder writes nothing.
+func (recorder *callRecorder) start(ctx context.Context, backend string, payload any, params RequestParams, messages []chatMessage, admission Admission) pendingCall {
 	info, _ := runtime.CallInfoFrom(ctx)
-	pending := pendingCall{info: info}
+	pending := pendingCall{info: info, limited: admission.limited}
 	if recorder == nil {
 		return pending
 	}
@@ -348,6 +364,11 @@ func (recorder *callRecorder) start(ctx context.Context, backend string, payload
 		Params:           params,
 		Messages:         messages,
 		RequestSHA256:    sha,
+	}
+	if admission.limited {
+		queued := admission.Queued.Milliseconds()
+		record.QueuedMS = &queued
+		record.QueuedBehind = admission.Behind
 	}
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
@@ -397,6 +418,9 @@ func (recorder *callRecorder) outcome(pending pendingCall, backend, model string
 		Response:            content,
 		Reasoning:           reasoning,
 		RequestSHA256:       pending.sha,
+	}
+	if pending.limited {
+		record.Timings = timing.compute
 	}
 	if callErr != nil {
 		record.Error = callErr.Error()

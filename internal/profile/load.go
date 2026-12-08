@@ -201,6 +201,20 @@ type CallRecord struct {
 	// setting ("off", "budget N"); absent for none, and on ledgers from
 	// before the setting existed.
 	ReasoningSetting string `json:"reasoning_setting,omitempty"`
+	// QueuedMS and QueuedBehind are, on a start line, the call's wait for
+	// a slot of the backend's slot limiter and the call whose release let
+	// it in; ledgers of runs without a limiter have neither.
+	QueuedMS     *int64 `json:"queued_ms,omitempty"`
+	QueuedBehind int    `json:"queued_behind,omitempty"`
+	// Timings is the server's compute timing on an outcome, where the
+	// limiter was on and the server sent one.
+	Timings *ServerTimings `json:"timings,omitempty"`
+}
+
+// ServerTimings is a llama.cpp server's compute timing for one reply.
+type ServerTimings struct {
+	PromptMS    float64 `json:"prompt_ms"`
+	PredictedMS float64 `json:"predicted_ms"`
 }
 
 // RunTiming is a run call's own split of its time (tools.RunTiming),

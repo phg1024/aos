@@ -48,6 +48,9 @@ type BackendConfig struct {
 	// compacted (AOS_COMPACT_RATIO, default 0.8).
 	CompactRatio float64
 	Sampling     Sampling
+	// Slots is how many calls may be in flight at once (SlotsEnv); 0 means
+	// no limiter.
+	Slots int
 }
 
 type BackendOptions struct {
@@ -92,6 +95,7 @@ func LoadBackendConfig(defaultTimeout time.Duration) BackendConfig {
 		Timeout:       parseTimeoutEnv(defaultTimeout),
 		ContextWindow: parseContextWindowEnv(),
 		CompactRatio:  parseCompactRatioEnv(),
+		Slots:         parsePositiveIntEnv(SlotsEnv),
 		Sampling: Sampling{
 			Temperature:    parseFloatEnv("AOS_LLM_TEMPERATURE"),
 			TopP:           parseFloatEnv("AOS_LLM_TOP_P"),
@@ -114,6 +118,7 @@ func NewBackendFromConfig(config BackendConfig, options BackendOptions) Backend 
 			Timeout:       config.Timeout,
 			OnStreamEvent: options.OnStreamEvent,
 			MaxTokens:     config.Sampling.MaxTokens,
+			Slots:         NewSlotLimiter(config.Slots),
 		})
 	}
 	return NewVLLMBackend(VLLMConfig{
@@ -124,6 +129,7 @@ func NewBackendFromConfig(config BackendConfig, options BackendOptions) Backend 
 		Timeout:       config.Timeout,
 		OnStreamEvent: options.OnStreamEvent,
 		Sampling:      config.Sampling,
+		Slots:         NewSlotLimiter(config.Slots),
 	})
 }
 

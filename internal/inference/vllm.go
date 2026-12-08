@@ -34,6 +34,8 @@ type VLLMConfig struct {
 	Stream bool
 	// Replayer, when set, answers every call instead of the server.
 	Replayer Replayer
+	// Slots, when set, limits the calls in flight (SlotLimiter).
+	Slots *SlotLimiter
 }
 
 // Replayer answers a model call from a record instead of the network:
@@ -68,6 +70,7 @@ type VLLMBackend struct {
 	replayer      Replayer
 	calls         *callRecorder
 	prompts       promptEstimator
+	slots         *SlotLimiter
 
 	usageMu sync.Mutex
 	usage   TokenUsage
@@ -187,6 +190,8 @@ type chatCompletionResponse struct {
 		} `json:"message"`
 	} `json:"choices"`
 	Usage *responseUsage `json:"usage,omitempty"`
+	// Timings is a llama.cpp server's compute timing for the reply.
+	Timings *ServerTimings `json:"timings,omitempty"`
 }
 
 func NewVLLMBackend(config VLLMConfig) *VLLMBackend {
@@ -213,6 +218,7 @@ func NewVLLMBackend(config VLLMConfig) *VLLMBackend {
 		sampling:      config.Sampling,
 		stream:        config.Stream || config.OnStreamEvent != nil,
 		replayer:      config.Replayer,
+		slots:         config.Slots,
 	}
 }
 
@@ -268,6 +274,8 @@ type chatCompletionChunk struct {
 		} `json:"delta"`
 	} `json:"choices"`
 	Usage *responseUsage `json:"usage,omitempty"`
+	// Timings is a llama.cpp server's compute timing, on the last chunk.
+	Timings *ServerTimings `json:"timings,omitempty"`
 }
 
 func (b *VLLMBackend) complete(ctx context.Context, messages []chatMessage) (string, error) {
@@ -284,11 +292,16 @@ func (b *VLLMBackend) complete(ctx context.Context, messages []chatMessage) (str
 		return "", err
 	}
 	payload.MaxTokens = limit
-	pending := b.recordStart(ctx, payload)
+	admission, err := b.slots.Acquire(ctx)
+	if err != nil {
+		return "", err
+	}
+	pending := b.recordStart(ctx, payload, admission)
 	started := time.Now()
 	var usage *responseUsage
 	reply, err := b.send(ctx, payload, &usage)
 	b.recordOutcome(pending, payload.Model, usage, started, reply, err)
+	b.slots.Release(pending.seq)
 	if info.Meter != nil && usage != nil {
 		info.Meter.Add(usage.PromptTokens + usage.CompletionTokens)
 		if !info.Repair {
@@ -407,6 +420,9 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 					if chunk.Usage != nil {
 						streamUsage = chunk.Usage
 					}
+					if chunk.Timings != nil {
+						timing.compute = chunk.Timings
+					}
 					if len(chunk.Choices) > 0 {
 						delta := chunk.Choices[0].Delta
 						for _, reasoning := range []string{delta.ReasoningContent, delta.Reasoning, delta.Thinking} {
@@ -458,6 +474,7 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 		b.recordUsage(parsed.Usage)
 		*usage = parsed.Usage
 		message := parsed.Choices[0].Message
+		timing.compute = parsed.Timings
 		return chatReply{text: message.Content, reasoning: firstNonEmpty(message.ReasoningContent, message.Reasoning), timing: timing}, nil
 	}
 	if lastErr != nil {

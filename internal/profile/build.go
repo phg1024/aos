@@ -45,6 +45,11 @@ const (
 	WaitBlocked = "waiting.blocked"
 	// WaitBackoff is a backend retry's delay.
 	WaitBackoff = "waiting.backoff"
+	// WaitModelSlot is a model call's wait for a slot of the backend's
+	// slot limiter, before it was sent: the time it queued behind other
+	// calls at a server that serves fewer at once than were made. On the
+	// critical path it is replaced by the call that held the slot.
+	WaitModelSlot = "waiting.model_slot"
 	// Unaccounted is time no record explains.
 	Unaccounted = "unaccounted"
 	// RuntimePrefix starts the classes of runtime work: time up to the last
@@ -192,6 +197,21 @@ type Round struct {
 	// cacheMarks are, per process, what can cost a model call its cached
 	// prefix (addCacheMarks).
 	cacheMarks map[string][]cacheMark
+	// callPID is each model call's process, by its start line's seq; the
+	// critical path follows a slot wait to the call it waited behind.
+	callPID map[int]string
+	// slotCalls are the calls a slot limiter admitted, in ledger order.
+	slotCalls []slotCall
+}
+
+// slotCall is one call a slot limiter admitted: its wait and, once it
+// returned, its service and the server's own compute time.
+type slotCall struct {
+	pid      string
+	queued   time.Duration
+	finished bool
+	latency  time.Duration
+	compute  *ServerTimings
 }
 
 // Wall is the round's wall time in seconds.
@@ -395,10 +415,32 @@ func (r *Round) pickRoot() {
 func (r *Round) addModelCalls(rec *Records) {
 	starts := map[int]CallRecord{}
 	closed := map[int]bool{}
+	r.callPID = map[int]string{}
+	slotIndex := map[int]int{}
 	for _, c := range rec.Calls {
 		if c.Phase == "start" {
 			starts[c.Seq] = c
+			r.callPID[c.Seq] = c.PID
+			if c.QueuedMS != nil {
+				slotIndex[c.Seq] = len(r.slotCalls)
+				r.slotCalls = append(r.slotCalls, slotCall{pid: c.PID, queued: time.Duration(*c.QueuedMS) * time.Millisecond})
+			}
 		}
+	}
+	for _, c := range rec.Calls {
+		if c.Phase != "start" || c.QueuedMS == nil || *c.QueuedMS <= 0 {
+			continue
+		}
+		p, ok := r.Processes[c.PID]
+		if !ok {
+			continue
+		}
+		queued := time.Duration(*c.QueuedMS) * time.Millisecond
+		args := map[string]any{"queued_ms": *c.QueuedMS, "step": c.Step}
+		if c.QueuedBehind > 0 {
+			args["queued_behind"] = c.QueuedBehind
+		}
+		p.Activities = append(p.Activities, Activity{Class: WaitModelSlot, Name: c.Model, Start: c.Time.Add(-queued), End: c.Time, Args: args})
 	}
 	add := func(pid string, a Activity) {
 		p, ok := r.Processes[pid]
@@ -433,6 +475,17 @@ func (r *Round) addModelCalls(rec *Records) {
 			closed[c.Start] = true
 			if setting := reasoningSetting(start); setting != "" {
 				args["reasoning_setting"] = setting
+			}
+			if start.QueuedMS != nil {
+				args["queued_ms"] = *start.QueuedMS
+			}
+			if c.Timings != nil {
+				args["server_prompt_ms"] = c.Timings.PromptMS
+				args["server_predicted_ms"] = c.Timings.PredictedMS
+			}
+			if i, ok := slotIndex[c.Start]; ok {
+				sc := &r.slotCalls[i]
+				sc.finished, sc.latency, sc.compute = true, time.Duration(c.LatencyMS)*time.Millisecond, c.Timings
 			}
 			add(c.PID, Activity{Class: ModelCall, Name: c.Model, Start: start.Time, End: c.Time, Args: args})
 		case "start":

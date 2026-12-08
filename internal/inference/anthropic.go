@@ -85,6 +85,8 @@ type AnthropicConfig struct {
 	Stream bool
 	// Replayer, when set, answers every call instead of the server.
 	Replayer Replayer
+	// Slots, when set, limits the calls in flight (SlotLimiter).
+	Slots *SlotLimiter
 }
 
 // AnthropicBackend is the driver for the Anthropic Messages API
@@ -123,6 +125,7 @@ type AnthropicBackend struct {
 	replayer      Replayer
 	calls         *callRecorder
 	prompts       promptEstimator
+	slots         *SlotLimiter
 
 	usageMu sync.Mutex
 	usage   TokenUsage
@@ -157,6 +160,7 @@ func NewAnthropicBackend(config AnthropicConfig) *AnthropicBackend {
 		onStreamEvent: config.OnStreamEvent,
 		stream:        config.Stream || config.OnStreamEvent != nil,
 		replayer:      config.Replayer,
+		slots:         config.Slots,
 	}
 }
 
@@ -333,11 +337,16 @@ func (b *AnthropicBackend) complete(ctx context.Context, messages []chatMessage)
 		return "", err
 	}
 	payload := anthropicRequestOf(params, wire)
-	pending := b.calls.start(ctx, b.baseURL, payload, params, wire)
+	admission, err := b.slots.Acquire(ctx)
+	if err != nil {
+		return "", err
+	}
+	pending := b.calls.start(ctx, b.baseURL, payload, params, wire, admission)
 	started := time.Now()
 	reply, err := b.send(ctx, payload)
 	model := firstNonEmpty(reply.model, payload.Model)
 	b.calls.outcome(pending, b.baseURL, model, reply.usage, time.Since(started), reply.timing.since(started), reply.text, reply.reasoning, err)
+	b.slots.Release(pending.seq)
 	if info.Meter != nil && reply.counted {
 		info.Meter.Add(reply.usage.prompt + reply.usage.completion)
 		if !info.Repair {
