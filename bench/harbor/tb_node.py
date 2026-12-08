@@ -28,6 +28,16 @@ armcheck checks what each arm sent: every model call in a recorded trial's
 AOS ledger (calls.jsonl, by request_sha256) must appear in the relay's
 record (by body_sha256) with status 200 and with the arm's "expect" fields
 exactly (a null expect means the field was not sent).
+
+Relay rows are of four kinds (relay_kind): "stop" (status 403 or 502: the
+run's stop rule), "client_error" (the client went away while the answer
+was written back, e.g. an agent killed at its timeout; status is Strata's),
+"legacy_client_gone" (the same case as the relay logged it before the
+client/upstream split: status 502, error BrokenPipeError, resp_bytes > 0;
+its upstream status was not recorded), and "ok". Client-gone rows are not
+stops. status counts the kinds and lists the stop rows; armcheck accepts a
+client_error row with status 200, and a legacy row only if its fields
+match the arm's expect, and lists both by name.
 """
 
 import argparse
@@ -254,6 +264,39 @@ def check_memory(sched, parallel):
                          f"is {need} MiB, over the {MEMORY_CAP_MB} MiB cap")
 
 
+STOP_STATUSES = (403, 502)
+LEGACY_NOTE = "legacy client-gone, upstream status not recorded"
+
+
+def relay_kind(r):
+    """stop, client_error, legacy_client_gone or ok, for one relay.jsonl row."""
+    if "client_error" in r:
+        return "client_error"
+    if r.get("status") == 502 and r.get("error") == "BrokenPipeError" and (r.get("resp_bytes") or 0) > 0:
+        return "legacy_client_gone"
+    if r.get("status") in STOP_STATUSES:
+        return "stop"
+    return "ok"
+
+
+def relay_rows(jobs):
+    path = Path(jobs) / "relay.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+
+
+def relay_summary(rows):
+    """Counts by kind, and the stop rows (without the source address)."""
+    out = {"rows": len(rows), "ok": 0, "stop": 0, "client_error": 0, "legacy_client_gone": 0, "stop_rows": []}
+    for r in rows:
+        kind = relay_kind(r)
+        out[kind] += 1
+        if kind == "stop" and len(out["stop_rows"]) < 10:
+            out["stop_rows"].append({k: r[k] for k in ("t", "method", "path", "status", "refused", "error") if k in r})
+    return out
+
+
 def status(sched, jobs_dir, now):
     jobs = Path(jobs_dir)
     done = load_records(jobs / "results.jsonl")
@@ -267,7 +310,8 @@ def status(sched, jobs_dir, now):
             r["interrupted"] += bool(rec.get("interrupted"))
             r["reward_1"] += any(x.get("reward") == 1.0 for x in rec.get("trials", []))
     nxt = next((t for t in sched["trials"] if t["seq"] not in done and not (jobs / t["job"]).exists()), None)
-    out = {"arms": rows, "next": nxt and {k: nxt[k] for k in ("seq", "task", "arm", "worst_s")}}
+    out = {"arms": rows, "next": nxt and {k: nxt[k] for k in ("seq", "task", "arm", "worst_s")},
+           "relay": relay_summary(relay_rows(jobs))}
     if nxt:
         hit = window_conflict(now, nxt["worst_s"])
         out["next_fits_now"] = hit is None
@@ -292,31 +336,59 @@ def ledger_hashes(job_dir):
     return out
 
 
+def _when(text):
+    """An aware datetime from an ISO string, or None."""
+    try:
+        t = datetime.datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo is not None else None
+
+
+def _accepted(r, expect):
+    """Whether a relay row passes for a call: status 200 (a client_error row
+    included), or a legacy client-gone row whose fields match EXPECT."""
+    kind = relay_kind(r)
+    if kind == "legacy_client_gone":
+        fields = r.get("fields") or {}
+        return all(fields.get(k) == v for k, v in expect.items())
+    return r.get("status") == 200
+
+
 def armcheck(sched, jobs_dir, smoke=False):
     jobs = Path(jobs_dir)
     relay = {}
-    for line in (jobs / "relay.jsonl").read_text().splitlines():
-        r = json.loads(line)
+    gone = []
+    for r in relay_rows(jobs):
         if r.get("method") == "POST" and r.get("body_sha256"):
             relay.setdefault(r["body_sha256"], []).append(r)
+            if relay_kind(r) in ("client_error", "legacy_client_gone"):
+                gone.append(r)
     if smoke:  # smoke records all have seq 0
         recs = {i: json.loads(l) for i, l in enumerate((jobs / "smoke.jsonl").read_text().splitlines())}
     else:
         recs = load_records(jobs / "results.jsonl")
     arms = {}
+    owner = {}  # body_sha256 -> the trial record whose ledger holds it
     for rec in recs.values():
         expect = sched["arms"][rec["arm"]].get("expect", {})
         row = arms.setdefault(rec["arm"], {"trials": 0, "calls": 0, "in_relay": 0, "not_200": 0,
+                                           "client_error": 0, "legacy_client_gone": 0,
                                            "field_mismatch": 0, "missing": 0, "examples": []})
         row["trials"] += 1
         for h in ledger_hashes(jobs / rec["job"]):
+            owner.setdefault(h, rec)
             row["calls"] += 1
             hits = relay.get(h)
             if not hits:
                 row["missing"] += 1
                 continue
             row["in_relay"] += 1
-            if any(x.get("status") != 200 for x in hits):
+            for x in hits:
+                kind = relay_kind(x)
+                if kind in ("client_error", "legacy_client_gone"):
+                    row[kind] += 1
+            if not all(_accepted(x, expect) for x in hits):
                 row["not_200"] += 1
             fields = hits[0].get("fields") or {}
             bad = {k: fields.get(k) for k, v in expect.items() if fields.get(k) != v}
@@ -324,9 +396,27 @@ def armcheck(sched, jobs_dir, smoke=False):
                 row["field_mismatch"] += 1
                 if len(row["examples"]) < 3:
                     row["examples"].append({"job": rec["job"], "sent": bad})
+    # Every client-gone row, by name, whether or not a ledger holds its call
+    # (an agent killed mid-call may never have written it): the trial is the
+    # ledger's, else the one running at the row's time.
+    listed = []
+    for r in gone:
+        rec = owner.get(r["body_sha256"])
+        t = _when(r.get("t"))
+        if rec is None and t is not None:
+            rec = next((x for x in recs.values() if _when(x.get("started")) and _when(x.get("ended"))
+                        and _when(x["started"]) <= t <= _when(x["ended"])), None)
+        expect = sched["arms"][rec["arm"]].get("expect", {}) if rec else None
+        item = {k: r[k] for k in ("t", "status", "client_error", "upstream_complete", "error", "resp_bytes") if k in r}
+        item.update(kind=relay_kind(r), job=rec and rec["job"], arm=rec and rec["arm"],
+                    in_ledger=r["body_sha256"] in owner,
+                    accepted=expect is not None and _accepted(r, expect))
+        if item["kind"] == "legacy_client_gone":
+            item["note"] = LEGACY_NOTE
+        listed.append(item)
     ok = bool(arms) and all(r["calls"] and not (r["missing"] or r["not_200"] or r["field_mismatch"])
-                            for r in arms.values())
-    return {"ok": ok, "arms": arms}
+                            for r in arms.values()) and all(x["accepted"] for x in listed if x["job"])
+    return {"ok": ok, "arms": arms, "client_gone": listed}
 
 
 def main(argv=None):

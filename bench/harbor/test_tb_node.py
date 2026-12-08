@@ -215,6 +215,26 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(sum(r["done"] for r in st["arms"].values()), 3)
         self.assertEqual(st["next"]["seq"], 4)
         self.assertFalse(st["next_fits_now"])
+        self.assertEqual(st["relay"]["rows"], 0)
+
+    def test_status_counts_relay_kinds_and_lists_only_stops(self):
+        rows = [{"t": "a", "src": "172.20.0.2", "method": "POST", "path": "/v1/chat/completions", "status": 200},
+                {"t": "b", "method": "POST", "status": 200, "client_error": "BrokenPipeError",
+                 "upstream_complete": False, "resp_bytes": 992},
+                {"t": "c", "method": "POST", "status": 502, "error": "BrokenPipeError", "resp_bytes": 992},
+                {"t": "d", "src": "192.0.2.71", "method": "GET", "path": "/v1/models", "status": 403,
+                 "refused": "source outside the docker bridges"},
+                {"t": "e", "method": "POST", "status": 502, "error": "ConnectionRefusedError", "resp_bytes": 0},
+                {"t": "f", "method": "POST", "status": 502, "error": "BrokenPipeError", "resp_bytes": 0}]
+        self.assertEqual([tb_node.relay_kind(r) for r in rows],
+                         ["ok", "client_error", "legacy_client_gone", "stop", "stop", "stop"])
+        self.jobs.mkdir(parents=True, exist_ok=True)
+        (self.jobs / "relay.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        rel = tb_node.status(sched(k=1), self.jobs, at(10, 0))["relay"]
+        self.assertEqual({k: rel[k] for k in ("rows", "ok", "stop", "client_error", "legacy_client_gone")},
+                         {"rows": 6, "ok": 1, "stop": 3, "client_error": 1, "legacy_client_gone": 1})
+        self.assertEqual([r["t"] for r in rel["stop_rows"]], ["d", "e", "f"])
+        self.assertNotIn("src", json.dumps(rel))
 
 
 class ArmcheckTest(unittest.TestCase):
@@ -267,6 +287,60 @@ class ArmcheckTest(unittest.TestCase):
         c = res["arms"]["C"]
         self.assertEqual((c["field_mismatch"], c["missing"], c["not_200"]), (1, 1, 1))
         self.assertEqual(c["examples"][0]["sent"], {"chat_template_kwargs": None})
+
+
+    C_FIELDS = {"reasoning_budget_tokens": 2048, "chat_template_kwargs": {"enable_thinking": False}}
+
+    def test_client_gone_rows_are_accepted_and_listed(self):
+        self.trial(1, "C", [("c1", self.C_FIELDS, 200)])
+        self.relay.append({"method": "POST", "body_sha256": "c1", "status": 200, "fields": self.C_FIELDS,
+                           "client_error": "BrokenPipeError", "upstream_complete": False, "resp_bytes": 992,
+                           "t": "2026-12-08T06:20:16+00:00"})
+        self.trial(2, "C", [("c2", None, None)])  # only the legacy row below
+        self.relay.append({"method": "POST", "body_sha256": "c2", "status": 502, "error": "BrokenPipeError",
+                           "resp_bytes": 992, "fields": self.C_FIELDS, "t": "2026-12-08T06:21:00+00:00"})
+        res = self.check()
+        self.assertTrue(res["ok"], res)
+        c = res["arms"]["C"]
+        self.assertEqual((c["client_error"], c["legacy_client_gone"], c["not_200"]), (1, 1, 0))
+        new, old = res["client_gone"]
+        self.assertEqual((new["kind"], new["status"], new["client_error"], new["job"], new["accepted"]),
+                         ("client_error", 200, "BrokenPipeError", "C-r1-t1", True))
+        self.assertNotIn("note", new)
+        self.assertEqual((old["kind"], old["job"], old["accepted"], old["note"]),
+                         ("legacy_client_gone", "C-r1-t2", True, "legacy client-gone, upstream status not recorded"))
+
+    def test_a_legacy_row_with_wrong_fields_fails(self):
+        self.trial(1, "C", [("c1", self.C_FIELDS, 200), ("c2", None, None)])
+        self.relay.append({"method": "POST", "body_sha256": "c2", "status": 502, "error": "BrokenPipeError",
+                           "resp_bytes": 992, "fields": {"reasoning_budget_tokens": 2048}})
+        res = self.check()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["arms"]["C"]["not_200"], 1)
+        self.assertFalse(res["client_gone"][0]["accepted"])
+
+    def test_a_client_gone_row_outside_every_ledger_is_placed_by_time(self):
+        # The agent was killed mid-call, so its ledger never got the call.
+        self.trial(1, "C", [("c1", self.C_FIELDS, 200)])
+        self.results[-1].update(started="2026-12-07T22:05:43-08:00", ended="2026-12-07T22:20:49-08:00")
+        self.relay.append({"method": "POST", "body_sha256": "zz", "status": 502, "error": "BrokenPipeError",
+                           "resp_bytes": 992, "fields": self.C_FIELDS, "t": "2026-12-08T06:20:16.500000+00:00"})
+        res = self.check()
+        self.assertTrue(res["ok"], res)
+        (row,) = res["client_gone"]
+        self.assertEqual((row["job"], row["arm"], row["in_ledger"], row["accepted"]), ("C-r1-t1", "C", False, True))
+        # The same row with the wrong arm's fields fails the check.
+        self.relay[-2]["fields"] = {"reasoning_budget_tokens": 2048}
+        res = self.check()
+        self.assertFalse(res["ok"])
+
+    def test_a_client_error_on_a_non_200_answer_is_not_accepted(self):
+        self.trial(1, "A", [("a1", {"reasoning_budget_tokens": 2048}, None)])
+        self.relay.append({"method": "POST", "body_sha256": "a1", "status": 500, "client_error": "BrokenPipeError",
+                           "upstream_complete": True, "resp_bytes": 10, "fields": {"reasoning_budget_tokens": 2048}})
+        res = self.check()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["arms"]["A"]["not_200"], 1)
 
 
 class ScheduleCliTest(unittest.TestCase):

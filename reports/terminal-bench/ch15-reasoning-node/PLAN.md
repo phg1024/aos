@@ -192,7 +192,14 @@ N = 1.
 - armcheck fails;
 - `backend.jsonl` shows a different or missing model;
 - three trials in a row end with a nonzero Harbor exit or no reward;
-- the relay records any 403 or 502.
+- the relay records any 403 or 502 (`tb_node.py status` counts them as
+  `relay.stop` and lists them). A client that went away mid-answer, such
+  as an agent killed at its timeout, is not a stop. The relay records it
+  with Strata's status and `client_error`; `status` counts it as
+  `client_error`. Before the client/upstream split the relay logged it as
+  a 502 with `"error": "BrokenPipeError"` and `resp_bytes > 0`. `status`
+  counts such rows as `legacy_client_gone`, and armcheck accepts one only
+  if its fields match the arm's.
 
 ## Expected time
 

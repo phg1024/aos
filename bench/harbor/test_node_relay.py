@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -372,6 +373,137 @@ class InProcessTest(unittest.TestCase):
         status, data = request(port, "POST", "/v1/chat/completions", json.dumps(CHAT).encode())
         self.assertEqual(status, 502)
         self.assertNotIn(KEY.encode(), data)
+
+
+class Streaming:
+    """A fake Strata that sends part of its answer, waits for the test, then
+    either sends the rest (much more than a socket buffer) or cuts the
+    connection. CHUNKED picks the framing."""
+
+    def __init__(self, cut=False, chunked=False):
+        self.go = threading.Event()
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                piece, rest = b"x" * 1000, 64
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                if chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
+                else:
+                    self.send_header("Content-Length", str(len(piece) * (1 + rest)))
+                self.end_headers()
+                frame = (lambda b: b"%x\r\n%s\r\n" % (len(b), b)) if chunked else (lambda b: b)
+                try:
+                    self.wfile.write(frame(piece))
+                    self.wfile.flush()
+                    outer.go.wait(10)
+                    if cut:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        return
+                    for _ in range(rest):
+                        self.wfile.write(frame(piece * 1))
+                        self.wfile.flush()
+                        time.sleep(0.005)
+                    if chunked:
+                        self.wfile.write(b"0\r\n\r\n")
+                except OSError:
+                    pass
+                self.close_connection = True
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.go.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class FailureSideTest(unittest.TestCase):
+    """A client that goes away mid-answer is the client's failure, recorded
+    with Strata's status; Strata cutting its answer short is a 502."""
+
+    def setUp(self):
+        self.logf = tempfile.NamedTemporaryFile("w+", suffix=".jsonl", delete=False)
+        self.addCleanup(os.unlink, self.logf.name)
+        self.addCleanup(self.logf.close)
+
+    def start(self, up):
+        self.addCleanup(up.close)
+        server = node_relay.make_server("127.0.0.1", 0, f"127.0.0.1:{up.port}", "s", KEY, self.logf,
+                                        lambda: [ipaddress.ip_network("127.0.0.0/8")])
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def record(self):
+        for _ in range(200):
+            self.logf.flush()
+            text = Path(self.logf.name).read_text()
+            if text.strip():
+                (rec,) = [json.loads(l) for l in text.splitlines()]
+                return rec
+            time.sleep(0.05)
+        self.fail("no relay record")
+
+    def post_raw(self, port):
+        body = json.dumps(CHAT).encode()
+        s = socket.create_connection(("127.0.0.1", port), timeout=10)
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: r\r\nContent-Type: application/json\r\n"
+                  b"Content-Length: %d\r\n\r\n%s" % (len(body), body))
+        return s, body
+
+    def test_a_client_gone_mid_answer_keeps_strata_status(self):
+        up = Streaming()
+        port = self.start(up)
+        s, body = self.post_raw(port)
+        self.assertTrue(s.recv(4096).startswith(b"HTTP/1.1 200"))
+        # Gone at once, as a killed process's socket: a reset, not a FIN.
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        s.close()
+        up.go.set()
+        rec = self.record()
+        self.assertEqual(rec["status"], 200)
+        self.assertIn(rec["client_error"], ("BrokenPipeError", "ConnectionResetError"))
+        self.assertIs(rec["upstream_complete"], False)
+        self.assertNotIn("error", rec)
+        self.assertGreater(rec["resp_bytes"], 0)
+        import hashlib
+        self.assertEqual(rec["body_sha256"], hashlib.sha256(body).hexdigest())
+        self.assertIn("seconds", rec)
+
+    def test_strata_cutting_its_answer_is_a_502(self):
+        for chunked in (True, False):
+            with self.subTest(chunked=chunked):
+                self.logf.seek(0)
+                self.logf.truncate()
+                up = Streaming(cut=True, chunked=chunked)
+                port = self.start(up)
+                s, _ = self.post_raw(port)
+                up.go.set()
+                got = b""
+                while True:
+                    part = s.recv(65536)
+                    if not part:
+                        break
+                    got += part
+                s.close()
+                self.assertTrue(got.startswith(b"HTTP/1.1 200"))  # the answer had started
+                self.assertNotIn(b"0\r\n\r\n", got[-5:])  # and is left cut, not ended
+                rec = self.record()
+                self.assertEqual((rec["status"], rec["error"]), (502, "IncompleteRead"))
+                self.assertNotIn("client_error", rec)
+                self.assertEqual(rec["resp_bytes"], 1000)
 
 
 class ProcessTest(unittest.TestCase):

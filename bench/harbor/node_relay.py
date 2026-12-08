@@ -36,6 +36,19 @@ What it does to each request:
   User-Agent. The fields show each arm's reasoning setting as the server
   received it, and the sha256 ties a record to AOS's own call ledger.
 
+Failures are recorded by side:
+
+- upstream: Strata cannot be reached, or fails before or while sending
+  its answer. status 502 and "error": the exception's type name; a 502
+  reply if the response had not started (once it has, the connection is
+  closed and the client sees a cut body);
+- client: the client goes away while the answer is being written back
+  (an agent killed at its timeout mid-call). status stays Strata's
+  status, with "client_error": the exception's type name and
+  "upstream_complete": whether Strata's answer had been read to the end.
+  No reply is attempted. Records written before this split logged such a
+  case as status 502 with "error": "BrokenPipeError" and resp_bytes > 0.
+
 Response bodies are streamed back as they arrive. The relay runs only for
 the life of the run script that starts it (run-tb-node.sh); it is not a
 service.
@@ -79,6 +92,23 @@ HOST_ALLOWED = ("GET", "/v1/models")
 BRIDGE_PREFIXES = ("docker", "br-")
 UPSTREAM_TIMEOUT = 3700
 KEY_SUFFIXES_REFUSED = (".yaml", ".yml", ".json", ".toml")
+
+
+class UpstreamError(Exception):
+    """A failure on Strata's side; the cause is the original exception."""
+
+
+def read_upstream(resp):
+    """The next piece of Strata's answer; b"" at its end. A body cut short
+    of its Content-Length is an upstream failure (http.client's read1 would
+    return b"" for it)."""
+    try:
+        chunk = resp.read1(65536)
+    except Exception as exc:
+        raise UpstreamError() from exc
+    if not chunk and resp.length:
+        raise UpstreamError() from http.client.IncompleteRead(b"", resp.length)
+    return chunk
 
 
 class KeyFileError(Exception):
@@ -300,9 +330,17 @@ def make_handler(upstream, host_header, key, log, lock, subnets, hosts):
             headers["Authorization"] = f"Bearer {key}"
             conn = http.client.HTTPConnection(host, int(port), timeout=UPSTREAM_TIMEOUT)
             sent_bytes = 0
+            started_reply = eof = False
             try:
-                conn.request(self.command, self.path, body=body or None, headers=headers)
-                resp = conn.getresponse()
+                try:
+                    conn.request(self.command, self.path, body=body or None, headers=headers)
+                    resp = conn.getresponse()
+                except Exception as exc:
+                    raise UpstreamError() from exc
+                rec["status"] = resp.status
+                # From here an OSError is the client's (writes to it); reads
+                # from Strata raise UpstreamError.
+                started_reply = True
                 self.send_response(resp.status, resp.reason)
                 for k, v in resp.getheaders():
                     if k.lower() not in HOP:
@@ -311,21 +349,30 @@ def make_handler(upstream, host_header, key, log, lock, subnets, hosts):
                 self.send_header("Connection", "close")
                 self.end_headers()
                 while True:
-                    chunk = resp.read1(65536)
+                    chunk = read_upstream(resp)
                     if not chunk:
+                        eof = True
                         break
                     sent_bytes += len(chunk)
                     self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                     self.wfile.flush()
                 self.wfile.write(b"0\r\n\r\n")
-                rec["status"] = resp.status
-            except Exception as exc:  # report upstream failures to the client
+                self.wfile.flush()
+            except UpstreamError as exc:  # Strata's side: 502, and a 502 reply if none started
+                name = type(exc.__cause__).__name__
+                rec["status"] = 502
+                rec["error"] = name
+                if not started_reply:
+                    try:
+                        self._reply(502, f"relay: upstream error: {name}")
+                    except Exception:
+                        pass
+            except OSError as exc:  # the client's side: it went away while the answer was written
+                rec["client_error"] = type(exc).__name__
+                rec["upstream_complete"] = eof
+            except Exception as exc:  # anything else, as before
                 rec["status"] = 502
                 rec["error"] = type(exc).__name__
-                try:
-                    self._reply(502, f"relay: upstream error: {type(exc).__name__}")
-                except Exception:
-                    pass
             finally:
                 conn.close()
                 self.close_connection = True
