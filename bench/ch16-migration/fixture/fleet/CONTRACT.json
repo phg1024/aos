@@ -1,0 +1,28 @@
+{
+  "task": "migrate every call of rpc.CallTimeout and rpc.CallRetry to rpc.Call, preserving behaviour",
+  "allowed": [
+    "internal/callutil",
+    "inventory",
+    "notify",
+    "audit",
+    "billing",
+    "shipping",
+    "cmd/fleetd"
+  ],
+  "forbidden": [
+    "rpc",
+    "gen",
+    "vendor",
+    "testdata",
+    "config",
+    "go.mod",
+    "MIGRATION.md",
+    "CONTRACT.json"
+  ],
+  "done_when": [
+    "no reference to rpc.CallTimeout or rpc.CallRetry in allowed paths",
+    "go build ./... passes",
+    "go vet ./... passes",
+    "go test ./... passes"
+  ]
+}

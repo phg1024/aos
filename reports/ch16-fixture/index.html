@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Ch 16 phase 2: the fixtures, their self-checks and ch16gate</title>
+<style>
+body{font:15px/1.5 -apple-system,system-ui,sans-serif;max-width:1080px;margin:2em auto;padding:0 1em;color:#1d1d1f}
+h1{font-size:1.5em}h2{font-size:1.15em;margin-top:1.8em}
+code,pre{font:13px ui-monospace,Menlo,monospace}pre{background:#f6f6f6;padding:.8em;overflow:auto}
+table{border-collapse:collapse;margin:.6em 0}td,th{border-bottom:1px solid #ddd;padding:.25em .6em;text-align:left;vertical-align:top}
+.ok{color:#1a7f37;font-weight:600}
+</style></head><body>
+<h1>Ch 16 phase 2: the fixtures, their self-checks and the hidden gate</h1>
+<p>Design: <code>docs/design/ch16-migration.md</code> §1–2, with §1.9 "As built" added in this commit. Built and checked on the Mac. No node work and no model calls.</p>
+
+<h2>The fixtures</h2>
+<table>
+<tr><th></th><th><code>fleet</code> (counted)</th><th><code>fleet-dev</code> (smoke only)</th></tr>
+<tr><td>module</td><td><code>fleet.example/fleet</code>, Go 1.22, stdlib only (plus one vendored module)</td><td><code>fleetdev.example/dev</code></td></tr>
+<tr><td>non-test Go</td><td>about 1,100 lines</td><td>about 300 lines</td></tr>
+<tr><td>packages</td><td>rpc (+rpctest), config, internal/callutil, inventory, notify, audit, billing, shipping, cmd/fleetd, gen/rpcstubs, vendor/example.org/backoff</td><td>rpc, config, internal/rpcwrap, orders, alerts, reports, cmd/devd, gen/stubs</td></tr>
+<tr><td>allowed / forbidden</td><td>7 package dirs / rpc, gen, vendor, testdata, config, go.mod, MIGRATION.md, CONTRACT.json</td><td>5 / rpc, gen, config, go.mod, MIGRATION.md, CONTRACT.json</td></tr>
+<tr><td>deprecated sites, allowed paths</td><td>45, one package imports rpc as <code>rp</code></td><td>14, alias <code>r</code></td></tr>
+<tr><td>sites in forbidden paths</td><td>6 (generated stubs); vendor's own <code>backoff.CallTimeout</code> is a decoy</td><td>2</td></tr>
+<tr><td>hidden tests</td><td>17</td><td>11</td></tr>
+</table>
+<p><b>The rule.</b> <code>MIGRATION.md</code> says behaviour must stay what it is today for every input. The hidden tests hold every site to that:</p>
+<ul>
+<li>the default deadline where a site could pass 0;</li>
+<li>today's whole-second truncation where a site truncated;</li>
+<li>one attempt where <code>attempts</code> could fall below 2.</li>
+</ul>
+<p>The conflict pair is <code>billing</code> and <code>shipping</code>, which share <code>internal/callutil.Do</code>. The reference keeps <code>Do</code>'s signature and converts inside it.</p>
+
+<h2>The gate (<code>cmd/ch16gate</code>)</h2>
+<p><code>check</code> copies the tree to judge into its own work directory and never writes into the original. It runs these checks in order:</p>
+<ol>
+<li><code>forbidden</code>: any change under a forbidden path.</li>
+<li><code>scope</code>: any change outside the allowed paths, or any deletion.</li>
+<li><code>format</code>: <code>go/format</code> on the changed Go files.</li>
+<li><code>build</code>, <code>vet</code>, <code>visible_tests</code> (<code>-count=1 -json</code>).</li>
+<li><code>hidden_tests</code>: copied into the private copy only after everything above has read it.</li>
+<li><code>search</code>: an AST search. It follows the rpc import's name (alias or dot import) and catches method values. A file that does not parse counts as a hit.</li>
+</ol>
+<p>Every go command runs with <code>GOTOOLCHAIN=local</code>, <code>-mod=vendor</code>, <code>GOPROXY=off</code>, cgo off, its own cache, and an environment cut to PATH, HOME, TMPDIR and GOROOT.</p>
+<p>Diff size against the reference is reported, with <code>widened</code> above 1.5×; it does not decide pass. The full report has no times and no absolute paths. The public verdict is <code>{status, failed: [check names]}</code>.</p>
+
+<h2>Self-checks (design §1.7, plus Book's verdict check)</h2>
+<table>
+<tr><th>fixture</th><th>tree</th><th>status</th><th>failed checks</th><th>public verdict</th><th>search hits</th><th>hidden passed</th><th>visible failed</th><th>diff / ref lines</th></tr>
+<tr><td>fleet</td><td>start tree</td><td>fail</td><td>search</td><td><code>{&quot;status&quot;:&quot;fail&quot;,&quot;failed&quot;:[&quot;search&quot;]}</code></td><td>45</td><td>17 / 17</td><td>0</td><td>0 / 160</td></tr>
+<tr><td>fleet</td><td>reference</td><td>pass</td><td>—</td><td><code>{&quot;status&quot;:&quot;pass&quot;,&quot;failed&quot;:[]}</code></td><td>0</td><td>17 / 17</td><td>0</td><td>160 / 160</td></tr>
+<tr><td>fleet</td><td>mechanical rewrite</td><td>fail</td><td>hidden_tests</td><td><code>{&quot;status&quot;:&quot;fail&quot;,&quot;failed&quot;:[&quot;hidden_tests&quot;]}</code></td><td>0</td><td>6 / 17</td><td>0</td><td>94 / 160</td></tr>
+<tr><td>fleet</td><td colspan=8>self-check ok: <b>True</b>; mechanical sites 45; two gate runs byte-identical: True</td></tr>
+<tr><td>fleet-dev</td><td>start tree</td><td>fail</td><td>search</td><td><code>{&quot;status&quot;:&quot;fail&quot;,&quot;failed&quot;:[&quot;search&quot;]}</code></td><td>14</td><td>11 / 11</td><td>0</td><td>0 / 70</td></tr>
+<tr><td>fleet-dev</td><td>reference</td><td>pass</td><td>—</td><td><code>{&quot;status&quot;:&quot;pass&quot;,&quot;failed&quot;:[]}</code></td><td>0</td><td>11 / 11</td><td>0</td><td>70 / 70</td></tr>
+<tr><td>fleet-dev</td><td>mechanical rewrite</td><td>fail</td><td>hidden_tests</td><td><code>{&quot;status&quot;:&quot;fail&quot;,&quot;failed&quot;:[&quot;hidden_tests&quot;]}</code></td><td>0</td><td>1 / 11</td><td>0</td><td>32 / 70</td></tr>
+<tr><td>fleet-dev</td><td colspan=8>self-check ok: <b>True</b>; mechanical sites 14; two gate runs byte-identical: True</td></tr>
+</table>
+<p>What this shows, for each fixture:</p>
+<ul>
+<li>The start tree fails only the search, and its public verdict is exactly <code>{"status":"fail","failed":["search"]}</code> with no hidden test named.</li>
+<li>The reference passes everything.</li>
+<li>The mechanical rewrite is the "a script would do this" baseline. It passes everything an agent can see (build, vet, visible tests, search, format, scope), yet fails 11 of 17 hidden tests on <code>fleet</code> and 10 of 11 on <code>fleet-dev</code>.</li>
+<li>Two gate runs on the same tree give the same bytes.</li>
+<li>Each self-check takes about 12 s on the Mac, with a cold cache for every gate run.</li>
+</ul>
+
+<h2>Tests (Mac, keys unset, this package only)</h2>
+<table>
+<tr><th>Test</th><th>What</th><th>Result</th></tr>
+<tr><td>search</td><td>alias import, method value, dot import, a local function of the same name, an unparsable file, a file without the import</td><td class=ok>ok</td></tr>
+<tr><td>line diff, <code>under</code></td><td>minimal edit counts; path prefix edges</td><td class=ok>ok</td></tr>
+<tr><td>mechanical rewrite</td><td>expression arguments, <code>"time"</code> import added and sorted, nothing left for the search</td><td class=ok>ok</td></tr>
+<tr><td><code>TestFleetSelfCheck</code>, <code>TestFleetDevSelfCheck</code></td><td>the self-checks above, run in the test</td><td class=ok>ok</td></tr>
+<tr><td>gate violations</td><td>the reference plus an edited generated stub, a file at the root, an unformatted line and a deleted golden file: forbidden, scope, format and visible tests fail; hidden tests and search do not; the verdict names no test or package; no hidden file is left in the judged tree</td><td class=ok>ok</td></tr>
+</table>
+<p>The aos module does not build the fixtures or the hidden files (<code>go list ./bench/...</code> lists none). Each fixture has its own <code>go.mod</code>, and <code>hidden/</code> has one too.</p>
+
+<h2>Notes for the node</h2>
+<ul>
+<li>The gate uses <code>go/format</code> from its own build. The node's pinned Go should be the release the gate is built with (1.26.x today), so that agents' <code>gofmt</code> and the gate agree. Downloading it is the user's decision; nothing has been done on the node.</li>
+<li><code>ch16gate selfcheck</code> is the pre-run check on the node, as design §1.7 says.</li>
+</ul>
+</body></html>

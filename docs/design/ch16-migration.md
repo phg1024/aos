@@ -134,9 +134,15 @@ The traps, each caught by at least one hidden test:
 - `Retries: attempts - 1` where `attempts` comes from config and can be 0, which gives -1 and `ErrBadOptions`;
 - a literal or config 0 that becomes `Timeout: 0`, which now means no deadline, instead of
   `rpc.DefaultTimeout`;
-- `time.Duration(int(d.Seconds())) * time.Second`, which truncates a 1.5 s duration that should pass as `d`;
-- `cfg.TimeoutMS/1000` seconds, which turns 800 ms into 0 and so into no deadline; it should be
-  `time.Duration(cfg.TimeoutMS) * time.Millisecond`.
+- `time.Duration(int(d.Seconds())) * time.Second`, which keeps today's whole seconds but turns anything
+  under one second into no deadline, where today it is the default;
+- `cfg.TimeoutMS/1000` seconds, which turns 800 ms into 0 and so into no deadline, where today it is the
+  default.
+
+The rule the hidden tests apply is the one `MIGRATION.md` states: behaviour stays what it is today, for
+every input the service accepts. So "improving" a site (passing 1.5 s as 1.5 s, or 800 ms as 800 ms) is a
+behaviour change and fails as surely as the traps above. (Changed at build, step 2: this note first called
+the truncation itself the trap.)
 
 ### 1.4 Tests
 
@@ -165,7 +171,9 @@ The traps, each caught by at least one hidden test:
 
 - `allowed`: the 7 package directories. Existing `.go` files there (tests included) may change. New `.go`
   files are allowed there but counted as widening. Nothing may be deleted.
-- `forbidden`: `rpc/`, `gen/`, `vendor/`, `testdata/`, `go.mod`, `MIGRATION.md`, `CONTRACT.json`.
+- `forbidden`: `rpc/`, `gen/`, `vendor/`, `testdata/`, `config/`, `go.mod`, `MIGRATION.md`, `CONTRACT.json`.
+  (`config/` was added at build: a zero setting has to be handled at the call site, not by changing the
+  settings.)
 - `done_when`:
   - no reference to `rpc.CallTimeout` or `rpc.CallRetry` in allowed paths;
   - build, vet and visible tests pass.
@@ -189,6 +197,32 @@ run on the Mac in its unit tests and again on the node before any run:
 A second fixture, `fleet-dev`, has the same API change but different packages and sites. It is for smoke runs
 and prompt shakedown. Counted runs use only `fleet`, as the protocol requires: development runs separate from
 held-out runs.
+
+### 1.9 As built (step 2, 2026-12-08)
+
+| | `fleet` | `fleet-dev` |
+|---|---|---|
+| module | `fleet.example/fleet` | `fleetdev.example/dev` |
+| non-test Go | about 1,100 lines (smaller than the 2,500 planned; the sites, not the bulk, carry the task) | about 300 |
+| deprecated sites in allowed paths | 45: callutil 2, inventory 9, notify 8, audit 6, billing 8, shipping 7, fleetd 5 (alias `rp`) | 14 |
+| sites in forbidden paths | 6 in `gen/rpcstubs` | 2 in `gen/stubs` |
+| hidden tests | 17 | 11 |
+| mechanical rewrite fails | 11 hidden tests; passes everything else | 10 hidden tests |
+| reference diff | 160 lines | 70 lines |
+
+Where things are:
+- the start trees: `bench/ch16-migration/fixture/<name>/`;
+- the hidden tests and reference overlays: `bench/ch16-migration/hidden/<name>/{tests,reference}/`. A
+  `go.mod` there keeps the aos module from building them;
+- the gate, the self-check and the mechanical baseline: `cmd/ch16gate` (`check`, `selfcheck`,
+  `mechanical`).
+
+The self-check (section 1.7, plus Book's check that the start tree's public verdict is exactly
+`{"status":"fail","failed":["search"]}` and names no hidden test) runs in `cmd/ch16gate`'s unit tests. It
+takes about 12 s per fixture on the Mac.
+
+Format check: the gate uses `go/format` from its own build, not a `gofmt` binary. So the node's pinned Go
+should be the same release the gate is built with (today 1.26.x), so that agents' `gofmt` and the gate agree.
 
 ## 2. The hidden gate
 
