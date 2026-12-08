@@ -39,6 +39,7 @@ FAKE_HARBOR = textwrap.dedent('''\
     jobs = Path(args[args.index("--jobs-dir") + 1]); job = args[args.index("--job-name") + 1]
     task = args[args.index("-i") + 1]
     keep = {k: v for k, v in os.environ.items() if k.startswith(("AOS_", "PYTHONPATH")) or "KEY" in k}
+    keep["HOME_SEEN"] = os.environ.get("HOME", "")
     with open(os.environ["FAKE_HARBOR_LOG"], "a") as f:
         f.write(json.dumps({"argv": args, "env": keep}) + "\\n")
     body = json.dumps({"model": "test-model", "messages": [{"role": "user", "content": "hi"}],
@@ -133,7 +134,8 @@ class RunTbNodeTest(unittest.TestCase):
                    TB_STRATA_UPSTREAM=f"127.0.0.1:{self.strata.port}", TB_JOBS_DIR=str(self.jobs),
                    AOS_HARBOR_DIST=str(dist), AOS_LLM_MODEL=MODEL, TB_RELAY_PORT=str(self.port),
                    TB_TEST_ROUTE_TABLE=str(self.d / "route"), HARBOR=str(bindir / "harbor"),
-                   FAKE_HARBOR_LOG=str(self.hlog), AOS_LLM_API_KEY="must-be-cleared")
+                   FAKE_HARBOR_LOG=str(self.hlog), AOS_LLM_API_KEY="must-be-cleared",
+                   TB_HARBOR_HOME=str(self.d / "hhome"))
         self.env = env
 
     def script(self, *args):
@@ -152,6 +154,7 @@ class RunTbNodeTest(unittest.TestCase):
             self.assertEqual(env["AOS_LLM_BASE_URL"], f"http://127.0.0.1:{self.port}")
             self.assertEqual(env["AOS_LLM_THINKING_BUDGET"], "2048")
             self.assertEqual(env["PYTHONPATH"], str(HERE))
+            self.assertEqual(env["HOME_SEEN"], str(self.d / "hhome"))
             argv = " ".join(c["argv"])
             self.assertIn("--allow-agent-host 127.0.0.1", argv)
             self.assertNotIn(KEY, argv + json.dumps(env))

@@ -27,7 +27,9 @@
 #   TB_JOBS_DIR         the jobs directory, on node scratch
 #   AOS_HARBOR_DIST     the directory holding aos-linux-amd64 and BUILD.txt
 #   AOS_LLM_MODEL       the served model id
-# Optional: TB_STRATA_HOST_HEADER, TB_RELAY_PORT (18080), TB_BRIDGE (bridge), HARBOR.
+# Optional: TB_STRATA_HOST_HEADER, TB_RELAY_PORT (18080), TB_BRIDGE (bridge), HARBOR,
+#   TB_HARBOR_HOME (HOME for Harbor and the driver only: Harbor keeps its dataset
+#   cache under ~/.cache/harbor).
 # (TB_TEST_ROUTE_TABLE is for test_run_tb_node.py only.)
 
 set -euo pipefail
@@ -155,6 +157,7 @@ env -u AOS_LLM_KEY_FILE -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u HOSTED_VLLM_AP
   AOS_LLM_THINKING_BUDGET=2048 \
   AOS_HARBOR_DIST="$AOS_HARBOR_DIST" \
   PYTHONPATH="$HARBOR_DIR" \
+  HOME="${TB_HARBOR_HOME:-$HOME}" \
   "${PY[@]}" "$HARBOR_DIR/tb_node.py" "$mode" --schedule "$sched" --jobs-dir "$jobs" \
     --agent-host "$gw" --harbor "$HARBOR" "$@"
 code=$?

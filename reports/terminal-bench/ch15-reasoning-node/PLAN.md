@@ -87,7 +87,13 @@ call to what reached the server.
      total_slots 1, so **N = 1** in every chunk.
    - **The model id** Strata serves.
    - **The upstream.** Strata's `HOST:PORT` as the node reaches it, and
-     the Host header it expects.
+     the Host header it expects. Eval, 2026-12-07: Strata listens on port
+     8080 on the node, so `TB_STRATA_UPSTREAM=127.0.0.1:8080` with no
+     `TB_STRATA_HOST_HEADER`.
+   - **No Go on the node.** Eval, 2026-12-07: the node has no Go
+     toolchain, and none is installed there. The dist is built on the Mac
+     from a clean main checkout and copied across. `BUILD.txt` travels
+     with the binary.
 
    Keep the upstream and Host header out of committed files. They go in
    the job's env_vars.
@@ -114,7 +120,7 @@ env_vars (paths and names only, never a key):
   AOS_LLM_KEY_FILE=<the node's Strata key file>   TB_STRATA_UPSTREAM=<host:port>
   TB_STRATA_HOST_HEADER=<host:port, if needed>    AOS_LLM_MODEL=<served id>
   TB_JOBS_DIR=<scratch>/tb2-run2-jobs             AOS_HARBOR_DIST=<scratch>/harbor-dist
-  HARBOR=<path to harbor 0.25.0>
+  HARBOR=<path to harbor 0.25.0>                 TB_HARBOR_HOME=<the HOME whose ~/.cache/harbor holds the dataset>
 ```
 
 For the smoke, the entrypoint is `run-tb-node.sh smoke <schedule>` with
