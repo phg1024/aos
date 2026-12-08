@@ -1,0 +1,91 @@
+{
+ "ok": true,
+ "arms": {
+  "C": {
+   "trials": 40,
+   "calls": 1764,
+   "in_relay": 1763,
+   "not_200": 0,
+   "client_error": 0,
+   "legacy_client_gone": 1,
+   "interrupted_not_relayed": 1,
+   "context_refusal": 1,
+   "field_mismatch": 0,
+   "missing": 0,
+   "examples": []
+  },
+  "A": {
+   "trials": 40,
+   "calls": 493,
+   "in_relay": 493,
+   "not_200": 0,
+   "client_error": 0,
+   "legacy_client_gone": 0,
+   "interrupted_not_relayed": 0,
+   "context_refusal": 0,
+   "field_mismatch": 0,
+   "missing": 0,
+   "examples": []
+  },
+  "B": {
+   "trials": 40,
+   "calls": 564,
+   "in_relay": 563,
+   "not_200": 0,
+   "client_error": 0,
+   "legacy_client_gone": 0,
+   "interrupted_not_relayed": 1,
+   "context_refusal": 0,
+   "field_mismatch": 0,
+   "missing": 0,
+   "examples": []
+  }
+ },
+ "client_gone": [
+  {
+   "t": "2026-12-08T06:20:16.821943+00:00",
+   "status": 502,
+   "error": "BrokenPipeError",
+   "resp_bytes": 992,
+   "kind": "legacy_client_gone",
+   "job": "C-r1-regex-log",
+   "arm": "C",
+   "in_ledger": true,
+   "accepted": true,
+   "note": "legacy client-gone, upstream status not recorded"
+  }
+ ],
+ "interrupted_not_relayed": [
+  {
+   "job": "C-r1-log-summary-date-ranges",
+   "seq": 22,
+   "arm": "C",
+   "call_start": "2026-12-08T06:20:48.471534423Z",
+   "outcome": "Post \"http://<bridge-gateway>:18080/v1/chat/completions\": terminated by signal (SIGTERM)",
+   "interrupt": "2026-12-08T06:20:49.545194+00:00",
+   "interrupt_from": "ledger signal outcome",
+   "note": "interrupted, not relayed"
+  },
+  {
+   "job": "B-r2-prove-plus-comm",
+   "seq": 25,
+   "arm": "B",
+   "call_start": "2026-12-08T06:32:58.464639894Z",
+   "outcome": "Post \"http://<bridge-gateway>:18080/v1/chat/completions\": terminated by signal (SIGTERM)",
+   "interrupt": "2026-12-08T06:32:58.862238+00:00",
+   "interrupt_from": "ledger signal outcome",
+   "note": "interrupted, not relayed"
+  }
+ ],
+ "context_refusal": [
+  {
+   "job": "C-r2-distribution-search",
+   "seq": 46,
+   "arm": "C",
+   "call_start": "2026-12-08T08:36:13.832994493Z",
+   "status": 400,
+   "note": "context-window refusal",
+   "prompt_tokens": 262846
+  }
+ ]
+}

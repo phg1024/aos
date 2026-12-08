@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>TB2 Run 2: Reasoning Arms on the Node</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 40px auto; max-width: 1180px; padding: 0 16px; line-height: 1.5; color: #1f2937; }
+    code { background: #f3f4f6; padding: 2px 5px; border-radius: 4px; }
+    .hero { background: linear-gradient(135deg, #fff7ed, #eff6ff); padding: 24px; border-radius: 16px; }
+    ul { padding-left: 20px; }
+    table { border-collapse: collapse; width: 100%; margin: 8px 0 16px; }
+    th, td { border: 1px solid #e5e7eb; padding: 6px 10px; text-align: left; vertical-align: top; }
+    th { background: #f9fafb; }
+    td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .good { color: #047857; font-weight: 600; }
+    .warn { color: #b45309; font-weight: 600; }
+    .bad { color: #b91c1c; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <h1>TB2 Run 2: Thinking Off Costs Six Passes and Doubles the Wall Time, Mostly on One Task</h1>
+    <p>Run 2 tested three reasoning settings for AOS on 8 Terminal-Bench 2 tasks, 5 repeats each, through Strata on the node. Each of the 120 scheduled trials has a record, and 118 are counted. Two trials were interrupted by stops and were not rerun. The final armcheck over all five repeats is ok: every model call of every counted trial reached the relay with its arm's settings.</p>
+    <ul>
+      <li><span class="good">A (budget 2048): 40/40 in 2.52 h. B (budget 512): 39/39 in 2.15 h.</span></li>
+      <li><span class="warn">C (thinking off): 33/39 in 4.19 h. Three of its six failures are distribution-search, where it passed 2/5 with a mean wall of 1,759 s, against 239 s for A and 340 s for B.</span></li>
+      <li><span class="bad">There were 0 compactions in the whole run. Arm C's distribution-search prompts reached 261,423 tokens, and one call was refused at 262,846, over the 262,144-token window. This is the bug that 75edc7d fixes.</span></li>
+    </ul>
+  </div>
+
+  <h2>1. Arms</h2>
+  <table>
+    <tr><th>Arm</th><th>Setting</th></tr>
+    <tr><td>A</td><td>Run-wide reasoning budget 2048 (Ch 12's setting)</td></tr>
+    <tr><td>B</td><td>Every agent's reasoning budget 512</td></tr>
+    <tr><td>C</td><td>Every agent's thinking off (<code>enable_thinking: false</code>; the run-wide 2048 still sent)</td></tr>
+  </table>
+  <p>Setup:</p>
+  <ul>
+    <li>Strata <code>qwen3.8-flash-next-nvfp4-nvfp4</code> through <code>node_relay.py</code>, one trial at a time, Harbor 0.25.0.</li>
+    <li>AOS dist <code>v0.1.10-344-g4c58b42</code> for the whole run.</li>
+    <li>Schedule seed 20261207. Each repeat ran every task in all three arms back to back, in a rotating arm order.</li>
+  </ul>
+
+  <h2>2. Per Arm</h2>
+  <table>
+    <tr><th></th><th>A</th><th>B</th><th>C</th></tr>
+    <tr><td>Counted trials</td><td class="num">40</td><td class="num">39</td><td class="num">39</td></tr>
+    <tr><td>Reward 1.0</td><td class="num good">40</td><td class="num good">39</td><td class="num warn">33</td></tr>
+    <tr><td>Total wall</td><td class="num">2.52 h</td><td class="num">2.15 h</td><td class="num">4.19 h</td></tr>
+    <tr><td>Mean / median wall</td><td class="num">227.2 / 149.0 s</td><td class="num">198.1 / 105.0 s</td><td class="num">387.2 / 97.9 s</td></tr>
+    <tr><td>Max wall</td><td class="num">857.1 s</td><td class="num">751.5 s</td><td class="num">2,719.2 s</td></tr>
+    <tr><td>Model calls</td><td class="num">493</td><td class="num">564</td><td class="num">1,764</td></tr>
+    <tr><td>Largest answered prompt</td><td class="num">27,536</td><td class="num">39,381</td><td class="num">261,423</td></tr>
+    <tr><td>Context-window refusals</td><td class="num">0</td><td class="num">0</td><td class="num bad">1</td></tr>
+    <tr><td><code>memory.compacted</code> events</td><td class="num">0</td><td class="num">0</td><td class="num bad">0</td></tr>
+  </table>
+  <p>Arm C's median wall is the lowest of the three. On four of the eight tasks (fix-git, headless-terminal, log-summary-date-ranges, prove-plus-comm) its mean wall is the fastest. Its mean over all trials is the highest because of six long trials, each over 900 s.</p>
+
+  <h2>3. Per Task</h2>
+  <p>Each cell gives passes / counted trials, the mean wall, and the largest answered prompt in thousands of tokens.</p>
+  <table>
+    <tr><th>Task</th><th>A</th><th>B</th><th>C</th></tr>
+    <tr><td>break-filter-js-from-html</td><td>5/5, 290 s, 13k</td><td>5/5, 176 s, 18k</td><td>4/5, 373 s, 93k</td></tr>
+    <tr><td>distribution-search</td><td>5/5, 239 s, 17k</td><td>5/5, 340 s, 39k</td><td class="bad">2/5, 1,759 s, 261k</td></tr>
+    <tr><td>fix-git</td><td>5/5, 96 s, 10k</td><td>5/5, 73 s, 9k</td><td>5/5, 53 s, 11k</td></tr>
+    <tr><td>headless-terminal</td><td>5/5, 649 s, 28k</td><td>5/5, 494 s, 28k</td><td>5/5, 225 s, 21k</td></tr>
+    <tr><td>log-summary-date-ranges</td><td>5/5, 85 s, 13k</td><td>5/5, 89 s, 16k</td><td>4/4, 44 s, 10k</td></tr>
+    <tr><td>prove-plus-comm</td><td>5/5, 94 s, 6k</td><td>4/4, 82 s, 7k</td><td>5/5, 65 s, 11k</td></tr>
+    <tr><td>regex-log</td><td>5/5, 292 s, 15k</td><td>5/5, 236 s, 31k</td><td class="warn">3/5, 432 s, 99k</td></tr>
+    <tr><td>vulnerable-secret</td><td>5/5, 72 s, 15k</td><td>5/5, 71 s, 14k</td><td>5/5, 78 s, 25k</td></tr>
+  </table>
+
+  <h2>4. Arm C's Six Failures</h2>
+  <table>
+    <tr><th>Seq</th><th>Job</th><th>Wall</th><th>Answered calls</th><th>Largest prompt</th><th>How it ended</th></tr>
+    <tr><td>21</td><td>C-r1-regex-log</td><td class="num">906 s</td><td class="num">259</td><td class="num">98,675</td><td>AOS strict time budget (879 s)</td></tr>
+    <tr><td>32</td><td>C-r2-regex-log</td><td class="num">234 s</td><td class="num">27</td><td class="num">35,857</td><td>Reward 0</td></tr>
+    <tr><td>39</td><td>C-r2-break-filter-js-from-html</td><td class="num">1,168 s</td><td class="num">142</td><td class="num">93,311</td><td>Reward 0</td></tr>
+    <tr><td>46</td><td>C-r2-distribution-search</td><td class="num">2,212 s</td><td class="num">176</td><td class="num">261,423</td><td class="bad">Refused at 262,846 tokens: over the context window</td></tr>
+    <tr><td>69</td><td>C-r3-distribution-search</td><td class="num">2,286 s</td><td class="num">141</td><td class="num">167,761</td><td>Reward 0, no call errors</td></tr>
+    <tr><td>83</td><td>C-r4-distribution-search</td><td class="num">2,719 s</td><td class="num">304</td><td class="num">247,969</td><td>Reward 0, agent exited 1</td></tr>
+  </table>
+  <p>On distribution-search, arm C's prompts grew toward the window, and no compaction ran.</p>
+  <ul>
+    <li>The old trigger counted only the history, at 3 characters per token: 629,145 characters. The real prompt ran at about 2.5 bytes per token, and it also carried the system prompt and tool schemas.</li>
+    <li>Seqs 46 and 83 passed 209,715 tokens, the point the trigger meant to fire at.</li>
+    <li>This is fixed in 75edc7d: compaction now triggers on the server's own token count, and a refusal over the window gets one compaction and a retry.</li>
+    <li>The fix is validated separately, on arm C's distribution-search (<code>../ch15-compaction-validation/PLAN.md</code>).</li>
+  </ul>
+
+  <h2>5. Run Integrity</h2>
+  <ul>
+    <li><b>armcheck</b> is ok over repeats 1–5.
+      <ul>
+        <li>0 missing calls, 0 field mismatches, 0 unaccepted non-200 answers.</li>
+        <li>Accepted and listed: one legacy client-gone row (seq 21), one call per interrupted trial killed with the relay, and seq 46's refusal.</li>
+      </ul>
+    </li>
+    <li><b>Relay:</b> 2,856 rows, 2,855 ok, 0 stops.</li>
+    <li><b>Chunks:</b> six chunks.
+      <ul>
+        <li>The first three ended on stops that each led to a driver fix: ed66330, 08eaf9f and 80fbb51.</li>
+        <li>The fourth ended at the 06:00 quiet window, the fifth started nothing before the 08:55 window, and the sixth finished the run.</li>
+        <li>The AOS dist never changed.</li>
+      </ul>
+    </li>
+  </ul>
+  <p>Files are in <code>results/</code>. Every relay source address and the bridge gateway are redacted. <code>report.json</code> is <code>tb_node.py report</code>'s per-trial output. The tables are in <code>RESULTS.md</code>.</p>
+</body>
+</html>
