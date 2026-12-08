@@ -5,11 +5,12 @@ package's memcap for NVML.
 
     python3 -I -B stagerun.py --candidate KEPT/candidate --build KEPT/build --frozen FROZEN
         --scene NAME:MESH:MODEL ... --photos NAME=DIR ... --photo-bar BAR/photo.json --out OUT
-        [--python PY] [--reference DIR] [--interval 1]
+        [--python PY] [--reference DIR] [--interval 1] [--overlap]
 
 --candidate is the kept (archived) candidate and --build its build (build.py), which every report binds to; the
 scenes, photos and bar are the gate's arguments, passed through as they are. CUDA_VISIBLE_DEVICES must name the
-card by UUID (GPU-...): the checks and the card sampler use it.
+card by UUID (GPU-...): the checks and the card sampler use it. --overlap runs the overlap template's gate (Ch 15
+intervention (a)): one prepare check, prepare_all.py, over the scenes at once, in place of prepare per scene.
 
 OUT must not exist. In it:
 - gate/: the checks' reports, as the gate writes them (prepare-<scene>.json, renderqual.json, speed.json), each with
@@ -262,16 +263,20 @@ class Sampler(threading.Thread):
 # --- the checks ---------------------------------------------------------------------------------------------------
 
 def commands(python: str, reference: Path, candidate: Path, build: Path, frozen: Path, scenes: list, photos: list,
-             photo_bar: str, gate: Path) -> list:
+             photo_bar: str, gate: Path, overlap: bool = False) -> list:
     """[(name, argv)] of the gate's card checks in its order, in its form (make_workflow.CHECKS): prepare per scene,
-    then renderqual, then speed. scenes are NAME:MESH:MODEL, photos NAME=DIR, as given."""
+    then renderqual, then speed. scenes are NAME:MESH:MODEL, photos NAME=DIR, as given. overlap: the overlap
+    template's form (make_workflow.overlap), one prepare check over every scene."""
     built = ["--candidate", str(candidate), "--build", str(build)]
     names = [s.split(":", 1)[0] for s in scenes]
     scene_args = [a for s in scenes for a in ("--scene", s)]
     prepared = [a for n in names for a in ("--prepared", f"{n}={gate}/prepare-{n}.json")]
     photo_args = [a for p in photos for a in ("--photos", p)] + ["--photo-bar", photo_bar]
     out = []
-    for name, scene in zip(names, scenes):
+    if overlap:
+        out.append(("prepare", [python, "-I", str(reference / "prepare_all.py"), *built, "--frozen", str(frozen),
+                                *scene_args, "--out", f"{gate}/prepared", "--report", f"{gate}/prepare.json"]))
+    for name, scene in zip(names, scenes if not overlap else ()):
         out.append((f"prepare-{name}", [python, "-I", str(reference / "prepare.py"), *built, "--frozen", str(frozen),
                                         "--scene", scene, "--out", f"{gate}/prepared/{name}",
                                         "--report", f"{gate}/prepare-{name}.json"]))
@@ -315,6 +320,7 @@ def main(argv=None, runner=subprocess.run, nvml=None) -> int:
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--reference", default=str(REFERENCE))
     ap.add_argument("--interval", type=float, default=1.0)
+    ap.add_argument("--overlap", action="store_true")
     args = ap.parse_args(argv)
     gpu = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     if not gpu.startswith("GPU-") or "," in gpu:
@@ -334,7 +340,8 @@ def main(argv=None, runner=subprocess.run, nvml=None) -> int:
         info["card_error"] = info.get("card_error") or "NVML unavailable"
     (out / "host.json").write_text(json.dumps(info, indent=1) + "\n")
     checks = commands(args.python, reference, Path(args.candidate).resolve(), Path(args.build).resolve(),
-                      Path(args.frozen).resolve(), args.scene, args.photos, args.photo_bar, gate.resolve())
+                      Path(args.frozen).resolve(), args.scene, args.photos, args.photo_bar, gate.resolve(),
+                      args.overlap)
     env = {**os.environ, STAGE_ENV: "1"}
     sampler = Sampler(out / "samples.jsonl", args.interval, os.getpid(), nvml, gpu)
     sampler.start()

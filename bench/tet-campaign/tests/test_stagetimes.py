@@ -244,6 +244,18 @@ class StageRunTest(unittest.TestCase):
                                         *prepared, "--renderqual", "/o/gate/renderqual.json",
                                         "--report", "/o/gate/speed.json"])
 
+    def test_the_overlap_commands(self):
+        scenes = ["lego:/f/meshes/lego.npz:/m/lego.npz", "ship:/h/ship/mesh.npz:/h/ship/model.npz"]
+        serial = stagerun.commands("/py", Path("/ref"), Path("/k/c"), Path("/k/b"), Path("/f"), scenes, ["lego=/t"],
+                                   "/b.json", Path("/o/gate"))
+        checks = stagerun.commands("/py", Path("/ref"), Path("/k/c"), Path("/k/b"), Path("/f"), scenes, ["lego=/t"],
+                                   "/b.json", Path("/o/gate"), overlap=True)
+        self.assertEqual([n for n, _ in checks], ["prepare", "renderqual", "speed"])
+        self.assertEqual(checks[0][1], ["/py", "-I", "/ref/prepare_all.py", "--candidate", "/k/c", "--build", "/k/b",
+                                        "--frozen", "/f", "--scene", scenes[0], "--scene", scenes[1],
+                                        "--out", "/o/gate/prepared", "--report", "/o/gate/prepare.json"])
+        self.assertEqual(checks[1:], serial[2:])  # renderqual and speed read the same per-scene reports
+
     def test_main(self):
         import tempfile
         argv = ["--candidate", "/k/c", "--build", "/k/b", "--frozen", "/f", "--scene", "lego:/m:/o",

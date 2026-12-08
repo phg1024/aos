@@ -181,3 +181,17 @@ set: childrun.py is measured code.
   hold it.
 - Four parents checking at once need about four times one parent's memory (about 16 GB at the HQ models' peak).
 Without `AOS_TET_CARD_LOCK`, childrun takes no lock.
+
+## The S/D/DP measurement (`campaign/armrun.py`)
+
+armrun.py runs kept candidates through the whole gate's card checks with stagerun.py, in the order
+S D DP DP D S per candidate:
+- S is the gate as it is;
+- D is verify once: a copy of the freeze with `"verify_once": true`;
+- DP is verify once plus the overlap (`stagerun --overlap`).
+It compares each run's reports with the candidate's first S run's, printing only "equal" or "unequal". There
+are two levels:
+- the verdict: the exit, passed, the reasons, and the artifact hashes;
+- the stripped report: the report without its timings, renderqual's fresh seed and what it draws from it, the
+  freeze's identity, and the run's own paths.
+An unequal report names the key paths that differ, never their values. The second S run is the control.
