@@ -742,6 +742,39 @@ func TestAnAsyncSpawnAgentJoinsAtTheParentsWait(t *testing.T) {
 	})
 }
 
+// Two async children and one await_agents for both: the await is a wait,
+// not tool time, and the path follows the child that ended it, the later.
+func TestAwaitAgentsIsTheWaitAnAsyncChildEnds(t *testing.T) {
+	b := profiletest.New()
+	b.Spawn("pid-000001", "", "", 0)
+	b.Spawn("pid-000002", "pid-000001", "supervisor", 0)
+	b.Model("pid-000002", 0, 1, 100, 10)
+	b.Spawn("pid-000003", "pid-000002", "worker", 1.01)
+	b.Model("pid-000003", 1.1, 20, 100, 10)
+	b.Exit("pid-000003", 21, 0)
+	b.SpawnAgent("pid-000002", "pid-000003", "worker", 1, 1.5, 1.499, true, true)
+	b.Spawn("pid-000004", "pid-000002", "worker", 1.51)
+	b.Model("pid-000004", 1.6, 30, 100, 10)
+	b.Exit("pid-000004", 31, 0)
+	b.SpawnAgent("pid-000002", "pid-000004", "worker", 1.5, 2, 1.999, true, true)
+	b.Tool("pid-000002", "await_agents pids=pid-000003,pid-000004", 2, 31.5)
+	b.Model("pid-000002", 31.5, 32.5, 100, 10)
+	b.Exit("pid-000002", 33, 0)
+	b.Exit("pid-000001", 34, 0)
+	r := load(t, writeRound(t, b))
+	checkTimelines(t, r)
+	s := r.Summarize()
+	near(t, "supervisor awaits", s.Processes[1].Classes[profile.WaitAwait], 29.5)
+	near(t, "supervisor tool time", s.Processes[1].Classes[profile.ToolOther], 1)
+	for _, d := range s.Delegations[1:] {
+		if !d.Async || d.JoinedS == nil {
+			t.Fatalf("delegation %+v", d)
+		}
+	}
+	near(t, "the later worker on path", s.CriticalPath.ByProcess["pid-000004"], 31-1.51)
+	near(t, "the earlier worker off path", s.CriticalPath.ByProcess["pid-000003"], 0)
+}
+
 // With no record naming the child and its spawn recorded only after the call
 // returned, the child is paired by agent name and order, and is async.
 func TestASpawnAgentPairedByAgentNameAndOrder(t *testing.T) {

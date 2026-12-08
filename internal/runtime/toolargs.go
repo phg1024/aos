@@ -21,6 +21,7 @@ var runtimeToolArgs = map[string][]string{
 	"spawn_agent":      {"agent_id", "goal", "artifacts"},
 	"message_agent":    {"to", "pid", "body", "artifacts"},
 	"await_agent":      {"pid"},
+	"await_agents":     {"pids", "mode"},
 	"checkpoint":       {},
 	"list_artifacts":   {"type", "producer_pid", "scope"},
 	"publish_artifact": {"type", "body", "path", "ref", "parents", "lineage"},
@@ -54,11 +55,16 @@ func ToolArgs(tool string) ([]string, bool) {
 }
 
 // checkToolArgs refuses call if it holds an arg its tool does not read,
-// naming the ones it does.
-func checkToolArgs(call ToolCall) error {
+// naming the ones it does. With async children on, spawn_agent also reads
+// async.
+func checkToolArgs(call ToolCall, async bool) error {
 	accepted, ok := ToolArgs(call.Name)
 	if !ok {
 		return nil
+	}
+	if async && call.Name == "spawn_agent" {
+		accepted = append(accepted, "async")
+		sort.Strings(accepted)
 	}
 	known := make(map[string]bool, len(accepted))
 	for _, arg := range accepted {

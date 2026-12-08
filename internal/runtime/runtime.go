@@ -101,6 +101,9 @@ type ToolCall struct {
 type DelegateCall struct {
 	AgentID string `json:"agent_id"`
 	Goal    string `json:"goal"`
+	// Async starts the child and returns its pid at once; await_agents
+	// waits for it. Only spawn_agent sets it, and only with Async on.
+	Async bool `json:"async,omitempty"`
 	// Artifacts is a comma-separated list of handles, as message_agent's artifacts
 	// is, which the process delegated to may read from its first step.
 	Artifacts string `json:"artifacts,omitempty"`
@@ -294,7 +297,12 @@ type AgentRuntime struct {
 	Leases          *lease.Manager
 	Backend         Backend
 	DelegateHandler DelegateHandler
-	MaxSteps        int
+	// Async lets spawn_agent take async=true (the workflow's max_parallel),
+	// and AwaitHandler answers await_agents. Off, spawn_agent reads no
+	// async arg, as before.
+	Async        bool
+	AwaitHandler AwaitHandler
+	MaxSteps     int
 	// Compaction defaults to DefaultCompactionPolicy when left zero.
 	Compaction CompactionPolicy
 	// Recall switches the recall aids; the zero value turns them all on.
@@ -2606,7 +2614,7 @@ func (r *AgentRuntime) executeToolCall(ctx context.Context, process kernel.Proce
 	// A frozen probe arm (Recall.NoPromptFraming) behaves as it did when
 	// frozen: no arg check, and read_file without pages.
 	if !r.NoToolArgCheck && !r.Recall.NoPromptFraming {
-		if err := checkToolArgs(call); err != nil {
+		if err := checkToolArgs(call, r.Async); err != nil {
 			return tools.Result{}, "", err
 		}
 	}
@@ -2720,7 +2728,7 @@ func (r *AgentRuntime) refuseAction(pid, checkpointID string, session *Session, 
 
 func isRuntimeTool(name string) bool {
 	switch name {
-	case "spawn_agent", "message_agent", "await_agent", "checkpoint", "list_artifacts", "publish_artifact", "acquire_lease", "release_lease", "read_memory", "search_memory", "update_memory", "index_memory", "read_artifact":
+	case "spawn_agent", "message_agent", "await_agent", AwaitAgentsTool, "checkpoint", "list_artifacts", "publish_artifact", "acquire_lease", "release_lease", "read_memory", "search_memory", "update_memory", "index_memory", "read_artifact":
 		return true
 	default:
 		return false
@@ -2744,13 +2752,27 @@ func (r *AgentRuntime) executeRuntimeTool(ctx context.Context, process kernel.Pr
 		if err != nil {
 			return tools.Result{}, err
 		}
+		async := false
+		if r.Async && strings.TrimSpace(call.Args["async"]) != "" {
+			if async, err = strconv.ParseBool(strings.TrimSpace(call.Args["async"])); err != nil {
+				return tools.Result{}, fmt.Errorf("spawn_agent async must be true or false, not %q", call.Args["async"])
+			}
+		}
 		result, err := r.DelegateHandler(ctx, process, DelegateCall{
 			AgentID:   agentID,
 			Goal:      call.Args["goal"],
 			Artifacts: attached,
+			Async:     async,
 		}, session)
 		if err != nil {
 			return tools.Result{}, err
+		}
+		if async {
+			output := map[string]string{"agent_id": result.AgentID, "pid": result.PID, "state": DelegateRunning}
+			if result.Attached != "" {
+				output["attached"] = result.Attached
+			}
+			return tools.Result{Tool: call.Name, Summary: "spawned agent (async)", Output: output}, nil
 		}
 		output := map[string]string{
 			"agent_id":      result.AgentID,
@@ -2808,6 +2830,8 @@ func (r *AgentRuntime) executeRuntimeTool(ctx context.Context, process kernel.Pr
 			Summary: "sent agent message",
 			Output:  output,
 		}, nil
+	case AwaitAgentsTool:
+		return r.awaitAgents(ctx, process, call)
 	case "await_agent":
 		pid := strings.TrimSpace(call.Args["pid"])
 		if pid == "" {

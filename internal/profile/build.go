@@ -50,6 +50,10 @@ const (
 	// calls at a server that serves fewer at once than were made. On the
 	// critical path it is replaced by the call that held the slot.
 	WaitModelSlot = "waiting.model_slot"
+	// WaitAwait is an await_agents call: a delegator waiting on async
+	// children it spawned earlier (Ch 16 G1). Unlike waiting.child, it can
+	// be the wait an async child's exit ends, so the path can follow it.
+	WaitAwait = "waiting.await"
 	// Unaccounted is time no record explains.
 	Unaccounted = "unaccounted"
 	// RuntimePrefix starts the classes of runtime work: time up to the last
@@ -636,6 +640,9 @@ func (r *Round) addTool(p *Process, name, detail string, start, end time.Time, n
 		a.Args = map[string]any{"note": note}
 	}
 	p.ToolCalls++
+	if name == "await_agents" {
+		a.Class = WaitAwait
+	}
 	if name != "run" {
 		p.Activities = append(p.Activities, a)
 		return

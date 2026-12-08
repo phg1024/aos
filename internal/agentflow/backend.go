@@ -724,8 +724,12 @@ func (b PromptBackend) systemPrompt() string {
 		builder.WriteString("- ")
 		if tool == "message_agent" && b.handles() {
 			builder.WriteString("message_agent(to, body, artifacts?) (artifacts: comma-separated IDs of artifacts you may read, which the receiver may then read; an ID in the body grants nothing)")
+		} else if tool == "spawn_agent" && b.Workflow.MaxParallel > 0 {
+			builder.WriteString(fmt.Sprintf("spawn_agent(agent_id, goal, artifacts?, async?) (artifacts: as on a delegate action; async: true starts the agent and returns its pid at once, without waiting for it; at most %d of your async agents run at once; wait for them with %s)", b.Workflow.MaxParallel, AwaitAgentsTool))
 		} else if tool == "spawn_agent" && b.offersDelegateHandles() {
 			builder.WriteString("spawn_agent(agent_id, goal, artifacts?) (artifacts: as on a delegate action)")
+		} else if tool == AwaitAgentsTool {
+			builder.WriteString(AwaitAgentsTool + `(pids, mode?) (pids: comma-separated pids that spawn_agent with async=true returned; mode: "all", the default, waits until every one has ended, "any" until at least one has; the result lists each ended agent's exit code, reason, summary and result_id, and the pids still running)`)
 		} else if tool == "read_file" && b.describesReadPaging() {
 			builder.WriteString("read_file(path, offset?, limit?) (offset, limit: bytes; a read returns at most 64 KiB, and one that stops before the end of the file gives next_offset, the offset to read on from)")
 		} else if tool == "publish_artifact" && !b.NoPublishSource {
@@ -780,6 +784,7 @@ var toolArgs = map[string]string{
 	"spawn_agent":      "agent_id, goal",
 	"message_agent":    "to, body",
 	"await_agent":      "pid",
+	"await_agents":     "pids, mode?",
 	"checkpoint":       "",
 	"list_artifacts":   "type?, producer_pid?, scope?",
 	"publish_artifact": "type, body",

@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Ch 16 phase 3: G1, async children</title>
+<style>
+body{font:15px/1.5 -apple-system,system-ui,sans-serif;max-width:1000px;margin:2em auto;padding:0 1em;color:#1d1d1f}
+h1{font-size:1.5em}h2{font-size:1.15em;margin-top:1.8em}
+code,pre{font:13px ui-monospace,Menlo,monospace}pre{background:#f6f6f6;padding:.8em;overflow:auto}
+table{border-collapse:collapse;margin:.6em 0}td,th{border-bottom:1px solid #ddd;padding:.25em .6em;text-align:left;vertical-align:top}
+.ok{color:#1a7f37;font-weight:600}
+</style></head><body>
+<h1>Ch 16 phase 3: G1, async children</h1>
+<p>Design: <code>docs/design/ch16-migration.md</code>, gap G1. The as-built description is in §4.1. Built and tested on the Mac only. No node work and no model calls.</p>
+
+<h2>What it does</h2>
+<table>
+<tr><th>Piece</th><th>Behaviour</th></tr>
+<tr><td>switch</td><td>Workflow <code>max_parallel: k</code>, 1 to 16. When it is absent, nothing changes: <code>spawn_agent</code> refuses an <code>async</code> arg exactly as before, and the spec contract refuses <code>await_agents</code>.</td></tr>
+<tr><td><code>spawn_agent{…, async: true}</code></td><td>Spawns and records the child, starts it on its own goroutine, and returns <code>{agent_id, pid, state: running}</code>.
+<ul><li>Each child gets <code>instance: worker#n</code>, so one agent spec can have several live workers.</li>
+<li>Refused when k of the caller's async children are already running.</li>
+<li>Refused for the verifier, which stays synchronous.</li></ul></td></tr>
+<tr><td><code>await_agents{pids, mode}</code></td><td>Waits for <code>all</code> (the default) or <code>any</code> of the named children.
+<ul><li>Returns each ended child's code, reason, summary and result_id, plus the pids still running.</li>
+<li>Refuses a pid that is not the caller's own async child.</li>
+<li>A child's runtime error comes back as the error, as a synchronous spawn's does.</li></ul></td></tr>
+<tr><td>lifetime</td><td>An async child lives no longer than its spawner's session. Any child the spawner never waited for is cancelled (exit 130) and collected before the engine closes the spawner's other children.</td></tr>
+<tr><td>shared state</td><td>The stores were already safe for concurrent use. The new shared state is the run's async pool, guarded by one mutex, and the trace, which is serialized while a pool exists. A child's run is handed to its parent only on the parent's own goroutine.</td></tr>
+<tr><td>traces</td><td>Async children are traced as <code>spawn_async</code> and <code>async_result</code>, not <code>delegate</code>/<code>delegate_result</code>, because the profiler reads that pair as a synchronous wait.</td></tr>
+<tr><td>profiler</td><td>An <code>await_agents</code> call is classed <code>waiting.await</code>, a wait that an async child's exit can end.
+<ul><li>The critical path follows the child.</li>
+<li>When one child was spawned while another ran and ended after it, the path follows the later child.</li></ul></td></tr>
+<tr><td>replay</td><td>Replay takes single-agent runs only, so a run with async children is refused as before. A single-agent run under <code>max_parallel</code> replays as before.</td></tr>
+</table>
+
+<h2>Tests (Mac, keys unset, changed packages only)</h2>
+<table>
+<tr><th>Test</th><th>What it shows</th><th>Result</th></tr>
+<tr><td><code>TestAsyncChildrenRunConcurrently</code></td><td>Three workers of one spec each block until all three have started, which a synchronous spawn could never satisfy. The test checks:
+<ul><li>instances <code>worker#1..3</code>;</li>
+<li>one <code>await_agents</code> returns all three, in the order named;</li>
+<li>the supervisor's run lists three children;</li>
+<li>three <code>spawn_async</code> and three <code>async_result</code> traces, and no <code>delegate</code> traces.</li></ul></td><td class=ok>ok, -race ×5</td></tr>
+<tr><td><code>TestAsyncMaxParallelAndAwaitAny</code></td><td>With k = 2, the third spawn is refused. Then:
+<ul><li><code>any</code> returns only the child that ended;</li>
+<li>the next spawn succeeds;</li>
+<li>a child returned by two waits is recorded once.</li></ul></td><td class=ok>ok, -race ×5</td></tr>
+<tr><td><code>TestAsyncChildCancelledWithItsSpawner</code></td><td>A child the supervisor never awaited exits 130 when the supervisor exits, and the run ends cleanly.</td><td class=ok>ok</td></tr>
+<tr><td><code>TestAwaitRefusesAPidNotAnAsyncChild</code></td><td>Awaiting its own pid is refused, and the agent sees it as a tool error.</td><td class=ok>ok</td></tr>
+<tr><td><code>TestAsyncOffKeepsDelegationSynchronous</code>, <code>TestMaxParallelRange</code></td><td>Without <code>max_parallel</code>:
+<ul><li><code>async</code> is an unknown arg and nothing is spawned;</li>
+<li>the contract refuses <code>await_agents</code>;</li>
+<li>an absent <code>max_parallel</code> is not written.</li></ul>
+Out-of-range values are refused.</td><td class=ok>ok</td></tr>
+<tr><td><code>TestAwaitAgentsIsTheWaitAnAsyncChildEnds</code> (profile)</td><td>The await counts as 29.5 s of <code>waiting.await</code>, not tool time, and the path follows the worker that ended last.</td><td class=ok>ok</td></tr>
+<tr><td>full packages</td><td><code>internal/agentflow</code>, <code>internal/runtime</code>, <code>internal/replay</code> (byte-exact replays of older records), <code>internal/profile</code>, <code>cmd/aos</code>, <code>cmd/aos-profile</code></td><td class=ok>ok</td></tr>
+</table>
+
+<h2>Size</h2>
+<p>About 1,000 lines including tests: engine and pool 340, runtime tool 145, profiler 30, async tests 400, plus the profile test. Design §4 estimated about 600, and most of the difference is tests.</p>
+<h2>Next</h2>
+<p>G3–G7: worker copies, spawn-time write grants with leases, patch artifacts, and the deterministic <code>integrate</code>/<code>verify</code> tools with accepted-once.</p>
+</body></html>

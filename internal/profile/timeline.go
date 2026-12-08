@@ -217,6 +217,7 @@ func (r *Round) pathIn(pids []string, from, to time.Time, owner string, depth in
 		}
 	}
 	sort.Slice(joins, func(i, j int) bool { return joins[i].Start.Before(joins[j].Start) })
+	joins = undominated(joins)
 	var out []Segment
 	cursor := from
 	handoff := func(start, end time.Time) {
@@ -266,6 +267,28 @@ func (r *Round) pathIn(pids []string, from, to time.Time, owner string, depth in
 	}
 	if to.After(cursor) {
 		handoff(cursor, to)
+	}
+	return out
+}
+
+// undominated drops each join a later one of the same parent dominates:
+// one spawned while it ran that ended after it. The parent waited on past
+// the first child's exit for the second (one await_agents for both, or a
+// later wait), so the path follows the second, the child that ended last.
+// joins is sorted by start.
+func undominated(joins []Delegation) []Delegation {
+	var out []Delegation
+	for i, j := range joins {
+		dominated := false
+		for _, k := range joins[i+1:] {
+			if k.Parent == j.Parent && k.Start.Before(j.JoinedAt) && k.JoinedAt.After(j.JoinedAt) {
+				dominated = true
+				break
+			}
+		}
+		if !dominated {
+			out = append(out, j)
+		}
 	}
 	return out
 }

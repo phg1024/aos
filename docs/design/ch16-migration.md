@@ -481,6 +481,33 @@ Order and size. Rough Go lines, tests included:
 About 2,000 lines in all. Every change is unit-tested on the Mac, never with `go test ./...`. Each gets an
 HTML phase report.
 
+### 4.1 G1 as built (step 3, 2026-12-08)
+
+- **Switch.** Workflow `max_parallel: k` (1 to 16). Absent, `spawn_agent` reads no `async` arg (the same
+  unknown-arg refusal as before), and the spec contract refuses an agent holding `await_agents`.
+- **Spawn.** `spawn_agent{agent_id, goal, artifacts?, async: true}` spawns the child, records it, starts it on
+  its own goroutine and returns `{agent_id, pid, state: running}`. Each async child gets metadata
+  `instance: <agent id>#<n>`, so one agent spec has several live workers. The engine refuses an async spawn
+  when k of the caller's async children are running, and an async spawn of the verifier.
+- **Wait.** `await_agents{pids, mode: all|any}` is a runtime tool an agent must be granted. It blocks until all
+  of the named children have ended, or at least one. It returns, in the order named, each ended child's code,
+  reason, summary and result_id, plus the pids still running. It refuses a pid that is not the caller's async
+  child. A child's runtime error comes back as the error, as a synchronous `spawn_agent`'s does.
+- **Lifetime.** An async child lives no longer than its spawner's session. When that session ends, the
+  children it did not wait for are cancelled (exit 130), collected, and only then are its other children
+  closed.
+- **Shared state.** The kernel, artifact, lease and bus stores were already safe for concurrent use. What is
+  new is the run's pool of async children (one mutex) and the trace, which is serialized while a pool exists.
+  A child's run is handed to its parent's record only on the parent's goroutine.
+- **Traces.** An async child's start and collection are traced as `spawn_async` and `async_result`, not as
+  `delegate` and `delegate_result`. The profiler reads the latter pair as a synchronous wait.
+- **Profiler.** An `await_agents` call is `waiting.await`, a wait an async child's exit can end, so the path
+  follows the child. When one child was spawned while another ran and ended after it, the path follows the
+  later one: the child the parent was still waiting for.
+- **Replay.** Replay takes single-agent runs only and refuses one with more than one agent process. So a run
+  with async children is never replayed, and the "(pid, step) keys" item is not needed yet. A single-agent
+  run under `max_parallel` replays as before.
+
 ## 5. Queueing at a one-slot server (central to the chapter)
 
 ### 5.1 What happens today

@@ -278,6 +278,10 @@ type Engine struct {
 	// RunRecord is what the run.started event records beyond the engine's
 	// own settings, such as the build and the backend.
 	RunRecord map[string]string
+
+	// pool holds the run's async children (spec max_parallel); nil keeps
+	// delegation synchronous.
+	pool *asyncPool
 }
 
 type TraceEvent struct {
@@ -298,6 +302,11 @@ func (e *Engine) emitTrace(agentID, pid, kind, detail string) {
 func (e *Engine) emitKernelTrace(agentID, pid, kind, detail, kernelEvent string) {
 	if e.Trace == nil {
 		return
+	}
+	if pool := e.pool; pool != nil {
+		// Async children trace from their own goroutines.
+		pool.traceMu.Lock()
+		defer pool.traceMu.Unlock()
 	}
 	e.Trace(TraceEvent{
 		Time:        time.Now(),
@@ -476,6 +485,10 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 	runAccount.Start()
 	defer runAccount.Stop()
 	ctx = runtime.WithAccount(ctx, runAccount)
+	e.pool = nil
+	if spec.MaxParallel > 0 {
+		e.pool = newAsyncPool()
+	}
 	summary := RunSummary{
 		Workflow:   spec.Name,
 		RootPID:    root.PID,
@@ -548,9 +561,27 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 // are narrowed to what grantor may grant. The entry agent has no grantor:
 // the workflow spec and run request are the trust root.
 func (e *Engine) runAgent(ctx context.Context, spec WorkflowSpec, req RunRequest, agentID, parentPID string, grantor *kernel.Process, replaces, handles []string) (AgentRun, error) {
+	s, err := e.spawnAgent(spec, req, agentID, parentPID, grantor, handles, "")
+	if err != nil {
+		return AgentRun{}, err
+	}
+	return e.runSpawned(ctx, spec, req, s, parentPID, grantor != nil, replaces)
+}
+
+// spawned is an agent process spawned and not yet run.
+type spawned struct {
+	agent      AgentSpec
+	process    kernel.Process
+	startEvent string
+	initial    []runtime.Message
+}
+
+// spawnAgent spawns agentID's process and grants it the handles attached;
+// instance, when set, names it among the async children of one agent spec.
+func (e *Engine) spawnAgent(spec WorkflowSpec, req RunRequest, agentID, parentPID string, grantor *kernel.Process, handles []string, instance string) (spawned, error) {
 	agent, ok := spec.Agent(agentID)
 	if !ok {
-		return AgentRun{}, fmt.Errorf("%w: %s", ErrUnknownAgent, agentID)
+		return spawned{}, fmt.Errorf("%w: %s", ErrUnknownAgent, agentID)
 	}
 	mounts := agentMounts(agent, req)
 	capabilities := agentCapabilities(agent, req)
@@ -561,31 +592,40 @@ func (e *Engine) runAgent(ctx context.Context, spec WorkflowSpec, req RunRequest
 		delegable = capability.DeriveChildSet(grantable, delegable)
 		mounts = capability.AttenuateMounts(grantor.Mounts, mounts)
 	}
+	metadata := agentMetadata(agent, req)
+	if instance != "" {
+		metadata[InstanceMetadata] = instance
+	}
 	process, err := e.Kernel.Spawn(kernel.ProcessSpec{
 		ParentPID:     parentPID,
 		Role:          "agent:" + agent.ID,
-		Metadata:      agentMetadata(agent, req),
+		Metadata:      metadata,
 		Mounts:        mounts,
 		CapabilitySet: capabilities,
 		Delegable:     delegable,
 	})
 	if err != nil {
-		return AgentRun{}, err
+		return spawned{}, err
 	}
 	startEvent := process.LastEventID
 	e.emitKernelTrace(agent.ID, process.PID, "start", req.Goal, startEvent)
 	attached, err := e.grantHandles(process.PID, grantor, handles)
 	if err != nil {
-		return AgentRun{}, err
+		return spawned{}, err
 	}
-	initial := []runtime.Message{{Role: "user", Content: req.Goal + attached}}
-	run, err := e.drive(spec, req, agent, process, parentPID, grantor != nil, func(agentRuntime *runtime.AgentRuntime, options runtime.RunOptions) (runtime.RunResult, error) {
+	return spawned{agent: agent, process: process, startEvent: startEvent, initial: []runtime.Message{{Role: "user", Content: req.Goal + attached}}}, nil
+}
+
+// runSpawned runs a spawned agent to its end, under its restart policy.
+func (e *Engine) runSpawned(ctx context.Context, spec WorkflowSpec, req RunRequest, s spawned, parentPID string, delegated bool, replaces []string) (AgentRun, error) {
+	agent, process := s.agent, s.process
+	run, err := e.drive(spec, req, agent, process, parentPID, delegated, func(agentRuntime *runtime.AgentRuntime, options runtime.RunOptions) (runtime.RunResult, error) {
 		// Only now: a new child that could not start has replaced nothing.
 		e.closeReplaced(agent.ID, replaces, process.PID)
-		return agentRuntime.RunWithOptions(ctx, process.PID, initial, options)
+		return agentRuntime.RunWithOptions(ctx, process.PID, s.initial, options)
 	})
-	run, err = e.supervise(ctx, spec, req, agent, parentPID, grantor != nil, run, err)
-	run.StartEvent = startEvent
+	run, err = e.supervise(ctx, spec, req, agent, parentPID, delegated, run, err)
+	run.StartEvent = s.startEvent
 	return run, err
 }
 
@@ -685,6 +725,10 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		DelegateHandler: e.DelegateHandler(spec, req, agent, func(child AgentRun) {
 			childRuns = append(childRuns, child)
 		}),
+		Async: spec.MaxParallel > 0,
+		AwaitHandler: e.awaitHandler(func(child AgentRun) {
+			childRuns = append(childRuns, child)
+		}),
 		OnCapabilityDenied: func(event kernel.Event) {
 			e.emitKernelTrace(agent.ID, current.PID, "capability_denied",
 				fmt.Sprintf("action=%s capability=%s path=%s reason=%s", event.Data["action"], event.Data["capability"], event.Data["path"], event.Data["reason"]), event.ID)
@@ -724,6 +768,10 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 			intent = ""
 		},
 	})
+	// Async children outlive no session of their spawner's: the ones it did
+	// not wait for were cancelled with it, and are collected here, before
+	// anything below closes what is left of its children.
+	childRuns = append(childRuns, e.reapAsync(process.PID, current.PID)...)
 	if errors.Is(err, runtime.ErrAgentBlocked) {
 		// Parked, not failed: blocked with its checkpoint until its
 		// delegator answers by delegating to it again.
@@ -837,6 +885,13 @@ func (e *Engine) DelegateHandler(spec WorkflowSpec, req RunRequest, agent AgentS
 		trace := fmt.Sprintf("to=%s goal=%s", call.AgentID, strings.TrimSpace(call.Goal))
 		if call.Artifacts != "" {
 			trace += " artifacts=" + call.Artifacts
+		}
+		if call.Async {
+			// Not a delegate trace: the profiler reads delegate and
+			// delegate_result as a wait of the delegator's, and an async
+			// child is not one.
+			e.emitTrace(agent.ID, parent.PID, SpawnAsyncTrace, trace)
+			return e.spawnAsync(ctx, spec, req, parent, call)
 		}
 		e.emitTrace(agent.ID, parent.PID, "delegate", trace)
 		children, err := e.Kernel.Children(parent.PID)

@@ -33,6 +33,12 @@ type WorkflowSpec struct {
 	// delegator is told so in its delegate_result. Zero means no limit,
 	// which the spec contract allows only without a delegation cycle.
 	MaxDelegationDepth int `json:"max_delegation_depth,omitempty"`
+	// MaxParallel turns on async children: spawn_agent may take async=true,
+	// which starts the child on its own goroutine and returns its pid at
+	// once, and await_agents waits for such children. It bounds how many of
+	// one process's async children run at once. Absent (0) keeps delegation
+	// synchronous, as before.
+	MaxParallel int `json:"max_parallel,omitempty"`
 }
 
 // VerificationSpec names the agent whose recorded kernel exit is the

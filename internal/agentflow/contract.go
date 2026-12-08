@@ -25,6 +25,9 @@ const (
 	// MaxDelegationDepthCeiling is the deepest max_delegation_depth a spec
 	// may set.
 	MaxDelegationDepthCeiling = 100
+	// MaxParallelCeiling is the most async children one process may run at
+	// once.
+	MaxParallelCeiling = 16
 )
 
 // ErrUnboundedDelegation is a run of a spec with a delegation cycle that
@@ -56,6 +59,21 @@ func (s WorkflowSpec) validateContract(version int) error {
 	}
 	if s.MaxDelegationDepth < 0 || s.MaxDelegationDepth > MaxDelegationDepthCeiling {
 		problems = append(problems, fmt.Sprintf("max_delegation_depth %d is out of range; give 1 to %d, or leave it out for no limit", s.MaxDelegationDepth, MaxDelegationDepthCeiling))
+	}
+	if s.MaxParallel < 0 || s.MaxParallel > MaxParallelCeiling {
+		problems = append(problems, fmt.Sprintf("max_parallel %d is out of range; give 1 to %d, or leave it out for synchronous delegation", s.MaxParallel, MaxParallelCeiling))
+	}
+	for i, agent := range s.Agents {
+		if !slices.Contains(agent.Capabilities.Tools, AwaitAgentsTool) {
+			continue
+		}
+		where := fmt.Sprintf("agents[%d] (%s)", i, agent.ID)
+		if s.MaxParallel == 0 {
+			problems = append(problems, fmt.Sprintf("%s: holds %s, which waits for async children, and the workflow has no max_parallel to allow them", where, AwaitAgentsTool))
+		}
+		if !slices.Contains(agent.Capabilities.Tools, "spawn_agent") {
+			problems = append(problems, fmt.Sprintf("%s: holds %s without spawn_agent, so it has no children to wait for", where, AwaitAgentsTool))
+		}
 	}
 	paths := s.delegationPaths(s.EntryAgent)
 	for _, agent := range s.Agents {
