@@ -39,7 +39,9 @@
 # outer limits by default, and at least that).
 # AOS_TET_VARIANT=research runs
 # workflows/tet-round-research.json, the round with web research for the coordinator alone (tet-5), instead of
-# workflows/tet-round.json; a campaign runs the template its first job ran, and a job given another runs nothing.
+# workflows/tet-round.json; AOS_TET_VARIANT=overlap runs workflows/tet-round-overlap.json, whose gate prepares the
+# four scenes at once (prepare_all.py; for a new freeze set); a campaign runs the template its first job ran, and a
+# job given another runs nothing.
 # Exit status: 0 the campaign stopped by its rules or this job's rounds are done, 2 usage, 3 the node
 # check failed, 5 setup failed (live, no systemd scope among them), 6 the staged data changed (pause: tell Book), 7 the model endpoint is
 # unreachable, 8 stopped before a quiet window, 9 the model's identity changed (pause: tell Book),
@@ -59,7 +61,8 @@ ref=$code/reference
 case ${AOS_TET_VARIANT-} in
   '') template_name=tet-round.json ;;
   research) template_name=tet-round-research.json ;;
-  *) echo "campaign: AOS_TET_VARIANT must be empty or research" >&2; exit 2 ;;
+  overlap) template_name=tet-round-overlap.json ;;
+  *) echo "campaign: AOS_TET_VARIANT must be empty, research or overlap" >&2; exit 2 ;;
 esac
 if [[ -n ${AOS_TET_TEMPLATE-} ]]; then
   template=$AOS_TET_TEMPLATE template_name=${AOS_TET_TEMPLATE##*/}

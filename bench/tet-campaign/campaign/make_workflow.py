@@ -5,8 +5,10 @@ JSON is generated and checked in. Run it after any change:
 
     python3 bench/tet-campaign/campaign/make_workflow.py
 
-It writes two templates: workflows/tet-round.json, and workflows/tet-round-research.json, the same round
-with web research for the coordinator alone (research(); campaign.sh runs it with AOS_TET_VARIANT=research).
+It writes three templates: workflows/tet-round.json; workflows/tet-round-research.json, the same round
+with web research for the coordinator alone (research(); campaign.sh runs it with AOS_TET_VARIANT=research); and
+workflows/tet-round-overlap.json, the same round whose gate prepares the four scenes at once (overlap();
+AOS_TET_VARIANT=overlap, for new campaigns only).
 
 With --limit it writes nothing and prints a round's outer limit in seconds
 (round_limit_seconds), which the driver uses.
@@ -45,6 +47,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 OUT = ROOT / "workflows" / "tet-round.json"
 RESEARCH_OUT = ROOT / "workflows" / "tet-round-research.json"
+OVERLAP_OUT = ROOT / "workflows" / "tet-round-overlap.json"
 
 R = "__ROUND_DIR__"
 REF = "__REFERENCE__"
@@ -441,8 +444,37 @@ for _agent in SPEC["agents"] + RESEARCH_SPEC["agents"]:
                                 + (" " + WRITE_NOTE if "write_file" in _tools else ""))
 
 
-def render(research: bool = False) -> str:
-    return json.dumps(RESEARCH_SPEC if research else SPEC, indent=2) + "\n"
+# The overlap's gate (Ch 15 intervention (a)): one check, prepare_all.py, in place of the four prepare-<scene> checks,
+# the same arguments and reports; its children take the card one at a time (childrun.CARD_LOCK), so its bound is the
+# four checks' together, and the verifier's run limit, which bounds a check's timeout, rises to hold it.
+OVERLAP_PREPARE_SECONDS = len(SCENE_NAMES) * PREPARE_CHECK_SECONDS
+OVERLAP_RUN_SECONDS = OVERLAP_PREPARE_SECONDS + 300
+
+
+def overlap(spec: dict) -> dict:
+    """The overlap round: spec with the gate's prepare-<scene> checks replaced, where they stand, by one prepare
+    check over all four scenes (prepare_all.py), and the verifier's run limit (and the coordinator's to grant it)
+    raised to its bound; every other check, prompt and authority as spec's."""
+    spec = copy.deepcopy(spec)
+    spec["name"] = "tet-round-overlap"
+    spec["description"] = spec["description"].replace(
+        "the required gate then prepares each of four scenes", "the required gate then prepares four scenes at once")
+    checks = spec["verification"]["checks"]
+    at = next(i for i, c in enumerate(checks) if c["name"].startswith("prepare-"))
+    checks[:] = [c for c in checks if not c["name"].startswith("prepare-")]
+    checks.insert(at, check("prepare", "prepare_all.py", f"{BUILT} --frozen {FROZEN} {SCENES} --out {GATE}/prepared",
+                            OVERLAP_PREPARE_SECONDS, [REF, FROZEN, MODELS, HIDDEN]))
+    agents = {a["id"]: a for a in spec["agents"]}
+    agents["coordinator"]["delegable"]["max_run_seconds"] = OVERLAP_RUN_SECONDS
+    agents["verifier"]["capabilities"]["max_run_seconds"] = OVERLAP_RUN_SECONDS
+    return spec
+
+
+OVERLAP_SPEC = overlap(SPEC)
+
+
+def render(research: bool = False, overlap: bool = False) -> str:
+    return json.dumps(OVERLAP_SPEC if overlap else RESEARCH_SPEC if research else SPEC, indent=2) + "\n"
 
 
 def main() -> None:
@@ -454,7 +486,8 @@ def main() -> None:
         return
     OUT.write_text(render())
     RESEARCH_OUT.write_text(render(research=True))
-    print(f"wrote {OUT} and {RESEARCH_OUT}; a round's outer limit is {round_limit_seconds()} s")
+    OVERLAP_OUT.write_text(render(overlap=True))
+    print(f"wrote {OUT}, {RESEARCH_OUT} and {OVERLAP_OUT}; a round's outer limit is {round_limit_seconds()} s")
 
 
 if __name__ == "__main__":

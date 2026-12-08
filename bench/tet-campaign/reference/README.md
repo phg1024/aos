@@ -163,3 +163,21 @@ once a gate:
   report's recorded pass when that report was made under the same freeze. Any other report gets the full
   check.
 Without the flag, every check runs as before.
+
+## The overlap (`AOS_TET_VARIANT=overlap`)
+
+The overlap template (`workflows/tet-round-overlap.json`, `make_workflow.overlap`) replaces the gate's four
+`prepare-<scene>` checks with one check, `prepare` (`prepare_all.py`). It is for new campaigns, on a new freeze
+set: childrun.py is measured code.
+- It starts the four scenes' `prepare.py` at once, each with the arguments, artifact directory and report its
+  own check would have. renderqual, speed and the driver read them unchanged.
+- The four share a card lock (`AOS_TET_CARD_LOCK`, a file beside the reports, removed after). A prepare child
+  holds it from before it starts until it is reaped and its memcap watch stopped. So no two children share the
+  card, and each child's clock, budget and memcap are as in the serial gate. What overlaps is each parent's CPU
+  work (the format check, the resave, the hashes) with the next scene's child.
+- Its report binds each scene's report by its sha256. outcome.py holds the saved reports to those hashes and
+  names a refusal as the serial gate does ("gate check prepare-<scene>").
+- Its timeout is the four checks' together. The verifier's run limit, which bounds a check's timeout, rises to
+  hold it.
+- Four parents checking at once need about four times one parent's memory (about 16 GB at the HQ models' peak).
+Without `AOS_TET_CARD_LOCK`, childrun takes no lock.

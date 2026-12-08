@@ -8,7 +8,10 @@ Standard library only; memcap and fitrun's confined runner beneath.
 
 Each child runs in a session of its own, confined (landlock.confine: it reads `read`, writes `out` and
 what the spec names under it, and opens the card), with a cleared environment (fitrun.child_env), and is
-timed by the parent's clock alone. Over the pipe the parent sends a nonce of its own and times from its line
+timed by the parent's clock alone. With AOS_TET_CARD_LOCK naming a file (prepare_all.py: the four scenes' prepares
+at once), a piped child holds an exclusive lock on it from before it starts until it is reaped and its watch stopped,
+so parents run side by side but their children take the card one at a time; the wait is outside the child's clock.
+Over the pipe the parent sends a nonce of its own and times from its line
 to the child's answer carrying it; the answers come on a copy of stdout taken before candidate code is
 imported (the child moves fd 1 to a file), so nothing a candidate prints is read as one. memcap watches the
 card (fitrun.LIMIT_MIB); a process left behind is killed and named.
@@ -16,6 +19,7 @@ card (fitrun.LIMIT_MIB); a process left behind is killed and named.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import secrets
@@ -27,6 +31,7 @@ from pathlib import Path
 
 import fitrun
 import memcap
+import stagetimes
 
 HERE = Path(__file__).resolve().parent
 ALLOC_CONF = "expandable_segments:True"
@@ -39,6 +44,29 @@ SETUP_SECONDS = 300.0  # torch and the candidate imported, the model or artifact
 SAVE_SECONDS = 300.0
 RESPONSE_SECONDS = 60.0
 WARMUP = 3
+CARD_LOCK = "AOS_TET_CARD_LOCK"
+
+
+def card_lock(script: str) -> int | None:
+    """The card lock's descriptor, held exclusively (it blocks until free), or None when AOS_TET_CARD_LOCK is unset.
+    Close-on-exec: no child inherits it."""
+    path = os.environ.get(CARD_LOCK)
+    if not path:
+        return None
+    lap = stagetimes.laps(part="card_lock", script=script)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except BaseException:
+        os.close(fd)
+        raise
+    lap("wait")
+    return fd
+
+
+def card_unlock(fd: int | None) -> None:
+    if fd is not None:
+        os.close(fd)  # the lock goes with the last descriptor
 
 
 def read_line(stream, deadline: float) -> str:
@@ -61,11 +89,16 @@ class Piped:
 
     def __init__(self, python: str, script: str, spec: dict, read: list, out: Path, gpu, nvml, confine):
         preexec = confine(read=[str(p) for p in read], out=str(out), gpu=gpu)
-        self.out, self.err = out, open(out / "stderr.txt", "xb")
-        self.proc = subprocess.Popen([python, "-I", str(HERE / script), json.dumps(spec)],
-                                     env=fitrun.child_env(out, ALLOC_CONF), stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=self.err, preexec_fn=preexec,
-                                     start_new_session=True, cwd=str(out))
+        self.lock = card_lock(script)
+        try:
+            self.out, self.err = out, open(out / "stderr.txt", "xb")
+            self.proc = subprocess.Popen([python, "-I", str(HERE / script), json.dumps(spec)],
+                                         env=fitrun.child_env(out, ALLOC_CONF), stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=self.err, preexec_fn=preexec,
+                                         start_new_session=True, cwd=str(out))
+        except BaseException:
+            card_unlock(self.lock)
+            raise
         self.result = {"error": None, "killed_by_parent": None}
         self.start = time.monotonic()
         self.watch = None
@@ -118,6 +151,8 @@ class Piped:
             except (ProcessLookupError, PermissionError):
                 pass
         self.result["leftovers"] = sorted(left)
+        card_unlock(self.lock)
+        self.lock = None
         self.result["stderr_tail"] = (self.out / "stderr.txt").read_bytes()[-2000:].decode("utf-8", "replace")
         if (self.out / "error.txt").exists():
             self.result["child_error"] = (self.out / "error.txt").read_text()[-2000:]

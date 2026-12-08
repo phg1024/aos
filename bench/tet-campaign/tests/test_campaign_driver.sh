@@ -43,7 +43,7 @@ STUB
 mkdir -p "$S/code/workflows" "$S/frozen-models"
 cp -R "$pkg/phase0" "$pkg/phase1" "$pkg/reference" "$pkg/campaign" "$pkg/node" "$pkg/honest" "$S/code/"
 # The round templates beside the code (synced) or at the repository's root (a checkout).
-for t in tet-round.json tet-round-research.json; do
+for t in tet-round.json tet-round-research.json tet-round-overlap.json; do
   if [[ -r $pkg/workflows/$t ]]; then cp "$pkg/workflows/$t" "$S/code/workflows/"
   else cp "$pkg/../../workflows/$t" "$S/code/workflows/"; fi
 done

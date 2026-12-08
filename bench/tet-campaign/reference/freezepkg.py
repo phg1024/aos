@@ -93,7 +93,8 @@ REFERENCE_RUNS = 5
 QUALITY = {"psnr_mean_min": 40.0, "psnr_worst_min": 35.0}
 # What the manifest covers, relative to <S>/code: directories whole (no __pycache__), and single files.
 CODE_DIRS = ("reference", "campaign", "node")
-CODE_FILES = ("phase0/env/versions.env", "workflows/tet-round.json", "workflows/tet-round-research.json")
+CODE_FILES = ("phase0/env/versions.env", "workflows/tet-round.json", "workflows/tet-round-research.json",
+              "workflows/tet-round-overlap.json")
 # The timing and judging path: a change here invalidates the freeze's measurements. The fit campaign's
 # tetloop, gradchild, scorechild and quality left it with decision 12; the prepare and render children, the
 # artifact's format and the runner that times them joined.

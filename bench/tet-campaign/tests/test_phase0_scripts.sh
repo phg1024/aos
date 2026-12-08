@@ -850,6 +850,7 @@ mkdir -p "$R/workflows" "$T/syncbin" "$T/synced/code"
 cp "$campaign/phase0/sync.sh" "$R/bench/tet-campaign/phase0/"
 echo '{}' > "$R/workflows/tet-round.json"
 echo '{"name": "research"}' > "$R/workflows/tet-round-research.json"
+echo '{"name": "overlap"}' > "$R/workflows/tet-round-overlap.json"
 echo "x = 1" > "$R/bench/tet-campaign/campaign/tracked.py"
 git -C "$R" init -q && git -C "$R" add -A &&
   git -C "$R" -c user.name=t -c user.email=t@example.invalid commit -q -m init
@@ -866,7 +867,8 @@ outcome "sync.sh: a clean tree's COMMIT names HEAD, not dirty" "$([[ $? == 0 ]] 
 bad=
 [[ -f $T/synced/code/campaign/tracked.py && -f $T/synced/code/honest/keep.py && -f $T/synced/code/hqref/keep.py &&
    -f $T/synced/code/workflows/tet-round.json &&
-   -f $T/synced/code/workflows/tet-round-research.json ]] ||
+   -f $T/synced/code/workflows/tet-round-research.json &&
+   -f $T/synced/code/workflows/tet-round-overlap.json ]] ||
   bad="the tracked files did not arrive: $(cd "$T/synced/code" && find . -type f | sort | tr '\n' ' ')"
 [[ -e $T/synced/code/campaign/draft.py ]] && bad="$bad; the untracked campaign/draft.py was synced"
 [[ -x $T/synced/code/phase0/sync.sh ]] || bad="$bad; an executable lost its mode"

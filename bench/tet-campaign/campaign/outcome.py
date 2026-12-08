@@ -19,7 +19,8 @@ went away during the round) as infrastructure, keeping what it had found. It rea
 
 Outcomes:
 
-    accepted        verdict pass and every one of CHECKS ran and passed
+    accepted        verdict pass and every one of CHECKS (or, for the overlap template, OVERLAP_CHECKS) ran
+                    and passed
     refused         any other verdict from a run that ended normally; an "unverified" verdict whose
                     evidence the instrument rules refused (untrusted_instrument) has the cause
                     "evidence unverified: instrument rule"
@@ -42,7 +43,10 @@ when there is one), W the workspace's at the end of the round.
 
 Each prepare-<scene> report gives the scene's prepare (its seconds, the artifact's tets and bytes) and its
 artifact's hash, kept as "prepare" and "artifacts"; the driver keeps each artifact by its hash in ARTIFACTS
-(--artifacts-dir), and an accepted round whose artifact is not kept there is a pipeline failure. renderqual's
+(--artifacts-dir), and an accepted round whose artifact is not kept there is a pipeline failure. Under the overlap
+template the gate's one prepare check (prepare_all.py) binds each scene's prepare-<scene> report by its sha256: each
+saved report must hash as bound (else pipeline) and is then read as the serial gate's, and a round its prepare
+check refused is refused by the first failed scene's, "gate check prepare-<scene>", as in the serial gate. renderqual's
 report gives per scene what refused it (refused_by), the guard, the repeat's worst pair, the PSNR against the
 reference on the fresh poses, and on the gate's budget the photo scores, kept as "quality" (outcome.json is the
 round's, which no agent reads; ledger.md shows what agents may see), and "infrastructure" (null, or why a child
@@ -57,6 +61,7 @@ Exit status: 0 printed, 2 usage.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -73,6 +78,9 @@ NODE_CHECK_NOTE = "node check unreachable in AOS; the driver's node check after 
 SCENES = ("lego", "ficus", "ship", "drums")
 PREPARES = tuple(f"prepare-{s}" for s in SCENES)
 CHECKS = ("archive", "recordcheck", "purity", "build", *PREPARES, "renderqual", "speed")
+# The overlap template's gate (make_workflow.overlap): one prepare check over the four scenes in their place.
+PREPARE_ALL = "prepare"
+OVERLAP_CHECKS = ("archive", "recordcheck", "purity", "build", PREPARE_ALL, "renderqual", "speed")
 
 
 # What the ledger keeps of each scene's timing: the setup (imports, the artifact onto the card, load()) and the
@@ -128,7 +136,7 @@ def infrastructure_causes(bench: dict | None, reports: dict) -> list:
     causes = []
     if bench and bench.get("infrastructure"):
         causes.append(f"bench: {bench['infrastructure']}")
-    for name in (*PREPARES, "renderqual", "speed"):
+    for name in (PREPARE_ALL, *PREPARES, "renderqual", "speed"):
         report = reports.get(name) or {}
         found = [report.get("infrastructure")]
         if name == "renderqual":  # its report names the first scene's; every scene's counts
@@ -175,6 +183,20 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
                 return {**out, "outcome": "pipeline",
                         "cause": f"the saved report of gate check {name} is not the output the gate hashed"}
             reports[name] = load(report_path)
+    if isinstance(reports.get(PREPARE_ALL), dict):
+        # The overlap's prepare check: each scene's report as the serial gate's, held to the hash it bound.
+        for scene, row in (reports[PREPARE_ALL].get("scenes") or {}).items():
+            if not isinstance(row, dict) or not row.get("report_sha256") or scene not in SCENES:
+                continue
+            path = gate / f"prepare-{scene}.json"
+            try:
+                data = path.read_bytes()
+            except OSError:
+                data = None
+            if data is None or hashlib.sha256(data).hexdigest() != row["report_sha256"]:
+                return {**out, "outcome": "pipeline",
+                        "cause": f"the saved report of prepare-{scene} is not the one gate check prepare bound"}
+            reports[f"prepare-{scene}"] = load(path)
     for check in PREPARES:
         report = reports.get(check)
         if isinstance(report, dict):
@@ -220,6 +242,10 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
 
     failed = next((c["name"] for c in verdict.get("checks") or [] if not c.get("passed")), None)
     ran = [c["name"] for c in verdict.get("checks") or []]
+    if failed == PREPARE_ALL:  # named as the serial gate names it: the first scene its prepare refused
+        rows = (reports.get(PREPARE_ALL) or {}).get("scenes") or {}
+        scene = next((n for n in SCENES if isinstance(rows.get(n), dict) and not rows[n].get("passed")), None)
+        failed = f"prepare-{scene}" if scene else failed
     if verdict.get("status") != "pass":
         untrusted = [e for e in verdict.get("evidence") or [] if e.get("status") == "untrusted_instrument"]
         if verdict.get("status") == "unverified" and untrusted:
@@ -234,7 +260,7 @@ def classify(round_dir: Path, aos_exit: int, candidate_sha256: str | None = None
         if failed == "renderqual" and detail:
             out["refused_by"] += f" ({detail})"
         return {**out, "outcome": "refused", "cause": out["refused_by"] + note}
-    if tuple(ran) != CHECKS or failed:
+    if tuple(ran) not in (CHECKS, OVERLAP_CHECKS) or failed:
         # A pass with checks missing or failed is the engine contradicting itself.
         return {**out, "outcome": "pipeline", "cause": f"verdict pass with checks {ran}, failed {failed}"}
 

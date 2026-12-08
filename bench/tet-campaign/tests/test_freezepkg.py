@@ -62,7 +62,7 @@ class Scratch(unittest.TestCase):
         (code / "workflows").mkdir(parents=True)
         for d in ("phase0", "reference", "campaign", "node"):
             shutil.copytree(CAMPAIGN / d, code / d, ignore=shutil.ignore_patterns("__pycache__"))
-        for name in ("tet-round.json", "tet-round-research.json"):
+        for name in ("tet-round.json", "tet-round-research.json", "tet-round-overlap.json"):
             shutil.copy(refcommon.workflow_template(CAMPAIGN).with_name(name), code / "workflows")
         self.commit("a" * 40, False)
         self.paths = {}
@@ -316,6 +316,8 @@ class CheckTest(Scratch):
                 lambda: (self.S / "code" / "workflows" / "tet-round-research.json").write_text("{}\n"),
             "workflows/tet-round-research.json is missing":
                 lambda: (self.S / "code" / "workflows" / "tet-round-research.json").unlink(),
+            "workflows/tet-round-overlap.json has changed":
+                lambda: (self.S / "code" / "workflows" / "tet-round-overlap.json").write_text("{}\n"),
         }
         for want, change in cases.items():
             with self.subTest(want=want):
@@ -328,7 +330,7 @@ class CheckTest(Scratch):
 
     def test_the_manifest_names_both_templates(self):
         code = json.loads((self.S / "frozen" / "manifest.json").read_text())["code"]
-        for name in ("tet-round.json", "tet-round-research.json"):
+        for name in ("tet-round.json", "tet-round-research.json", "tet-round-overlap.json"):
             self.assertEqual(code[f"workflows/{name}"], freezepkg.sha256(self.S / "code" / "workflows" / name), name)
 
     def test_a_checkout_reads_both_templates_at_its_root(self):
@@ -338,10 +340,10 @@ class CheckTest(Scratch):
         code = repo / "bench" / "tet-campaign"
         shutil.copytree(self.S / "code", code, ignore=shutil.ignore_patterns("workflows"))
         (repo / "workflows").mkdir()
-        for name in ("tet-round.json", "tet-round-research.json"):
+        for name in ("tet-round.json", "tet-round-research.json", "tet-round-overlap.json"):
             (repo / "workflows" / name).write_bytes((self.S / "code" / "workflows" / name).read_bytes() + b"\n")
         hashes = freezepkg.code_hashes(code)
-        for name in ("tet-round.json", "tet-round-research.json"):
+        for name in ("tet-round.json", "tet-round-research.json", "tet-round-overlap.json"):
             self.assertEqual(hashes[f"workflows/{name}"], freezepkg.sha256(repo / "workflows" / name))
             self.assertNotEqual(hashes[f"workflows/{name}"], freezepkg.sha256(self.S / "code" / "workflows" / name))
 

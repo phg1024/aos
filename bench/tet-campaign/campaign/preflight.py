@@ -56,7 +56,7 @@ sys.path.insert(0, str(CODE / "reference"))
 import refcommon  # noqa: E402
 
 FORMAT = "aos-ch13-preflight-1"
-TEMPLATES = ("tet-round.json", "tet-round-research.json")
+TEMPLATES = ("tet-round.json", "tet-round-research.json", "tet-round-overlap.json")
 # Part 2's gate: each scene's prepare check before renderqual and speed (make_workflow.CHECKS).
 PREPARES = tuple(f"prepare-{s}" for s in ("lego", "ficus", "ship", "drums"))
 ORDER = ("archive", "purity", "build", *PREPARES, "renderqual", "speed", "bench")

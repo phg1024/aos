@@ -5,8 +5,8 @@
 # the honest candidate (honest/, which build.py builds like any candidate),
 # tests beside them (for the checks that need the gsplat env: cd <scratch>/code &&
 # ../envs/gsplat/bin/python -I -m unittest discover -s tests -p test_phase0.py; the other test files
-# need the repository: Go, and workflows/ where the repository keeps it), and the round templates workflows/tet-round.json
-# and workflows/tet-round-research.json to <scratch>/code/workflows. What it copies is HEAD itself, exported with git archive into a temporary
+# need the repository: Go, and workflows/ where the repository keeps it), and the round templates workflows/tet-round.json,
+# workflows/tet-round-research.json and workflows/tet-round-overlap.json to <scratch>/code/workflows. What it copies is HEAD itself, exported with git archive into a temporary
 # directory, so the synced tree is the commit by construction: no untracked or changed file goes with it.
 # It writes <scratch>/code/COMMIT, {"commit": <HEAD>, "dirty": false}, which freezepkg.py records and
 # checks. A tracked tree with changes is refused, unless AOS_SYNC_DIRTY=1, which copies the working tree
@@ -25,7 +25,7 @@ if [[ -n $(git -C $repo status --porcelain --untracked-files=no) ]]; then
   dirty=true
 fi
 dirs=(phase0 phase1 node reference campaign honest hqref tests)
-templates=(workflows/tet-round.json workflows/tet-round-research.json)
+templates=(workflows/tet-round.json workflows/tet-round-research.json workflows/tet-round-overlap.json)
 if [[ $dirty == true ]]; then
   src=$campaign templates=(${templates/#/$repo/})
 else
