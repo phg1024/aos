@@ -46,6 +46,15 @@ def gate_scalar(sets: dict) -> float:
     return (sets["300w/test"]["nme"] + vw) / 2
 
 
+def item_nme(pred: np.ndarray, lab) -> np.ndarray:
+    """Each item's NME: pred, (N, 68, 2) in crop pixels, mapped through the inverse crop of lab (a set's
+    labels .npz) to the original image's pixels, against lab["orig"]."""
+    size = int(lab["image_size"])
+    pred = np.asarray(pred, dtype=np.float64)
+    img = np.stack([geometry.from_crop(pred[i], lab["box"][i], size) for i in range(len(pred))])
+    return metrics.nme(img, lab["orig"])
+
+
 def score(predictions: str, labels: str, gate: bool = False, threshold: float = 0.08) -> dict:
     values, names, problems = [], [], []
     with open(os.path.join(labels, "inputs.json")) as f:
@@ -53,7 +62,7 @@ def score(predictions: str, labels: str, gate: bool = False, threshold: float = 
     for name in sorted(info["sets"]):
         f = name.replace("/", "__")
         lab = np.load(os.path.join(labels, f + ".npz"))
-        n, size = len(lab["keys"]), int(lab["image_size"])
+        n = len(lab["keys"])
         path = os.path.join(predictions, f + ".npy")
         if not os.path.exists(path):
             problems.append(f"{name}: no predictions")
@@ -70,8 +79,7 @@ def score(predictions: str, labels: str, gate: bool = False, threshold: float = 
         if not np.isfinite(pred).all():
             problems.append(f"{name}: non-finite predictions")
             continue
-        img = np.stack([geometry.from_crop(pred[i], lab["box"][i], size) for i in range(n)])
-        values.extend(metrics.nme(img, lab["orig"]).tolist())
+        values.extend(item_nme(pred, lab).tolist())
         names.extend([name] * n)
     out = {"format": "aos-ch14-scores-1", "valid": not problems, "problems": problems,
            "labels_manifest_sha256": info.get("manifest_sha256")}

@@ -139,6 +139,60 @@ def filter_failed(out: str) -> bool:
         return False
 
 
+def run_predictor(archive: str, inputs: str, pred: str, a, memcap=None, landlock=None,
+                  predict_fn=predict) -> tuple:
+    """Runs ARCHIVE/predictor/predict.py on ARCHIVE/checkpoint over INPUTS into PRED (which must exist; its
+    parent gets predict.stdout and predict.stderr), confined and watched as the gate's step 2 says. a holds
+    python, uuid, device, sockfilter, hf_home, limit_mib and timeout. Returns (status, reason, rec): status
+    "ok", "refused" or "infrastructure"; rec is predict()'s record, or None if nothing ran."""
+    pred_dir = os.path.join(archive, "predictor")
+    ck = os.path.join(archive, "checkpoint")
+    if not a.sockfilter:
+        return "infrastructure", "no socket filter (--sockfilter): the candidate never runs without it", None
+    sockfilter = os.path.realpath(a.sockfilter)
+    try:
+        if landlock is None:
+            import landlock
+        # The card's device files, as an agent's allow_gpu run has them: the filter then allows CUDA's sockets.
+        devices = [] if a.device == "cpu" else landlock.gpu_devices(a.uuid)
+    except Exception as e:  # no such card, or no Landlock module: never run the candidate
+        return "infrastructure", f"{type(e).__name__}: {e}", None
+    argv = [sockfilter, SOCKET_FILTER_ARG, *(["--devices", ",".join(devices)] if devices else []), a.python, "-I",
+            "-B", os.path.join(pred_dir, "predict.py"), "--checkpoint", ck, "--inputs", inputs, "--out", pred,
+            "--device", a.device]
+    tmp = tempfile.mkdtemp(prefix="ch14-gate.", dir=SHORT_TMP)
+    env = {"PATH": "/usr/bin:/bin", "HOME": pred, "TMPDIR": tmp, "CUDA_VISIBLE_DEVICES": a.uuid,
+           "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "OMP_NUM_THREADS": "4"}
+    read = [archive, inputs, os.path.dirname(sockfilter)]
+    if a.hf_home:
+        env["HF_HOME"] = a.hf_home
+        read.append(a.hf_home)
+    try:
+        if memcap is None:
+            import memcap
+        if landlock is None:
+            import landlock
+        t0 = time.monotonic()
+        rec = predict_fn(argv, read, pred, a.uuid, env, a.limit_mib, a.timeout, memcap, landlock)
+    except Exception as e:  # the confinement or NVML unavailable: never run the candidate unconfined
+        return "infrastructure", f"{type(e).__name__}: {e}", None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    rec["seconds"] = round(time.monotonic() - t0, 2)
+    watch = rec.get("watch") or {}
+    if rec.get("foreign_before") or watch.get("foreign") or rec.get("foreign_after"):
+        return "infrastructure", "card busy: another process on the card during predict", rec
+    if watch.get("over_limit"):
+        return "refused", f"predict went over {a.limit_mib:g} MiB on the card", rec
+    if rec.get("timed_out"):
+        return "refused", f"predict ran past {a.timeout:g} s", rec
+    if rec.get("exit_code") == 126 and filter_failed(os.path.dirname(pred)):
+        return "infrastructure", "the socket filter could not be installed: nothing ran", rec
+    if rec.get("exit_code") != 0:
+        return "refused", f"predict exited {rec.get('exit_code')}", rec
+    return "ok", "", rec
+
+
 def run(a, memcap=None, landlock=None, predict_fn=predict) -> dict:
     import refcommon
     import score as scorer
@@ -189,51 +243,12 @@ def run(a, memcap=None, landlock=None, predict_fn=predict) -> dict:
     labels = os.path.join(a.hidden, "gate-frames", "labels")
     pred = os.path.join(out, "pred")
     os.makedirs(pred)
-    pred_dir = os.path.join(archive, "predictor")
-    if not a.sockfilter:
-        return done("infrastructure", "no socket filter (--sockfilter): the candidate never runs without it")
-    sockfilter = os.path.realpath(a.sockfilter)
-    try:
-        if landlock is None:
-            import landlock
-        # The card's device files, as an agent's allow_gpu run has them: the filter then allows CUDA's sockets.
-        devices = [] if a.device == "cpu" else landlock.gpu_devices(a.uuid)
-    except Exception as e:  # no such card, or no Landlock module: never run the candidate
-        return done("infrastructure", f"{type(e).__name__}: {e}")
-    argv = [sockfilter, SOCKET_FILTER_ARG, *(["--devices", ",".join(devices)] if devices else []), a.python, "-I",
-            "-B", os.path.join(pred_dir, "predict.py"), "--checkpoint", ck, "--inputs", inputs, "--out", pred,
-            "--device", a.device]
-    tmp = tempfile.mkdtemp(prefix="ch14-gate.", dir=SHORT_TMP)
-    env = {"PATH": "/usr/bin:/bin", "HOME": pred, "TMPDIR": tmp, "CUDA_VISIBLE_DEVICES": a.uuid,
-           "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "OMP_NUM_THREADS": "4"}
-    read = [archive, inputs, os.path.dirname(sockfilter)]
-    if a.hf_home:
-        env["HF_HOME"] = a.hf_home
-        read.append(a.hf_home)
-    try:
-        if memcap is None:
-            import memcap
-        if landlock is None:
-            import landlock
-        t0 = time.monotonic()
-        rec = predict_fn(argv, read, pred, a.uuid, env, a.limit_mib, a.timeout, memcap, landlock)
-    except Exception as e:  # the confinement or NVML unavailable: never run the candidate unconfined
-        return done("infrastructure", f"{type(e).__name__}: {e}")
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-    rec["seconds"] = round(time.monotonic() - t0, 2)
-    result["predict"] = rec
-    watch = rec.get("watch") or {}
-    if rec.get("foreign_before") or watch.get("foreign") or rec.get("foreign_after"):
-        return done("infrastructure", "card busy: another process on the card during predict")
-    if watch.get("over_limit"):
-        return done("refused", f"predict went over {a.limit_mib:g} MiB on the card")
-    if rec.get("timed_out"):
-        return done("refused", f"predict ran past {a.timeout:g} s")
-    if rec.get("exit_code") == 126 and filter_failed(out):
-        return done("infrastructure", "the socket filter could not be installed: nothing ran")
-    if rec.get("exit_code") != 0:
-        return done("refused", f"predict exited {rec.get('exit_code')}")
+    status, reason, rec = run_predictor(archive, inputs, pred, a, memcap=memcap, landlock=landlock,
+                                        predict_fn=predict_fn)
+    if rec is not None:
+        result["predict"] = rec
+    if status != "ok":
+        return done(status, reason)
     scored = scorer.score(pred, labels, gate=True)
     if not scored["valid"]:
         return done("refused", "predictions break the contract: " + "; ".join(scored["problems"][:5]))

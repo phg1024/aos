@@ -14,6 +14,9 @@
 #                                      hidden trees, and the gate's inputs cut again from them
 #   job.sh <name> place [--final]      hidden/place.py in a CPU job: the splits, the agents' linked data tree,
 #                                      the hidden manifests and the gate's inputs and labels (S2)
+#   job.sh <name> examples A B R       figures/examples.py on the card: the results-example figure's data from three
+#                                      gated rounds, each CAMPAIGN/ROUND:SHA (a-best, b-best, b-refused), into
+#                                      <scratch>/runs/examples/<name> (working files in <name>.work)
 #
 # Code is <scratch>/code (node/sync.sh puts the commit there, laid out as in the repository).
 # sizing needs AOS_GPU_NAME (part of the card's name, spaces as underscores, as Ch 13's health.sh) and the env and weights built; its run
@@ -177,7 +180,33 @@ case $mode in
     cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" python3 -I -B "$ch14/node/unpack.py"
       --raw "$S/data/raw" --sums "${AOS_CH14_RAW_SUMS:-$ch14/node/raw.sha256}" --data "$S/data")
     ;;
-  *) echo "job: mode is build, sizing, prep, place, unpack, frames, campaign, preflight or suite" >&2; exit 2 ;;
+  examples)
+    (( $# == 3 )) || { echo "job: examples takes three CAMPAIGN/ROUND:SHA, for a-best, b-best and b-refused" >&2; exit 2; }
+    : "${AOS_GPU_NAME:?AOS_GPU_NAME is part of the name of the card}"
+    : "${AOS_BIN:?AOS_BIN is the aos binary, whose socket filter the predictors run under}"
+    limit=${AOS_CH14_EXAMPLES_SECONDS:-10800}
+    [[ $limit =~ ^[1-9][0-9]*$ ]] || { echo "job: AOS_CH14_EXAMPLES_SECONDS must be whole seconds" >&2; exit 2; }
+    window $((limit + kill_after))
+    py=$S/envs/flowkpt/bin/python
+    [[ -n ${AOS_CH14_DRY_RUN:-} || -x $py ]] || { echo "job: examples needs the flowkpt env" >&2; exit 2; }
+    models=()
+    for label_spec in "a-best:$1" "b-best:$2" "b-refused:$3"; do
+      label=${label_spec%%:*} spec=${label_spec#*:}
+      [[ $spec =~ ^([a-z0-9][a-z0-9-]{0,40})/([0-9]{2}-[0-9]+):([0-9a-f]{8,64})$ ]] ||
+        { echo "job: $label: want CAMPAIGN/NN-A:SHA, got $spec" >&2; exit 2; }
+      models+=(--model "$label" "$S/campaigns/${BASH_REMATCH[1]}/rounds/${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
+    done
+    out=$S/runs/examples/$name
+    [[ -e $out || -e $out.work ]] && { echo "job: $out or $out.work exists" >&2; exit 2; }
+    resolve_card
+    [[ -n ${AOS_CH14_DRY_RUN:-} ]] || mkdir -p "$S/runs/examples"
+    # The predictors run as the gate runs them (gate.run_predictor): confined, filtered and capped on this card.
+    cmd=(env PYTHONDONTWRITEBYTECODE=1 timeout --signal=TERM --kill-after=$kill_after "$limit"
+      "$py" -I -B "$ch14/figures/examples.py" --scratch "$S" --out "$out" --work "$out.work" "${models[@]}"
+      --data-300w "${AOS_CH14_300W:-$S/data/300W-prep}"
+      --python "$py" --uuid "$uuid" --hf-home "$S/hf" --sockfilter "$AOS_BIN")
+    ;;
+  *) echo "job: mode is build, sizing, prep, place, unpack, frames, campaign, preflight, suite or examples" >&2; exit 2 ;;
 esac
 if [[ -n ${AOS_CH14_DRY_RUN:-} ]]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
 exec "${cmd[@]}"

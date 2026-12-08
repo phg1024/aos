@@ -199,6 +199,35 @@ class ScriptTest(unittest.TestCase):
             self.assertIn(part, r.stdout)
         self.assertEqual(self.submit("t1", "suite").returncode, 2, "needs AOS_BIN")
 
+    def test_examples_runs_the_three_rounds_on_the_jobs_card(self):
+        specs = ("ch14-a/03-1:043fa0de", "ch14-b2/02-1:40476c8c", "ch14-b2/04-1:7569fd45")
+        r = self.job("e1", "examples", *specs, AOS_BIN="/x/aos")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = self.scratch
+        for part in ("timeout --signal=TERM --kill-after=60 10800", "/envs/flowkpt/bin/python -I -B",
+                     "/bench/ch14-flowkpt/figures/examples.py --scratch " + s,
+                     f"--out {s}/runs/examples/e1 --work {s}/runs/examples/e1.work",
+                     f"--model a-best {s}/campaigns/ch14-a/rounds/03-1 043fa0de",
+                     f"--model b-best {s}/campaigns/ch14-b2/rounds/02-1 40476c8c",
+                     f"--model b-refused {s}/campaigns/ch14-b2/rounds/04-1 7569fd45",
+                     "--uuid GPU-0123abcd-0000", f"--hf-home {s}/hf", "--sockfilter /x/aos"):
+            self.assertIn(part, r.stdout)
+        self.assertIn("job: card: Ray's CUDA_VISIBLE_DEVICES=0 -> GPU-0123abcd-0000", r.stderr)
+        self.assertEqual(self.job("e1", "examples", *specs[:2], AOS_BIN="/x/aos").returncode, 2)
+        self.assertEqual(self.job("e1", "examples", specs[0], specs[1], "ch14-b2/04-1:7569", AOS_BIN="/x/aos").returncode, 2)
+        self.assertEqual(self.job("e1", "examples", specs[0], specs[1], "../x/04-1:7569fd45", AOS_BIN="/x/aos").returncode, 2)
+        self.assertNotEqual(self.job("e1", "examples", *specs).returncode, 0, "needs AOS_BIN")
+        self.assertEqual(self.job("e1", "examples", *specs, AOS_BIN="/x/aos", CUDA_VISIBLE_DEVICES="0,1").returncode, 2)
+        os.makedirs(os.path.join(s, "runs", "examples", "e1"))
+        self.assertEqual(self.job("e1", "examples", *specs, AOS_BIN="/x/aos").returncode, 2, "never over an output")
+        r = self.submit("e1", "examples", *specs, AOS_BIN="/x/aos")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for part in ("--submission-id ch14-s1-examples-e1", "--entrypoint-num-gpus 1", "AOS_BIN=/x/aos",
+                     "AOS_GPU_NAME=NVIDIA_GeForce_RTX_2080_Ti", "job.sh e1 examples " + " ".join(specs)):
+            self.assertIn(part, r.stdout)
+        self.assertEqual(self.submit("e1", "examples", *specs).returncode, 2, "needs AOS_BIN")
+        self.assertEqual(self.submit("e1", "examples", specs[0], specs[1], "x;y", AOS_BIN="/x/aos").returncode, 2)
+
     def test_submit_sizing_takes_the_card(self):
         r = self.submit("s1a", "sizing")
         self.assertEqual(r.returncode, 0, r.stderr)

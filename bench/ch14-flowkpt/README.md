@@ -16,6 +16,7 @@ The chapter trains the flow-matching landmark model from `phg1024/generative-fac
 | `sizing/sizing.py` | The measurements, on `start/`'s own code. |
 | `sizing/cardrun.py` | Runs sizing under Chapter 13's NVML memory cap and "card busy" check. |
 | `node/sync.sh`, `node/submit.sh`, `node/job.sh` | Sync to the node, submit to Ray, the Ray entrypoint. Modelled on Chapter 13's phase0 scripts. |
+| `figures/examples.py` | The results-example figure's data: three gated rounds' predictors on held-out items, run as the gate runs them. Harness only; its output (face crops and numbers) never enters this repository. |
 | `tests/` | Unit tests on the Mac: CPU only, with stand-ins for the source's imports the Mac env lacks. |
 
 Two Chapter 13 files are used in place, not copied: `bench/tet-campaign/node/windows.py` (the quiet windows)
@@ -122,6 +123,15 @@ No loss or error value is recorded, only whether every loss was finite.
   (`data.cache_variants`): `cache` and `projection.strides`.
 - **Whether to pre-extract the frames** (`data.frames`), and as png or jpg: `decode` and
   `epoch.data_wait_fraction`.
+
+## The results-example figure (Eval)
+
+`submit.sh <name> examples A B R` runs `figures/examples.py` on the card: A, B and R are `CAMPAIGN/NN-A:SHA`
+for arm A's best round, arm B's counted best and arm B's refused round, each with the first 8 or more hex digits of
+its checkpoint's sha256. Each round's gate archive (`gate/archive`) is run through `gate.run_predictor`, confined
+and capped as the gate runs it, on the gate's inputs and on the 300-W private set cut the gate's way. Six items are
+picked by the rule in the script's `SELECTION`. The output, `<scratch>/runs/examples/<name>/` (`items/*.jpg`,
+`examples.json`, `SOURCE.json`), goes to the book repository, never to this one.
 
 ## Tests
 
