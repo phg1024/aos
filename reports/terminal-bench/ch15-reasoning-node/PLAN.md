@@ -83,13 +83,19 @@ call to what reached the server.
 5. **Tests.** Run `bench/harbor/run-tb-node.sh --self-test` (CPU, about 10 s).
 6. **Facts to record before the smoke.**
    - **Strata's parallel slots.** This sets N, the `--parallel` value.
-     Ch 12 used 1.
+     Ch 12 used 1. Eval read it on 2026-12-07: `/props` reports
+     total_slots 1, so **N = 1** in every chunk.
    - **The model id** Strata serves.
    - **The upstream.** Strata's `HOST:PORT` as the node reaches it, and
      the Host header it expects.
 
    Keep the upstream and Host header out of committed files. They go in
    the job's env_vars.
+
+**Sources the relay accepts.** These are every docker bridge on the node:
+docker0, Harbor's per-trial compose networks, and any other user bridge,
+such as an existing wandb_default. A container on such a bridge could reach
+the two forwarded paths.
 
 **If the node has a firewall.** If its INPUT policy would drop traffic from
 the containers to the bridge gateway, the smoke shows it: no container
