@@ -150,3 +150,16 @@ split, artifact, two children and scoring per scene; speed's artifact, frames, s
 They write the times to `<report>.stages.json` beside the report, never into it. Unset, nothing is noted
 or written, and each check runs and reports as before. `../campaign/stagerun.py` runs one kept candidate
 through the gate's card checks this way, with 1 Hz CPU, process and card samplers.
+
+## Verify once (freeze.json "verify_once")
+
+A freeze whose review opts in (`"verify_once": true`) has each artifact's bytes judged by `artifact.check`
+once a gate:
+- prepare checks the child's files in full, as before. It is the only check that sees the child's own bytes,
+  their exactness included.
+- After the resave, prepare holds the copy to the arrays that check read (`artifact.rewritten`): the same
+  files, each exactly its arrays, every array equal. check's verdict is a function of those, so it stands.
+- `prepared()` (renderqual's and speed's) holds the kept artifact to its report's hash. It relies on the
+  report's recorded pass when that report was made under the same freeze. Any other report gets the full
+  check.
+Without the flag, every check runs as before.

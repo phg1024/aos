@@ -54,6 +54,19 @@ def max_bytes(values: dict, name: str) -> int:
     return int(values["artifact"]["max_bytes"][name])
 
 
+def verify_once(values: dict) -> bool:
+    """freeze.json "verify_once": each artifact's bytes judged by artifact.check once a gate (the default, absent:
+    as before, checked again after resave and at every later use). Under it, prepare checks the child's files in
+    full, then holds the resaved copy to the checked arrays (artifact.rewritten), and prepared() holds an artifact
+    to its hash and relies on the pass its report, made under this freeze, records."""
+    return values.get("verify_once") is True
+
+
+def checked_under(values: dict) -> str | None:
+    """prepared()'s checked_under for a freeze: its sha256 under verify once, else None (a full check)."""
+    return values["sha256"] if verify_once(values) else None
+
+
 def frozen_inputs(name: str, mesh_path: Path, model_path: Path, values: dict) -> str | None:
     """Why the mesh or model is not the freeze's scene, or None."""
     want = values["scenes"].get(name) or {}
@@ -77,10 +90,11 @@ def binding(candidate: Path, build_dir: Path) -> dict:
 
 def prepare_scene(name: str, mesh_path: Path, model_path: Path, build_dir: Path, out: Path, seconds: float,
                   limit_bytes: int, device: str, confine, python: str, nvml, health, gpu,
-                  workdir: Path | None = None, candidate: Path | None = None) -> dict:
+                  workdir: Path | None = None, candidate: Path | None = None, once: bool = False) -> dict:
     """The candidate's prepare of one scene, its artifact checked and written afresh to out, read-only:
     {"passed", "reason", ["infrastructure"], "prepare_seconds", "budget_seconds", "artifact", "artifact_dir",
-    "artifact_sha256", "candidate_sha256", "build_sha256"}."""
+    "artifact_sha256", "candidate_sha256", "build_sha256"}. once (verify once): the copy is held to the arrays the
+    check read (artifact.rewritten) in place of a second check; its verdict and report are the same."""
     lap = stagetimes.laps(part="prepare_scene", scene=name)
     row = {"passed": False, "reason": "", "prepare_seconds": None, "budget_seconds": seconds,
            **(binding(candidate, build_dir) if candidate is not None else {})}
@@ -111,7 +125,11 @@ def prepare_scene(name: str, mesh_path: Path, model_path: Path, build_dir: Path,
         except (OSError, ValueError) as e:
             return failed(f"artifact: not written afresh: {e}")
         lap("resave")
-        again = artifact.check(out, limit_bytes)
+        if once:
+            why = artifact.rewritten(work / "artifact", out)
+            again = {"passed": why is None, "reason": why or ""}
+        else:
+            again = artifact.check(out, limit_bytes)
         lap("check_again")
         if not again["passed"]:
             return failed(f"artifact: written afresh: {again['reason']}")
@@ -125,10 +143,12 @@ def prepare_scene(name: str, mesh_path: Path, model_path: Path, build_dir: Path,
 
 
 def prepared(name: str, report_path: Path, limit_bytes: int, candidate: Path | None = None,
-             build_dir: Path | None = None) -> tuple:
+             build_dir: Path | None = None, checked_under: str | None = None) -> tuple:
     """(the artifact's directory, the row renderqual and bench keep) from a prepare check's report; ValueError
     unless it passed for this scene, was made from this candidate (and, unless it is a kept artifact a re-gate
-    hands over, this build), and its artifact still hashes as it says and passes the format check."""
+    hands over, this build), and its artifact still hashes as it says and passes the format check. checked_under
+    (verify once: the freeze's sha256): a report made under that freeze is bound to bytes its own check passed,
+    so the artifact held to its hash is not checked again; any other report (none, another freeze's) is."""
     lap = stagetimes.laps(part="prepared", scene=name)
     report = json.loads(Path(report_path).read_text())
     if report.get("scene") != name or not report.get("passed"):
@@ -146,10 +166,11 @@ def prepared(name: str, report_path: Path, limit_bytes: int, candidate: Path | N
     lap("tree_hash")
     if got != report.get("artifact_sha256"):
         raise ValueError(f"{name}'s artifact hashes to {got[:12]}, not its prepare's {str(report.get('artifact_sha256'))[:12]}")
-    check = artifact.check(out, limit_bytes)
-    lap("check")
-    if not check["passed"]:
-        raise ValueError(f"{name}'s artifact: {check['reason']}")
+    if checked_under is None or report.get("freeze_sha256") != checked_under:
+        check = artifact.check(out, limit_bytes)
+        lap("check")
+        if not check["passed"]:
+            raise ValueError(f"{name}'s artifact: {check['reason']}")
     row = {k: report.get(k) for k in ("prepare_seconds", "budget_seconds", "artifact", "artifact_sha256", "kept")}
     return out, row
 
@@ -184,7 +205,7 @@ def check(candidate: Path, build_dir: Path, frozen: Path, scene: tuple, out: Pat
         lap("nvml")
         row = prepare_scene(name, Path(mesh_path).resolve(), Path(model_path).resolve(), Path(build_dir).resolve(),
                             Path(out), float(values["prepare_seconds"]), max_bytes(values, name), device, confine,
-                            python, nvml, health, gpu, candidate=Path(candidate))
+                            python, nvml, health, gpu, candidate=Path(candidate), once=verify_once(values))
     except (OSError, KeyError, ValueError) as e:
         return {**report, "reason": f"cannot start: {type(e).__name__}: {e}"}
     except Exception as e:  # noqa: BLE001 - the gate needs a report, not a traceback

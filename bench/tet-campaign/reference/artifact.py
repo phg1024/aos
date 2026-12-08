@@ -8,6 +8,7 @@ or side channel reach load. Standard library and numpy.
     arrays = artifact.load(DIR)         # renderchild.py
     report = artifact.check(DIR, max_bytes)   # the trusted parents, after prepare
     artifact.resave(DIR, OUT)           # the arrays the check read, written afresh: what the gate keeps
+    why = artifact.rewritten(DIR, OUT)  # under verify once: OUT is exactly DIR's arrays, so check's verdict holds
 
 prepare returns a dict of tensors (or numpy arrays): "vertices", "tets", one layout's parameters
 ("vertex_log_density" and "vertex_sh", or "density" and "sh"), and "neighbors" if it likes; save computes neighbors
@@ -269,6 +270,40 @@ def resave(src: Path, out: Path) -> None:
     out.mkdir()
     np.savez(out / "mesh.npz", **{k: arrays[k] for k in MESH_KEYS})
     np.savez(out / "params.npz", **{k: arrays[k] for k in arrays if k in PARAM_KEYS})
+
+
+def rewritten(src: Path, out: Path) -> str | None:
+    """Why out is not exactly the arrays check read in src, written afresh, or None. out must hold exactly
+    mesh.npz and params.npz, plain files, each exactly its arrays (npz_exact) in src's layout, and every array
+    equal to src's in dtype, shape and bytes. check's verdict and report are a function of the directory's
+    listing, each file's exactness and the arrays alone, so on an out this passes, check gives what it gave on
+    src: under verify once (freeze.json "verify_once") it stands in for a second full check after resave."""
+    out = Path(out)
+    entries = sorted(out.iterdir()) if out.is_dir() else []
+    names = {p.name for p in entries}
+    links = [p.name for p in entries if p.is_symlink() or not p.is_file()]
+    if not out.is_dir() or links or names != set(FILES):
+        return (f"the artifact holds {sorted(names)}: exactly mesh.npz and params.npz, plain files"
+                f"{f' (not {links})' if links else ''}")
+    try:
+        layout = layout_of(npz_names(Path(src) / "params.npz"))
+    except ValueError as e:
+        return f"params.npz: {e}"
+    for name, keys in (("mesh.npz", MESH_KEYS), ("params.npz", tuple(LAYOUTS[layout]))):
+        why = npz_exact(out / name, keys)
+        if why:
+            return f"{name} is not exactly its arrays: {why}"
+    try:
+        want, got = load(src), load(out)
+    except (OSError, ValueError) as e:
+        return f"an artifact file is not a plain .npz: {e}"
+    if sorted(want) != sorted(got):
+        return f"it holds {sorted(got)}, not the checked {sorted(want)}"
+    for k, a in want.items():
+        b = got[k]
+        if a.dtype != b.dtype or a.shape != b.shape or a.tobytes() != b.tobytes():
+            return f"{k} is not the checked array"
+    return None
 
 
 def read(path: Path) -> dict:

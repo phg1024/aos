@@ -202,7 +202,10 @@ def frozen_values(frozen: Path) -> dict:
             "scenes": freeze["scenes"], "prepare_seconds": float(freeze["prepare_seconds"]),
             "agent_prepare_seconds": float(freeze["agent_prepare_seconds"]),
             "max_bytes": {k: int(v) for k, v in freeze["artifact"]["max_bytes"].items()},
-            "guard_cap": float(freeze["guard"]["cap"])}
+            "guard_cap": float(freeze["guard"]["cap"]),
+            # Only under verify once: the agents' records (record["frozen"]) are as before otherwise.
+            **({"verify_once": True, "checked_under": prepare.checked_under(freeze)} if prepare.verify_once(freeze)
+               else {})}
 
 
 def geomean(values: list) -> float:
@@ -218,7 +221,7 @@ def psnr(a: np.ndarray, b: np.ndarray) -> float:
 def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Path, gpu, nvml, confine, health,
                 within, device: str, rng, spot: bool, prepared: Path | None = None, seconds: float | None = None,
                 max_bytes: int | None = None, candidate: Path | None = None,
-                reference_floor: float | None = None) -> dict:
+                reference_floor: float | None = None, checked_under: str | None = None, once: bool = False) -> dict:
     """One scene's artifact, frames and (with spot) spot check: {"prepare_seconds", "budget_seconds", "artifact",
     "artifact_sha256", "setup_seconds", "ms", "warmup_ms", "median", "spot_check"}. The artifact is the gate's
     prepare check's (prepared: its report, held to its hash) or the candidate's prepare here, granted seconds. A
@@ -233,14 +236,14 @@ def scene_speed(python: str, build_dir: Path, scene: dict, want: dict, work: Pat
     out = {}
     if prepared is not None:
         try:
-            art, row = prepare.prepared(name, prepared, max_bytes, candidate, build_dir)
+            art, row = prepare.prepared(name, prepared, max_bytes, candidate, build_dir, checked_under=checked_under)
         except (OSError, KeyError, ValueError) as e:
             raise Refused(f"{name}: the prepare check's artifact: {e}") from None
         out.update(row)
     else:
         art = work / f"{name}-artifact"
         row = prepare.prepare_scene(name, mesh_path, model_path, build_dir, art, within(seconds), max_bytes, device,
-                                    confine, python, nvml, health, gpu, workdir=work, candidate=candidate)
+                                    confine, python, nvml, health, gpu, workdir=work, candidate=candidate, once=once)
         out.update({k: row.get(k) for k in ("prepare_seconds", "budget_seconds", "artifact", "artifact_sha256")})
         if row.get("infrastructure"):
             raise Infrastructure(f"{name} {row['reason']}")
@@ -369,7 +372,8 @@ def measure(record: dict, python: str, build_dir: Path, scenes: list, values: di
         row = scene_speed(python, build_dir, scene, values["scenes"][name], work, gpu, nvml, confine, health, within,
                           device, rng, True, prepared=(prepared or {}).get(name),
                           seconds=values["agent_prepare_seconds"], max_bytes=values["max_bytes"][name],
-                          candidate=candidate, reference_floor=(floors or {}).get(name))
+                          candidate=candidate, reference_floor=(floors or {}).get(name),
+                          checked_under=values.get("checked_under"), once=values.get("verify_once", False))
         row["speedup"] = values["reference_ms"][name] / row["median"]
         record["scenes"][name] = row
         speedups.append(row["speedup"])
@@ -382,7 +386,7 @@ def measure(record: dict, python: str, build_dir: Path, scenes: list, values: di
     (work / "drift").mkdir()
     ref = scene_speed(python, (work / "start-build").resolve(), first, values["scenes"][first["name"]], work / "drift",
                       gpu, nvml, confine, health, within, device, rng, False, seconds=values["agent_prepare_seconds"],
-                      max_bytes=values["max_bytes"][first["name"]])
+                      max_bytes=values["max_bytes"][first["name"]], once=values.get("verify_once", False))
     lap("drift_scene")
     drift = ref["median"] / values["reference_ms"][first["name"]] - 1
     record["reference_drift"] = {"scene": first["name"], "median": ref["median"],

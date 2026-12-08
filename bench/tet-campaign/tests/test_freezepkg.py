@@ -520,6 +520,15 @@ class Part2Test(Scratch):
         self.write_review(code_update={"commit": "c" * 40, "reason": "purity"})
         self.assertIn("frozen.next", freezepkg.code_only(self.S, self.review)["into"])
 
+    def test_verify_once_is_the_reviews_to_opt_in(self):
+        self.assertNotIn("verify_once", freezepkg.part2(self.S, "p2", self.review))  # absent: as before
+        for path in (self.S / "frozen.p2", self.S / "frozen-gate.p2"):
+            for dirpath, _, _ in os.walk(path):
+                os.chmod(dirpath, 0o755)
+            shutil.rmtree(path)
+        self.write_p2_review(verify_once=True)
+        self.assertIs(freezepkg.part2(self.S, "p2", self.review)["verify_once"], True)
+
     def test_refusals(self):
         cases = [
             (lambda: self.write_p2_review(guard={}), "no guard"),

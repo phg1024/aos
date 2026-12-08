@@ -214,7 +214,8 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, values: dict, buil
     limit = prepare.max_bytes(values, name)
     if prepared is not None:
         try:
-            art, row["prepare"] = prepare.prepared(name, prepared, limit, candidate, build_dir)
+            art, row["prepare"] = prepare.prepared(name, prepared, limit, candidate, build_dir,
+                                                   checked_under=prepare.checked_under(values))
         except (OSError, KeyError, ValueError) as e:
             return failed("artifact", f"the prepare check's artifact: {e}")
         if not (row["prepare"].get("budget_seconds") or 0) >= float(values["prepare_seconds"]):
@@ -223,7 +224,8 @@ def check_scene(name: str, mesh_path: Path, model_path: Path, values: dict, buil
     else:
         art = work / "artifact"
         prep = prepare.prepare_scene(name, mesh_path, model_path, build_dir, art, seconds, limit, device, confine,
-                                     python, nvml, health, gpu_of(device), workdir=work, candidate=candidate)
+                                     python, nvml, health, gpu_of(device), workdir=work, candidate=candidate,
+                                     once=prepare.verify_once(values))
         row["prepare"] = {k: prep.get(k) for k in ("prepare_seconds", "budget_seconds", "prepare", "artifact",
                                                    "artifact_sha256")}
         if not prep["passed"]:

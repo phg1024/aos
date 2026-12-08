@@ -459,6 +459,9 @@ def part2(scratch: Path, set_name: str, review_path: Path) -> dict:
               "inputs": {**old.get("inputs", {}), **{k: review["accept"][k] for k in ACCEPT_P2}},
               "part1": {"freeze_sha256": sha256(frozen / "freeze.json"), "set": old.get("set")},
               "meshes": old.get("meshes", "hull"), "review_sha256": sha256(review_path)}
+    if review.get("verify_once") is True:
+        # Opted in by the review: each artifact's bytes checked once a gate (prepare.verify_once).
+        freeze["verify_once"] = True
     if "history" in old:
         freeze["history"] = old["history"]
     if old.get("meshes") == "fitted":
