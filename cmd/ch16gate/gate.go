@@ -259,6 +259,8 @@ func (g Gate) env() []string {
 	return append(keep,
 		"GOTOOLCHAIN=local", "GOFLAGS=-mod=vendor", "GOPROXY=off", "GONOSUMDB=*",
 		"GOWORK=off", "GO111MODULE=on", "CGO_ENABLED=0", "GOENV=off", "GOTELEMETRY=off",
+		// Go's telemetry and config live under XDG_CONFIG_HOME, kept out of HOME.
+		"XDG_CONFIG_HOME="+filepath.Join(g.Work, "config"),
 		"GOCACHE="+cache, "GOPATH="+filepath.Join(g.Work, "gopath"), "GOMODCACHE="+filepath.Join(g.Work, "gopath", "pkg", "mod"))
 }
 

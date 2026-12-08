@@ -69,4 +69,15 @@ model slot: busy 11s of 16s (72.9%); 2 of 6 calls waited for it, 7.10s in all, l
 <li>Whether Strata's replies carry <code>timings</code>: one probe for Eval, when runs are scheduled.</li>
 <li>The N-slot counterfactual replay (design §5.3). It is a model, not a measurement, and is labelled so; it is not built yet.</li>
 </ul>
+
+<h2>Addendum (review follow-up, 2026-12-08)</h2>
+<p>Book's review of fc5afa6 asked how a call holds its slot through retries and backoff. Here is what the code does:</p>
+<ul>
+<li><b>No backoff sleep happens inside a call.</b> The runtime's model-call backoff (<code>BackendRetryPolicy</code>) runs between two backend calls, after the first has released its slot. That sleep is the caller's <code>waiting.backoff</code> and does not hold up anyone queued behind it.</li>
+<li><b>The vLLM driver re-sends a failed request inside the same call</b>, immediately and up to <code>max_retries</code>. The call holds its slot through every request. A waiter's <code>queued_ms</code> includes them: <code>TestSlotHeldThroughInCallResends</code> shows a waiter queued behind the holder's 50 ms failed request.</li>
+<li>When the limiter is on, the outcome line records <code>attempts</code> (only when it is above 1), and the profiler puts it in the model call's args. These requests stay model service rather than <code>waiting.backoff</code>, because they are real requests to the server with no sleep between them.</li>
+<li>The Anthropic driver does not retry inside a call.</li>
+<li>The holding rule itself is unchanged.</li>
+<li><b>Release on panic.</b> Both drivers now release the slot in a deferred call that runs after the outcome line is written. The hand-over order is unchanged: the outcome line first, then the next call's start line.</li>
+</ul>
 </body></html>

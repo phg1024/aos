@@ -345,8 +345,11 @@ func (b *AnthropicBackend) complete(ctx context.Context, messages []chatMessage)
 	started := time.Now()
 	reply, err := b.send(ctx, payload)
 	model := firstNonEmpty(reply.model, payload.Model)
-	b.calls.outcome(pending, b.baseURL, model, reply.usage, time.Since(started), reply.timing.since(started), reply.text, reply.reasoning, err)
-	b.slots.Release(pending.seq)
+	// Released after the outcome line, and even if writing it panics.
+	func() {
+		defer b.slots.Release(pending.seq)
+		b.calls.outcome(pending, b.baseURL, model, reply.usage, time.Since(started), reply.timing.since(started), reply.text, reply.reasoning, err)
+	}()
 	if info.Meter != nil && reply.counted {
 		info.Meter.Add(reply.usage.prompt + reply.usage.completion)
 		if !info.Repair {

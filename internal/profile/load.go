@@ -209,6 +209,10 @@ type CallRecord struct {
 	// Timings is the server's compute timing on an outcome, where the
 	// limiter was on and the server sent one.
 	Timings *ServerTimings `json:"timings,omitempty"`
+	// Attempts is how many requests a limited call sent, where it re-sent
+	// one inside the call. The slot was held through them all, so they stay
+	// model service: the re-send is immediate, with no backoff sleep.
+	Attempts int `json:"attempts,omitempty"`
 }
 
 // ServerTimings is a llama.cpp server's compute timing for one reply.

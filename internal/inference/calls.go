@@ -115,7 +115,13 @@ type CallRecord struct {
 	// (ServerTimings), recorded where the slot limiter is on and the
 	// server sent one.
 	Timings *ServerTimings `json:"timings,omitempty"`
-	Error   string         `json:"error,omitempty"`
+	// Attempts is how many requests the backend sent for the call, where it
+	// re-sent one inside the call (more than one), with a slot limiter. The
+	// call held its slot through all of them, so a waiter's queued_ms
+	// includes them; they are model service, not backoff: the re-send is
+	// immediate.
+	Attempts int    `json:"attempts,omitempty"`
+	Error    string `json:"error,omitempty"`
 	// ErrorStatus and ErrorType are a failed call's HTTP status and the
 	// provider's error type ("refusal" for a refused reply), where the
 	// server gave them. ErrorFinal says the driver called the failure not
@@ -290,6 +296,8 @@ type replyTiming struct {
 	server     map[string]string
 	// compute is the server's timings object, where the reply had one.
 	compute *ServerTimings
+	// attempts is how many requests send made for the call.
+	attempts int
 }
 
 // token notes the first streamed token.
@@ -316,10 +324,11 @@ type callTiming struct {
 	firstToken *int64
 	server     map[string]string
 	compute    *ServerTimings
+	attempts   int
 }
 
 func (t replyTiming) since(started time.Time) callTiming {
-	timing := callTiming{server: t.server, compute: t.compute}
+	timing := callTiming{server: t.server, compute: t.compute, attempts: t.attempts}
 	if !t.firstToken.IsZero() {
 		ms := t.firstToken.Sub(started).Milliseconds()
 		timing.firstToken = &ms
@@ -421,6 +430,9 @@ func (recorder *callRecorder) outcome(pending pendingCall, backend, model string
 	}
 	if pending.limited {
 		record.Timings = timing.compute
+		if timing.attempts > 1 {
+			record.Attempts = timing.attempts
+		}
 	}
 	if callErr != nil {
 		record.Error = callErr.Error()

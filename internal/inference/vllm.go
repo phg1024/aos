@@ -300,8 +300,11 @@ func (b *VLLMBackend) complete(ctx context.Context, messages []chatMessage) (str
 	started := time.Now()
 	var usage *responseUsage
 	reply, err := b.send(ctx, payload, &usage)
-	b.recordOutcome(pending, payload.Model, usage, started, reply, err)
-	b.slots.Release(pending.seq)
+	// Released after the outcome line, and even if writing it panics.
+	func() {
+		defer b.slots.Release(pending.seq)
+		b.recordOutcome(pending, payload.Model, usage, started, reply, err)
+	}()
 	if info.Meter != nil && usage != nil {
 		info.Meter.Add(usage.PromptTokens + usage.CompletionTokens)
 		if !info.Repair {
@@ -339,7 +342,9 @@ func (b *VLLMBackend) request(messages []chatMessage) chatCompletionRequest {
 }
 
 // send posts payload, retrying timeouts, and sets *usage from the reply.
-func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, usage **responseUsage) (chatReply, error) {
+func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, usage **responseUsage) (reply chatReply, err error) {
+	attempts := 0
+	defer func() { reply.timing.attempts = attempts }()
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return chatReply{}, err
@@ -364,6 +369,7 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 	}
 	var lastErr error
 	for attempt := 0; attempt < b.maxRetries; attempt++ {
+		attempts = attempt + 1
 		httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, b.baseURL+"/v1/chat/completions", bytes.NewReader(body))
 		if err != nil {
 			return chatReply{}, err

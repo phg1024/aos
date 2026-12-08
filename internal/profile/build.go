@@ -483,6 +483,9 @@ func (r *Round) addModelCalls(rec *Records) {
 			if start.QueuedMS != nil {
 				args["queued_ms"] = *start.QueuedMS
 			}
+			if c.Attempts > 1 {
+				args["attempts"] = c.Attempts
+			}
 			if c.Timings != nil {
 				args["server_prompt_ms"] = c.Timings.PromptMS
 				args["server_predicted_ms"] = c.Timings.PredictedMS
