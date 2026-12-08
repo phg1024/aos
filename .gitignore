@@ -14,6 +14,8 @@
 
 # Dependency directories
 vendor/
+# Ch 16's fixtures vendor their module on purpose: the gate builds with -mod=vendor.
+!bench/ch16-migration/fixture/*/vendor/
 
 # Go workspace file
 go.work
