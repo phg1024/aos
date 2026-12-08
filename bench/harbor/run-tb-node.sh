@@ -30,7 +30,7 @@
 # Optional: TB_STRATA_HOST_HEADER, TB_RELAY_PORT (18080), TB_BRIDGE (bridge), HARBOR,
 #   TB_HARBOR_HOME (HOME for Harbor and the driver only: Harbor keeps its dataset
 #   cache under ~/.cache/harbor).
-# (TB_TEST_ROUTE_TABLE is for test_run_tb_node.py only.)
+# (TB_TEST_ROUTE_TABLE and TB_TEST_FIB_TRIE are for test_run_tb_node.py only.)
 
 set -euo pipefail
 
@@ -115,7 +115,7 @@ stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 ready="$jobs/logs/relay-$stamp.ready"
 "${PY[@]}" "$HARBOR_DIR/node_relay.py" --listen "$gw" --port "$port" \
   --upstream "$TB_STRATA_UPSTREAM" ${TB_STRATA_HOST_HEADER:+--host-header "$TB_STRATA_HOST_HEADER"} \
-  ${TB_TEST_ROUTE_TABLE:+--route-table "$TB_TEST_ROUTE_TABLE"} \
+  ${TB_TEST_ROUTE_TABLE:+--route-table "$TB_TEST_ROUTE_TABLE"} ${TB_TEST_FIB_TRIE:+--fib-trie "$TB_TEST_FIB_TRIE"} \
   --log "$jobs/relay.jsonl" --ready "$ready" 2>>"$jobs/logs/relay-$stamp.err" &
 relay=$!
 cleanup() { kill "$relay" 2>/dev/null || true; wait "$relay" 2>/dev/null || true; rm -f "$ready"; }

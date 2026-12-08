@@ -87,6 +87,36 @@ def request(port, method, path, body=None, headers=None):
     return resp.status, data
 
 
+# /proc/net/fib_trie's form, with documentation addresses: a LAN address
+# (192.0.2.71), loopback and the docker0 gateway are the host's; the
+# network, broadcast and 127/8 entries are not.
+FIB = """Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+     +-- 127.0.0.0/8 2 0 2
+        +-- 127.0.0.0/31 1 0 0
+           |-- 127.0.0.0
+              /8 host LOCAL
+           |-- 127.0.0.1
+              /32 host LOCAL
+        |-- 127.255.255.255
+           /32 link BROADCAST
+     +-- 192.0.2.0/24 2 0 2
+        |-- 192.0.2.0
+           /24 link UNICAST
+        |-- 192.0.2.71
+           /32 host LOCAL
+        |-- 192.0.2.255
+           /32 link BROADCAST
+     |-- 172.17.0.1
+        /32 host LOCAL
+Local:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 192.0.2.71
+        /32 host LOCAL
+"""
+
 CHAT = {"model": "m", "messages": [{"role": "user", "content": "SECRET-PROMPT-TEXT"}], "temperature": 0.6,
         "top_p": 0.95, "max_tokens": 8192, "reasoning_budget_tokens": 512, "stream": True,
         "chat_template_kwargs": {"enable_thinking": False}}
@@ -103,6 +133,13 @@ class PureTest(unittest.TestCase):
         self.assertTrue(node_relay.inside("::ffff:172.17.0.5", nets))
         self.assertFalse(node_relay.inside("192.0.2.5", nets))
         self.assertFalse(node_relay.inside("not-an-ip", nets))
+
+    def test_host_addresses_are_the_local_32_entries(self):
+        self.assertEqual(sorted(str(a) for a in node_relay.host_addresses(FIB)),
+                         ["127.0.0.1", "172.17.0.1", "192.0.2.71"])
+        self.assertTrue(node_relay.is_host("::ffff:192.0.2.71", node_relay.host_addresses(FIB)))
+        self.assertFalse(node_relay.is_host("192.0.2.72", node_relay.host_addresses(FIB)))
+        self.assertEqual(node_relay.read_host_addresses("/nonexistent/fib_trie"), frozenset())
 
     def test_listen_refuses_wildcards_and_non_bridge_addresses(self):
         nets = [ipaddress.ip_network("172.17.0.0/16")]
@@ -234,9 +271,9 @@ class InProcessTest(unittest.TestCase):
         self.addCleanup(self.logf.close)
         self.nets = [ipaddress.ip_network("127.0.0.0/8")]
 
-    def start(self, nets_fn):
+    def start(self, nets_fn, hosts_fn=frozenset):
         server = node_relay.make_server("127.0.0.1", 0, f"127.0.0.1:{self.up.port}", "strata.test:8080",
-                                        KEY, self.logf, nets_fn)
+                                        KEY, self.logf, nets_fn, hosts_fn)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -298,6 +335,37 @@ class InProcessTest(unittest.TestCase):
         self.assertEqual((rec["status"], rec["src"]), (403, "127.0.0.1"))
         self.assertNotIn("fields", rec)
 
+    def test_a_host_source_gets_only_the_models_get(self):
+        # The node's case: the host's own address, outside every bridge.
+        port = self.start(lambda: [ipaddress.ip_network("172.17.0.0/16")],
+                          lambda: frozenset({ipaddress.ip_address("127.0.0.1")}))
+        status, data = request(port, "GET", "/v1/models", headers={"Authorization": "Bearer from-the-host"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["path"], "/v1/models")
+        self.assertEqual(self.up.seen[-1][2]["Authorization"], f"Bearer {KEY}")
+        status, _ = request(port, "POST", "/v1/chat/completions", json.dumps(CHAT).encode())
+        self.assertEqual(status, 403)
+        status, _ = request(port, "GET", "/v1/status")
+        self.assertEqual(status, 403)
+        self.assertEqual([s[1] for s in self.up.seen], ["/v1/models"])
+        got, post, other = self.records()
+        self.assertEqual((got["src"], got["host"], got["method"], got["path"], got["status"]),
+                         ("127.0.0.1", True, "GET", "/v1/models", 200))
+        self.assertNotIn("refused", got)
+        self.assertEqual((post["host"], post["status"], post["refused"]),
+                         (True, 403, "host source: only GET /v1/models"))
+        self.assertNotIn("fields", post)
+        self.assertEqual(other["status"], 403)
+
+    def test_a_host_address_inside_a_bridge_still_cannot_post(self):
+        # The bridge gateway is a host address in a bridge subnet; the host
+        # rule comes first, so a POST from it is refused too.
+        port = self.start(lambda: self.nets, lambda: frozenset({ipaddress.ip_address("127.0.0.1")}))
+        status, _ = request(port, "POST", "/v1/chat/completions", json.dumps(CHAT).encode())
+        self.assertEqual(status, 403)
+        self.assertEqual(request(port, "GET", "/v1/models")[0], 200)
+        self.assertEqual([s[1] for s in self.up.seen], ["/v1/models"])
+
     def test_upstream_down_gives_502_without_detail(self):
         port = self.start(lambda: self.nets)
         self.up.close()
@@ -320,13 +388,17 @@ class ProcessTest(unittest.TestCase):
             routes = os.path.join(d, "route")
             with open(routes, "w") as f:
                 f.write(ROUTES)
+            fib = os.path.join(d, "fib_trie")
+            with open(fib, "w") as f:
+                f.write("Main:\n")
             log, ready = os.path.join(d, "relay.jsonl"), os.path.join(d, "ready")
             port = free_port()
             env = {k: v for k, v in os.environ.items() if "KEY" not in k}
             env["AOS_LLM_KEY_FILE"] = keyf
             proc = subprocess.Popen(
                 [sys.executable, "-I", str(HERE / "node_relay.py"), "--listen", "127.0.0.1", "--port", str(port),
-                 "--upstream", f"127.0.0.1:{up.port}", "--log", log, "--ready", ready, "--route-table", routes],
+                 "--upstream", f"127.0.0.1:{up.port}", "--log", log, "--ready", ready, "--route-table", routes,
+                 "--fib-trie", fib],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 for _ in range(100):

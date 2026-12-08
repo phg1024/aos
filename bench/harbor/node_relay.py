@@ -15,6 +15,13 @@ What it does to each request:
   start, are covered as they come and go; a bridge that existed before
   (another project's, such as wandb_default) is never a source, even if
   it is recreated with the same subnet;
+- a request from one of the host's own addresses (the local /32 entries
+  of /proc/net/fib_trie, read at each request) is served only if it is
+  GET /v1/models: the run script's backend check comes from the host, and
+  on the node its source is the host's LAN address, not the bridge
+  gateway. Anything else from a host address is refused (403), even from
+  an address inside a bridge subnet such as the gateway, so only the
+  task containers can spend through the key-bearing relay;
 - forwards only POST /v1/chat/completions and GET /v1/models (404 for
   anything else);
 - drops the client's Authorization and Host headers and sets its own: the
@@ -65,6 +72,9 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
 
 MAX_BODY = 64 << 20
 ROUTE_TABLE = "/proc/net/route"
+FIB_TRIE = "/proc/net/fib_trie"
+# The one request served from the host's own addresses.
+HOST_ALLOWED = ("GET", "/v1/models")
 # Interfaces whose subnets are docker bridges.
 BRIDGE_PREFIXES = ("docker", "br-")
 UPSTREAM_TIMEOUT = 3700
@@ -153,14 +163,50 @@ def source_subnets(path=ROUTE_TABLE):
     return (lambda: allowed_sources(read_routes(path), before)), before
 
 
-def inside(addr, nets):
+def host_addresses(fib_text):
+    """The host's own IPv4 addresses from the text of /proc/net/fib_trie:
+    each leaf followed by a "/32 host LOCAL" line."""
+    addrs, leaf = set(), None
+    for line in fib_text.splitlines():
+        s = line.strip()
+        if s.startswith("|-- "):
+            leaf = s[4:].strip()
+        elif leaf is not None and s.split() == ["/32", "host", "LOCAL"]:
+            try:
+                addrs.add(ipaddress.IPv4Address(leaf))
+            except ValueError:
+                pass
+    return frozenset(addrs)
+
+
+def read_host_addresses(path=FIB_TRIE):
+    """The host's addresses, or none if the file cannot be read (then a
+    host request is judged as any other source)."""
+    try:
+        with open(path) as f:
+            return host_addresses(f.read())
+    except OSError:
+        return frozenset()
+
+
+def _ip(addr):
     try:
         ip = ipaddress.ip_address(addr)
     except ValueError:
-        return False
+        return None
     if ip.version == 6 and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
-    return any(ip in n for n in nets)
+    return ip
+
+
+def inside(addr, nets):
+    ip = _ip(addr)
+    return ip is not None and any(ip in n for n in nets)
+
+
+def is_host(addr, hosts):
+    ip = _ip(addr)
+    return ip is not None and ip in hosts
 
 
 def check_listen(addr, nets):
@@ -176,7 +222,7 @@ def check_listen(addr, nets):
         raise SystemExit(f"relay: {addr} is not on a docker bridge (bridge subnets: {shown})")
 
 
-def make_handler(upstream, host_header, key, log, lock, subnets):
+def make_handler(upstream, host_header, key, log, lock, subnets, hosts):
     host, port = upstream.rsplit(":", 1)
 
     class Relay(http.server.BaseHTTPRequestHandler):
@@ -205,7 +251,15 @@ def make_handler(upstream, host_header, key, log, lock, subnets):
             path = self.path.split("?", 1)[0]
             rec = {"t": datetime.datetime.now(datetime.timezone.utc).isoformat(), "src": self.client_address[0],
                    "method": self.command, "path": path}
-            if not inside(self.client_address[0], subnets()):
+            src = self.client_address[0]
+            if is_host(src, hosts()):
+                rec["host"] = True
+                if (self.command, path) != HOST_ALLOWED:
+                    rec.update(status=403, refused="host source: only GET /v1/models")
+                    self._reply(403, "relay: source not allowed")
+                    self._record(rec)
+                    return
+            elif not inside(src, subnets()):
                 rec.update(status=403, refused="source outside the docker bridges")
                 self._reply(403, "relay: source not allowed")
                 self._record(rec)
@@ -284,8 +338,10 @@ def make_handler(upstream, host_header, key, log, lock, subnets):
     return Relay
 
 
-def make_server(listen, port, upstream, host_header, key, log, subnets):
-    handler = make_handler(upstream, host_header, key, log, threading.Lock(), subnets)
+def make_server(listen, port, upstream, host_header, key, log, subnets, hosts=frozenset):
+    """SUBNETS and HOSTS are functions giving the current source subnets and
+    host addresses; HOSTS defaults to none."""
+    handler = make_handler(upstream, host_header, key, log, threading.Lock(), subnets, hosts)
     server_cls = http.server.ThreadingHTTPServer
     if ":" in listen:
         class V6(server_cls):
@@ -306,6 +362,7 @@ def main(argv=None):
     ap.add_argument("--log", required=True, help="JSON-lines record, appended")
     ap.add_argument("--ready", help="file written once the relay is listening")
     ap.add_argument("--route-table", default=ROUTE_TABLE, help=argparse.SUPPRESS)
+    ap.add_argument("--fib-trie", default=FIB_TRIE, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     try:
         key = read_key(a.key_file)
@@ -314,10 +371,13 @@ def main(argv=None):
     check_listen(a.listen, [net for _, net in read_routes(a.route_table)])
     subnets, before = source_subnets(a.route_table)
     log = open(a.log, "a")
-    server = make_server(a.listen, a.port, a.upstream, a.host_header or a.upstream, key, log, subnets)
+    server = make_server(a.listen, a.port, a.upstream, a.host_header or a.upstream, key, log, subnets,
+                         lambda: read_host_addresses(a.fib_trie))
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
     print(f"relay {a.listen}:{a.port} -> {a.upstream}; sources: docker0 and new br-* bridges; "
-          f"never: {', '.join(sorted(str(n) for n in before)) or 'none'}", file=sys.stderr, flush=True)
+          f"never: {', '.join(sorted(str(n) for n in before)) or 'none'}; "
+          f"host addresses ({len(read_host_addresses(a.fib_trie))} now): GET /v1/models only",
+          file=sys.stderr, flush=True)
     if a.ready:
         with open(a.ready, "w") as f:
             f.write(f"{a.listen}:{a.port}\n")

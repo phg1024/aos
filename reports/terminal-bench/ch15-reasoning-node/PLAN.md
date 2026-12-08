@@ -106,6 +106,13 @@ network after the start, so those count.
   subnet.
 - The relay's stderr log names the excluded subnets.
 - A request from an excluded bridge gets a 403, which stops the run.
+- The host's own addresses (the local /32 entries in /proc/net/fib_trie)
+  may send only `GET /v1/models`. This is the run script's backend check:
+  on the node its source is the host's LAN address, not the gateway.
+  Anything else from a host address gets a 403, the gateway included, so
+  only the containers can spend through the relay. Host records carry
+  `"host": true`, and their `src` is the node's LAN address: redact it
+  before committing any part of `relay.jsonl`.
 
 **If the node has a firewall.** If its INPUT policy would drop traffic from
 the containers to the bridge gateway, the smoke shows it: no container

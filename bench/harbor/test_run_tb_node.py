@@ -29,6 +29,14 @@ MODEL = "test-model"
 ROUTES = ("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
           "docker0\t0000007F\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n")
 
+# The node's case: the listen address's bridge existed before the relay
+# (so the loopback client is no bridge source), docker0 is elsewhere, and
+# the client's address is one of the host's own.
+HOST_ROUTES = ("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+               "br-0ld0ld0ld0ld\t0000007F\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n"
+               "docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n")
+HOST_FIB = "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 127.0.0.1\n        /32 host LOCAL\n"
+
 FAKE_HARBOR = textwrap.dedent('''\
     #!/usr/bin/env python3
     import json, os, sys, urllib.request
@@ -114,6 +122,7 @@ class RunTbNodeTest(unittest.TestCase):
         (dist / "BUILD.txt").write_text(
             f"version test\ncommit 0\nsha256 {hashlib.sha256(b'not really aos').hexdigest()}\n")
         (self.d / "route").write_text(ROUTES)
+        (self.d / "fib_trie").write_text("Main:\n")  # no host addresses unless a test sets them
         keyf = self.d / "strata.key"
         keyf.write_text(KEY + "\n")
         tasks = [{"task": "fix-git", "agent_timeout_s": 10, "verifier_timeout_s": 10, "memory_mb": 2048}]
@@ -133,7 +142,7 @@ class RunTbNodeTest(unittest.TestCase):
         env.update(PATH=f"{bindir}:{env['PATH']}", AOS_LLM_KEY_FILE=str(keyf),
                    TB_STRATA_UPSTREAM=f"127.0.0.1:{self.strata.port}", TB_JOBS_DIR=str(self.jobs),
                    AOS_HARBOR_DIST=str(dist), AOS_LLM_MODEL=MODEL, TB_RELAY_PORT=str(self.port),
-                   TB_TEST_ROUTE_TABLE=str(self.d / "route"), HARBOR=str(bindir / "harbor"),
+                   TB_TEST_ROUTE_TABLE=str(self.d / "route"), TB_TEST_FIB_TRIE=str(self.d / "fib_trie"), HARBOR=str(bindir / "harbor"),
                    FAKE_HARBOR_LOG=str(self.hlog), AOS_LLM_API_KEY="must-be-cleared",
                    TB_HARBOR_HOME=str(self.d / "hhome"))
         self.env = env
@@ -196,6 +205,29 @@ class RunTbNodeTest(unittest.TestCase):
         self.assertFalse(self.hlog.exists())
         with socket.socket() as s:
             self.assertNotEqual(s.connect_ex(("127.0.0.1", self.port)), 0)
+
+    def test_backend_check_from_a_host_address(self):
+        # Without the host rule the check is refused and the run stops before
+        # any trial, as the first node smoke did.
+        (self.d / "route").write_text(HOST_ROUTES)
+        r = self.script("smoke", str(self.sched))
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse(self.hlog.exists())
+        (rec,) = [json.loads(l) for l in (self.jobs / "relay.jsonl").read_text().splitlines()]
+        self.assertEqual((rec["path"], rec["status"]), ("/v1/models", 403))
+        # With 127.0.0.1 as a host address the check passes; the agent's POST
+        # from the same address is refused and never reaches Strata.
+        (self.d / "fib_trie").write_text(HOST_FIB)
+        r = self.script("smoke", str(self.sched))
+        before, after = [json.loads(l) for l in (self.jobs / "backend.jsonl").read_text().splitlines()[1:]]
+        self.assertEqual((before["when"], before["ok"]), ("before", True), r.stdout + r.stderr)
+        self.assertEqual((after["when"], after["ok"]), ("after", True))
+        self.assertEqual(len(self.hlog.read_text().splitlines()), 1)  # Harbor ran
+        relay = [json.loads(l) for l in (self.jobs / "relay.jsonl").read_text().splitlines()[1:]]
+        self.assertEqual([(x["method"], x["path"], x["status"], x.get("host")) for x in relay],
+                         [("GET", "/v1/models", 200, True), ("POST", "/v1/chat/completions", 403, True),
+                          ("GET", "/v1/models", 200, True)])
+        self.assertEqual([s[1] for s in self.strata.seen], ["/v1/models", "/v1/models"])
 
 
 if __name__ == "__main__":
