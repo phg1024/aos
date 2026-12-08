@@ -6,6 +6,7 @@
 #                                                     # with COMMIT, refuse a HEAD that does not contain it
 #   bench/harbor/run-tb-node.sh smoke SCHEDULE        # the schedule's smoke trial (uncounted)
 #   bench/harbor/run-tb-node.sh run SCHEDULE [--parallel N] [--max-trials M]
+#                                    [--accept-armcheck-through R] [--accept-streak-through S]
 #   bench/harbor/run-tb-node.sh status SCHEDULE
 #   bench/harbor/run-tb-node.sh --self-test           # this directory's unit tests
 #
@@ -76,7 +77,7 @@ status)
   ;;
 smoke|run) ;;
 *)
-  sed -n '2,10p' "${BASH_SOURCE[0]}" >&2
+  sed -n '2,11p' "${BASH_SOURCE[0]}" >&2
   exit 2
   ;;
 esac

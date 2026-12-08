@@ -56,6 +56,10 @@ FAKE_HARBOR = textwrap.dedent('''\
                                  headers={"Content-Type": "application/json"})
     urllib.request.urlopen(req, timeout=10).read()
     d = jobs / job / f"{task}__x"; d.mkdir(parents=True)
+    led = d / "agent" / "aos-state" / "run"; led.mkdir(parents=True)
+    import hashlib
+    (led / "calls.jsonl").write_text(json.dumps({"seq": 1, "phase": "start", "time": "2026-12-08T18:00:00Z",
+                                                 "request_sha256": hashlib.sha256(body).hexdigest()}) + "\\n")
     (d / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": 1.0}}, "exception_info": None}))
 ''')
 
@@ -176,6 +180,9 @@ class RunTbNodeTest(unittest.TestCase):
         self.assertEqual(len(models), 2)  # before and after the chunk
         relay = [json.loads(l) for l in (self.jobs / "relay.jsonl").read_text().splitlines()]
         self.assertEqual(len(relay), 5)
+        check = json.loads((self.jobs / "armcheck-r1.json").read_text())  # the driver's own, at the repeat's end
+        self.assertTrue(check["ok"], check)
+        self.assertEqual(sum(a["in_relay"] for a in check["arms"].values()), 3)
         self.assertEqual(len((self.jobs / "results.jsonl").read_text().splitlines()), 3)
         for p in self.jobs.rglob("*"):
             if p.is_file():

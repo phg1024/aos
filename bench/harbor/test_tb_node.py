@@ -95,25 +95,37 @@ class CommandTest(unittest.TestCase):
 
 
 class FakeHarbor:
-    """Makes each job's directory and result.json, as Harbor does."""
+    """Makes each job's directory and result.json, as Harbor does, and one
+    model call: in the trial's AOS ledger and, unless the job is in
+    UNRELAYED, in the relay's record. Jobs in BAD exit 1 with no reward."""
 
-    def __init__(self, clock=None, reward=1.0, step_s=0):
+    def __init__(self, clock=None, reward=1.0, step_s=0, unrelayed=(), bad=None):
         self.calls = []
         self.clock = clock
         self.reward = reward
         self.step_s = step_s
+        self.unrelayed = set(unrelayed)
+        self.bad = bad if bad is not None else (lambda job: False)
 
     def __call__(self, cmd, log_path):
         jobs = Path(cmd[cmd.index("--jobs-dir") + 1])
         job, task = cmd[cmd.index("--job-name") + 1], cmd[cmd.index("-i") + 1]
         self.calls.append(job)
         d = jobs / job / f"{task}__abc"
-        d.mkdir(parents=True)
-        (d / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": self.reward}},
+        led = d / "agent" / "aos-state" / "run"
+        led.mkdir(parents=True)
+        led.joinpath("calls.jsonl").write_text(
+            json.dumps({"seq": 1, "phase": "start", "time": "2026-12-08T18:00:00Z", "request_sha256": job}) + "\n" +
+            json.dumps({"seq": 2, "phase": "outcome", "start": 1, "time": "2026-12-08T18:00:05Z"}) + "\n")
+        if job not in self.unrelayed:
+            with open(jobs / "relay.jsonl", "a") as f:
+                f.write(json.dumps({"method": "POST", "body_sha256": job, "status": 200, "fields": {}}) + "\n")
+        bad = self.bad(job)
+        (d / "result.json").write_text(json.dumps({"verifier_result": None if bad else {"rewards": {"reward": self.reward}},
                                                    "exception_info": None}))
         if self.clock:
             self.clock.advance(self.step_s)
-        return 0
+        return 1 if bad else 0
 
 
 class Clock:
@@ -208,6 +220,63 @@ class RunnerTest(unittest.TestCase):
         self.assertFalse((self.jobs / "results.jsonl").exists())
         self.assertEqual([x["seq"] for x in self.records("smoke.jsonl")], [0, 0])
 
+    def test_armcheck_runs_between_repeats_and_stops_before_the_next(self):
+        s = sched(k=2)
+        rep1 = [t["job"] for t in s["trials"] if t["rep"] == 1]
+        fake = FakeHarbor(unrelayed={rep1[4]})
+        self.assertEqual(self.runner(s, Clock(at(10, 0)), fake).run(), tb_node.EXIT_ARMCHECK)
+        self.assertEqual(fake.calls, rep1)  # every trial of repeat 1 ran to its end; none of repeat 2 started
+        res = json.loads((self.jobs / "armcheck-r1.json").read_text())
+        self.assertFalse(res["ok"])
+        # The failure holds for every later chunk until it is accepted.
+        again = FakeHarbor()
+        self.assertEqual(self.runner(s, Clock(at(10, 0)), again).run(), tb_node.EXIT_ARMCHECK)
+        self.assertEqual(again.calls, [])
+        r = tb_node.Runner(s, self.jobs, "172.17.0.1", now_fn=Clock(at(10, 0)), execute=again, out=io.StringIO(),
+                           accept_armcheck_through=1)
+        self.assertEqual(r.run(), 0)
+        self.assertEqual(len(again.calls), 9)
+        self.assertTrue(json.loads((self.jobs / "armcheck-r2.json").read_text())["ok"])
+
+    def test_armcheck_of_the_last_repeat_runs_at_the_chunk_end(self):
+        s = sched(k=1)
+        fake = FakeHarbor(unrelayed={s["trials"][-1]["job"]})
+        self.assertEqual(self.runner(s, Clock(at(10, 0)), fake).run(), tb_node.EXIT_ARMCHECK)
+        self.assertEqual(len(fake.calls), 9)
+
+    def test_a_repeat_finished_as_a_chunk_ends_is_checked_then(self):
+        s = sched(k=2)
+        clock = Clock(at(10, 0))
+        self.assertEqual(self.runner(s, clock, FakeHarbor()).run(max_trials=9), tb_node.EXIT_MAX_TRIALS)
+        self.assertTrue(json.loads((self.jobs / "armcheck-r1.json").read_text())["ok"])
+
+    def test_a_bad_streak_stops_between_trials(self):
+        s = sched(k=2)
+        fake = FakeHarbor(bad=lambda job: True)
+        self.assertEqual(self.runner(s, Clock(at(10, 0)), fake).run(), tb_node.EXIT_STREAK)
+        self.assertEqual(len(fake.calls), 3)
+        again = FakeHarbor(bad=lambda job: True)
+        self.assertEqual(self.runner(s, Clock(at(10, 0)), again).run(), tb_node.EXIT_STREAK)
+        self.assertEqual(again.calls, [])
+        r = tb_node.Runner(s, self.jobs, "172.17.0.1", now_fn=Clock(at(10, 0)), execute=again, out=io.StringIO(),
+                           accept_streak_through=3)
+        self.assertEqual(r.run(), tb_node.EXIT_STREAK)
+        self.assertEqual(len(again.calls), 3)
+
+    def test_a_good_or_interrupted_trial_breaks_no_streak_rule(self):
+        s = sched(k=1)
+        jobs = [t["job"] for t in s["trials"]]
+        (self.jobs / jobs[2]).mkdir(parents=True)  # interrupted: left out, not a reset
+        bad = {jobs[0], jobs[1], jobs[4], jobs[5]}  # bad, bad, (interrupted), good, bad, bad, good...
+        fake = FakeHarbor(bad=lambda job: job in bad)
+        self.assertEqual(self.runner(s, Clock(at(10, 0)), fake).run(), 0)
+        bad2 = {jobs[0], jobs[1], jobs[3]}
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "jobs" / jobs[2]).mkdir(parents=True)
+            r = tb_node.Runner(s, Path(d) / "jobs", "172.17.0.1", now_fn=Clock(at(10, 0)),
+                               execute=FakeHarbor(bad=lambda job: job in bad2), out=io.StringIO())
+            self.assertEqual(r.run(), tb_node.EXIT_STREAK)  # 1, 2, (3 interrupted), 4: a streak of three
+
     def test_status(self):
         s = sched(k=1)
         self.runner(s, Clock(at(10, 0)), FakeHarbor()).run(max_trials=3)
@@ -215,7 +284,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(sum(r["done"] for r in st["arms"].values()), 3)
         self.assertEqual(st["next"]["seq"], 4)
         self.assertFalse(st["next_fits_now"])
-        self.assertEqual(st["relay"]["rows"], 0)
+        self.assertEqual((st["relay"]["rows"], st["relay"]["ok"], st["relay"]["stop"]), (3, 3, 0))
 
     def test_status_counts_relay_kinds_and_lists_only_stops(self):
         rows = [{"t": "a", "src": "172.20.0.2", "method": "POST", "path": "/v1/chat/completions", "status": 200},
@@ -341,6 +410,94 @@ class ArmcheckTest(unittest.TestCase):
         res = self.check()
         self.assertFalse(res["ok"])
         self.assertEqual(res["arms"]["A"]["not_200"], 1)
+
+
+    def interrupted_trial(self, seq, arm, entries, interrupted=True, log_mtime=None):
+        """A trial whose ledger holds ENTRIES: (sha, start time, outcome) with
+        outcome None (none written), "ok" or an error; relayed shas start
+        with "r"."""
+        job = f"{arm}-r1-t{seq}"
+        led = self.jobs / job / "t__x" / "agent" / "aos-state" / "run"
+        led.mkdir(parents=True)
+        lines, n = [], 0
+        for sha, start, outcome in entries:
+            n += 1
+            lines.append({"seq": n, "phase": "start", "time": start, "request_sha256": sha})
+            if outcome is not None:
+                n += 1
+                end = outcome if isinstance(outcome, tuple) else ("ok", start)
+                rec = {"seq": n, "phase": "outcome", "start": n - 1, "time": end[1]}
+                if end[0] != "ok":
+                    rec["error"] = end[0]
+                lines.append(rec)
+            if sha.startswith("r"):
+                self.relay.append({"method": "POST", "body_sha256": sha, "status": 200, "fields": self.C_FIELDS})
+        (led / "calls.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
+        rec = {"seq": seq, "rep": 1, "arm": arm, "job": job}
+        if interrupted:
+            rec["interrupted"] = True
+        self.results.append(rec)
+        if log_mtime is not None:
+            (self.jobs / "logs").mkdir(exist_ok=True)
+            log = self.jobs / "logs" / f"{job}.log"
+            log.write_text("")
+            ts = datetime.datetime.fromisoformat(log_mtime).timestamp()
+            import os
+            os.utime(log, (ts, ts))
+
+    SIG = "terminated by signal (SIGTERM)"
+
+    def test_an_interrupted_trials_last_call_killed_with_the_relay_is_accepted(self):
+        # Seq 22's case: the last start at 22:20:48.47, its signal outcome 1.08 s later.
+        self.interrupted_trial(22, "C", [("r1", "2026-12-08T06:20:30.1Z", "ok"),
+                                         ("u2", "2026-12-08T06:20:48.470123456Z",
+                                          (self.SIG, "2026-12-08T06:20:49.550987654Z"))])
+        res = self.check()
+        self.assertTrue(res["ok"], res)
+        c = res["arms"]["C"]
+        self.assertEqual((c["calls"], c["in_relay"], c["interrupted_not_relayed"], c["missing"]), (2, 1, 1, 0))
+        (item,) = res["interrupted_not_relayed"]
+        self.assertEqual((item["job"], item["note"], item["interrupt_from"], item["outcome"]),
+                         ("C-r1-t22", "interrupted, not relayed", "ledger signal outcome", self.SIG))
+
+    def test_with_no_outcome_the_harbor_log_dates_the_interrupt(self):
+        self.interrupted_trial(25, "C", [("r1", "2026-12-08T07:00:00Z", "ok"), ("u2", "2026-12-08T07:01:00Z", None)],
+                               log_mtime="2026-12-08T07:01:04+00:00")
+        res = self.check()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["interrupted_not_relayed"][0]["interrupt_from"], "harbor log mtime")
+
+    def test_unrelayed_calls_that_do_not_fit_the_rule_fail(self):
+        cases = {
+            "started long before the interrupt": dict(entries=[("u1", "2026-12-08T07:00:00Z", None)],
+                                                      log_mtime="2026-12-08T07:01:00+00:00"),
+            "not the last start": dict(entries=[("u1", "2026-12-08T07:00:00Z", None),
+                                                ("r2", "2026-12-08T07:00:01Z", None)],
+                                       log_mtime="2026-12-08T07:00:02+00:00"),
+            "answered": dict(entries=[("u1", "2026-12-08T07:00:00Z", ("ok", "2026-12-08T07:00:01Z"))],
+                             log_mtime="2026-12-08T07:00:02+00:00"),
+            "other error": dict(entries=[("u1", "2026-12-08T07:00:00Z", ("context deadline exceeded",
+                                                                         "2026-12-08T07:00:01Z"))],
+                                log_mtime="2026-12-08T07:00:02+00:00"),
+            "no evidence of the interrupt time": dict(entries=[("u1", "2026-12-08T07:00:00Z", None)]),
+            "a trial that completed": dict(entries=[("u1", "2026-12-08T07:00:00Z",
+                                                     (self.SIG, "2026-12-08T07:00:01Z"))], interrupted=False),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.interrupted_trial(30, "C", **kw)
+                res = self.check()
+                self.assertFalse(res["ok"], res)
+                self.assertEqual(res["arms"]["C"]["missing"], 1)
+                self.assertEqual(res["interrupted_not_relayed"], [])
+
+    def test_go_times_parse(self):
+        t = tb_node._when("2026-12-08T06:20:48.470123456Z")
+        self.assertEqual(t, datetime.datetime(2026, 12, 8, 6, 20, 48, 470123, tzinfo=datetime.timezone.utc))
+        self.assertEqual(tb_node._when("2026-12-07T22:20:49-08:00").utcoffset(), datetime.timedelta(hours=-8))
+        self.assertIsNone(tb_node._when("2026-12-07T22:20:49"))
+        self.assertIsNone(tb_node._when(None))
 
 
 class ScheduleCliTest(unittest.TestCase):

@@ -160,6 +160,11 @@ N = 1.
   about 04:00.
 - **Chunk size.** `--max-trials M` ends a chunk after M trials (exit 11),
   if a shorter job is wanted.
+- **Exit codes.** 0 all done; 10 quiet window; 11 max trials; 12 armcheck
+  failed; 13 bad streak. After 12 or 13 every later chunk exits the same way
+  before it starts a trial, until the failure is reviewed and cleared with
+  `--accept-armcheck-through R` (skips the check for repeats 1..R) or
+  `--accept-streak-through S` (leaves seqs ≤ S out of the streak).
 
 **What a chunk writes**, all under `TB_JOBS_DIR`:
 - `results.jsonl`: per trial, Harbor's exit, the wall time, and the
@@ -184,22 +189,40 @@ N = 1.
    Report the smoke to Book before the full run.
 2. **Full run.** `run-tb-node.sh run …/schedule.json --parallel N`, in as
    many chunks as the windows need.
-3. **After repeat 1.** About 24 trials in, run
-   `tb_node.py armcheck --schedule … --jobs-dir …`. This is the first check
-   of arms B and C.
+3. **After each repeat** the driver runs armcheck itself (see the
+   Stop rules below). Repeat 1's is the first check of arms B and C.
 
-**Stop and tell Book if any of these happens:**
-- armcheck fails;
-- `backend.jsonl` shows a different or missing model;
-- three trials in a row end with a nonzero Harbor exit or no reward;
-- the relay records any 403 or 502 (`tb_node.py status` counts them as
-  `relay.stop` and lists them). A client that went away mid-answer, such
-  as an agent killed at its timeout, is not a stop. The relay records it
-  with Strata's status and `client_error`; `status` counts it as
-  `client_error`. Before the client/upstream split the relay logged it as
-  a 502 with `"error": "BrokenPipeError"` and `resp_bytes > 0`. `status`
-  counts such rows as `legacy_client_gone`, and armcheck accepts one only
-  if its fields match the arm's.
+**Stop rules.** Two of them the driver applies itself, between trials, so
+a false alarm never kills a trial:
+- **armcheck.** Once every trial of a repeat has a record, the driver runs
+  armcheck over that repeat before it starts another trial and writes
+  `armcheck-r<rep>.json`. On a failure it starts nothing more and exits 12.
+  - A call of an interrupted trial may be missing from the relay only if
+    all three hold: it is the trial's last ledger start; its outcome is
+    "terminated by signal" or there is none; and it started within 10 s of
+    the interrupt. The interrupt time comes from the signal outcome, or
+    else from the last write to the trial's Harbor log. Such calls are
+    listed as "interrupted, not relayed". The stop that kills a trial
+    kills the relay too, so no row was written.
+  - Every other call must be in the relay with the arm's fields.
+- **Bad streak.** If the last three recorded trials each had a nonzero
+  Harbor exit or no reward, the driver starts nothing more and exits 13.
+  Interrupted trials are left out of the streak.
+
+The watcher stops the chunk at once, and tells Book, only for these:
+- a relay stop row: any 403 or 502, a host POST included (`tb_node.py
+  status` counts them as `relay.stop` and lists them);
+- `backend.jsonl` shows a different or missing model.
+
+A client that went away mid-answer is not a stop; an example is an agent
+whose strict time budget ran out mid-call. The relay records it with
+Strata's status and `client_error`, and `status` counts it as
+`client_error`. Before the client/upstream split, the relay logged this
+case as a 502 with `"error": "BrokenPipeError"` and `resp_bytes > 0`.
+`status` counts such rows as `legacy_client_gone`, and armcheck accepts
+one only if its fields match the arm's.
+
+For an exit of 12 or 13, tell Book. Don't clear it without Book's word.
 
 ## Expected time
 

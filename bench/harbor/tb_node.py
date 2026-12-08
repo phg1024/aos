@@ -13,6 +13,15 @@ order, in chunks that never span the node's quiet windows:
   interrupted. So any chunk can be resubmitted and resumes where the last
   one stopped.
 - --max-trials ends a chunk after that many trials (exit 11).
+- Between trials, never during one, it applies two stop rules. Once every
+  trial of a repeat has a record, it runs armcheck over that repeat
+  (written to armcheck-r<rep>.json) before it starts another trial; on a
+  failure it starts nothing more and exits 12. If the last 3 recorded
+  trials (interrupted ones skipped) each had a nonzero Harbor exit or a
+  missing reward, it starts nothing more and exits 13. A failure stops
+  every chunk after it too, until it is cleared on the command line:
+  --accept-armcheck-through R skips the check for repeats 1..R, and
+  --accept-streak-through S leaves trials with seq <= S out of the streak.
 
 Each finished trial appends one line to <jobs>/results.jsonl: the trial's
 identity, its Harbor exit, wall time, and each Harbor trial's reward and
@@ -45,6 +54,7 @@ import datetime
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import threading
@@ -60,6 +70,15 @@ HOST_MEMORY_MB = 2048
 MEMORY_CAP_MB = 20 * 1024
 EXIT_WINDOW = 10
 EXIT_MAX_TRIALS = 11
+EXIT_ARMCHECK = 12
+EXIT_STREAK = 13
+# The bad-streak rule: this many recorded trials in a row, each with a
+# nonzero Harbor exit or a missing reward.
+BAD_STREAK = 3
+# A call of an interrupted trial may be missing from the relay only if it
+# started this close to the interrupt (see armcheck).
+INTERRUPT_WINDOW_S = 10
+SIGNAL_OUTCOME = "terminated by signal"
 
 
 def pacific():
@@ -155,7 +174,7 @@ def load_records(path):
 
 class Runner:
     def __init__(self, sched, jobs_dir, agent_host, harbor="harbor", now_fn=now_pacific, execute=None,
-                 out=sys.stdout):
+                 out=sys.stdout, accept_armcheck_through=0, accept_streak_through=0):
         self.sched = sched
         self.jobs = Path(jobs_dir)
         self.agent_host = agent_host
@@ -164,6 +183,9 @@ class Runner:
         self.execute = execute or self._execute
         self.out = out
         self.lock = threading.Lock()
+        self.accept_armcheck_through = accept_armcheck_through
+        self.accept_streak_through = accept_streak_through
+        self.checked = set()
         (self.jobs / "logs").mkdir(parents=True, exist_ok=True)
 
     def say(self, msg):
@@ -203,6 +225,54 @@ class Runner:
         done = load_records(self.jobs / "results.jsonl")
         return [t for t in self.sched["trials"] if t["seq"] not in done and not (self.jobs / t["job"]).exists()]
 
+    def check_repeats(self, before):
+        """armcheck over each finished repeat below BEFORE not yet checked in
+        this run. Exit code, or None."""
+        done = load_records(self.jobs / "results.jsonl")
+        for r in sorted({t["rep"] for t in self.sched["trials"]}):
+            if r >= before or r in self.checked:
+                continue
+            if not all(t["seq"] in done for t in self.sched["trials"] if t["rep"] == r):
+                continue
+            self.checked.add(r)
+            if r <= self.accept_armcheck_through:
+                self.say(f"armcheck for repeat {r} skipped (accepted through repeat {self.accept_armcheck_through})")
+                continue
+            res = armcheck(self.sched, self.jobs, reps={r})
+            (self.jobs / f"armcheck-r{r}.json").write_text(json.dumps(res, indent=1) + "\n")
+            if not res["ok"]:
+                self.say(f"armcheck for repeat {r} failed (armcheck-r{r}.json): starting nothing more")
+                return EXIT_ARMCHECK
+            self.say(f"armcheck for repeat {r} passed")
+        return None
+
+    def bad_streak(self):
+        """The seqs of the last BAD_STREAK recorded trials if each was bad (a
+        nonzero Harbor exit or a missing reward), else None. Interrupted
+        trials and those at or below --accept-streak-through are left out."""
+        recs = []
+        path = self.jobs / "results.jsonl"
+        if path.exists():
+            recs = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+        recs = [r for r in recs if not r.get("interrupted") and r["seq"] > self.accept_streak_through]
+        last = recs[-BAD_STREAK:]
+        bad = lambda r: r.get("harbor_exit") != 0 or not r.get("trials") or any(
+            t.get("reward") is None for t in r["trials"])
+        if len(last) == BAD_STREAK and all(bad(r) for r in last):
+            return [r["seq"] for r in last]
+        return None
+
+    def gate(self, trial):
+        """The between-trial stop rules, before TRIAL starts. Exit code, or None."""
+        code = self.check_repeats(trial["rep"])
+        if code is not None:
+            return code
+        streak = self.bad_streak()
+        if streak:
+            self.say(f"bad streak: seqs {streak} each had a nonzero Harbor exit or no reward: starting nothing more")
+            return EXIT_STREAK
+        return None
+
     def run(self, parallel=1, max_trials=None):
         check_memory(self.sched, parallel)
         self.mark_interrupted()
@@ -214,7 +284,15 @@ class Runner:
                 code = EXIT_MAX_TRIALS
                 self.say(f"chunk ends: {max_trials} trials started")
                 break
+            if threads and trial["rep"] != threads[-1][1]:
+                for th, _ in threads:  # a repeat's trials all end before its armcheck
+                    th.join()
             slots.acquire()
+            stop = self.gate(trial)
+            if stop is not None:
+                slots.release()
+                code = stop
+                break
             hit = window_conflict(self.now(), trial["worst_s"])
             if hit is not None:
                 slots.release()
@@ -231,12 +309,18 @@ class Runner:
                     slots.release()
             th = threading.Thread(target=work)
             th.start()
-            threads.append(th)
+            threads.append((th, trial["rep"]))
             started += 1
-        for th in threads:
+        for th, _ in threads:
             th.join()
+        if code not in (EXIT_ARMCHECK, EXIT_STREAK):
+            # The trials of this chunk count too: a repeat it finished is
+            # checked now, not at the next chunk's first trial.
+            code = self.gate({"rep": float("inf")}) or code
         left = len(self.pending())
         self.say(f"chunk over: {started} trials run, {left} left")
+        if code in (EXIT_ARMCHECK, EXIT_STREAK):
+            return code
         return code if left else 0
 
     def smoke(self):
@@ -320,29 +404,85 @@ def status(sched, jobs_dir, now):
     return out
 
 
-def ledger_hashes(job_dir):
-    """The request_sha256 of every call in a job's AOS ledgers."""
+def ledger_calls(job_dir):
+    """Each call in a job's AOS ledgers, in order: its request_sha256, start
+    time, whether it is its ledger's last start, and its outcome (None if
+    none was written, else the error or "ok") with that outcome's time."""
     out = []
     for led in sorted(Path(job_dir).glob("*/agent/aos-state/run/calls.jsonl")):
-        seen = set()
+        starts, outcomes = [], {}
         for line in led.read_text().splitlines():
             try:
-                h = json.loads(line).get("request_sha256")
+                r = json.loads(line)
             except ValueError:
                 continue
-            if h and h not in seen:
-                seen.add(h)
-                out.append(h)
+            if r.get("phase") == "outcome":
+                outcomes[r.get("start")] = r
+            elif r.get("request_sha256"):
+                starts.append(r)
+        for i, st in enumerate(starts):
+            o = outcomes.get(st.get("seq")) if st.get("phase") == "start" else st  # a one-line record is both
+            out.append({"sha": st["request_sha256"], "time": st.get("time"), "last": i == len(starts) - 1,
+                        "outcome": None if o is None else (o.get("error") or "ok"),
+                        "outcome_time": o and o.get("time")})
     return out
 
 
+def ledger_hashes(job_dir):
+    """The request_sha256 of every call in a job's AOS ledgers, once each."""
+    out = []
+    for c in ledger_calls(job_dir):
+        if c["sha"] not in out:
+            out.append(c["sha"])
+    return out
+
+
+_ISO = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$")
+
+
 def _when(text):
-    """An aware datetime from an ISO string, or None."""
-    try:
-        t = datetime.datetime.fromisoformat(text)
-    except (TypeError, ValueError):
+    """An aware datetime from an ISO string (Python's, or Go's with Z and
+    nanoseconds), or None; a time without a zone is None."""
+    m = _ISO.match(text) if isinstance(text, str) else None
+    if not m:
         return None
-    return t if t.tzinfo is not None else None
+    base, frac, zone = m.groups()
+    zone = "+00:00" if zone == "Z" else zone
+    try:
+        return datetime.datetime.fromisoformat(f"{base}.{((frac or '') + '000000')[:6]}{zone}")
+    except ValueError:
+        return None
+
+
+def interrupt_time(jobs, rec, call):
+    """When an interrupted trial was stopped, and the evidence: the ledger's
+    signal outcome for CALL, else the last write to the trial's Harbor log."""
+    if call["outcome"] and SIGNAL_OUTCOME in call["outcome"]:
+        t = _when(call["outcome_time"])
+        if t:
+            return t, "ledger signal outcome"
+    log = Path(jobs) / "logs" / f"{rec['job']}.log"
+    if log.exists():
+        return datetime.datetime.fromtimestamp(log.stat().st_mtime, datetime.timezone.utc), "harbor log mtime"
+    return None, None
+
+
+def interrupted_not_relayed(jobs, rec, call):
+    """The listing for a call of an interrupted trial that is not in the
+    relay, if it may be missing: the ledger's last start, with no outcome
+    or a signal outcome, started within INTERRUPT_WINDOW_S of the interrupt
+    (the stop that killed the trial killed the relay too). Else None."""
+    if not rec.get("interrupted") or not call["last"]:
+        return None
+    if call["outcome"] is not None and SIGNAL_OUTCOME not in call["outcome"]:
+        return None
+    started = _when(call["time"])
+    stopped, source = interrupt_time(jobs, rec, call)
+    if started is None or stopped is None or abs((stopped - started).total_seconds()) > INTERRUPT_WINDOW_S:
+        return None
+    return {"job": rec["job"], "seq": rec.get("seq"), "arm": rec["arm"], "call_start": call["time"],
+            "outcome": call["outcome"], "interrupt": stopped.isoformat(), "interrupt_from": source,
+            "note": "interrupted, not relayed"}
 
 
 def _accepted(r, expect):
@@ -355,7 +495,7 @@ def _accepted(r, expect):
     return r.get("status") == 200
 
 
-def armcheck(sched, jobs_dir, smoke=False):
+def armcheck(sched, jobs_dir, smoke=False, reps=None):
     jobs = Path(jobs_dir)
     relay = {}
     gone = []
@@ -368,20 +508,34 @@ def armcheck(sched, jobs_dir, smoke=False):
         recs = {i: json.loads(l) for i, l in enumerate((jobs / "smoke.jsonl").read_text().splitlines())}
     else:
         recs = load_records(jobs / "results.jsonl")
+    if reps is not None:
+        recs = {k: r for k, r in recs.items() if r.get("rep") in reps}
     arms = {}
+    unrelayed = []
     owner = {}  # body_sha256 -> the trial record whose ledger holds it
     for rec in recs.values():
         expect = sched["arms"][rec["arm"]].get("expect", {})
         row = arms.setdefault(rec["arm"], {"trials": 0, "calls": 0, "in_relay": 0, "not_200": 0,
                                            "client_error": 0, "legacy_client_gone": 0,
-                                           "field_mismatch": 0, "missing": 0, "examples": []})
+                                           "interrupted_not_relayed": 0, "field_mismatch": 0, "missing": 0,
+                                           "examples": []})
         row["trials"] += 1
-        for h in ledger_hashes(jobs / rec["job"]):
+        seen = set()
+        for call in ledger_calls(jobs / rec["job"]):
+            h = call["sha"]
+            if h in seen:
+                continue
+            seen.add(h)
             owner.setdefault(h, rec)
             row["calls"] += 1
             hits = relay.get(h)
             if not hits:
-                row["missing"] += 1
+                item = interrupted_not_relayed(jobs, rec, call)
+                if item:
+                    row["interrupted_not_relayed"] += 1
+                    unrelayed.append(item)
+                else:
+                    row["missing"] += 1
                 continue
             row["in_relay"] += 1
             for x in hits:
@@ -416,7 +570,7 @@ def armcheck(sched, jobs_dir, smoke=False):
         listed.append(item)
     ok = bool(arms) and all(r["calls"] and not (r["missing"] or r["not_200"] or r["field_mismatch"])
                             for r in arms.values()) and all(x["accepted"] for x in listed if x["job"])
-    return {"ok": ok, "arms": arms, "client_gone": listed}
+    return {"ok": ok, "arms": arms, "client_gone": listed, "interrupted_not_relayed": unrelayed}
 
 
 def main(argv=None):
@@ -439,6 +593,10 @@ def main(argv=None):
         if name == "run":
             p.add_argument("--parallel", type=int, default=1)
             p.add_argument("--max-trials", type=int)
+            p.add_argument("--accept-armcheck-through", type=int, default=0, metavar="REP",
+                           help="skip the armcheck stop for repeats 1..REP (after a failure was reviewed)")
+            p.add_argument("--accept-streak-through", type=int, default=0, metavar="SEQ",
+                           help="leave trials with seq <= SEQ out of the bad-streak rule (after review)")
     a = ap.parse_args(argv)
     if a.cmd == "schedule":
         plan = json.loads(Path(a.plan).read_text())
@@ -454,9 +612,10 @@ def main(argv=None):
     if a.cmd == "status":
         print(json.dumps(status(sched, a.jobs_dir, now_pacific()), indent=1))
         return 0
-    runner = Runner(sched, a.jobs_dir, a.agent_host, a.harbor)
     if a.cmd == "smoke":
-        return runner.smoke()
+        return Runner(sched, a.jobs_dir, a.agent_host, a.harbor).smoke()
+    runner = Runner(sched, a.jobs_dir, a.agent_host, a.harbor, accept_armcheck_through=a.accept_armcheck_through,
+                    accept_streak_through=a.accept_streak_through)
     return runner.run(a.parallel, a.max_trials)
 
 
