@@ -338,6 +338,10 @@ class OverlapTemplateTest(unittest.TestCase):
         limit = agents["verifier"]["capabilities"]["max_run_seconds"]
         self.assertGreater(limit, max(int(c["timeout"][:-1]) for c in checks))
         self.assertEqual(agents["coordinator"]["delegable"]["max_run_seconds"], limit)
+        # The template says so (Book's acceptance of 7ed2352): the raised limit and the agents' bound.
+        self.assertIn(f"max_run_seconds, and the coordinator's to grant it, are {limit} here (not "
+                      f"{make_workflow.VERIFIER_RUN_SECONDS})", self.spec["description"])
+        self.assertIn(f"strict {make_workflow.AGENT_BUDGET_SECONDS} s", self.spec["description"])
         # Everything else as the plain round's.
         for a, p in zip(self.spec["agents"], self.plain["agents"]):
             a, p = json.loads(json.dumps(a)), json.loads(json.dumps(p))

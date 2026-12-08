@@ -458,7 +458,11 @@ def overlap(spec: dict) -> dict:
     spec = copy.deepcopy(spec)
     spec["name"] = "tet-round-overlap"
     spec["description"] = spec["description"].replace(
-        "the required gate then prepares each of four scenes", "the required gate then prepares four scenes at once")
+        "the required gate then prepares each of four scenes", "the required gate then prepares four scenes at once") \
+        + (f" Authority beyond tet-round's: the verifier's max_run_seconds, and the coordinator's to grant it, are "
+           f"{OVERLAP_RUN_SECONDS} here (not {VERIFIER_RUN_SECONDS}), only so the one prepare check's timeout "
+           f"({OVERLAP_PREPARE_SECONDS} s) is not clamped; the agents' own commands stay bound by their strict "
+           f"{AGENT_BUDGET_SECONDS} s.")
     checks = spec["verification"]["checks"]
     at = next(i for i, c in enumerate(checks) if c["name"].startswith("prepare-"))
     checks[:] = [c for c in checks if not c["name"].startswith("prepare-")]
