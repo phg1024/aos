@@ -24,14 +24,28 @@ order, in chunks that never span the node's quiet windows:
   --accept-streak-through S leaves trials with seq <= S out of the streak.
 
 Each finished trial appends one line to <jobs>/results.jsonl: the trial's
-identity, its Harbor exit, wall time, and each Harbor trial's reward and
-exception type from its result.json. Smoke trials go to smoke.jsonl.
+identity, its Harbor exit, wall time, each Harbor trial's reward and
+exception type from its result.json, and what its AOS state says about its
+context ("context", trial_context): memory.compacted, memory.compaction_forced
+and memory.handoff event counts from the kernel's events.json, and from the
+model-call ledger the largest prompt the server counted for an answered
+call and the context-window refusals. Smoke trials go to smoke.jsonl.
+
+A task in the plan may carry its own "k", below the run's: it is in
+repeats 1..k only. A plan without one schedules as before.
+
+report prints one row per recorded trial with its reward, wall and context,
+and a compaction verdict: "validated" when some counted trial compacted and
+none was refused for its context or sent a prompt of --window tokens or
+more, "inconclusive" when none was refused or reached the window but none
+compacted either, "failed" otherwise.
 
     python3 -I tb_node.py schedule --tasks-file T --arms-file A --k 5 --seed S --out schedule.json
     python3 -I tb_node.py run    --schedule F --jobs-dir D --agent-host G [--parallel N] [--max-trials M]
     python3 -I tb_node.py smoke  --schedule F --jobs-dir D --agent-host G
     python3 -I tb_node.py status --schedule F --jobs-dir D
     python3 -I tb_node.py armcheck --schedule F --jobs-dir D [--smoke]
+    python3 -I tb_node.py report --schedule F --jobs-dir D [--window 262144]
 
 armcheck checks what each arm sent: every model call in a recorded trial's
 AOS ledger (calls.jsonl, by request_sha256) must appear in the relay's
@@ -123,7 +137,7 @@ def make_schedule(tasks, arms, k, seed):
     rng = random.Random(seed)
     trials = []
     for rep in range(1, k + 1):
-        order = names[:]
+        order = [n for n in names if rep <= by_name[n].get("k", k)]
         rng.shuffle(order)
         for task in order:
             shift = (rep - 1 + names.index(task)) % len(arm_names)
@@ -166,6 +180,44 @@ def trial_outcomes(job_dir):
         exc = d.get("exception_info")
         out.append({"trial": res.parent.name, "reward": rewards.get("reward"),
                     "exception": (exc or {}).get("exception_type") if isinstance(exc, dict) else (exc and str(exc)[:200])})
+    return out
+
+
+def trial_context(job_dir):
+    """What a job's AOS state says about its context: the memory.compacted,
+    memory.compaction_forced and memory.handoff events in its kernel log
+    (events.json), and from its model-call ledger the answered calls, the
+    largest prompt the server counted for one, and the context-window
+    refusals with the largest refused prompt their errors give."""
+    out = {"compacted": 0, "compaction_forced": 0, "handoffs": 0, "answered": 0, "max_prompt_tokens": None,
+           "context_refusals": 0, "max_refused_prompt_tokens": None}
+    kinds = {"memory.compacted": "compacted", "memory.compaction_forced": "compaction_forced",
+             "memory.handoff": "handoffs"}
+    for path in sorted(Path(job_dir).glob("*/agent/aos-state/kernel/events.json")):
+        try:
+            events = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        for e in events if isinstance(events, list) else []:
+            if isinstance(e, dict) and e.get("type") in kinds:
+                out[kinds[e["type"]]] += 1
+    for led in sorted(Path(job_dir).glob("*/agent/aos-state/run/calls.jsonl")):
+        for line in led.read_text().splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("phase") == "start":
+                continue
+            error = r.get("error") or ""
+            if CONTEXT_REFUSAL in error:
+                out["context_refusals"] += 1
+                m = _PROMPT_TOKENS.search(error)
+                if m:
+                    out["max_refused_prompt_tokens"] = max(out["max_refused_prompt_tokens"] or 0, int(m.group(1)))
+            elif not error and r.get("prompt_tokens"):
+                out["answered"] += 1
+                out["max_prompt_tokens"] = max(out["max_prompt_tokens"] or 0, r["prompt_tokens"])
     return out
 
 
@@ -216,7 +268,7 @@ class Runner:
         code = self.execute(cmd, self.jobs / "logs" / f"{job}.log")
         rec = dict(trial, job=job, started=started.isoformat(), ended=self.now().isoformat(),
                    wall_s=round(time.monotonic() - t0, 1), harbor_exit=code,
-                   trials=trial_outcomes(self.jobs / job))
+                   trials=trial_outcomes(self.jobs / job), context=trial_context(self.jobs / job))
         self.append(results, rec)
         self.say(f"done seq {trial['seq']} {trial['task']} {trial['arm']}: exit {code}, "
                  f"rewards {[t['reward'] for t in rec['trials']]}")
@@ -398,15 +450,20 @@ def status(sched, jobs_dir, now):
     rows = {}
     for t in sched["trials"]:
         r = rows.setdefault(t["arm"], {"trials": 0, "done": 0, "interrupted": 0, "reward_1": 0,
-                                       "context_refusals": 0})
+                                       "context_refusals": 0, "compacted": 0, "compaction_forced": 0,
+                                       "max_prompt_tokens": None})
         r["trials"] += 1
         rec = done.get(t["seq"])
         if rec:
             r["done"] += 1
             r["interrupted"] += bool(rec.get("interrupted"))
             r["reward_1"] += any(x.get("reward") == 1.0 for x in rec.get("trials", []))
-            r["context_refusals"] += sum(CONTEXT_REFUSAL in (c["outcome"] or "")
-                                         for c in ledger_calls(jobs / rec["job"]))
+            ctx = trial_context(jobs / rec["job"])
+            r["context_refusals"] += ctx["context_refusals"]
+            r["compacted"] += ctx["compacted"]
+            r["compaction_forced"] += ctx["compaction_forced"]
+            if ctx["max_prompt_tokens"] is not None:
+                r["max_prompt_tokens"] = max(r["max_prompt_tokens"] or 0, ctx["max_prompt_tokens"])
     nxt = next((t for t in sched["trials"] if t["seq"] not in done and not (jobs / t["job"]).exists()), None)
     out = {"arms": rows, "next": nxt and {k: nxt[k] for k in ("seq", "task", "arm", "worst_s")},
            "relay": relay_summary(relay_rows(jobs))}
@@ -617,6 +674,41 @@ def armcheck(sched, jobs_dir, smoke=False, reps=None):
             "context_refusal": refused}
 
 
+def report(sched, jobs_dir, window):
+    """One row per recorded trial, in schedule order, and the compaction
+    verdict over the counted (not interrupted) ones."""
+    jobs = Path(jobs_dir)
+    done = load_records(jobs / "results.jsonl")
+    rows = []
+    for t in sched["trials"]:
+        rec = done.get(t["seq"])
+        if rec is None:
+            continue
+        rewards = [x.get("reward") for x in rec.get("trials", [])]
+        rows.append({"seq": t["seq"], "rep": t["rep"], "task": t["task"], "arm": t["arm"], "job": rec["job"],
+                     "interrupted": bool(rec.get("interrupted")), "harbor_exit": rec.get("harbor_exit"),
+                     "wall_s": rec.get("wall_s"), "reward": rewards[0] if len(rewards) == 1 else rewards,
+                     "context": trial_context(jobs / rec["job"])})
+    counted = [r for r in rows if not r["interrupted"]]
+    prompts = [r["context"]["max_prompt_tokens"] for r in counted if r["context"]["max_prompt_tokens"]]
+    refused = sum(r["context"]["context_refusals"] for r in counted)
+    reached = [r["job"] for r in counted if (r["context"]["max_prompt_tokens"] or 0) >= window]
+    compacted = [r["job"] for r in counted if r["context"]["compacted"]]
+    if refused or reached:
+        verdict = "failed"
+    elif compacted:
+        verdict = "validated"
+    else:
+        verdict = "inconclusive"
+    return {"window": window, "rows": rows,
+            "summary": {"recorded": len(rows), "counted": len(counted), "context_refusals": refused,
+                        "max_prompt_tokens": max(prompts) if prompts else None, "at_or_over_window": reached,
+                        "trials_compacted": compacted,
+                        "compactions": sum(r["context"]["compacted"] for r in counted),
+                        "forced": sum(r["context"]["compaction_forced"] for r in counted),
+                        "verdict": verdict}}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -625,10 +717,12 @@ def main(argv=None):
     s.add_argument("--k", type=int, required=True)
     s.add_argument("--seed", type=int, required=True)
     s.add_argument("--out", required=True)
-    for name in ("run", "smoke", "status", "armcheck"):
+    for name in ("run", "smoke", "status", "armcheck", "report"):
         p = sub.add_parser(name)
         p.add_argument("--schedule", required=True)
         p.add_argument("--jobs-dir", required=True)
+        if name == "report":
+            p.add_argument("--window", type=int, default=262144, help="the model's context window, in tokens")
         if name == "armcheck":
             p.add_argument("--smoke", action="store_true", help="check smoke.jsonl's trials")
         if name in ("run", "smoke"):
@@ -655,6 +749,9 @@ def main(argv=None):
         return 0 if res["ok"] else 1
     if a.cmd == "status":
         print(json.dumps(status(sched, a.jobs_dir, now_pacific()), indent=1))
+        return 0
+    if a.cmd == "report":
+        print(json.dumps(report(sched, a.jobs_dir, a.window), indent=1))
         return 0
     if a.cmd == "smoke":
         return Runner(sched, a.jobs_dir, a.agent_host, a.harbor).smoke()

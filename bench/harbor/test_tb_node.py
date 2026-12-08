@@ -277,6 +277,22 @@ class RunnerTest(unittest.TestCase):
                                execute=FakeHarbor(bad=lambda job: job in bad2), out=io.StringIO())
             self.assertEqual(r.run(), tb_node.EXIT_STREAK)  # 1, 2, (3 interrupted), 4: a streak of three
 
+    def test_records_carry_the_trials_context(self):
+        s = sched(k=1)
+        self.runner(s, Clock(at(10, 0)), FakeHarbor()).run(max_trials=1)
+        (rec,) = self.records()
+        self.assertEqual((rec["context"]["compacted"], rec["context"]["context_refusals"]), (0, 0))
+
+    def test_status_counts_compactions_and_the_largest_prompt_per_arm(self):
+        s = sched(k=1)
+        self.runner(s, Clock(at(10, 0)), FakeHarbor()).run(max_trials=3)
+        first = s["trials"][0]
+        write_context(self.jobs / first["job"], events=["memory.compacted", "memory.compaction_forced"],
+                      outcomes=[(5000, None), (0, REFUSED)])
+        row = tb_node.status(s, self.jobs, at(10, 0))["arms"][first["arm"]]
+        self.assertEqual((row["compacted"], row["compaction_forced"], row["max_prompt_tokens"], row["context_refusals"]),
+                         (1, 1, 5000, 1))
+
     def test_status(self):
         s = sched(k=1)
         self.runner(s, Clock(at(10, 0)), FakeHarbor()).run(max_trials=3)
@@ -563,6 +579,104 @@ class ArmcheckTest(unittest.TestCase):
         self.assertEqual(tb_node._when("2026-12-07T22:20:49-08:00").utcoffset(), datetime.timedelta(hours=-8))
         self.assertIsNone(tb_node._when("2026-12-07T22:20:49"))
         self.assertIsNone(tb_node._when(None))
+
+
+class PerTaskKTest(unittest.TestCase):
+    def test_a_task_with_its_own_k_is_in_its_first_k_repeats_only(self):
+        tasks = [dict(TASKS[1]), dict(TASKS[2], k=3)]
+        trials = tb_node.make_schedule(tasks, {"C": ARMS["C"]}, 5, 20261208)
+        self.assertEqual(sorted(t["rep"] for t in trials if t["task"] == "regex-log"), [1, 2, 3])
+        self.assertEqual(sorted(t["rep"] for t in trials if t["task"] == "distribution-search"), [1, 2, 3, 4, 5])
+        self.assertEqual([t["seq"] for t in trials], list(range(1, 9)))
+
+    def test_run_2s_schedule_regenerates_unchanged(self):
+        root = HERE.parent.parent / "reports" / "terminal-bench" / "ch15-reasoning-node"
+        plan = json.loads((root / "plan.json").read_text())
+        frozen = json.loads((root / "schedule.json").read_text())
+        self.assertEqual(tb_node.make_schedule(plan["tasks"], plan["arms"], frozen["k"], frozen["seed"]), frozen["trials"])
+
+
+def write_context(job_dir, events=(), outcomes=()):
+    """A trial's kernel events.json (event types) and ledger outcomes
+    ((prompt_tokens, error) pairs) under JOB_DIR."""
+    state = Path(job_dir) / "t__x" / "agent" / "aos-state"
+    (state / "kernel").mkdir(parents=True, exist_ok=True)
+    (state / "kernel" / "events.json").write_text(json.dumps([{"id": str(i), "type": e} for i, e in enumerate(events)]))
+    (state / "run").mkdir(parents=True, exist_ok=True)
+    lines = []
+    for i, (tokens, error) in enumerate(outcomes):
+        lines.append({"seq": 2 * i + 1, "phase": "start", "request_sha256": f"h{i}", "prompt_tokens": 0})
+        out = {"seq": 2 * i + 2, "phase": "outcome", "start": 2 * i + 1, "prompt_tokens": tokens}
+        if error:
+            out["error"] = error
+        lines.append(out)
+    (state / "run" / "calls.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
+
+
+REFUSED = ("400 Bad Request: invalid_request_error: request exceeds the context window: prompt (262846 tokens) "
+           "leaves no room to answer in the context (262144); requests are never truncated")
+
+
+class ContextTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.jobs = Path(self.dir.name)
+
+    def test_trial_context_counts_events_prompts_and_refusals(self):
+        write_context(self.jobs / "j", events=["run.started", "memory.handoff", "memory.compacted", "memory.handoff",
+                                               "memory.compaction_forced", "memory.compacted", "tool.started"],
+                      outcomes=[(1200, None), (261423, None), (0, REFUSED), (0, "context deadline exceeded")])
+        self.assertEqual(tb_node.trial_context(self.jobs / "j"), {
+            "compacted": 2, "compaction_forced": 1, "handoffs": 2, "answered": 2, "max_prompt_tokens": 261423,
+            "context_refusals": 1, "max_refused_prompt_tokens": 262846})
+
+    def test_a_job_without_aos_state_has_an_empty_context(self):
+        (self.jobs / "j").mkdir()
+        ctx = tb_node.trial_context(self.jobs / "j")
+        self.assertEqual((ctx["compacted"], ctx["max_prompt_tokens"], ctx["context_refusals"]), (0, None, 0))
+
+    def report(self, trials):
+        """Records for TRIALS: (seq, context kwargs, interrupted)."""
+        s = {"arms": {"C": {}}, "trials": []}
+        recs = []
+        for seq, ctx, interrupted in trials:
+            job = f"C-r{seq}-distribution-search"
+            s["trials"].append({"seq": seq, "rep": seq, "task": "distribution-search", "arm": "C", "job": job})
+            write_context(self.jobs / job, **ctx)
+            rec = {"seq": seq, "arm": "C", "job": job, "harbor_exit": 0, "wall_s": 100.0, "trials": [{"reward": 1.0}]}
+            if interrupted:
+                rec["interrupted"] = True
+            recs.append(rec)
+        (self.jobs / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+        return tb_node.report(s, self.jobs, 262144)
+
+    def test_report_verdicts(self):
+        compacted = dict(events=["memory.handoff", "memory.compacted"], outcomes=[(150000, None), (210500, None), (90000, None)])
+        small = dict(outcomes=[(30000, None)])
+        cases = {
+            "validated": [(1, compacted, False), (2, small, False)],
+            "inconclusive": [(1, small, False), (2, small, False)],
+            "failed": [(1, compacted, False), (2, dict(outcomes=[(200000, None), (0, REFUSED)]), False)],
+        }
+        for verdict, trials in cases.items():
+            with self.subTest(verdict):
+                self.setUp()
+                res = self.report(trials)
+                self.assertEqual(res["summary"]["verdict"], verdict, res["summary"])
+        res = self.report([(1, compacted, False), (2, small, False)])
+        self.assertEqual((res["summary"]["max_prompt_tokens"], res["summary"]["compactions"], res["rows"][0]["reward"]),
+                         (210500, 1, 1.0))
+
+    def test_a_prompt_at_the_window_fails_and_an_interrupted_trial_is_not_counted(self):
+        res = self.report([(1, dict(events=["memory.compacted"], outcomes=[(262144, None)]), False)])
+        self.assertEqual((res["summary"]["verdict"], res["summary"]["at_or_over_window"]),
+                         ("failed", ["C-r1-distribution-search"]))
+        self.setUp()
+        res = self.report([(1, dict(events=["memory.compacted"], outcomes=[(100000, None)]), False),
+                           (2, dict(outcomes=[(0, REFUSED)]), True)])
+        self.assertEqual((res["summary"]["verdict"], res["summary"]["counted"], res["summary"]["recorded"]),
+                         ("validated", 1, 2))
 
 
 class ScheduleCliTest(unittest.TestCase):

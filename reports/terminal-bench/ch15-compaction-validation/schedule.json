@@ -1,0 +1,120 @@
+{
+ "run": "Ch 15 compaction validation: arm C of TB2 Run 2 on the 75edc7d dist",
+ "dataset": "terminal-bench@2.0",
+ "tasks": [
+  {
+   "task": "distribution-search",
+   "agent_timeout_s": 3600.0,
+   "verifier_timeout_s": 3600.0,
+   "cpus": 1,
+   "memory_mb": 2048,
+   "image": "alexgshaw/distribution-search:20251031"
+  },
+  {
+   "task": "regex-log",
+   "agent_timeout_s": 900.0,
+   "verifier_timeout_s": 900.0,
+   "cpus": 1,
+   "memory_mb": 2048,
+   "image": "alexgshaw/regex-log:20251031",
+   "k": 3
+  }
+ ],
+ "arms": {
+  "C": {
+   "meaning": "every agent thinking off (chat_template_kwargs enable_thinking false; the run-wide 2048 is still sent)",
+   "harbor_args": [
+    "--ak",
+    "time_budget=strict",
+    "--ak",
+    "reasoning=off"
+   ],
+   "expect": {
+    "reasoning_budget_tokens": 2048,
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    }
+   }
+  }
+ },
+ "smoke": {
+  "task": "regex-log",
+  "arm": "C"
+ },
+ "k": 5,
+ "seed": 20261208,
+ "trials": [
+  {
+   "seq": 1,
+   "rep": 1,
+   "task": "regex-log",
+   "arm": "C",
+   "job": "C-r1-regex-log",
+   "worst_s": 2400,
+   "memory_mb": 2048
+  },
+  {
+   "seq": 2,
+   "rep": 1,
+   "task": "distribution-search",
+   "arm": "C",
+   "job": "C-r1-distribution-search",
+   "worst_s": 7800,
+   "memory_mb": 2048
+  },
+  {
+   "seq": 3,
+   "rep": 2,
+   "task": "regex-log",
+   "arm": "C",
+   "job": "C-r2-regex-log",
+   "worst_s": 2400,
+   "memory_mb": 2048
+  },
+  {
+   "seq": 4,
+   "rep": 2,
+   "task": "distribution-search",
+   "arm": "C",
+   "job": "C-r2-distribution-search",
+   "worst_s": 7800,
+   "memory_mb": 2048
+  },
+  {
+   "seq": 5,
+   "rep": 3,
+   "task": "distribution-search",
+   "arm": "C",
+   "job": "C-r3-distribution-search",
+   "worst_s": 7800,
+   "memory_mb": 2048
+  },
+  {
+   "seq": 6,
+   "rep": 3,
+   "task": "regex-log",
+   "arm": "C",
+   "job": "C-r3-regex-log",
+   "worst_s": 2400,
+   "memory_mb": 2048
+  },
+  {
+   "seq": 7,
+   "rep": 4,
+   "task": "distribution-search",
+   "arm": "C",
+   "job": "C-r4-distribution-search",
+   "worst_s": 7800,
+   "memory_mb": 2048
+  },
+  {
+   "seq": 8,
+   "rep": 5,
+   "task": "distribution-search",
+   "arm": "C",
+   "job": "C-r5-distribution-search",
+   "worst_s": 7800,
+   "memory_mb": 2048
+  }
+ ]
+}
