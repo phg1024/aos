@@ -1,0 +1,304 @@
+"""Relay from the task containers to the node's Strata, for Terminal-Bench runs on a Linux node.
+
+Ch 12's relay ran on the Mac, on 127.0.0.1, reached from Docker Desktop's
+containers as host.docker.internal. On Linux docker that name does not
+exist, so this variant listens on a docker bridge's gateway address instead
+(normally docker0's, 172.17.0.1), which every task container can reach from
+its compose network. It never listens on a wildcard address.
+
+What it does to each request:
+
+- refuses any source outside the docker bridges' subnets (403). The subnets
+  are read from the kernel's route table (/proc/net/route: docker0 and
+  br-* interfaces) at each request, so the compose networks Harbor makes
+  for each trial are covered as they come and go;
+- forwards only POST /v1/chat/completions and GET /v1/models (404 for
+  anything else);
+- drops the client's Authorization and Host headers and sets its own: the
+  key comes only from the file named by --key-file (or AOS_LLM_KEY_FILE),
+  so it never enters a task container, and it is never printed, logged or
+  put in argv or the environment;
+- writes one JSON line per request (--log): time, source, method, path,
+  status, seconds, request and response bytes, the request body's sha256,
+  and, for a chat completion, the sampling fields the client sent (the
+  same fields Ch 12's relay logged), the number of messages and the
+  User-Agent. Message text is never logged, nor any header but the
+  User-Agent. The fields show each arm's reasoning setting as the server
+  received it, and the sha256 ties a record to AOS's own call ledger.
+
+Response bodies are streamed back as they arrive. The relay runs only for
+the life of the run script that starts it (run-tb-node.sh); it is not a
+service.
+
+Usage: python3 -I node_relay.py --listen 172.17.0.1 --port 18080 \
+           --upstream HOST:PORT [--host-header NAME:PORT] \
+           --key-file PATH --log relay.jsonl [--ready FILE]
+"""
+
+import argparse
+import datetime
+import hashlib
+import http.client
+import http.server
+import ipaddress
+import json
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+
+# The request fields logged for each chat completion; nothing else is.
+LOGGED = ("model", "stream", "temperature", "top_p", "top_k", "max_tokens", "max_completion_tokens",
+          "reasoning_budget_tokens", "thinking_token_budget", "reasoning_effort", "thinking",
+          "chat_template_kwargs")
+
+# The only requests forwarded.
+ALLOWED = {("POST", "/v1/chat/completions"), ("GET", "/v1/models")}
+
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
+       "trailers", "transfer-encoding", "upgrade", "host", "authorization", "content-length", "cookie"}
+
+MAX_BODY = 64 << 20
+ROUTE_TABLE = "/proc/net/route"
+# Interfaces whose subnets are docker bridges.
+BRIDGE_PREFIXES = ("docker", "br-")
+UPSTREAM_TIMEOUT = 3700
+KEY_SUFFIXES_REFUSED = (".yaml", ".yml", ".json", ".toml")
+
+
+class KeyFileError(Exception):
+    """The key file cannot be used. The message never holds its content."""
+
+
+def read_key(path):
+    """The key from PATH: one token on one line. Config files are refused, so
+    the relay never opens the hermes config or a JSON file that holds the key
+    among other things."""
+    if not path:
+        raise KeyFileError("no key file: pass --key-file or set AOS_LLM_KEY_FILE to a file path")
+    if path.lower().endswith(KEY_SUFFIXES_REFUSED):
+        raise KeyFileError(f"key file {path!r} looks like a config file; give a file holding only the key")
+    if not os.path.isfile(path):
+        raise KeyFileError(f"key file {path!r} is not a file (AOS_LLM_KEY_FILE must be a path, never the key)")
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(4097)
+    except OSError as exc:
+        raise KeyFileError(f"key file {path!r} cannot be read ({exc.strerror})") from None
+    if len(raw) > 4096:
+        raise KeyFileError(f"key file {path!r} is larger than a key")
+    try:
+        text = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        raise KeyFileError(f"key file {path!r} is not ASCII") from None
+    if not text or len(text.split()) != 1:
+        raise KeyFileError(f"key file {path!r} must hold exactly one token")
+    return text
+
+
+def bridge_subnets(route_text):
+    """The docker bridges' subnets from the text of /proc/net/route."""
+    nets = []
+    for line in route_text.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) < 8 or not cols[0].startswith(BRIDGE_PREFIXES):
+            continue
+        try:
+            dest = ipaddress.IPv4Address(int(cols[1], 16).to_bytes(4, "little"))
+            mask = ipaddress.IPv4Address(int(cols[7], 16).to_bytes(4, "little"))
+            net = ipaddress.IPv4Network(f"{dest}/{mask}", strict=False)
+        except ValueError:
+            continue
+        if net.prefixlen > 0 and net not in nets:
+            nets.append(net)
+    return nets
+
+
+def route_subnets(path=ROUTE_TABLE):
+    def current():
+        try:
+            with open(path) as f:
+                return bridge_subnets(f.read())
+        except OSError:
+            return []
+    return current
+
+
+def inside(addr, nets):
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return any(ip in n for n in nets)
+
+
+def check_listen(addr, nets):
+    """Refuse a wildcard or a non-bridge listen address."""
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        raise SystemExit(f"relay: --listen must be an IP address, not {addr!r}")
+    if ip.is_unspecified:
+        raise SystemExit("relay: refusing a wildcard listen address; give the docker bridge gateway")
+    if not inside(addr, nets):
+        shown = ", ".join(str(n) for n in nets) or "none found"
+        raise SystemExit(f"relay: {addr} is not on a docker bridge (bridge subnets: {shown})")
+
+
+def make_handler(upstream, host_header, key, log, lock, subnets):
+    host, port = upstream.rsplit(":", 1)
+
+    class Relay(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _record(self, rec):
+            with lock:
+                log.write(json.dumps(rec, sort_keys=True) + "\n")
+                log.flush()
+
+        def _reply(self, status, text):
+            msg = text.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(msg)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(msg)
+            self.close_connection = True
+
+        def _handle(self):
+            started = time.monotonic()
+            path = self.path.split("?", 1)[0]
+            rec = {"t": datetime.datetime.now(datetime.timezone.utc).isoformat(), "src": self.client_address[0],
+                   "method": self.command, "path": path}
+            if not inside(self.client_address[0], subnets()):
+                rec.update(status=403, refused="source outside the docker bridges")
+                self._reply(403, "relay: source not allowed")
+                self._record(rec)
+                return
+            if (self.command, path) not in ALLOWED:
+                rec.update(status=404, refused="path not forwarded")
+                self._reply(404, "relay: not forwarded")
+                self._record(rec)
+                return
+            if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+                rec.update(status=411, refused="chunked request body")
+                self._reply(411, "relay: send Content-Length")
+                self._record(rec)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY:
+                rec.update(status=413, refused="body length")
+                self._reply(413, "relay: bad body length")
+                self._record(rec)
+                return
+            body = self.rfile.read(length) if length else b""
+            rec["req_bytes"] = len(body)
+            rec["body_sha256"] = hashlib.sha256(body).hexdigest()
+            if self.command == "POST":
+                try:
+                    sent = json.loads(body)
+                    rec["fields"] = {k: sent[k] for k in LOGGED if k in sent}
+                    rec["messages"] = len(sent.get("messages") or [])
+                except (ValueError, AttributeError):
+                    rec["fields"] = None
+                    rec["body"] = "unparsed"
+                rec["ua"] = self.headers.get("User-Agent", "")
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            headers["Host"] = host_header
+            headers["Authorization"] = f"Bearer {key}"
+            conn = http.client.HTTPConnection(host, int(port), timeout=UPSTREAM_TIMEOUT)
+            sent_bytes = 0
+            try:
+                conn.request(self.command, self.path, body=body or None, headers=headers)
+                resp = conn.getresponse()
+                self.send_response(resp.status, resp.reason)
+                for k, v in resp.getheaders():
+                    if k.lower() not in HOP:
+                        self.send_header(k, v)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                while True:
+                    chunk = resp.read1(65536)
+                    if not chunk:
+                        break
+                    sent_bytes += len(chunk)
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                rec["status"] = resp.status
+            except Exception as exc:  # report upstream failures to the client
+                rec["status"] = 502
+                rec["error"] = type(exc).__name__
+                try:
+                    self._reply(502, f"relay: upstream error: {type(exc).__name__}")
+                except Exception:
+                    pass
+            finally:
+                conn.close()
+                self.close_connection = True
+            rec["resp_bytes"] = sent_bytes
+            rec["seconds"] = round(time.monotonic() - started, 3)
+            self._record(rec)
+
+        do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _handle
+
+    return Relay
+
+
+def make_server(listen, port, upstream, host_header, key, log, subnets):
+    handler = make_handler(upstream, host_header, key, log, threading.Lock(), subnets)
+    server_cls = http.server.ThreadingHTTPServer
+    if ":" in listen:
+        class V6(server_cls):
+            address_family = socket.AF_INET6
+        server_cls = V6
+    server = server_cls((listen, port), handler)
+    server.daemon_threads = True
+    return server
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--listen", required=True, help="the docker bridge gateway address")
+    ap.add_argument("--port", type=int, default=18080)
+    ap.add_argument("--upstream", required=True, help="the node's Strata, HOST:PORT")
+    ap.add_argument("--host-header", help="Host header for the upstream (default: --upstream)")
+    ap.add_argument("--key-file", default=os.environ.get("AOS_LLM_KEY_FILE", ""))
+    ap.add_argument("--log", required=True, help="JSON-lines record, appended")
+    ap.add_argument("--ready", help="file written once the relay is listening")
+    ap.add_argument("--route-table", default=ROUTE_TABLE, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    try:
+        key = read_key(a.key_file)
+    except KeyFileError as exc:
+        raise SystemExit(f"relay: {exc}")
+    subnets = route_subnets(a.route_table)
+    check_listen(a.listen, subnets())
+    log = open(a.log, "a")
+    server = make_server(a.listen, a.port, a.upstream, a.host_header or a.upstream, key, log, subnets)
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+    print(f"relay {a.listen}:{a.port} -> {a.upstream}", file=sys.stderr, flush=True)
+    if a.ready:
+        with open(a.ready, "w") as f:
+            f.write(f"{a.listen}:{a.port}\n")
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        log.close()
+
+
+if __name__ == "__main__":
+    main()
