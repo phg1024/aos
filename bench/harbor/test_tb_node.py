@@ -217,6 +217,58 @@ class RunnerTest(unittest.TestCase):
         self.assertFalse(st["next_fits_now"])
 
 
+class ArmcheckTest(unittest.TestCase):
+    EXPECT = {"A": {"reasoning_budget_tokens": 2048, "chat_template_kwargs": None},
+              "C": {"reasoning_budget_tokens": 2048, "chat_template_kwargs": {"enable_thinking": False}}}
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.jobs = Path(self.dir.name)
+        self.sched = {"arms": {k: {"harbor_args": [], "expect": v} for k, v in self.EXPECT.items()}}
+        self.relay, self.results = [], []
+
+    def trial(self, seq, arm, calls):
+        job = f"{arm}-r1-t{seq}"
+        led = self.jobs / job / "t__x" / "agent" / "aos-state" / "run"
+        led.mkdir(parents=True)
+        lines = []
+        for i, (sha, fields, status) in enumerate(calls):
+            lines.append(json.dumps({"seq": 2 * i + 1, "phase": "start", "request_sha256": sha}))
+            lines.append(json.dumps({"seq": 2 * i + 2, "phase": "outcome", "start": 2 * i + 1}))
+            if fields is not None:
+                self.relay.append({"method": "POST", "body_sha256": sha, "status": status, "fields": fields})
+        (led / "calls.jsonl").write_text("\n".join(lines) + "\n")
+        self.results.append({"seq": seq, "arm": arm, "job": job})
+
+    def check(self):
+        self.relay.append({"method": "GET", "path": "/v1/models", "status": 200})
+        (self.jobs / "relay.jsonl").write_text("".join(json.dumps(r) + "\n" for r in self.relay))
+        (self.jobs / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in self.results))
+        return tb_node.armcheck(self.sched, self.jobs)
+
+    def test_matching_arms_pass(self):
+        self.trial(1, "A", [("a1", {"reasoning_budget_tokens": 2048, "max_tokens": 8000}, 200),
+                            ("a2", {"reasoning_budget_tokens": 2048}, 200)])
+        self.trial(2, "C", [("c1", {"reasoning_budget_tokens": 2048,
+                                    "chat_template_kwargs": {"enable_thinking": False}}, 200)])
+        res = self.check()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["arms"]["A"]["calls"], res["arms"]["A"]["in_relay"]), (2, 2))
+
+    def test_wrong_fields_missing_calls_and_errors_fail(self):
+        self.trial(1, "A", [("a1", {"reasoning_budget_tokens": 2048}, 200)])
+        self.trial(2, "C", [("c1", {"reasoning_budget_tokens": 2048}, 200),  # thinking not switched off
+                            ("c2", None, 200),  # never reached the relay
+                            ("c3", {"reasoning_budget_tokens": 2048,
+                                    "chat_template_kwargs": {"enable_thinking": False}}, 502)])
+        res = self.check()
+        self.assertFalse(res["ok"])
+        c = res["arms"]["C"]
+        self.assertEqual((c["field_mismatch"], c["missing"], c["not_200"]), (1, 1, 1))
+        self.assertEqual(c["examples"][0]["sent"], {"chat_template_kwargs": None})
+
+
 class ScheduleCliTest(unittest.TestCase):
     def test_writes_the_schedule(self):
         with tempfile.TemporaryDirectory() as d:

@@ -1,0 +1,115 @@
+{
+ "run": "TB2 Run 2: Ch 15 intervention 2 (reasoning), on the node",
+ "dataset": "terminal-bench@2.0",
+ "tasks": [
+  {
+   "task": "fix-git",
+   "agent_timeout_s": 900.0,
+   "verifier_timeout_s": 900.0,
+   "cpus": 1,
+   "memory_mb": 2048,
+   "image": "alexgshaw/fix-git:20251031"
+  },
+  {
+   "task": "vulnerable-secret",
+   "agent_timeout_s": 900.0,
+   "verifier_timeout_s": 900.0,
+   "cpus": 1,
+   "memory_mb": 2048,
+   "image": "alexgshaw/vulnerable-secret:20251031"
+  },
+  {
+   "task": "log-summary-date-ranges",
+   "agent_timeout_s": 900.0,
+   "verifier_timeout_s": 900.0,
+   "cpus": 1,
+   "memory_mb": 2048,
+   "image": "alexgshaw/log-summary-date-ranges:20251031"
+  },
+  {
+   "task": "prove-plus-comm",
+   "agent_timeout_s": 900.0,
+   "verifier_timeout_s": 900.0,
+   "cpus": 1,
+   "memory_mb": 2048,
+   "image": "alexgshaw/prove-plus-comm:20251031"
+  },
+  {
+   "task": "distribution-search",
+   "agent_timeout_s": 3600.0,
+   "verifier_timeout_s": 3600.0,
+   "cpus": 1,
+   "memory_mb": 2048,
+   "image": "alexgshaw/distribution-search:20251031"
+  },
+  {
+   "task": "break-filter-js-from-html",
+   "agent_timeout_s": 1200.0,
+   "verifier_timeout_s": 1200.0,
+   "cpus": 1,
+   "memory_mb": 2048,
+   "image": "alexgshaw/break-filter-js-from-html:20251031"
+  },
+  {
+   "task": "regex-log",
+   "agent_timeout_s": 900.0,
+   "verifier_timeout_s": 900.0,
+   "cpus": 1,
+   "memory_mb": 2048,
+   "image": "alexgshaw/regex-log:20251031"
+  },
+  {
+   "task": "headless-terminal",
+   "agent_timeout_s": 900.0,
+   "verifier_timeout_s": 900.0,
+   "cpus": 1,
+   "memory_mb": 2048,
+   "image": "alexgshaw/headless-terminal:20251031"
+  }
+ ],
+ "arms": {
+  "A": {
+   "meaning": "run-wide reasoning budget 2048 (Ch 12 setting; AOS_LLM_THINKING_BUDGET=2048, set by run-tb-node.sh)",
+   "harbor_args": [
+    "--ak",
+    "time_budget=strict"
+   ],
+   "expect": {
+    "reasoning_budget_tokens": 2048,
+    "chat_template_kwargs": null
+   }
+  },
+  "B": {
+   "meaning": "every agent reasoning budget 512 (reasoning_budget_tokens 512 in place of the run-wide 2048)",
+   "harbor_args": [
+    "--ak",
+    "time_budget=strict",
+    "--ak",
+    "reasoning=budget:512"
+   ],
+   "expect": {
+    "reasoning_budget_tokens": 512,
+    "chat_template_kwargs": null
+   }
+  },
+  "C": {
+   "meaning": "every agent thinking off (chat_template_kwargs enable_thinking false; the run-wide 2048 is still sent)",
+   "harbor_args": [
+    "--ak",
+    "time_budget=strict",
+    "--ak",
+    "reasoning=off"
+   ],
+   "expect": {
+    "reasoning_budget_tokens": 2048,
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    }
+   }
+  }
+ },
+ "smoke": {
+  "task": "fix-git",
+  "arm": "A"
+ }
+}

@@ -22,6 +22,12 @@ exception type from its result.json. Smoke trials go to smoke.jsonl.
     python3 -I tb_node.py run    --schedule F --jobs-dir D --agent-host G [--parallel N] [--max-trials M]
     python3 -I tb_node.py smoke  --schedule F --jobs-dir D --agent-host G
     python3 -I tb_node.py status --schedule F --jobs-dir D
+    python3 -I tb_node.py armcheck --schedule F --jobs-dir D [--smoke]
+
+armcheck checks what each arm sent: every model call in a recorded trial's
+AOS ledger (calls.jsonl, by request_sha256) must appear in the relay's
+record (by body_sha256) with status 200 and with the arm's "expect" fields
+exactly (a null expect means the field was not sent).
 """
 
 import argparse
@@ -270,6 +276,59 @@ def status(sched, jobs_dir, now):
     return out
 
 
+def ledger_hashes(job_dir):
+    """The request_sha256 of every call in a job's AOS ledgers."""
+    out = []
+    for led in sorted(Path(job_dir).glob("*/agent/aos-state/run/calls.jsonl")):
+        seen = set()
+        for line in led.read_text().splitlines():
+            try:
+                h = json.loads(line).get("request_sha256")
+            except ValueError:
+                continue
+            if h and h not in seen:
+                seen.add(h)
+                out.append(h)
+    return out
+
+
+def armcheck(sched, jobs_dir, smoke=False):
+    jobs = Path(jobs_dir)
+    relay = {}
+    for line in (jobs / "relay.jsonl").read_text().splitlines():
+        r = json.loads(line)
+        if r.get("method") == "POST" and r.get("body_sha256"):
+            relay.setdefault(r["body_sha256"], []).append(r)
+    if smoke:  # smoke records all have seq 0
+        recs = {i: json.loads(l) for i, l in enumerate((jobs / "smoke.jsonl").read_text().splitlines())}
+    else:
+        recs = load_records(jobs / "results.jsonl")
+    arms = {}
+    for rec in recs.values():
+        expect = sched["arms"][rec["arm"]].get("expect", {})
+        row = arms.setdefault(rec["arm"], {"trials": 0, "calls": 0, "in_relay": 0, "not_200": 0,
+                                           "field_mismatch": 0, "missing": 0, "examples": []})
+        row["trials"] += 1
+        for h in ledger_hashes(jobs / rec["job"]):
+            row["calls"] += 1
+            hits = relay.get(h)
+            if not hits:
+                row["missing"] += 1
+                continue
+            row["in_relay"] += 1
+            if any(x.get("status") != 200 for x in hits):
+                row["not_200"] += 1
+            fields = hits[0].get("fields") or {}
+            bad = {k: fields.get(k) for k, v in expect.items() if fields.get(k) != v}
+            if bad:
+                row["field_mismatch"] += 1
+                if len(row["examples"]) < 3:
+                    row["examples"].append({"job": rec["job"], "sent": bad})
+    ok = bool(arms) and all(r["calls"] and not (r["missing"] or r["not_200"] or r["field_mismatch"])
+                            for r in arms.values())
+    return {"ok": ok, "arms": arms}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -278,11 +337,13 @@ def main(argv=None):
     s.add_argument("--k", type=int, required=True)
     s.add_argument("--seed", type=int, required=True)
     s.add_argument("--out", required=True)
-    for name in ("run", "smoke", "status"):
+    for name in ("run", "smoke", "status", "armcheck"):
         p = sub.add_parser(name)
         p.add_argument("--schedule", required=True)
         p.add_argument("--jobs-dir", required=True)
-        if name != "status":
+        if name == "armcheck":
+            p.add_argument("--smoke", action="store_true", help="check smoke.jsonl's trials")
+        if name in ("run", "smoke"):
             p.add_argument("--agent-host", required=True, help="the relay's address as the containers see it")
             p.add_argument("--harbor", default=os.environ.get("HARBOR", "harbor"))
         if name == "run":
@@ -296,6 +357,10 @@ def main(argv=None):
         print(f"{len(sched['trials'])} trials -> {a.out}")
         return 0
     sched = json.loads(Path(a.schedule).read_text())
+    if a.cmd == "armcheck":
+        res = armcheck(sched, a.jobs_dir, a.smoke)
+        print(json.dumps(res, indent=1))
+        return 0 if res["ok"] else 1
     if a.cmd == "status":
         print(json.dumps(status(sched, a.jobs_dir, now_pacific()), indent=1))
         return 0

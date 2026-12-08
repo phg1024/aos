@@ -30,8 +30,8 @@ KEY = "sk-test-0123456789abcdef"
 # compose bridge that the parser must read or skip.
 ROUTES = (
     "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
-    "eno1\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
-    "eno1\t0000000A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
+    "eno1\t00000000\t010200C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+    "eno1\t000200C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
     "docker0\t0000007F\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n"
     "br-1a2b3c4d5e6f\t000013AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
 )
@@ -101,13 +101,13 @@ class PureTest(unittest.TestCase):
         nets = [ipaddress.ip_network("172.17.0.0/16")]
         self.assertTrue(node_relay.inside("172.17.0.5", nets))
         self.assertTrue(node_relay.inside("::ffff:172.17.0.5", nets))
-        self.assertFalse(node_relay.inside("10.0.0.5", nets))
+        self.assertFalse(node_relay.inside("192.0.2.5", nets))
         self.assertFalse(node_relay.inside("not-an-ip", nets))
 
     def test_listen_refuses_wildcards_and_non_bridge_addresses(self):
         nets = [ipaddress.ip_network("172.17.0.0/16")]
         node_relay.check_listen("172.17.0.1", nets)
-        for addr in ("0.0.0.0", "::", "10.0.0.2", "localhost"):
+        for addr in ("0.0.0.0", "::", "192.0.2.2", "localhost"):
             with self.assertRaises(SystemExit):
                 node_relay.check_listen(addr, nets)
 
