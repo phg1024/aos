@@ -1,0 +1,21 @@
+{
+ "ok": true,
+ "arms": {
+  "C": {
+   "trials": 8,
+   "calls": 714,
+   "in_relay": 714,
+   "not_200": 0,
+   "client_error": 0,
+   "legacy_client_gone": 0,
+   "interrupted_not_relayed": 0,
+   "context_refusal": 0,
+   "field_mismatch": 0,
+   "missing": 0,
+   "examples": []
+  }
+ },
+ "client_gone": [],
+ "interrupted_not_relayed": [],
+ "context_refusal": []
+}

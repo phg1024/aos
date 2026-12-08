@@ -1,0 +1,4 @@
+{"models": ["qwen3.8-flash-next-nvfp4-nvfp4"], "ok": true, "t": "2026-12-08T19:04:38.498169+00:00", "when": "before"}
+{"models": ["qwen3.8-flash-next-nvfp4-nvfp4"], "ok": true, "t": "2026-12-08T19:18:28.466581+00:00", "when": "after"}
+{"models": ["qwen3.8-flash-next-nvfp4-nvfp4"], "ok": true, "t": "2026-12-08T19:19:17.966969+00:00", "when": "before"}
+{"models": ["qwen3.8-flash-next-nvfp4-nvfp4"], "ok": true, "t": "2026-12-08T21:18:25.387244+00:00", "when": "after"}

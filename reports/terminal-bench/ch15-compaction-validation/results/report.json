@@ -1,0 +1,178 @@
+{
+ "window": 262144,
+ "rows": [
+  {
+   "seq": 1,
+   "rep": 1,
+   "task": "regex-log",
+   "arm": "C",
+   "job": "C-r1-regex-log",
+   "interrupted": false,
+   "harbor_exit": 0,
+   "wall_s": 458.0,
+   "reward": 1.0,
+   "context": {
+    "compacted": 0,
+    "compaction_forced": 0,
+    "handoffs": 0,
+    "answered": 64,
+    "max_prompt_tokens": 57168,
+    "context_refusals": 0,
+    "max_refused_prompt_tokens": null
+   }
+  },
+  {
+   "seq": 2,
+   "rep": 1,
+   "task": "distribution-search",
+   "arm": "C",
+   "job": "C-r1-distribution-search",
+   "interrupted": false,
+   "harbor_exit": 0,
+   "wall_s": 863.8,
+   "reward": 1.0,
+   "context": {
+    "compacted": 0,
+    "compaction_forced": 0,
+    "handoffs": 0,
+    "answered": 59,
+    "max_prompt_tokens": 81129,
+    "context_refusals": 0,
+    "max_refused_prompt_tokens": null
+   }
+  },
+  {
+   "seq": 3,
+   "rep": 2,
+   "task": "regex-log",
+   "arm": "C",
+   "job": "C-r2-regex-log",
+   "interrupted": false,
+   "harbor_exit": 0,
+   "wall_s": 126.8,
+   "reward": 1.0,
+   "context": {
+    "compacted": 0,
+    "compaction_forced": 0,
+    "handoffs": 0,
+    "answered": 17,
+    "max_prompt_tokens": 13307,
+    "context_refusals": 0,
+    "max_refused_prompt_tokens": null
+   }
+  },
+  {
+   "seq": 4,
+   "rep": 2,
+   "task": "distribution-search",
+   "arm": "C",
+   "job": "C-r2-distribution-search",
+   "interrupted": false,
+   "harbor_exit": 0,
+   "wall_s": 3215.8,
+   "reward": 0.0,
+   "context": {
+    "compacted": 4,
+    "compaction_forced": 0,
+    "handoffs": 4,
+    "answered": 304,
+    "max_prompt_tokens": 213703,
+    "context_refusals": 0,
+    "max_refused_prompt_tokens": null
+   }
+  },
+  {
+   "seq": 5,
+   "rep": 3,
+   "task": "distribution-search",
+   "arm": "C",
+   "job": "C-r3-distribution-search",
+   "interrupted": false,
+   "harbor_exit": 0,
+   "wall_s": 236.5,
+   "reward": 1.0,
+   "context": {
+    "compacted": 0,
+    "compaction_forced": 0,
+    "handoffs": 0,
+    "answered": 21,
+    "max_prompt_tokens": 21770,
+    "context_refusals": 0,
+    "max_refused_prompt_tokens": null
+   }
+  },
+  {
+   "seq": 6,
+   "rep": 3,
+   "task": "regex-log",
+   "arm": "C",
+   "job": "C-r3-regex-log",
+   "interrupted": false,
+   "harbor_exit": 0,
+   "wall_s": 312.6,
+   "reward": 1.0,
+   "context": {
+    "compacted": 0,
+    "compaction_forced": 0,
+    "handoffs": 0,
+    "answered": 42,
+    "max_prompt_tokens": 44705,
+    "context_refusals": 0,
+    "max_refused_prompt_tokens": null
+   }
+  },
+  {
+   "seq": 7,
+   "rep": 4,
+   "task": "distribution-search",
+   "arm": "C",
+   "job": "C-r4-distribution-search",
+   "interrupted": false,
+   "harbor_exit": 0,
+   "wall_s": 1295.7,
+   "reward": 1.0,
+   "context": {
+    "compacted": 0,
+    "compaction_forced": 0,
+    "handoffs": 0,
+    "answered": 149,
+    "max_prompt_tokens": 105846,
+    "context_refusals": 0,
+    "max_refused_prompt_tokens": null
+   }
+  },
+  {
+   "seq": 8,
+   "rep": 5,
+   "task": "distribution-search",
+   "arm": "C",
+   "job": "C-r5-distribution-search",
+   "interrupted": false,
+   "harbor_exit": 0,
+   "wall_s": 638.3,
+   "reward": 1.0,
+   "context": {
+    "compacted": 0,
+    "compaction_forced": 0,
+    "handoffs": 0,
+    "answered": 60,
+    "max_prompt_tokens": 77534,
+    "context_refusals": 0,
+    "max_refused_prompt_tokens": null
+   }
+  }
+ ],
+ "summary": {
+  "recorded": 8,
+  "counted": 8,
+  "context_refusals": 0,
+  "max_prompt_tokens": 213703,
+  "at_or_over_window": [],
+  "trials_compacted": [
+   "C-r2-distribution-search"
+  ],
+  "compactions": 4,
+  "forced": 0,
+  "verdict": "validated"
+ }
+}
