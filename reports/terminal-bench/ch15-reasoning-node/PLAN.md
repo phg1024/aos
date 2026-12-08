@@ -98,10 +98,14 @@ call to what reached the server.
    Keep the upstream and Host header out of committed files. They go in
    the job's env_vars.
 
-**Sources the relay accepts.** These are every docker bridge on the node:
-docker0, Harbor's per-trial compose networks, and any other user bridge,
-such as an existing wandb_default. A container on such a bridge could reach
-the two forwarded paths.
+**Sources the relay accepts.** These are docker0, and br-* bridges that
+did not exist when the relay started. Harbor creates each trial's compose
+network after the start, so those count.
+- A bridge that existed before the start (such as wandb_default,
+  172.18/16) is never a source, even if it is recreated with the same
+  subnet.
+- The relay's stderr log names the excluded subnets.
+- A request from an excluded bridge gets a 403, which stops the run.
 
 **If the node has a firewall.** If its INPUT policy would drop traffic from
 the containers to the bridge gateway, the smoke shows it: no container

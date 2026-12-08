@@ -8,10 +8,13 @@ its compose network. It never listens on a wildcard address.
 
 What it does to each request:
 
-- refuses any source outside the docker bridges' subnets (403). The subnets
-  are read from the kernel's route table (/proc/net/route: docker0 and
-  br-* interfaces) at each request, so the compose networks Harbor makes
-  for each trial are covered as they come and go;
+- refuses any source outside docker0's subnet and the subnets of br-*
+  bridges that were not in the route table when the relay started (403).
+  The route table (/proc/net/route) is read at each request, so the
+  compose networks Harbor makes for each trial, which come after the
+  start, are covered as they come and go; a bridge that existed before
+  (another project's, such as wandb_default) is never a source, even if
+  it is recreated with the same subnet;
 - forwards only POST /v1/chat/completions and GET /v1/models (404 for
   anything else);
 - drops the client's Authorization and Host headers and sets its own: the
@@ -101,6 +104,15 @@ def read_key(path):
 def bridge_subnets(route_text):
     """The docker bridges' subnets from the text of /proc/net/route."""
     nets = []
+    for _, net in bridge_routes(route_text):
+        if net not in nets:
+            nets.append(net)
+    return nets
+
+
+def bridge_routes(route_text):
+    """(interface, subnet) for each docker bridge route in /proc/net/route's text."""
+    routes = []
     for line in route_text.splitlines()[1:]:
         cols = line.split()
         if len(cols) < 8 or not cols[0].startswith(BRIDGE_PREFIXES):
@@ -111,19 +123,34 @@ def bridge_subnets(route_text):
             net = ipaddress.IPv4Network(f"{dest}/{mask}", strict=False)
         except ValueError:
             continue
-        if net.prefixlen > 0 and net not in nets:
+        if net.prefixlen > 0:
+            routes.append((cols[0], net))
+    return routes
+
+
+def read_routes(path):
+    try:
+        with open(path) as f:
+            return bridge_routes(f.read())
+    except OSError:
+        return []
+
+
+def allowed_sources(routes, before):
+    """The source subnets: docker0's, and those of br-* bridges whose subnet
+    is not in BEFORE (the bridge subnets present when the relay started)."""
+    nets = []
+    for iface, net in routes:
+        if (iface == "docker0" or (iface.startswith("br-") and net not in before)) and net not in nets:
             nets.append(net)
     return nets
 
 
-def route_subnets(path=ROUTE_TABLE):
-    def current():
-        try:
-            with open(path) as f:
-                return bridge_subnets(f.read())
-        except OSError:
-            return []
-    return current
+def source_subnets(path=ROUTE_TABLE):
+    """A function giving the current source subnets, and the pre-existing
+    bridge subnets it excludes for good."""
+    before = {net for iface, net in read_routes(path) if iface != "docker0"}
+    return (lambda: allowed_sources(read_routes(path), before)), before
 
 
 def inside(addr, nets):
@@ -284,12 +311,13 @@ def main(argv=None):
         key = read_key(a.key_file)
     except KeyFileError as exc:
         raise SystemExit(f"relay: {exc}")
-    subnets = route_subnets(a.route_table)
-    check_listen(a.listen, subnets())
+    check_listen(a.listen, [net for _, net in read_routes(a.route_table)])
+    subnets, before = source_subnets(a.route_table)
     log = open(a.log, "a")
     server = make_server(a.listen, a.port, a.upstream, a.host_header or a.upstream, key, log, subnets)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
-    print(f"relay {a.listen}:{a.port} -> {a.upstream}", file=sys.stderr, flush=True)
+    print(f"relay {a.listen}:{a.port} -> {a.upstream}; sources: docker0 and new br-* bridges; "
+          f"never: {', '.join(sorted(str(n) for n in before)) or 'none'}", file=sys.stderr, flush=True)
     if a.ready:
         with open(a.ready, "w") as f:
             f.write(f"{a.listen}:{a.port}\n")

@@ -112,6 +112,78 @@ class PureTest(unittest.TestCase):
                 node_relay.check_listen(addr, nets)
 
 
+def route_line(iface, net):
+    """A /proc/net/route line for a directly connected subnet."""
+    n = ipaddress.ip_network(net)
+    hexle = lambda a: "%08X" % int.from_bytes(a.packed, "little")
+    return f"{iface}\t{hexle(n.network_address)}\t00000000\t0001\t0\t0\t0\t{hexle(n.netmask)}\t0\t0\t0\n"
+
+
+HEADER = ROUTES.splitlines(keepends=True)[0]
+
+
+class SourceTest(unittest.TestCase):
+    """Only docker0 and the bridges made after the relay started (the
+    trials' compose networks) are sources; pre-existing bridges never are."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "route")
+
+    def table(self, *routes):
+        with open(self.path, "w") as f:
+            f.write(HEADER + "".join(route_line(i, n) for i, n in routes))
+
+    def test_pre_existing_bridges_are_never_sources(self):
+        self.table(("eno1", "192.0.2.0/24"), ("docker0", "172.17.0.0/16"), ("br-0ld0ld0ld0ld", "172.18.0.0/16"),
+                   ("docker_gwbridge", "172.21.0.0/16"))
+        current, before = node_relay.source_subnets(self.path)
+        self.assertEqual(sorted(str(n) for n in before), ["172.18.0.0/16", "172.21.0.0/16"])
+        self.assertEqual([str(n) for n in current()], ["172.17.0.0/16"])
+        # A trial's compose network appears; the old bridge is also recreated
+        # under a new name with its old subnet.
+        self.table(("docker0", "172.17.0.0/16"), ("br-0ld0ld0ld0ld", "172.18.0.0/16"),
+                   ("br-7e57n3w7e57n", "172.19.0.0/16"), ("br-r3cr3473d000", "172.18.0.0/16"))
+        self.assertEqual([str(n) for n in current()], ["172.17.0.0/16", "172.19.0.0/16"])
+        self.assertTrue(node_relay.inside("172.19.0.2", current()))
+        self.assertFalse(node_relay.inside("172.18.0.2", current()))
+        self.assertFalse(node_relay.inside("172.21.0.2", current()))
+        # The trial ends and its network goes away.
+        self.table(("docker0", "172.17.0.0/16"), ("br-0ld0ld0ld0ld", "172.18.0.0/16"))
+        self.assertEqual([str(n) for n in current()], ["172.17.0.0/16"])
+
+    def serve(self):
+        current, _ = node_relay.source_subnets(self.path)
+        up = Upstream()
+        self.addCleanup(up.close)
+        log = tempfile.NamedTemporaryFile("w+", suffix=".jsonl", delete=False)
+        self.addCleanup(os.unlink, log.name)
+        self.addCleanup(log.close)
+        server = node_relay.make_server("127.0.0.1", 0, f"127.0.0.1:{up.port}", "s", KEY, log, current)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1], up
+
+    def test_a_source_on_a_pre_existing_bridge_gets_403(self):
+        self.table(("docker0", "172.17.0.0/16"), ("br-0ld0ld0ld0ld", "127.0.0.0/8"))
+        port, up = self.serve()
+        status, _ = request(port, "POST", "/v1/chat/completions", json.dumps(CHAT).encode())
+        self.assertEqual(status, 403)
+        self.assertEqual(up.seen, [])
+
+    def test_a_source_on_a_bridge_made_after_the_start_is_served(self):
+        self.table(("docker0", "172.17.0.0/16"))
+        port, up = self.serve()
+        status, _ = request(port, "POST", "/v1/chat/completions", json.dumps(CHAT).encode())
+        self.assertEqual(status, 403)  # no bridge for it yet
+        self.table(("docker0", "172.17.0.0/16"), ("br-7e57n3w7e57n", "127.0.0.0/8"))
+        status, _ = request(port, "POST", "/v1/chat/completions", json.dumps(CHAT).encode())
+        self.assertEqual(status, 200)
+        self.assertEqual(len(up.seen), 1)
+
+
 class KeyFileTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
