@@ -7,7 +7,7 @@ rerun. The final armcheck over all five repeats, on 80fbb51, is ok.
 Sources:
 - Eval's final report (2026-12-08);
 - the node's files, in `results/`:
-  - `results.jsonl`, `backend.jsonl`, `chunks.log`, `armcheck-all-80fbb51.json`;
+  - `results.jsonl`, `backend.jsonl`, `chunks.log.txt` (the driver's `chunks.log`), `armcheck-all-80fbb51.json`;
   - `relay.jsonl`, with every `src` replaced by `<host-lan>` or `<docker-bridge>`;
   - `report.json`, the output of `tb_node.py report`, which reads each trial's AOS ledger and kernel events.
 
