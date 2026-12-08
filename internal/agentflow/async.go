@@ -161,6 +161,13 @@ func (e *Engine) spawnAsync(ctx context.Context, spec WorkflowSpec, req RunReque
 		defer close(child.done)
 		defer cancel()
 		child.run, child.err = e.runSpawned(childCtx, spec, childReq, s, parent.PID, true, nil)
+		if child.err != nil {
+			// Closed out here when the run failed before it could record an
+			// exit, so the kernel shows how every async child ended.
+			if process, err := e.Kernel.Get(s.process.PID); err == nil && process.State != kernel.StateExited {
+				_, _ = e.exitProcess(s.process.PID, kernel.ExitStatus{Code: 1, Reason: child.err.Error(), Retryable: true})
+			}
+		}
 	}()
 	return runtime.DelegateResult{AgentID: call.AgentID, PID: s.process.PID, Status: runtime.DelegateRunning, Attached: e.attachedWord(spec, handles)}, nil
 }
@@ -189,21 +196,16 @@ func (e *Engine) awaitHandler(onChild func(AgentRun)) runtime.AwaitHandler {
 			if !c.ended() {
 				continue
 			}
-			if c.err != nil {
-				// As a synchronous spawn_agent's would be: the caller reads it.
-				return nil, c.err
+			// A child that failed is its own result, beside its siblings'.
+			run := e.collect(c, "")
+			if onChild != nil && run != nil {
+				onChild(*run)
 			}
-			if !c.collected {
-				c.collected = true
-				if onChild != nil {
-					onChild(c.run)
-				}
-				e.emitKernelTrace(c.agentID, parent.PID, AsyncResultTrace, fmt.Sprintf("from=%s pid=%s reason=%s", c.run.AgentID, c.run.PID, c.run.ExitStatus.Reason), c.run.StartEvent)
-			}
+			result := e.asyncRun(c)
 			results = append(results, runtime.DelegateResult{
-				AgentID: c.run.AgentID, PID: c.run.PID, ExitStatus: c.run.ExitStatus,
-				Summary: c.run.FinalMessage, ResultID: c.run.ResultID, CheckpointID: c.run.CheckpointID,
-				Status: c.run.Status, Question: c.run.Question,
+				AgentID: result.AgentID, PID: result.PID, ExitStatus: result.ExitStatus,
+				Summary: result.FinalMessage, ResultID: result.ResultID, CheckpointID: result.CheckpointID,
+				Status: result.Status, Question: result.Question,
 			})
 		}
 		return results, nil
@@ -234,7 +236,9 @@ func waitFor(ctx context.Context, children []*asyncChild, any bool) error {
 }
 
 // reapAsync cancels the async children of parents that are still running,
-// waits for every one of them, and returns the runs not yet handed over.
+// waits for every one of them, and returns the runs not yet handed over:
+// a failed or cancelled one too, with its error, so the run's summary
+// shows it.
 func (e *Engine) reapAsync(parents ...string) []AgentRun {
 	pool := e.pool
 	if pool == nil {
@@ -249,13 +253,39 @@ func (e *Engine) reapAsync(parents ...string) []AgentRun {
 	var runs []AgentRun
 	for _, c := range children {
 		<-c.done
-		if c.collected {
-			continue
-		}
-		c.collected = true
-		if c.err == nil {
-			runs = append(runs, c.run)
+		if run := e.collect(c, " unawaited=true"); run != nil {
+			runs = append(runs, *run)
 		}
 	}
 	return runs
+}
+
+// asyncRun is an ended child's run: its own, or, where the engine ended it
+// with an error, one built from the kernel's record of its exit.
+func (e *Engine) asyncRun(c *asyncChild) AgentRun {
+	if c.err == nil {
+		return c.run
+	}
+	run := AgentRun{AgentID: c.agentID, PID: c.pid, ParentPID: c.parent, Error: c.err.Error(),
+		ExitStatus: kernel.ExitStatus{Code: 1, Reason: c.err.Error(), Retryable: true}}
+	if process, err := e.Kernel.Get(c.pid); err == nil && process.ExitStatus != nil {
+		run.ExitStatus = *process.ExitStatus
+	}
+	return run
+}
+
+// collect hands an ended child's run over once, on its parent's goroutine,
+// and traces it; nil means it was handed over before.
+func (e *Engine) collect(c *asyncChild, note string) *AgentRun {
+	if c.collected {
+		return nil
+	}
+	c.collected = true
+	run := e.asyncRun(c)
+	detail := fmt.Sprintf("from=%s pid=%s code=%d reason=%s", run.AgentID, run.PID, run.ExitStatus.Code, run.ExitStatus.Reason)
+	if run.Error != "" {
+		detail += " error=" + run.Error
+	}
+	e.emitKernelTrace(c.agentID, c.parent, AsyncResultTrace, detail+note, run.StartEvent)
+	return &run
 }

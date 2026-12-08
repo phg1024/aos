@@ -95,6 +95,10 @@ type AgentRun struct {
 	// Question what it asked; empty for one that exited.
 	Status   string `json:"status,omitempty"`
 	Question string `json:"question,omitempty"`
+	// Error is why an async child's run failed or was cancelled, where the
+	// engine ended it with an error instead of an exit of the agent's own;
+	// ExitStatus is then what the kernel recorded for it.
+	Error string `json:"error,omitempty"`
 	// StartEvent is the kernel event that started this run of the agent:
 	// its spawn, or the resume of a parked process. It is not stored.
 	StartEvent string `json:"-"`

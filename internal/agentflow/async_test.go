@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -299,6 +300,93 @@ func TestAsyncChildCancelledWithItsSpawner(t *testing.T) {
 	child, _ := h.k.Get(pids[0])
 	if child.State != kernel.StateExited || child.ExitStatus.Code != 130 {
 		t.Fatalf("child %s %+v", child.State, child.ExitStatus)
+	}
+	// The cancelled worker is in the run's summary and traced, not dropped.
+	runs := summary.AgentRuns[0].Children
+	if len(runs) != 1 || runs[0].PID != pids[0] || runs[0].ExitStatus.Code != 130 || runs[0].Error == "" {
+		t.Fatalf("summary children %+v", runs)
+	}
+	traced := h.traced(agentflow.AsyncResultTrace)
+	if len(traced) != 1 || !strings.Contains(traced[0].Detail, "code=130") || !strings.Contains(traced[0].Detail, "unawaited=true") {
+		t.Fatalf("traces %+v", traced)
+	}
+}
+
+// failNth fails the nth backend made for agent.
+type failNth struct {
+	scriptFactory
+	agent string
+	n     int
+	mu    sync.Mutex
+	made  int
+}
+
+func (f *failNth) BackendFor(agent agentflow.AgentSpec, spec agentflow.WorkflowSpec) (runtime.Backend, error) {
+	if agent.ID == f.agent {
+		f.mu.Lock()
+		f.made++
+		made := f.made
+		f.mu.Unlock()
+		if made == f.n {
+			return nil, fmt.Errorf("backend down for %s", agent.ID)
+		}
+	}
+	return f.scriptFactory.BackendFor(agent, spec)
+}
+
+// A child that fails is returned as its own result, beside its siblings:
+// one await gets all three, and each is collected exactly once.
+func TestAwaitReturnsAFailedChildBesideItsSiblings(t *testing.T) {
+	var h *asyncHarness
+	h = newAsyncHarness(t, scriptFactory{
+		"supervisor": func(_ context.Context, p kernel.Process, step int) (runtime.GenerateAction, error) {
+			switch {
+			case step < 3:
+				return asyncTool("spawn_agent", map[string]string{"agent_id": "worker", "goal": "part", "async": "true"}), nil
+			case step == 3:
+				return asyncTool(agentflow.AwaitAgentsTool, map[string]string{"pids": strings.Join(h.children(t, p.PID), ",")}), nil
+			case step == 4: // asking again returns them again, and collects nothing twice
+				return asyncTool(agentflow.AwaitAgentsTool, map[string]string{"pids": strings.Join(h.children(t, p.PID), ",")}), nil
+			}
+			return asyncExit(0, "ok"), nil
+		},
+		"worker": func(_ context.Context, p kernel.Process, _ int) (runtime.GenerateAction, error) {
+			return asyncExit(0, "done"), nil
+		},
+	})
+	// The second worker's backend cannot be made: the engine ends that run
+	// with an error, not the agent with an exit of its own.
+	h.engine.Factory = &failNth{scriptFactory: h.engine.Factory.(scriptFactory), agent: "worker", n: 2}
+	summary := h.run(t, asyncSpec(3))
+	if summary.ExitStatus.Code != 0 {
+		t.Fatalf("exit %+v", summary.ExitStatus)
+	}
+	pids := h.children(t, summary.EntryPID)
+	awaited := awaitedPIDs(t, h.traced("tool_result"))
+	if len(awaited) != 2 || !slices.Equal(awaited[0], pids) || !slices.Equal(awaited[1], pids) {
+		t.Fatalf("awaited %v, want all of %v twice", awaited, pids)
+	}
+	if errs := h.traced("tool_error"); len(errs) != 0 {
+		t.Fatalf("tool errors %+v", errs)
+	}
+	runs := summary.AgentRuns[0].Children
+	if len(runs) != 3 {
+		t.Fatalf("supervisor's run has %d children", len(runs))
+	}
+	for _, run := range runs {
+		failed := run.PID == pids[1]
+		if failed != (run.Error != "") || failed != (run.ExitStatus.Code != 0) {
+			t.Errorf("%s: code %d error %q", run.PID, run.ExitStatus.Code, run.Error)
+		}
+		if failed && !strings.Contains(run.Error, "backend down for worker") {
+			t.Errorf("error %q", run.Error)
+		}
+		if child, _ := h.k.Get(run.PID); child.State != kernel.StateExited || child.ExitStatus.Code != run.ExitStatus.Code {
+			t.Errorf("%s: kernel %s %+v", run.PID, child.State, child.ExitStatus)
+		}
+	}
+	if n := len(h.traced(agentflow.AsyncResultTrace)); n != 3 {
+		t.Errorf("%d async_result traces, want 3", n)
 	}
 }
 

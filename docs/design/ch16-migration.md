@@ -492,10 +492,13 @@ HTML phase report.
 - **Wait.** `await_agents{pids, mode: all|any}` is a runtime tool an agent must be granted. It blocks until all
   of the named children have ended, or at least one. It returns, in the order named, each ended child's code,
   reason, summary and result_id, plus the pids still running. It refuses a pid that is not the caller's async
-  child. A child's runtime error comes back as the error, as a synchronous `spawn_agent`'s does.
+  child. A child whose run the engine ended with an error (not an exit of the agent's own) is its own result:
+  the kernel's exit for it, beside its siblings' results; the engine records that exit if the run failed
+  before it could. (Changed after review: the first build returned the error for the whole call.)
 - **Lifetime.** An async child lives no longer than its spawner's session. When that session ends, the
   children it did not wait for are cancelled (exit 130), collected, and only then are its other children
-  closed.
+  closed. A collected child that failed or was cancelled stays in its parent's run (`children`, with
+  `error`) and is traced as `async_result`, so the run's summary and the F trials' fault check see it.
 - **Shared state.** The kernel, artifact, lease and bus stores were already safe for concurrent use. What is
   new is the run's pool of async children (one mutex) and the trace, which is serialized while a pool exists.
   A child's run is handed to its parent's record only on the parent's goroutine.

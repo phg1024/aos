@@ -58,4 +58,12 @@ Out-of-range values are refused.</td><td class=ok>ok</td></tr>
 <p>About 1,000 lines including tests: engine and pool 340, runtime tool 145, profiler 30, async tests 400, plus the profile test. Design §4 estimated about 600, and most of the difference is tests.</p>
 <h2>Next</h2>
 <p>G3–G7: worker copies, spawn-time write grants with leases, patch artifacts, and the deterministic <code>integrate</code>/<code>verify</code> tools with accepted-once.</p>
+
+<h2>Review fixes (2026-12-08)</h2>
+<ul>
+<li><b>A failed child no longer hides its siblings' results.</b> When the engine ends an async child's run with an error rather than an exit of the agent's own, <code>await_agents</code> returns that child as its own result: the kernel's exit for it, with an <code>error</code>. Every other ended child is returned beside it. If the run failed before recording an exit, the engine records one. <code>TestAwaitReturnsAFailedChildBesideItsSiblings</code> covers it: the second of three workers has a backend that cannot be made, one await returns all three, a second await returns them again, and each is collected and traced exactly once.</li>
+<li><b>Failed and cancelled children are no longer dropped at reap.</b> A child the spawner never awaited stays in the spawner's run with its exit and <code>error</code>, so it appears in the workflow summary. It is also traced as <code>async_result … unawaited=true</code>. <code>TestAsyncChildCancelledWithItsSpawner</code> now checks both.</li>
+<li>All async tests pass with <code>-race -count=5</code>. The agentflow, cmd/aos and profile packages pass.</li>
+<li>Until G8 lands, no counted or smoke run uses <code>max_parallel</code>, because seconds still chain to the root's account.</li>
+</ul>
 </body></html>
