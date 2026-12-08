@@ -212,10 +212,14 @@ type Session struct {
 	// is where the current turn's steps began (an interactive turn starts
 	// a fresh step allowance; nothing else does), Extended what an
 	// operator added, and BudgetWarned which final warnings were given.
-	Usage        Usage     `json:"usage,omitzero"`
-	StepBase     int       `json:"step_base,omitempty"`
-	Extended     Extension `json:"extended,omitzero"`
-	BudgetWarned []string  `json:"budget_warned,omitempty"`
+	Usage Usage `json:"usage,omitzero"`
+	// PromptUsage is the last answered call's prompt as its server counted
+	// it, under a token policy (CompactionPolicy.MaxPromptTokens): the
+	// basis of the next step's prompt estimate.
+	PromptUsage  *PromptUsage `json:"prompt_usage,omitempty"`
+	StepBase     int          `json:"step_base,omitempty"`
+	Extended     Extension    `json:"extended,omitzero"`
+	BudgetWarned []string     `json:"budget_warned,omitempty"`
 }
 
 // UnshownMail is a message a session holds and no model has been shown. Segment
@@ -400,6 +404,14 @@ type AgentRuntime struct {
 // until at most KeepMessages (zero: no limit) and TargetChars remain. The
 // gap between MaxChars and TargetChars is the hysteresis: the next
 // compaction is that much new history away.
+//
+// With MaxPromptTokens set (a known context window), the trigger and the
+// target are the whole prompt's tokens instead: each step estimates them
+// from the server's count for the last answered call (stepCompaction) and
+// turns them into this step's MaxChars and TargetChars of history. The
+// static MaxChars then serves only Validate, the mail batch and the TUI's
+// notice. Such a policy also compacts once and retries a call the server
+// refused as over its context window.
 type CompactionPolicy struct {
 	MaxMessages  int
 	MaxChars     int
@@ -409,6 +421,13 @@ type CompactionPolicy struct {
 	// Handoff gives the agent one step, after a notice, to update its
 	// working memory before history is archived.
 	Handoff bool
+	// MaxPromptTokens is the prompt size, in tokens, that triggers
+	// compaction: the context window times the compaction ratio. Zero
+	// keeps the character trigger alone, as before it existed.
+	MaxPromptTokens int
+	// TargetPromptTokens is what compaction cuts the prompt down to;
+	// zero is MaxPromptTokens / 2.
+	TargetPromptTokens int
 }
 
 // EstimatedCharsPerToken is a conservative chars-per-token ratio for the
@@ -426,12 +445,16 @@ func DefaultCompactionPolicy() CompactionPolicy {
 	}
 }
 
-// ContextCompactionPolicy compacts once history reaches ratio of a context
-// window of windowTokens tokens, down to half of that, by size alone.
+// ContextCompactionPolicy compacts once the prompt reaches ratio of a
+// context window of windowTokens tokens, down to half of that, by size
+// alone. The prompt is counted in tokens (MaxPromptTokens); MaxChars is
+// the same trigger at EstimatedCharsPerToken, which Validate, the mail
+// batch and the TUI read.
 func ContextCompactionPolicy(windowTokens int, ratio float64) CompactionPolicy {
 	return CompactionPolicy{
-		MaxChars: int(float64(windowTokens)*ratio) * EstimatedCharsPerToken,
-		Handoff:  true,
+		MaxChars:        int(float64(windowTokens)*ratio) * EstimatedCharsPerToken,
+		Handoff:         true,
+		MaxPromptTokens: int(float64(windowTokens) * ratio),
 	}
 }
 
@@ -455,6 +478,9 @@ func (p CompactionPolicy) targetChars() int {
 // TargetChars, history can cross MaxChars again a step after compacting.
 // maxOutputChars is the largest output a single tool call returns.
 func (p CompactionPolicy) Validate(maxOutputChars int) error {
+	if p.MaxPromptTokens > 0 && p.targetPromptTokens() >= p.MaxPromptTokens {
+		return fmt.Errorf("compaction target of %d prompt tokens must be below its trigger of %d", p.targetPromptTokens(), p.MaxPromptTokens)
+	}
 	if p.MaxChars <= 0 {
 		return nil
 	}
@@ -488,7 +514,17 @@ func (p CompactionPolicy) Effective() CompactionPolicy {
 		p = DefaultCompactionPolicy()
 	}
 	p.TargetChars = p.targetChars()
+	if p.MaxPromptTokens > 0 {
+		p.TargetPromptTokens = p.targetPromptTokens()
+	}
 	return p
+}
+
+func (p CompactionPolicy) targetPromptTokens() int {
+	if p.TargetPromptTokens > 0 {
+		return p.TargetPromptTokens
+	}
+	return p.MaxPromptTokens / 2
 }
 
 func (r *AgentRuntime) compactionPolicy() CompactionPolicy {
@@ -973,10 +1009,15 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			session.Messages = append(session.Messages, waitingNotes(session, waiting)...)
 		}
 		archived := len(session.MemoryRefs)
+		var compaction stepCompaction
+		compaction, err = r.stepCompaction(process, session, 0)
+		if err != nil {
+			return RunResult{}, err
+		}
 		if options.HandoffOnly && step == 0 && session.HandoffSeq == 0 {
-			session, err = r.beginHandoff(process, numberMessages(session))
+			session, err = r.beginHandoff(process, numberMessages(session), compaction)
 		} else {
-			session, err = r.compactSessionMemory(process, session, latest(), false)
+			session, err = r.compactSessionMemory(process, session, latest(), false, compaction)
 		}
 		if err != nil {
 			return RunResult{}, err
@@ -987,14 +1028,6 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 		session, err = r.indexMemoryRefs(pid, session)
 		if err != nil {
 			return RunResult{}, err
-		}
-		var snapshot *WorkingMemory
-		if session.MemorySnapshot != "" {
-			memory, err := r.readWorkingMemory(session.MemorySnapshot)
-			if err != nil {
-				return RunResult{}, err
-			}
-			snapshot = &memory
 		}
 
 		// Check the token budget before the call, and hand the driver what is
@@ -1014,13 +1047,16 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 				info.TokensLeft = int(tokens.Left)
 			}
 		}
-		request := GenerateRequest{
-			Process:       process,
-			History:       append([]Message(nil), session.Messages...),
-			MemoryRefs:    append([]MemoryRef(nil), session.MemoryRefs...),
-			WorkingMemory: snapshot,
+		var request GenerateRequest
+		request, err = r.generateRequest(process, session)
+		if err != nil {
+			return RunResult{}, err
 		}
-		if sizer, ok := r.Backend.(HeaderSizer); ok && !r.Recall.NoAgentIndex {
+		logHeader := func() error {
+			sizer, ok := r.Backend.(HeaderSizer)
+			if !ok || r.Recall.NoAgentIndex {
+				return nil
+			}
 			// The header only changes at compaction, so it is logged when
 			// it does, and at a run's first call.
 			data := map[string]string{}
@@ -1029,22 +1065,32 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			}
 			if !maps.Equal(data, headerLogged) {
 				if _, err := r.Kernel.RecordEvent(pid, "memory.header", data); err != nil {
-					return RunResult{}, err
+					return err
 				}
 				headerLogged = data
 			}
+			return nil
+		}
+		if err := logHeader(); err != nil {
+			return RunResult{}, err
 		}
 		// A failed call is retried within the step, after a growing wait:
 		// an endpoint outage is not the agent's doing and must not spend
 		// its steps. A failure its driver says will not change (a 404, a
-		// bad key, a refusal) is not retried (BackendError).
+		// bad key, a refusal) is not retried (BackendError), except once,
+		// after a forced compaction, a prompt over the context window.
 		retry := r.BackendRetry.withDefaults()
 		var result GenerateResult
+		var meter *TokenMeter
 		attempts := 0
 		retryable := true
+		// forced marks the step's one forced compaction, retried that it
+		// archived something and the call went out again.
+		forced, retried := false, false
+	call:
 		for {
 			attempts++
-			meter := &TokenMeter{}
+			meter = &TokenMeter{}
 			info.Meter = meter
 			result, err = r.Backend.Generate(WithCallInfo(ctx, info), request)
 			account.AddTokens(meter.Total())
@@ -1061,6 +1107,31 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 				retryable, retryAfter = retryBackendError(err)
 			}
 			if err == nil || retry.Attempts < 0 || attempts >= retry.Attempts || !retryable {
+				if err != nil && !retryable && !forced && retry.Attempts >= 0 && r.compactionPolicy().MaxPromptTokens > 0 && overContextWindow(err) {
+					// The prompt did not fit: archive history now and send
+					// the smaller prompt once (forceCompaction). A prompt
+					// that still does not fit fails as any refusal does.
+					forced = true
+					next, compacted, forceErr := r.forceCompaction(process, session, latest(), err)
+					if forceErr != nil {
+						return RunResult{}, forceErr
+					}
+					session = next
+					if compacted {
+						retried = true
+						if session, err = r.indexMemoryRefs(pid, session); err != nil {
+							return RunResult{}, err
+						}
+						if request, err = r.generateRequest(process, session); err != nil {
+							return RunResult{}, err
+						}
+						if err := logHeader(); err != nil {
+							return RunResult{}, err
+						}
+						attempts = 0
+						continue call
+					}
+				}
 				break
 			}
 			delay := retry.delay(attempts)
@@ -1088,6 +1159,9 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 		}
 		if err == nil {
 			session.MailboxUnshown = markShown(session.MailboxUnshown)
+			if prompt := meter.Prompt(); prompt > 0 && r.compactionPolicy().MaxPromptTokens > 0 {
+				session.PromptUsage = &PromptUsage{Tokens: prompt, Bytes: r.promptBytes(request)}
+			}
 		}
 		if err != nil && retry.Attempts >= 0 && !retryable {
 			// The driver says the same request fails the same way: a wrong
@@ -1095,6 +1169,9 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			// over the context window, a refusal. Another step cannot fix it,
 			// and waiting does not either. Exit retryable with a checkpoint,
 			// so the operator can fix the cause and recover the run.
+			if retried {
+				return budgetExit(fmt.Sprintf("model endpoint refused the call again after a forced compaction, not retried: %v", err))
+			}
 			return budgetExit(fmt.Sprintf("model endpoint refused the call, not retried: %v", err))
 		}
 		if err != nil && retry.Attempts >= 0 {
@@ -1128,7 +1205,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			// A later handoff step that does something else is compacted
 			// before its action runs, so its output lands on the
 			// compacted history rather than overrunning the trigger.
-			if session, err = r.compactSessionMemory(process, session, latest(), true); err != nil {
+			if session, err = r.compactSessionMemory(process, session, latest(), true, compaction); err != nil {
 				return RunResult{}, err
 			}
 			if options.HandoffOnly {
@@ -1891,9 +1968,15 @@ func loopSensitiveTool(name string) bool {
 // never past the latest turn. If the latest turn alone is over the target,
 // it is kept anyway and the memory.compacted event says oversized. now
 // compacts a pending handoff at once, without giving it another step.
-func (r *AgentRuntime) compactSessionMemory(process kernel.Process, session Session, parents []string, now bool) (Session, error) {
+//
+// step is the policy this step applies (stepCompaction). A forced step
+// (a call the server refused as over its context window) archives at
+// once, with no handoff step, since that step would need the very prompt
+// the server refused; a pending handoff is cut at least as deep as the
+// policy's target asks.
+func (r *AgentRuntime) compactSessionMemory(process kernel.Process, session Session, parents []string, now bool, step stepCompaction) (Session, error) {
 	session = numberMessages(session)
-	policy := r.compactionPolicy()
+	policy := step.policy
 	handoff := session.HandoffSeq != 0
 	if !handoff && !policy.ShouldCompact(session.Messages) {
 		return session, nil
@@ -1903,15 +1986,18 @@ func (r *AgentRuntime) compactSessionMemory(process kernel.Process, session Sess
 		session = endHandoff(session)
 		return session, nil
 	}
-	if policy.Handoff && !handoff {
+	if policy.Handoff && !handoff && !step.forced {
 		// Compact at the next model call, whatever this step does; an exit
 		// ends the run with its history whole.
-		return r.beginHandoff(process, session)
+		return r.beginHandoff(process, session, step)
 	}
 	end := "other_action"
+	if step.forced {
+		end = "forced"
+	}
 	if handoff && !now {
 		var wait, renotice bool
-		wait, renotice, end = r.handoffContinues(&session)
+		wait, renotice, end = r.handoffContinues(&session, policy)
 		if renotice {
 			session.Messages = append(session.Messages, runtimeNote("notice", framing.RuntimeNotice, r.renotice(session)))
 			session = numberMessages(session)
@@ -1927,7 +2013,9 @@ func (r *AgentRuntime) compactSessionMemory(process kernel.Process, session Sess
 		// Archive exactly what the notice named, which the agent indexed,
 		// not what the history has grown to since.
 		if i := slices.IndexFunc(session.Messages, func(m Message) bool { return m.Seq == session.HandoffSeq }); i >= 0 {
-			cut = i + 1
+			if !step.forced || i+1 > cut {
+				cut = i + 1
+			}
 			oversized = policy.MaxChars > 0 && historyChars(session.Messages[cut:]) > policy.targetChars()
 		}
 	}
@@ -1984,6 +2072,7 @@ func (r *AgentRuntime) compactSessionMemory(process kernel.Process, session Sess
 	if refused != "" {
 		data["not_adopted"] = refused
 	}
+	step.describe(data)
 	if handoff {
 		data["handoff_through"] = strconv.Itoa(session.HandoffSeq)
 		data["handoff_updates"] = strconv.Itoa(session.HandoffUpdates)
@@ -2020,8 +2109,8 @@ var ErrNothingToArchive = errors.New("nothing to archive: the history has no ear
 
 // beginHandoff gives the handoff notice for what compaction would archive
 // now: from the first live message through the last one before the cut.
-func (r *AgentRuntime) beginHandoff(process kernel.Process, session Session) (Session, error) {
-	cut, _ := compactionCut(session.Messages, r.compactionPolicy())
+func (r *AgentRuntime) beginHandoff(process kernel.Process, session Session, step stepCompaction) (Session, error) {
+	cut, _ := compactionCut(session.Messages, step.policy)
 	if cut == 0 {
 		return Session{}, ErrNothingToArchive
 	}
@@ -2035,7 +2124,9 @@ func (r *AgentRuntime) beginHandoff(process kernel.Process, session Session) (Se
 	session = numberMessages(session)
 	session = endHandoff(session)
 	session.HandoffSeq = through
-	if _, err := r.Kernel.RecordEvent(process.PID, "memory.handoff", map[string]string{"through_seq": strconv.Itoa(through)}); err != nil {
+	data := map[string]string{"through_seq": strconv.Itoa(through)}
+	step.describe(data)
+	if _, err := r.Kernel.RecordEvent(process.PID, "memory.handoff", data); err != nil {
 		return Session{}, err
 	}
 	if !r.Recall.NoAgentIndex {
@@ -2067,7 +2158,7 @@ const maxHandoffExtraChars = 16 * 1024
 // step sees the history the refused step saw plus the refused call and its
 // bounded report. Every path compacts within maxHandoffSteps+1. end says
 // why a handoff that does not wait ends.
-func (r *AgentRuntime) handoffContinues(session *Session) (wait, renotice bool, end string) {
+func (r *AgentRuntime) handoffContinues(session *Session, policy CompactionPolicy) (wait, renotice bool, end string) {
 	wrote, refused := session.HandoffWrote, session.HandoffRefused
 	session.HandoffWrote, session.HandoffRefused = false, false
 	session.HandoffSteps++
@@ -2075,7 +2166,6 @@ func (r *AgentRuntime) handoffContinues(session *Session) (wait, renotice bool, 
 		session.HandoffRetried = true
 		return true, false, ""
 	}
-	policy := r.compactionPolicy()
 	if session.HandoffSteps >= maxHandoffSteps {
 		return false, false, "step_limit"
 	}

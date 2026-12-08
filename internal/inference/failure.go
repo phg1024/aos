@@ -52,6 +52,10 @@ func (e *ChatError) Temporary() bool { return temporaryFailure(e.StatusCode, e.T
 // RetryWait is the wait the server asked for.
 func (e *ChatError) RetryWait() time.Duration { return e.RetryAfter }
 
+// OverContextWindow reports whether the server refused the prompt as over
+// the model's context window (runtime.ContextOverflow).
+func (e *ChatError) OverContextWindow() bool { return overContextWindow(e.Type, e.Message) }
+
 // temporaryFailure is the one rule both drivers use: a timeout (408), a
 // conflict (409), a rate limit (429) and a server error or overload (5xx,
 // 529 included) may pass, and so may an error event inside a stream unless
@@ -201,6 +205,10 @@ func (e *RecordedError) Error() string { return e.Text }
 
 // Temporary is the recorded decision.
 func (e *RecordedError) Temporary() bool { return !e.Final }
+
+// OverContextWindow reads the recorded text as the live error was read, so
+// a replay forces the compaction the run forced.
+func (e *RecordedError) OverContextWindow() bool { return overContextWindow(e.Type, e.Text) }
 
 // RetryWait is the recorded wait.
 func (e *RecordedError) RetryWait() time.Duration { return e.Wait }

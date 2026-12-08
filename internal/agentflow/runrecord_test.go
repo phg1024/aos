@@ -33,6 +33,7 @@ func TestRunStartedRecordsEffectiveSettings(t *testing.T) {
 	want = map[string]string{
 		"budget_time": "strict", "budget_seconds": "879", "budget_tokens": "5000",
 		"compaction_source": "configured", "compact_max_chars": "629145", "compact_target_chars": "314572", "compact_handoff": "true", "compact_max_messages": "0",
+		"compact_max_prompt_tokens": "209715", "compact_target_prompt_tokens": "104857",
 		"retry_source": "configured", "retry_attempts": "3", "retry_base": "1s", "retry_max": "2m0s",
 	}
 	for name, value := range want {
@@ -63,5 +64,22 @@ func TestRunStartedRecordsEffectiveSettings(t *testing.T) {
 	}
 	if settings, _ := ParseRunStarted(configured); settings.BackendRetry != (runtime.BackendRetryPolicy{Attempts: 3, Base: time.Second, Max: 2 * time.Minute}) {
 		t.Errorf("configured retry = %+v", settings.BackendRetry)
+	}
+	// The token policy reads back; a record from before it, or with a
+	// character policy, has no token fields and replays by characters.
+	if settings, _ := ParseRunStarted(configured); settings.Compaction.MaxPromptTokens != 209715 || settings.Compaction.TargetPromptTokens != 104857 {
+		t.Errorf("configured compaction = %+v", settings.Compaction)
+	}
+	if _, ok := defaults["compact_max_prompt_tokens"]; ok {
+		t.Error("a character policy recorded a token trigger")
+	}
+	before := map[string]string{}
+	for key, value := range configured {
+		before[key] = value
+	}
+	delete(before, "compact_max_prompt_tokens")
+	delete(before, "compact_target_prompt_tokens")
+	if settings, err := ParseRunStarted(before); err != nil || settings.Compaction.MaxPromptTokens != 0 || settings.Compaction.MaxChars != 629145 {
+		t.Errorf("a record from before the token trigger: %+v, %v", settings.Compaction, err)
 	}
 }

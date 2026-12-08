@@ -511,6 +511,20 @@ func (b *countingBackend) HeaderSizes(request runtime.GenerateRequest) map[strin
 	return map[string]int{}
 }
 
+// PromptBytes passes the wrapped backend's prompt size on, so a token
+// compaction policy counts the whole prompt as it would without the
+// wrapper.
+func (b *countingBackend) PromptBytes(request runtime.GenerateRequest) int {
+	if sizer, ok := b.Backend.(runtime.PromptSizer); ok {
+		return sizer.PromptBytes(request)
+	}
+	total := 0
+	for _, message := range request.History {
+		total += len(message.Role) + len(message.Content)
+	}
+	return total
+}
+
 // probeRuntime is the backend and runtime one probe process runs with:
 // the aids cfg turns on, set on both, and its retry policy.
 func probeRuntime(cfg Config, k *kernel.Kernel, store *artifact.Store, agent agentflow.AgentSpec, loaded []skills.Document) (*countingBackend, *runtime.AgentRuntime) {

@@ -188,11 +188,20 @@ func AccountFrom(ctx context.Context) *Account {
 }
 
 // TokenMeter collects the tokens a model call (and its repairs) used, as
-// the backend reports them.
-type TokenMeter struct{ total atomic.Int64 }
+// the backend reports them, and the prompt tokens of the call itself (not
+// a repair's), which a token compaction policy estimates the next prompt
+// from.
+type TokenMeter struct{ total, prompt atomic.Int64 }
 
 func (m *TokenMeter) Add(tokens int) { m.total.Add(int64(tokens)) }
 func (m *TokenMeter) Total() int     { return int(m.total.Load()) }
+
+// SetPrompt records the prompt tokens the server counted for the call.
+func (m *TokenMeter) SetPrompt(tokens int) { m.prompt.Store(int64(tokens)) }
+
+// Prompt is the call's prompt tokens as the server counted them; zero if
+// it reported none.
+func (m *TokenMeter) Prompt() int { return int(m.prompt.Load()) }
 
 // budgetNotes is what the agent is told about its budgets this step: the
 // time and tokens left, the steps left once few are, and once per budget

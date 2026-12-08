@@ -1462,11 +1462,21 @@ func TestAFailedCallDoesNotGrowTheRequest(t *testing.T) {
 	})
 }
 
+// charPolicy is ContextCompactionPolicy with the character trigger alone, as
+// it was before the token trigger (MaxPromptTokens): the cases that use it are
+// about a request between that trigger and a real window, which a token
+// trigger, counting at ConservativeBytesPerToken, compacts before it is sent.
+func charPolicy(windowTokens int, ratio float64) runtime.CompactionPolicy {
+	policy := runtime.ContextCompactionPolicy(windowTokens, ratio)
+	policy.MaxPromptTokens = 0
+	return policy
+}
+
 // A call that fails on the request's size, above the compaction trigger: the next
 // attempts compact, and the process gets out and drains. Compaction is what shrinks
 // a request, and it runs in the step before the call, so it needs the trigger crossed.
 func TestACallFailingOnSizeGetsOut(t *testing.T) {
-	policy := runtime.ContextCompactionPolicy(58100, 0.8)
+	policy := charPolicy(58100, 0.8)
 	window := policy.MaxChars + 2000
 	s := openMailState(t, t.TempDir())
 	receiver, sender := s.spawn(t, "receiver"), s.spawn(t, "sender")
@@ -1774,14 +1784,14 @@ func TestAChangedPolicyGetsOut(t *testing.T) {
 	t.Run("a lower trigger, above the floor", func(t *testing.T) {
 		const limit = 160000
 		s := openMailState(t, t.TempDir())
-		_, result := start(t, s, runtime.ContextCompactionPolicy(100000, 0.8), limit)
+		_, result := start(t, s, charPolicy(100000, 0.8), limit)
 		// The old trigger, 240,000, is over the real limit, and does not get out.
-		if again, recovers, failed, _ := recoverUnder(t, s, runtime.ContextCompactionPolicy(100000, 0.8), limit, 3, result); recovers != 3 || failed != 3 {
+		if again, recovers, failed, _ := recoverUnder(t, s, charPolicy(100000, 0.8), limit, 3, result); recovers != 3 || failed != 3 {
 			t.Fatalf("under the old policy: %d Recovers, %d failed, %+v", recovers, failed, again.ExitStatus)
 		} else {
 			result = again
 		}
-		lowered := runtime.ContextCompactionPolicy(58100, 0.8)
+		lowered := charPolicy(58100, 0.8)
 		if err := lowered.Validate(tools.MaxToolResultBytes); err != nil {
 			t.Fatal(err)
 		}
@@ -1798,7 +1808,7 @@ func TestAChangedPolicyGetsOut(t *testing.T) {
 	t.Run("the window unset, below the floor", func(t *testing.T) {
 		const limit = 100000
 		s := openMailState(t, t.TempDir())
-		receiver, result := start(t, s, runtime.ContextCompactionPolicy(58100, 0.8), limit)
+		receiver, result := start(t, s, charPolicy(58100, 0.8), limit)
 		before := len(s.pendingFor(t, receiver.PID))
 		result, recovers, failed, largest := recoverUnder(t, s, runtime.CompactionPolicy{}, limit, 30, result)
 		if failed != 0 || recovers != 1 || largest > limit {
@@ -1814,7 +1824,7 @@ func TestAChangedPolicyGetsOut(t *testing.T) {
 		t.Logf("1 Recover, none failed, largest request %d, limit %d; %d of %d left at exit %q", largest, limit, left, before, result.ExitStatus.Reason)
 	})
 	t.Run("the floor", func(t *testing.T) {
-		for _, policy := range []runtime.CompactionPolicy{runtime.ContextCompactionPolicy(40000, 0.8), runtime.ContextCompactionPolicy(58100, 0.5)} {
+		for _, policy := range []runtime.CompactionPolicy{charPolicy(40000, 0.8), charPolicy(58100, 0.5)} {
 			if err := policy.Validate(tools.MaxToolResultBytes); err == nil {
 				t.Errorf("a trigger of %d chars should be refused", policy.MaxChars)
 			}

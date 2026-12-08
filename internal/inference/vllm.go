@@ -291,6 +291,9 @@ func (b *VLLMBackend) complete(ctx context.Context, messages []chatMessage) (str
 	b.recordOutcome(pending, payload.Model, usage, started, reply, err)
 	if info.Meter != nil && usage != nil {
 		info.Meter.Add(usage.PromptTokens + usage.CompletionTokens)
+		if !info.Repair {
+			info.Meter.SetPrompt(usage.PromptTokens)
+		}
 	}
 	if err == nil && usage != nil {
 		b.prompts.observe(info.PID, payload.Messages, usage.PromptTokens)

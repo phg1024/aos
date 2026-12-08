@@ -240,6 +240,20 @@ func (b PromptBackend) HeaderSizes(request runtime.GenerateRequest) map[string]i
 	return sizes
 }
 
+// PromptBytes is the size of the whole prompt Generate sends for request:
+// the system prompt (which describes the tools), the task header and the
+// history, as the completer gets them (runtime.PromptSizer).
+func (b PromptBackend) PromptBytes(request runtime.GenerateRequest) int {
+	if _, ok := b.Completer.(MessagesCompleter); ok {
+		size := 0
+		for _, message := range b.PromptMessages(request) {
+			size += len(message.Role) + len(message.Content)
+		}
+		return size
+	}
+	return len(b.systemPrompt()) + len(b.userPrompt(request))
+}
+
 // boolInt is 1 for true, for the header-size trace.
 func boolInt(b bool) int {
 	if b {

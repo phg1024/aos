@@ -340,6 +340,9 @@ func (b *AnthropicBackend) complete(ctx context.Context, messages []chatMessage)
 	b.calls.outcome(pending, b.baseURL, model, reply.usage, time.Since(started), reply.timing.since(started), reply.text, reply.reasoning, err)
 	if info.Meter != nil && reply.counted {
 		info.Meter.Add(reply.usage.prompt + reply.usage.completion)
+		if !info.Repair {
+			info.Meter.SetPrompt(reply.usage.prompt)
+		}
 	}
 	if reply.counted {
 		b.prompts.observe(info.PID, wire, reply.usage.prompt)
@@ -438,6 +441,10 @@ func (e *AnthropicError) Temporary() bool { return temporaryFailure(e.StatusCode
 
 // RetryWait is the wait the server asked for.
 func (e *AnthropicError) RetryWait() time.Duration { return e.Wait }
+
+// OverContextWindow reports whether the server refused the prompt as over
+// the model's context window (runtime.ContextOverflow).
+func (e *AnthropicError) OverContextWindow() bool { return overContextWindow(e.Type, e.Message) }
 
 // send makes the call's one request.
 func (b *AnthropicBackend) send(ctx context.Context, payload anthropicRequest) (anthropicReply, error) {

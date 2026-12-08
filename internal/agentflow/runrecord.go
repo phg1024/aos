@@ -226,6 +226,12 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 		"retry_base":           retry.Base.String(),
 		"retry_max":            retry.Max.String(),
 	}
+	if compaction.MaxPromptTokens > 0 {
+		// A token policy (a known context window); records made before it
+		// have neither field and replay with characters alone.
+		data["compact_max_prompt_tokens"] = strconv.Itoa(compaction.MaxPromptTokens)
+		data["compact_target_prompt_tokens"] = strconv.Itoa(compaction.TargetPromptTokens)
+	}
 	for _, agent := range spec.Agents {
 		data["max_steps_"+agent.ID] = strconv.Itoa(maxSteps(agent))
 	}
@@ -400,6 +406,10 @@ func ParseRunStarted(data map[string]string) (RunSettings, error) {
 		KeepMessages: integer("compact_keep"),
 		TargetChars:  integer("compact_target_chars"),
 		Handoff:      boolean("compact_handoff"),
+	}
+	if _, ok := data["compact_max_prompt_tokens"]; ok {
+		settings.Compaction.MaxPromptTokens = integer("compact_max_prompt_tokens")
+		settings.Compaction.TargetPromptTokens = integer("compact_target_prompt_tokens")
 	}
 	settings.BackendRetry = runtime.BackendRetryPolicy{Attempts: integer("retry_attempts"), Base: duration("retry_base"), Max: duration("retry_max")}
 	// A default setting is set up as the default again, which behaves the
