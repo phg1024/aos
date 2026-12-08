@@ -280,10 +280,18 @@ class InProcessTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_address[1]
 
-    def records(self):
-        self.logf.flush()
-        with open(self.logf.name) as f:
-            return [json.loads(l) for l in f if l.strip()]
+    def records(self, n):
+        # The relay writes its record after the reply has gone out, so the
+        # client can see the answer before the line is in the log: wait for
+        # the N records the test made, then check none follow.
+        for _ in range(200):
+            self.logf.flush()
+            with open(self.logf.name) as f:
+                recs = [json.loads(l) for l in f if l.strip()]
+            if len(recs) >= n:
+                return recs
+            time.sleep(0.05)
+        self.fail(f"relay wrote {len(recs)} records, want {n}")
 
     def test_forwards_chat_with_its_own_authorization_and_host(self):
         port = self.start(lambda: self.nets)
@@ -298,7 +306,7 @@ class InProcessTest(unittest.TestCase):
         self.assertEqual(headers["Authorization"], f"Bearer {KEY}")
         self.assertEqual(headers["Host"], "strata.test:8080")
         self.assertNotIn("Cookie", headers)
-        (rec,) = self.records()
+        (rec,) = self.records(1)
         self.assertEqual(rec["status"], 200)
         self.assertEqual(rec["src"], "127.0.0.1")
         self.assertEqual(rec["messages"], 1)
@@ -325,14 +333,14 @@ class InProcessTest(unittest.TestCase):
             status, _ = request(port, method, path, b"{}" if method == "POST" else None)
             self.assertEqual(status, 404, (method, path))
         self.assertEqual(self.up.seen, [])
-        self.assertTrue(all(r["status"] == 404 for r in self.records()))
+        self.assertTrue(all(r["status"] == 404 for r in self.records(6)))
 
     def test_sources_outside_the_bridges_are_refused(self):
         port = self.start(lambda: [ipaddress.ip_network("172.17.0.0/16")])
         status, _ = request(port, "POST", "/v1/chat/completions", json.dumps(CHAT).encode())
         self.assertEqual(status, 403)
         self.assertEqual(self.up.seen, [])
-        (rec,) = self.records()
+        (rec,) = self.records(1)
         self.assertEqual((rec["status"], rec["src"]), (403, "127.0.0.1"))
         self.assertNotIn("fields", rec)
 
@@ -349,7 +357,7 @@ class InProcessTest(unittest.TestCase):
         status, _ = request(port, "GET", "/v1/status")
         self.assertEqual(status, 403)
         self.assertEqual([s[1] for s in self.up.seen], ["/v1/models"])
-        got, post, other = self.records()
+        got, post, other = self.records(3)
         self.assertEqual((got["src"], got["host"], got["method"], got["path"], got["status"]),
                          ("127.0.0.1", True, "GET", "/v1/models", 200))
         self.assertNotIn("refused", got)
