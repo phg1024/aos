@@ -492,6 +492,71 @@ class ArmcheckTest(unittest.TestCase):
                 self.assertEqual(res["arms"]["C"]["missing"], 1)
                 self.assertEqual(res["interrupted_not_relayed"], [])
 
+    CTX = ("400 Bad Request: invalid_request_error: request exceeds the context window: prompt (262846 tokens) "
+           "leaves no room to answer in the context (262144); requests are never truncated")
+
+    def refusal_trial(self, seq, arm, calls):
+        """A trial whose ledger holds CALLS: (sha, outcome error or None for
+        an answer, relay status, relay fields), in order."""
+        job = f"{arm}-r2-t{seq}"
+        led = self.jobs / job / "t__x" / "agent" / "aos-state" / "run"
+        led.mkdir(parents=True)
+        lines = []
+        for i, (sha, err, status, fields) in enumerate(calls):
+            t = f"2026-12-08T08:36:{10 + i:02d}.5Z"
+            lines.append({"seq": 2 * i + 1, "phase": "start", "time": t, "request_sha256": sha})
+            out = {"seq": 2 * i + 2, "phase": "outcome", "start": 2 * i + 1, "time": t}
+            if err:
+                out.update(error=err, error_status=400, error_final=True)
+            lines.append(out)
+            self.relay.append({"t": t, "method": "POST", "body_sha256": sha, "status": status, "fields": fields})
+        (led / "calls.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
+        self.results.append({"seq": seq, "rep": 2, "arm": arm, "job": job})
+
+    def test_a_final_context_window_refusal_is_accepted_and_listed(self):
+        # Seq 46's case: the trial's last call, a 400 with arm C's fields.
+        self.refusal_trial(46, "C", [("c1", None, 200, self.C_FIELDS), ("c2", self.CTX, 400, self.C_FIELDS)])
+        res = self.check()
+        self.assertTrue(res["ok"], res)
+        c = res["arms"]["C"]
+        self.assertEqual((c["calls"], c["in_relay"], c["context_refusal"], c["not_200"]), (2, 2, 1, 0))
+        (item,) = res["context_refusal"]
+        self.assertEqual((item["job"], item["seq"], item["status"], item["note"], item["prompt_tokens"]),
+                         ("C-r2-t46", 46, 400, "context-window refusal", 262846))
+
+    def test_a_refusal_without_a_token_count_is_listed_without_one(self):
+        self.refusal_trial(46, "C", [("c1", "request exceeds the context window", 400, self.C_FIELDS)])
+        res = self.check()
+        self.assertTrue(res["ok"], res)
+        self.assertNotIn("prompt_tokens", res["context_refusal"][0])
+
+    def test_non_200_answers_that_are_not_a_final_refusal_fail(self):
+        other = "400 Bad Request: invalid_request_error: tools[0] has no name"
+        cases = {
+            "another 400": [("c1", other, 400, self.C_FIELDS)],
+            "a refusal relayed as another status": [("c1", self.CTX, 500, self.C_FIELDS)],
+            "a mismatching field": [("c1", self.CTX, 400, {"reasoning_budget_tokens": 2048})],
+            "not the last call": [("c1", self.CTX, 400, self.C_FIELDS), ("c2", None, 200, self.C_FIELDS)],
+            "a 400 the ledger records as answered": [("c1", None, 400, self.C_FIELDS)],
+        }
+        for name, calls in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.refusal_trial(46, "C", calls)
+                res = self.check()
+                self.assertFalse(res["ok"], res)
+                self.assertEqual((res["arms"]["C"]["not_200"], res["arms"]["C"]["context_refusal"]), (1, 0))
+                self.assertEqual(res["context_refusal"], [])
+
+    def test_status_counts_context_refusals_per_arm(self):
+        self.refusal_trial(1, "C", [("c1", None, 200, self.C_FIELDS), ("c2", self.CTX, 400, self.C_FIELDS)])
+        self.refusal_trial(2, "A", [("a1", None, 200, {"reasoning_budget_tokens": 2048})])
+        self.check()
+        s = dict(self.sched, trials=[{"seq": 1, "arm": "C", "job": "C-r2-t1"},
+                                     {"seq": 2, "arm": "A", "job": "A-r2-t2"}])
+        st = tb_node.status(s, self.jobs, datetime.datetime(2026, 12, 8, 10, 0, tzinfo=datetime.timezone.utc))
+        self.assertEqual((st["arms"]["C"]["context_refusals"], st["arms"]["A"]["context_refusals"]), (1, 0))
+
     def test_go_times_parse(self):
         t = tb_node._when("2026-12-08T06:20:48.470123456Z")
         self.assertEqual(t, datetime.datetime(2026, 12, 8, 6, 20, 48, 470123, tzinfo=datetime.timezone.utc))

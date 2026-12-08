@@ -47,6 +47,14 @@ its upstream status was not recorded), and "ok". Client-gone rows are not
 stops. status counts the kinds and lists the stop rows; armcheck accepts a
 client_error row with status 200, and a legacy row only if its fields
 match the arm's expect, and lists both by name.
+
+armcheck accepts one non-200 answer: a context-window refusal. Every
+non-200 row for the call is a 400 with the arm's expect fields, and the
+ledger holds the call as its last start with an outcome containing
+"request exceeds the context window" (Strata refuses a prompt that leaves
+no room to answer; AOS stops there). It lists them as "context-window
+refusal" with the prompt's tokens where the outcome gives them; status
+counts them per arm.
 """
 
 import argparse
@@ -350,6 +358,9 @@ def check_memory(sched, parallel):
 
 STOP_STATUSES = (403, 502)
 LEGACY_NOTE = "legacy client-gone, upstream status not recorded"
+CONTEXT_REFUSAL = "request exceeds the context window"
+CONTEXT_NOTE = "context-window refusal"
+_PROMPT_TOKENS = re.compile(r"prompt \((\d+) tokens\)")
 
 
 def relay_kind(r):
@@ -386,13 +397,16 @@ def status(sched, jobs_dir, now):
     done = load_records(jobs / "results.jsonl")
     rows = {}
     for t in sched["trials"]:
-        r = rows.setdefault(t["arm"], {"trials": 0, "done": 0, "interrupted": 0, "reward_1": 0})
+        r = rows.setdefault(t["arm"], {"trials": 0, "done": 0, "interrupted": 0, "reward_1": 0,
+                                       "context_refusals": 0})
         r["trials"] += 1
         rec = done.get(t["seq"])
         if rec:
             r["done"] += 1
             r["interrupted"] += bool(rec.get("interrupted"))
             r["reward_1"] += any(x.get("reward") == 1.0 for x in rec.get("trials", []))
+            r["context_refusals"] += sum(CONTEXT_REFUSAL in (c["outcome"] or "")
+                                         for c in ledger_calls(jobs / rec["job"]))
     nxt = next((t for t in sched["trials"] if t["seq"] not in done and not (jobs / t["job"]).exists()), None)
     out = {"arms": rows, "next": nxt and {k: nxt[k] for k in ("seq", "task", "arm", "worst_s")},
            "relay": relay_summary(relay_rows(jobs))}
@@ -495,6 +509,29 @@ def _accepted(r, expect):
     return r.get("status") == 200
 
 
+def context_refusal(rec, calls, sha, hits, expect):
+    """The listing for a call whose non-200 relay rows are a context-window
+    refusal, else None: every such row is a 400 whose fields match EXPECT,
+    and the ledger holds the call as its last start with an outcome naming
+    the context window (the server refuses what does not fit rather than
+    cut it, and the agent stops there)."""
+    call = next((c for c in calls if c["sha"] == sha and c["last"]), None)
+    if call is None or CONTEXT_REFUSAL not in (call["outcome"] or ""):
+        return None
+    for x in hits:
+        if _accepted(x, expect):
+            continue
+        fields = x.get("fields") or {}
+        if x.get("status") != 400 or not all(fields.get(k) == v for k, v in expect.items()):
+            return None
+    m = _PROMPT_TOKENS.search(call["outcome"])
+    item = {"job": rec["job"], "seq": rec.get("seq"), "arm": rec["arm"], "call_start": call["time"],
+            "status": 400, "note": CONTEXT_NOTE}
+    if m:
+        item["prompt_tokens"] = int(m.group(1))
+    return item
+
+
 def armcheck(sched, jobs_dir, smoke=False, reps=None):
     jobs = Path(jobs_dir)
     relay = {}
@@ -511,17 +548,18 @@ def armcheck(sched, jobs_dir, smoke=False, reps=None):
     if reps is not None:
         recs = {k: r for k, r in recs.items() if r.get("rep") in reps}
     arms = {}
-    unrelayed = []
+    unrelayed, refused = [], []
     owner = {}  # body_sha256 -> the trial record whose ledger holds it
     for rec in recs.values():
         expect = sched["arms"][rec["arm"]].get("expect", {})
         row = arms.setdefault(rec["arm"], {"trials": 0, "calls": 0, "in_relay": 0, "not_200": 0,
                                            "client_error": 0, "legacy_client_gone": 0,
-                                           "interrupted_not_relayed": 0, "field_mismatch": 0, "missing": 0,
-                                           "examples": []})
+                                           "interrupted_not_relayed": 0, "context_refusal": 0,
+                                           "field_mismatch": 0, "missing": 0, "examples": []})
         row["trials"] += 1
         seen = set()
-        for call in ledger_calls(jobs / rec["job"]):
+        calls = ledger_calls(jobs / rec["job"])
+        for call in calls:
             h = call["sha"]
             if h in seen:
                 continue
@@ -543,7 +581,12 @@ def armcheck(sched, jobs_dir, smoke=False, reps=None):
                 if kind in ("client_error", "legacy_client_gone"):
                     row[kind] += 1
             if not all(_accepted(x, expect) for x in hits):
-                row["not_200"] += 1
+                item = context_refusal(rec, calls, h, hits, expect)
+                if item:
+                    row["context_refusal"] += 1
+                    refused.append(item)
+                else:
+                    row["not_200"] += 1
             fields = hits[0].get("fields") or {}
             bad = {k: fields.get(k) for k, v in expect.items() if fields.get(k) != v}
             if bad:
@@ -570,7 +613,8 @@ def armcheck(sched, jobs_dir, smoke=False, reps=None):
         listed.append(item)
     ok = bool(arms) and all(r["calls"] and not (r["missing"] or r["not_200"] or r["field_mismatch"])
                             for r in arms.values()) and all(x["accepted"] for x in listed if x["job"])
-    return {"ok": ok, "arms": arms, "client_gone": listed, "interrupted_not_relayed": unrelayed}
+    return {"ok": ok, "arms": arms, "client_gone": listed, "interrupted_not_relayed": unrelayed,
+            "context_refusal": refused}
 
 
 def main(argv=None):

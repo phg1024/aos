@@ -204,7 +204,16 @@ a false alarm never kills a trial:
     else from the last write to the trial's Harbor log. Such calls are
     listed as "interrupted, not relayed". The stop that kills a trial
     kills the relay too, so no row was written.
-  - Every other call must be in the relay with the arm's fields.
+  - A call may have a non-200 relay row only if it is a context-window
+    refusal: every such row is a 400 carrying the arm's fields, and the
+    ledger holds the call as the trial's last start, with an outcome
+    containing "request exceeds the context window". Strata refuses a
+    prompt that leaves no room to answer rather than cut it, and AOS ends
+    the trial there. Such calls are listed as "context-window refusal",
+    with the prompt's token count where the outcome gives it. `status`
+    counts them per arm as `context_refusals`.
+  - Every other call must be in the relay with status 200 and the arm's
+    fields.
 - **Bad streak.** If the last three recorded trials each had a nonzero
   Harbor exit or no reward, the driver starts nothing more and exits 13.
   Interrupted trials are left out of the streak.
