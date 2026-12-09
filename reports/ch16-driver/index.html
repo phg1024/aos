@@ -337,5 +337,19 @@ Terminal-Bench did not use aos's sandbox (<code>unconfined_run</code> inside the
 </ul>
 <h3>Small: wall_s</h3>
 <p>trial.json's <code>profile.wall_s</code> was null in all three smokes, because the driver read a top-level <code>wall_s</code>. It now reads the profile's <code>round.wall_s</code>, and the fake profiler has the real shape.</p>
+<h3>Only the campaign card is queried (Eval's flag; a hard rule on the node)</h3>
+<ul>
+<li><b><code>TestGPUNeedsItsGrant</code>.</b> It used to run <code>nvidia-smi -L</code>, which lists every card. Now it runs <code>nvidia-smi -i $AOS_TEST_GPU_UUID -L</code>, and its <code>cuInit</code> runs with <code>CUDA_VISIBLE_DEVICES</code> set to that card. If either output holds more than one <code>GPU-</code> UUID, or a different one, the test fails without logging the output.</li>
+<li><b><code>TestDevIsNamedDevicesOnly</code></b> (in the pre-flight). It used to open every <code>/dev/nvidia*</code> and <code>/dev/dri/*</code> node <i>unconfined</i>, to check that a later refusal came from Landlock. An unconfined open reaches the driver, so that would have touched the other card.
+<ul>
+<li>GPU nodes are now listed by path alone (Lstat) and opened only confined, where Landlock refuses the open before the driver sees it.</li>
+<li>A failed <code>ls /dev</code> reports a count, not the listing.</li>
+</ul></li>
+<li><b><code>TestAGPUGrantGrantsNothingElse</code></b> now also tries every ungranted <code>/dev/nvidia*</code> node, read-write and read-only, confined and by path only. That covers the other card's node.</li>
+<li><b>No other GPU queries.</b> No other test calls nvidia-smi or NVML.</li>
+<li><b>Container check.</b> Two stand-in nodes with the null device's numbers were made in a Linux container. Both tests pass on the fix, and both fail on the pre-a0bea62 sandbox, each naming the stand-in node.</li>
+<li><b>Not run here.</b> <code>TestGPUNeedsItsGrant</code> needs a card, so on the Mac it is only built and vetted.</li>
+<li><b>Left as is.</b> <code>ResolveGPUs</code> (production code) still reads each card's <code>/proc/driver/nvidia/gpus/*/information</code> to find the UUID's minor number. That is a file read in <code>/proc</code>, not NVML, and it prints nothing.</li>
+</ul>
 <p><b>Tests.</b> Python: 64, all pass. Go, on the Mac: <code>cmd/ch16gate</code>, <code>internal/agentflow</code> (the Ch16 workflow tests included) and <code>cmd/aos</code> all pass. The workflow testdata is re-rendered. With these changes, all three smokes rerun, after the pre-flight and the GPU check.</p>
 </body></html>

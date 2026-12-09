@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -128,12 +129,18 @@ func TestAGPUGrantGrantsNothingElse(t *testing.T) {
 		"cat /proc/$PPID/environ",
 		"cat " + filepath.Join(outside, "nothing") + " ; echo x > " + filepath.Join(outside, "new"),
 	}
+	// Every other GPU node, the other cards' included, by path only: a
+	// confined open is refused by Landlock before the driver sees it, and no
+	// card but the granted one is queried or named (Book, Ch 16).
 	found, _ := filepath.Glob("/dev/dri/*")
-	found = append(found, "/dev/nvidia-uvm-tools", "/dev/nvidia-modeset")
+	nodes, _ := filepath.Glob("/dev/nvidia*")
+	found = append(found, nodes...)
 	for _, device := range found {
-		if info, err := os.Stat(device); err == nil && !info.IsDir() {
-			refused = append(refused, "exec 3<>"+device)
+		info, err := os.Lstat(device)
+		if err != nil || info.Mode()&os.ModeCharDevice == 0 || slices.Contains(devices, device) {
+			continue
 		}
+		refused = append(refused, "exec 3<>"+device, "exec 3<"+device)
 	}
 	for _, command := range refused {
 		if out, err := run(command); err == nil {
@@ -158,7 +165,10 @@ func commandExists(name string) bool {
 
 // The measurement: through this helper, a card's UUID in AOS_TEST_GPU_UUID, and nothing that
 // allocates GPU memory. With its devices cuInit returns 0 and nvidia-smi lists the card; without
-// them it does not. It skips where no UUID is given.
+// them it does not. It skips where no UUID is given. Only that card is queried (Book, Ch 16: on the
+// node no other card is listed or named): nvidia-smi is given it with -i, and CUDA sees only it
+// (CUDA_VISIBLE_DEVICES). The output names no other card, and the test checks that it holds one
+// GPU line at most.
 func TestGPUNeedsItsGrant(t *testing.T) {
 	uuid := os.Getenv("AOS_TEST_GPU_UUID")
 	if uuid == "" {
@@ -168,7 +178,11 @@ func TestGPUNeedsItsGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const check = `python3 -c "import ctypes; print('cuInit', ctypes.CDLL('libcuda.so.1').cuInit(0))"; nvidia-smi -L; echo "nvidia-smi exit $?"`
+	if strings.ContainsAny(uuid, " '\"$`\\;&|<>") {
+		t.Fatalf("AOS_TEST_GPU_UUID is not a single card's UUID")
+	}
+	check := `CUDA_VISIBLE_DEVICES='` + uuid + `' python3 -c "import ctypes; print('cuInit', ctypes.CDLL('libcuda.so.1').cuInit(0))"; ` +
+		`nvidia-smi -i '` + uuid + `' -L; echo "nvidia-smi exit $?"`
 	measure := func(devices []string) string {
 		policy := sandbox.Policy{Temp: t.TempDir(), Devices: devices}
 		cmd, err := sandbox.Command(context.Background(), policy, t.TempDir(), check)
@@ -179,6 +193,11 @@ func TestGPUNeedsItsGrant(t *testing.T) {
 		return string(out)
 	}
 	with, without := measure(devices), measure(nil)
+	for _, out := range []string{with, without} {
+		if n := strings.Count(out, "GPU-"); n > 1 || (n == 1 && !strings.Contains(out, uuid)) {
+			t.Fatalf("the output names a card other than AOS_TEST_GPU_UUID; not logged")
+		}
+	}
 	t.Logf("devices %v\nwith the grant:\n%s\nwithout:\n%s", devices, with, without)
 	if !strings.Contains(with, "cuInit 0") || !strings.Contains(with, "nvidia-smi exit 0") {
 		t.Errorf("with the grant:\n%s", with)

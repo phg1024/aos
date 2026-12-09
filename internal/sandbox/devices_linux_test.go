@@ -15,17 +15,28 @@ import (
 )
 
 // outsideDevices are character devices that are on no confined command's
-// list and that this process can open read-only unconfined, so a refusal
-// under the sandbox is Landlock's. Only devices that are harmless to open
-// are tried (never a watchdog, mem or a console). /dev/ptmx is on every
+// list. Those this process can open read-only unconfined are tried, so a
+// refusal under the sandbox is Landlock's; only devices that are harmless
+// to open are (never a watchdog, mem or a console). /dev/ptmx is on every
 // Linux system.
+//
+// GPU nodes (/dev/nvidia*, /dev/dri/*) are never opened unconfined: an open
+// reaches the driver, and on the node only the campaign card may be
+// touched (Book, Ch 16). They are listed by path alone (Lstat reads the
+// inode, not the device) and tried only confined, where Landlock refuses
+// the open before the driver sees it. Nothing about a card but its path is
+// read or printed.
 func outsideDevices(t *testing.T) []string {
 	t.Helper()
-	candidates, _ := filepath.Glob("/dev/nvidia*")
-	dri, _ := filepath.Glob("/dev/dri/*")
-	candidates = append(append(candidates, dri...), "/dev/kmsg", "/dev/ptmx", "/dev/pts/ptmx", "/dev/fuse", "/dev/net/tun")
 	var out []string
-	for _, path := range candidates {
+	gpu, _ := filepath.Glob("/dev/nvidia*")
+	dri, _ := filepath.Glob("/dev/dri/*")
+	for _, path := range append(gpu, dri...) {
+		if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+			out = append(out, path)
+		}
+	}
+	for _, path := range []string{"/dev/kmsg", "/dev/ptmx", "/dev/pts/ptmx", "/dev/fuse", "/dev/net/tun"} {
 		info, err := os.Lstat(path)
 		if err != nil || info.Mode()&os.ModeCharDevice == 0 {
 			continue
@@ -37,7 +48,7 @@ func outsideDevices(t *testing.T) []string {
 		syscall.Close(fd)
 		out = append(out, path)
 	}
-	if len(out) == 0 {
+	if len(out) == len(gpu)+len(dri) {
 		t.Fatal("no character device outside the list could be opened unconfined (not even /dev/ptmx)")
 	}
 	return out
@@ -75,7 +86,7 @@ func TestDevIsNamedDevicesOnly(t *testing.T) {
 		}
 	}
 	if out, err := confined(t, policy, ws, "ls /dev"); err == nil {
-		t.Errorf("/dev could be listed: %q", out)
+		t.Errorf("/dev could be listed (%d entries; not printed, so no card is named)", len(strings.Fields(out)))
 	}
 	listed := strings.Join([]string{
 		"exec 3< /dev/null 4<> /dev/urandom 5< /dev/random 6< /dev/zero 7> /dev/full",
