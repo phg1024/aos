@@ -37,6 +37,7 @@ type tokenCall struct {
 	bytes, tokens int
 	history       []runtime.Message
 	err           error
+	reason        string // runtime.CallInfo.Reason
 }
 
 // tokenServer is a model server that counts a prompt's tokens at
@@ -69,7 +70,8 @@ func (s *tokenServer) Generate(ctx context.Context, request runtime.GenerateRequ
 	if err == nil && tokens > s.window {
 		err = &overflowError{tokens: tokens, window: s.window}
 	}
-	s.calls = append(s.calls, tokenCall{bytes: bytes, tokens: tokens, history: request.History, err: err})
+	info, _ := runtime.CallInfoFrom(ctx)
+	s.calls = append(s.calls, tokenCall{bytes: bytes, tokens: tokens, history: request.History, err: err, reason: info.Reason})
 	if err != nil {
 		return runtime.GenerateResult{}, err
 	}
@@ -294,6 +296,9 @@ func TestAnOverWindowRefusalCompactsAndRetries(t *testing.T) {
 			continue
 		}
 		retry := server.calls[i+1]
+		if call.reason != "" || retry.reason != runtime.CallResend {
+			t.Fatalf("call %d's reason %q, its resend's %q", i+1, call.reason, retry.reason)
+		}
 		if retry.err != nil || retry.bytes >= call.bytes {
 			t.Fatalf("call %d (%d bytes) was refused; the retry is %d bytes, error %v", i+1, call.bytes, retry.bytes, retry.err)
 		}

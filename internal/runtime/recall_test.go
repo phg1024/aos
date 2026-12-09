@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,12 +53,21 @@ func noticeItems(t *testing.T, k *kernel.Kernel) map[string]int {
 func TestBackendRetriesDoNotSpendSteps(t *testing.T) {
 	t.Run("recovers", func(t *testing.T) {
 		k, store, process := newMemoryFixture(t)
-		backend := &funcBackend{fn: func(call int, _ context.Context, _ runtime.GenerateRequest) (runtime.GenerateResult, error) {
+		var reasons []string
+		backend := &funcBackend{fn: func(call int, ctx context.Context, _ runtime.GenerateRequest) (runtime.GenerateResult, error) {
+			info, _ := runtime.CallInfoFrom(ctx)
+			reasons = append(reasons, info.Reason)
 			if call <= 5 {
 				return runtime.GenerateResult{}, errors.New("connection refused")
 			}
 			return exitResult("done"), nil
 		}}
+		defer func() {
+			// The step's first call has no reason; each retry says so.
+			if want := []string{"", "retry", "retry", "retry", "retry", "retry"}; !slices.Equal(reasons, want) {
+				t.Errorf("reasons %q, want %q", reasons, want)
+			}
+		}()
 		agent := &runtime.AgentRuntime{Kernel: k, Artifacts: store, Tools: tools.NewRuntime(), Backend: backend, MaxSteps: 1, BackendRetry: fastRetry}
 		result, err := agent.RunWithOptions(context.Background(), process.PID, []runtime.Message{{Role: "user", Content: "goal"}}, runtime.RunOptions{ContinueOnToolError: true})
 		if err != nil || result.ExitStatus.Reason != "done" {

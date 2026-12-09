@@ -156,6 +156,16 @@ func (b *Builder) ReasoningSetting(setting string) {
 	b.Calls[last.Start-1].ReasoningSetting = setting
 }
 
+// CallStep puts the last call in its process's step, as the runtime
+// records it, with the reason the ledger gives for a call that is not its
+// step's first ("" for none) and the older repair mark.
+func (b *Builder) CallStep(step int, reason string, repair bool) {
+	last := b.Calls[len(b.Calls)-1]
+	for _, i := range []int{last.Start - 1, len(b.Calls) - 1} {
+		b.Calls[i].Step, b.Calls[i].Reason, b.Calls[i].Repair = step, reason, repair
+	}
+}
+
 // ModelError records a failed call; with retry > 0, the runtime's
 // backend.retry event and its delay follow it.
 func (b *Builder) ModelError(pid string, from, to float64, retry time.Duration) {

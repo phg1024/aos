@@ -12,6 +12,11 @@ type CallInfo struct {
 	AgentID string
 	// Repair marks a retry that asks the model to fix a malformed reply.
 	Repair bool
+	// Reason says why a call is not its step's first: CallRetry,
+	// CallResend or CallRepair; "" for the first. A step makes several
+	// calls only for these, so a ledger can say which (Ch 16 smoke-2: one
+	// step of F1's supervisor made two calls, and nothing said why).
+	Reason string
 	// MaxTokens, when positive, caps the completion: what is left of the
 	// process's token budget.
 	MaxTokens int
@@ -102,6 +107,18 @@ func RunIDFrom(ctx context.Context) string {
 	return id
 }
 
+// The reasons a step makes a call after its first (CallInfo.Reason).
+const (
+	// CallRetry is the same request again after a failed call (backend.retry).
+	CallRetry = "retry"
+	// CallResend is the request again, smaller, after the server refused
+	// it as over its context window and history was compacted
+	// (memory.compaction_forced).
+	CallResend = "resend"
+	// CallRepair asks the model to fix a reply that was not a valid action.
+	CallRepair = "repair"
+)
+
 // AsRepair marks ctx's call info, if any, as a repair retry.
 func AsRepair(ctx context.Context) context.Context {
 	info, ok := CallInfoFrom(ctx)
@@ -109,5 +126,6 @@ func AsRepair(ctx context.Context) context.Context {
 		return ctx
 	}
 	info.Repair = true
+	info.Reason = CallRepair
 	return WithCallInfo(ctx, info)
 }

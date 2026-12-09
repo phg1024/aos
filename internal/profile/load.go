@@ -172,18 +172,22 @@ type TraceRecord struct {
 // CallRecord is the part of a calls-ledger line (inference.CallRecord) the
 // profiler uses: no messages, no reply.
 type CallRecord struct {
-	Seq              int       `json:"seq"`
-	Phase            string    `json:"phase,omitempty"`
-	Start            int       `json:"start,omitempty"`
-	Time             time.Time `json:"time"`
-	PID              string    `json:"pid,omitempty"`
-	AgentID          string    `json:"agent_id,omitempty"`
-	Step             int       `json:"step,omitempty"`
-	Model            string    `json:"model"`
-	PromptTokens     int       `json:"prompt_tokens"`
-	CachedTokens     int       `json:"cached_tokens"`
-	CompletionTokens int       `json:"completion_tokens"`
-	LatencyMS        int64     `json:"latency_ms"`
+	Seq     int       `json:"seq"`
+	Phase   string    `json:"phase,omitempty"`
+	Start   int       `json:"start,omitempty"`
+	Time    time.Time `json:"time"`
+	PID     string    `json:"pid,omitempty"`
+	AgentID string    `json:"agent_id,omitempty"`
+	Step    int       `json:"step,omitempty"`
+	// Reason, on a call that is not its step's first, says why: retry,
+	// resend or repair. Older ledgers mark only a repair (Repair).
+	Reason           string `json:"reason,omitempty"`
+	Repair           bool   `json:"repair,omitempty"`
+	Model            string `json:"model"`
+	PromptTokens     int    `json:"prompt_tokens"`
+	CachedTokens     int    `json:"cached_tokens"`
+	CompletionTokens int    `json:"completion_tokens"`
+	LatencyMS        int64  `json:"latency_ms"`
 	// FirstTokenMS and ServerTiming are recorded on streamed calls'
 	// outcomes from 5fadd3e on; older ledgers have neither.
 	FirstTokenMS *int64            `json:"first_token_ms,omitempty"`

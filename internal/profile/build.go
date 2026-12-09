@@ -107,6 +107,9 @@ type Process struct {
 	ModelCalls int
 	ToolCalls  int
 	Steps      int
+	// ExtraCalls counts the calls beyond a step's first, by reason (retry,
+	// resend, repair; "unrecorded" on a ledger that says none).
+	ExtraCalls map[string]int
 }
 
 // Label names a process for people: its agent and pid.
@@ -459,10 +462,35 @@ func (r *Round) addModelCalls(rec *Records) {
 		p.Activities = append(p.Activities, a)
 		p.ModelCalls++
 	}
+	// Calls beyond a step's first, by reason. A start whose step already
+	// had a call is one; the ledger says why, or (before it did) only
+	// whether it was a repair.
+	firstOfStep := map[string]bool{}
+	for _, c := range rec.Calls {
+		if c.Phase != "start" || c.Step == 0 {
+			continue
+		}
+		key := fmt.Sprintf("%s/%d", c.PID, c.Step)
+		if !firstOfStep[key] {
+			firstOfStep[key] = true
+			continue
+		}
+		p, ok := r.Processes[c.PID]
+		if !ok {
+			continue
+		}
+		if p.ExtraCalls == nil {
+			p.ExtraCalls = map[string]int{}
+		}
+		p.ExtraCalls[callReason(c)]++
+	}
 	for _, c := range rec.Calls {
 		args := map[string]any{"prompt_tokens": c.PromptTokens, "cached_tokens": c.CachedTokens, "completion_tokens": c.CompletionTokens, "latency_ms": c.LatencyMS, "step": c.Step}
 		if c.Error != "" {
 			args["error"] = true
+		}
+		if reason := callReason(c); reason != "unrecorded" {
+			args["reason"] = reason
 		}
 		if c.FirstTokenMS != nil {
 			args["first_token_ms"] = *c.FirstTokenMS
@@ -1180,4 +1208,17 @@ func union(list []Interval) []Interval {
 func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// callReason is the ledger's reason for a call (retry, resend, repair);
+// "repair" where an older ledger marks only that, and "unrecorded" where
+// it says nothing, as on every step's first call.
+func callReason(c CallRecord) string {
+	switch {
+	case c.Reason != "":
+		return c.Reason
+	case c.Repair:
+		return "repair"
+	}
+	return "unrecorded"
 }

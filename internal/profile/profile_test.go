@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -812,4 +813,55 @@ func TestASpawnAgentInAnArtifactOnlyRound(t *testing.T) {
 	// The window opens at the supervisor's checkpoint before the auditor's first record.
 	near(t, "window opens", s.Delegations[1].StartS, 1.15)
 	near(t, "auditor on path", s.CriticalPath.ByProcess["pid-000003"], 101.1-1.15)
+}
+
+// Calls beyond a step's first are counted by the reason the ledger gives
+// (Ch 16 smoke-2: a supervisor made 31 calls in 30 steps). An older
+// ledger's repair mark reads as repair; a second call with neither is
+// unrecorded. The trace names each extra call's reason.
+func TestExtraCallsAreCountedByReason(t *testing.T) {
+	b := profiletest.New()
+	b.Spawn("pid-000001", "", "", 0)
+	b.Spawn("pid-000002", "pid-000001", "supervisor", 0.01)
+	at := 0.1
+	call := func(step int, reason string, repair bool) {
+		b.Model("pid-000002", at, at+0.5, 1000, 10)
+		b.CallStep(step, reason, repair)
+		at += 1
+	}
+	call(1, "", false)
+	call(2, "", false)
+	call(2, "retry", false)
+	call(2, "retry", false)
+	call(3, "", false)
+	call(3, "repair", true)
+	call(4, "", false)
+	call(4, "", true) // an older ledger: repair marked, no reason
+	call(5, "", false)
+	call(5, "resend", false)
+	call(6, "", false)
+	call(6, "", false) // a second call the ledger says nothing about
+	b.Exit("pid-000002", at, 0)
+	b.Exit("pid-000001", at+0.1, 0)
+	r := load(t, writeRound(t, b))
+	s := r.Summarize()
+	var sup profile.ProcessSummary
+	for _, p := range s.Processes {
+		if p.PID == "pid-000002" {
+			sup = p
+		}
+	}
+	want := map[string]int{"retry": 2, "repair": 2, "resend": 1, "unrecorded": 1}
+	if sup.ModelCalls != 12 || !reflect.DeepEqual(sup.ExtraCalls, want) {
+		t.Fatalf("calls %d, extra %v, want %v", sup.ModelCalls, sup.ExtraCalls, want)
+	}
+	reasons := map[string]int{}
+	for _, a := range r.Processes["pid-000002"].Activities {
+		if reason, ok := a.Args["reason"].(string); ok && a.Class == profile.ModelCall {
+			reasons[reason]++
+		}
+	}
+	if !reflect.DeepEqual(reasons, map[string]int{"retry": 2, "repair": 2, "resend": 1}) {
+		t.Fatalf("activity reasons %v", reasons)
+	}
 }

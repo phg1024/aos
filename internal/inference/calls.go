@@ -72,6 +72,10 @@ type CallRecord struct {
 	PID     string    `json:"pid,omitempty"`
 	AgentID string    `json:"agent_id,omitempty"`
 	Repair  bool      `json:"repair,omitempty"`
+	// Reason says why a call is not its step's first: retry, resend or
+	// repair (runtime.CallInfo.Reason); absent on a step's first call, and
+	// on ledgers from before it was recorded (a repair there has Repair).
+	Reason string `json:"reason,omitempty"`
 	// Run is the kernel event that started the run (run.started).
 	Run string `json:"run,omitempty"`
 	// Step and ElapsedSeconds are the process's step and the seconds its
@@ -364,6 +368,7 @@ func (recorder *callRecorder) start(ctx context.Context, backend string, payload
 		PID:              info.PID,
 		AgentID:          info.AgentID,
 		Repair:           info.Repair,
+		Reason:           info.Reason,
 		Run:              info.Run,
 		Step:             info.Step,
 		ElapsedSeconds:   info.Elapsed,
@@ -412,6 +417,7 @@ func (recorder *callRecorder) outcome(pending pendingCall, backend, model string
 		PID:                 info.PID,
 		AgentID:             info.AgentID,
 		Repair:              info.Repair,
+		Reason:              info.Reason,
 		Run:                 info.Run,
 		Step:                info.Step,
 		Backend:             backend,

@@ -113,8 +113,12 @@ type ProcessSummary struct {
 	OnPathS    float64            `json:"on_path_s"`
 	Classes    map[string]float64 `json:"classes"`
 	ModelCalls int                `json:"model_calls"`
-	ToolCalls  int                `json:"tool_calls"`
-	Steps      int                `json:"steps,omitempty"`
+	// ExtraCalls counts model calls beyond a step's first, by reason:
+	// retry, resend, repair, or unrecorded on ledgers from before calls
+	// carried a reason (Ch 16 smoke-2).
+	ExtraCalls map[string]int `json:"extra_calls,omitempty"`
+	ToolCalls  int            `json:"tool_calls"`
+	Steps      int            `json:"steps,omitempty"`
 }
 
 // DelegationOut is a DAG edge in round seconds.
@@ -222,7 +226,7 @@ func (r *Round) Summarize() *Summary {
 		p := r.Processes[pid]
 		ps := ProcessSummary{PID: pid, Agent: p.AgentID, Parent: p.Parent, StartS: rel(p.Start), EndS: rel(p.End), WallS: round3(p.End.Sub(p.Start).Seconds()),
 			Exited: p.Exited, ExitCode: p.ExitCode, OnPathS: round3(cp.ByProcess[pid]), Classes: map[string]float64{},
-			ModelCalls: p.ModelCalls, ToolCalls: p.ToolCalls, Steps: p.Steps}
+			ModelCalls: p.ModelCalls, ToolCalls: p.ToolCalls, Steps: p.Steps, ExtraCalls: p.ExtraCalls}
 		if ps.Agent == "" {
 			ps.Agent = strings.TrimPrefix(p.Role, "agent:")
 		}

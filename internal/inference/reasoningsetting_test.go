@@ -124,3 +124,25 @@ func TestAnthropicRefusesAReasoningSetting(t *testing.T) {
 		t.Fatalf("a call without a setting: %v, %d requests", err, requests)
 	}
 }
+
+// A call that is not its step's first names why on its start line (Ch 16
+// smoke-2: a step made two calls and the ledger did not say why); the
+// body sent is the same either way, so the request hash and replay are
+// unchanged. A first call records no reason.
+func TestACallRecordsWhyItIsNotItsStepsFirst(t *testing.T) {
+	plain, first := reasoningCall(t, runtime.CallInfo{PID: "pid-1", Step: 3})
+	if first.Reason != "" {
+		t.Fatalf("a first call has reason %q", first.Reason)
+	}
+	for _, reason := range []string{runtime.CallRetry, runtime.CallResend} {
+		body, start := reasoningCall(t, runtime.CallInfo{PID: "pid-1", Step: 3, Reason: reason})
+		if start.Reason != reason || start.Repair || !bytes.Equal(body, plain) || start.RequestSHA256 != first.RequestSHA256 {
+			t.Fatalf("%s: start %+v", reason, start)
+		}
+	}
+	repair := runtime.AsRepair(runtime.WithCallInfo(context.Background(), runtime.CallInfo{PID: "pid-1", Step: 3}))
+	info, _ := runtime.CallInfoFrom(repair)
+	if _, start := reasoningCall(t, info); start.Reason != runtime.CallRepair || !start.Repair {
+		t.Fatalf("repair: start %+v", start)
+	}
+}

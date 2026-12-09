@@ -1137,11 +1137,13 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 		// forced marks the step's one forced compaction, retried that it
 		// archived something and the call went out again.
 		forced, retried := false, false
+		reason := ""
 	call:
 		for {
 			attempts++
 			meter = &TokenMeter{}
 			info.Meter = meter
+			info.Reason = reason
 			result, err = r.Backend.Generate(WithCallInfo(ctx, info), request)
 			account.AddTokens(meter.Total())
 			syncUsage()
@@ -1179,6 +1181,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 							return RunResult{}, err
 						}
 						attempts = 0
+						reason = CallResend
 						continue call
 					}
 				}
@@ -1206,6 +1209,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			if ctx.Err() != nil {
 				return stop()
 			}
+			reason = CallRetry
 		}
 		if err == nil {
 			session.MailboxUnshown = markShown(session.MailboxUnshown)
