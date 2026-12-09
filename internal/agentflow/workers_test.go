@@ -229,7 +229,7 @@ func TestIntegrateConflictSemanticAndAcceptedOnce(t *testing.T) {
 		"worker": writes(map[string]map[string]string{
 			"A":      {"a/x.txt": "x1\n"},
 			"A2":     {"a/x.txt": "x2\n"},
-			"broken": {"a/broken": "!\n", "a/new.txt": "n\n"},
+			"broken": {"a/broken": "!\n", "a/fresh/deeper/new.txt": "n\n"},
 		}),
 	})
 	summary := h.run(t, h.spec(0))
@@ -265,8 +265,12 @@ func TestIntegrateConflictSemanticAndAcceptedOnce(t *testing.T) {
 		t.Errorf("refusal %+v", r)
 	}
 	// The broken patch was backed out whole: neither of its files stayed.
-	if got := h.read(t, "a/x.txt") + h.read(t, "a/broken") + h.read(t, "a/new.txt"); got != "x1\n<absent><absent>" {
+	if got := h.read(t, "a/x.txt") + h.read(t, "a/broken") + h.read(t, "a/fresh/deeper/new.txt"); got != "x1\n<absent><absent>" {
 		t.Fatalf("tree %q", got)
+	}
+	// ... and so were the directories it created.
+	if _, err := os.Lstat(filepath.Join(h.tree, "a", "fresh")); !os.IsNotExist(err) {
+		t.Fatalf("a backed-out patch left its directories: %v", err)
 	}
 	if got := accepted(t, h.k); !slices.Equal(got, []string{"A"}) {
 		t.Fatalf("accepted %v", got)
@@ -353,5 +357,125 @@ func TestWorkersContract(t *testing.T) {
 	spec.Workers, spec.Integration = nil, nil
 	if err := spec.Validate(); err == nil || !strings.Contains(err.Error(), "has no integration") {
 		t.Fatalf("integrate without integration: %v", err)
+	}
+}
+
+// A worker that links a file of its grant to a file outside it gets a
+// patch that names the link as a violation; integrate refuses it, and the
+// target's bytes never reach the integrated tree. A patch whose file is
+// swapped for a link after it was made is refused as changed.
+func TestWorkerSymlinkNeverFollowed(t *testing.T) {
+	var h *workerHarness
+	secretDir := t.TempDir()
+	secret := filepath.Join(secretDir, "key")
+	if err := os.WriteFile(secret, []byte("s3cret-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h = newWorkerHarness(t, scriptFactory{
+		"supervisor": func(_ context.Context, _ kernel.Process, step int) (runtime.GenerateAction, error) {
+			switch step {
+			case 0:
+				return spawnWorker("a", "link", false), nil
+			case 1:
+				return spawnWorker("b", "swap", false), nil
+			case 2:
+				ps := h.patches(t)
+				// The swap worker's file becomes a link once its patch exists.
+				var patch agentflow.Patch
+				if err := h.engine.Artifacts.ReadJSON(ps["swap#1"], &patch); err != nil {
+					t.Error(err)
+				}
+				file := filepath.Join(patch.Workspace, "b", "y.txt")
+				os.Remove(file)
+				if err := os.Symlink(secret, file); err != nil {
+					t.Error(err)
+				}
+				return asyncTool(agentflow.IntegrateTool, map[string]string{"patches": ps["link#1"] + "," + ps["swap#1"]}), nil
+			}
+			return asyncExit(0, "done"), nil
+		},
+		"worker": func(_ context.Context, p kernel.Process, step int) (runtime.GenerateAction, error) {
+			ws := p.Metadata[agentflow.WorkspaceMetadata]
+			switch p.Metadata[agentflow.AssignmentMetadata] {
+			case "link":
+				if step == 0 {
+					// As a run command could: the sandbox confines reads, not links.
+					os.Remove(filepath.Join(ws, "a", "x.txt"))
+					if err := os.Symlink(secret, filepath.Join(ws, "a", "x.txt")); err != nil {
+						t.Error(err)
+					}
+				}
+			case "swap":
+				if step == 0 {
+					return asyncTool("write_file", map[string]string{"path": filepath.Join(ws, "b", "y.txt"), "content": "y1\n"}), nil
+				}
+			}
+			return asyncExit(0, "done"), nil
+		},
+	})
+	summary := h.run(t, h.spec(0))
+	if summary.ExitStatus.Code != 0 {
+		t.Fatalf("exit %+v", summary.ExitStatus)
+	}
+	ps := h.patches(t)
+	var linked agentflow.Patch
+	if err := h.engine.Artifacts.ReadJSON(ps["link#1"], &linked); err != nil {
+		t.Fatal(err)
+	}
+	if len(linked.Violations) != 1 || !strings.Contains(linked.Violations[0], "a/x.txt (link, not a regular file)") {
+		t.Fatalf("violations %v", linked.Violations)
+	}
+	var report agentflow.MergeReport
+	items, _ := h.engine.Artifacts.List()
+	for _, item := range items {
+		if item.Type == agentflow.MergeReportArtifact {
+			h.engine.Artifacts.ReadJSON(item.ID, &report)
+		}
+	}
+	if len(report.Entries) != 2 || report.Entries[0].Outcome != agentflow.MergeRefused || report.Entries[1].Outcome != agentflow.MergeRefused ||
+		!strings.Contains(report.Entries[1].Reason, "changed after its patch was made") {
+		t.Fatalf("entries %+v", report.Entries)
+	}
+	if got := h.read(t, "a/x.txt") + h.read(t, "b/y.txt"); got != "x0\ny0\n" {
+		t.Fatalf("tree %q", got)
+	}
+	filepath.WalkDir(h.tree, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			if data, _ := os.ReadFile(path); strings.Contains(string(data), "s3cret") {
+				t.Errorf("%s holds the target's bytes", path)
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				t.Errorf("%s is a symlink", path)
+			}
+		}
+		return nil
+	})
+	if got := accepted(t, h.k); len(got) != 0 {
+		t.Fatalf("accepted %v", got)
+	}
+}
+
+// A tree holding a symlink is never copied for a worker.
+func TestWorkerSpawnRefusedForTreeWithSymlink(t *testing.T) {
+	var h *workerHarness
+	h = newWorkerHarness(t, scriptFactory{
+		"supervisor": func(_ context.Context, _ kernel.Process, step int) (runtime.GenerateAction, error) {
+			if step == 0 {
+				return spawnWorker("a", "", false), nil
+			}
+			return asyncExit(0, "done"), nil
+		},
+		"worker": writes(nil),
+	})
+	if err := os.Symlink("/", filepath.Join(h.tree, "b", "root")); err != nil {
+		t.Fatal(err)
+	}
+	summary := h.run(t, h.spec(0))
+	errs := h.traced("tool_error")
+	if summary.ExitStatus.Code != 0 || len(errs) != 1 || !strings.Contains(errs[0].Detail, "is a symlink") {
+		t.Fatalf("exit %+v errors %+v", summary.ExitStatus, errs)
+	}
+	if entries, _ := os.ReadDir(h.root); len(entries) != 0 {
+		t.Fatalf("a half copy was left: %v", entries)
 	}
 }

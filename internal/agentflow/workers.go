@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"aos/internal/capability"
@@ -168,11 +170,13 @@ func (e *Engine) prepareWorker(spec WorkflowSpec, grantor kernel.Process, call r
 			}
 		}
 	}
+	// The copy is taken under the integration lock, so it is never of a
+	// half-applied tree.
 	state := e.workerState()
 	state.mu.Lock()
+	defer state.mu.Unlock()
 	state.attempts[assignment]++
 	attempt := state.attempts[assignment]
-	state.mu.Unlock()
 	name := assignmentName.ReplaceAllString(assignment, "_")
 	copyDir := filepath.Join(w.Root, fmt.Sprintf("%s-%d", name, attempt))
 	for n := 2; ; n++ {
@@ -266,8 +270,13 @@ func (e *Engine) finishWorker(g *workerGrant, run *AgentRun, err error) error {
 				break
 			}
 		}
-		if !inside {
+		switch {
+		case !inside:
 			patch.Violations = append(patch.Violations, change.Path)
+		case change.New != "" && !tree.Regular(change.New):
+			// A symlink would make the engine read for the worker whatever
+			// it points at; only regular files are ever applied.
+			patch.Violations = append(patch.Violations, change.Path+" ("+strings.SplitN(change.New, ":", 2)[0]+", not a regular file)")
 		}
 	}
 	record, createErr := e.Artifacts.CreateJSON(PatchArtifact, run.PID, patch, []string{g.assignmentID, g.baseID}, map[string]string{
@@ -431,6 +440,12 @@ func (e *Engine) applyPatch(ctx context.Context, spec WorkflowSpec, caller kerne
 		entry.Outcome, entry.Reason = MergeRefused, "the patch changes nothing"
 		return entry, nil
 	}
+	for _, change := range patch.Files {
+		if change.New != "" && !tree.Regular(change.New) {
+			entry.Outcome, entry.Reason = MergeRefused, change.Path+" is not a regular file in the patch"
+			return entry, nil
+		}
+	}
 	treeDir := spec.Integration.Tree
 	// Compare and swap, file by file: every file must still be what the
 	// patch's base had, or nothing of the patch is written.
@@ -461,51 +476,87 @@ func (e *Engine) applyPatch(ctx context.Context, spec WorkflowSpec, caller kerne
 			return entry, nil
 		}
 	}
-	// Keep what is there, to back the patch out if the build fails.
+	// Keep what is there, to back the patch out if the build fails: each
+	// file's bytes, and the directories the patch will create.
 	type saved struct {
 		data []byte
 		mode os.FileMode
 		ok   bool
 	}
 	backup := map[string]saved{}
+	var created []string
 	for _, change := range patch.Files {
 		path := filepath.Join(treeDir, filepath.FromSlash(change.Path))
-		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
-			data, err := os.ReadFile(path)
+		if f, info, err := tree.OpenRegular(path); err == nil {
+			data, err := io.ReadAll(f)
+			f.Close()
 			if err != nil {
 				return entry, err
 			}
 			backup[change.Path] = saved{data, info.Mode().Perm(), true}
+		} else if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+			return entry, err
+		}
+		if change.New == "" {
+			continue
+		}
+		for dir := filepath.Dir(path); dir != treeDir && pathWithin(treeDir, dir); dir = filepath.Dir(dir) {
+			if _, err := os.Lstat(dir); os.IsNotExist(err) && !slices.Contains(created, dir) {
+				created = append(created, dir)
+			}
 		}
 	}
 	restore := func() error {
 		for _, change := range patch.Files {
 			path := filepath.Join(treeDir, filepath.FromSlash(change.Path))
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+				return err
+			}
 			if b := backup[change.Path]; b.ok {
-				if err := os.WriteFile(path, b.data, b.mode); err != nil {
+				f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, b.mode)
+				if err != nil {
 					return err
 				}
-			} else if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				_, err = f.Write(b.data)
+				if err = errors.Join(err, f.Close()); err != nil {
+					return err
+				}
+			}
+		}
+		// Deepest first; each is empty again once its files are gone.
+		sort.Slice(created, func(i, j int) bool { return len(created[i]) > len(created[j]) })
+		for _, dir := range created {
+			if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
 				return err
 			}
 		}
 		return nil
 	}
+	// back is what a patch that could not be applied leaves: the tree as it
+	// was, and a refusal saying why.
+	back := func(reason string) (MergeEntry, error) {
+		if err := restore(); err != nil {
+			return entry, err
+		}
+		entry.Outcome, entry.Reason = MergeRefused, reason
+		return entry, nil
+	}
 	for _, change := range patch.Files {
 		path := filepath.Join(treeDir, filepath.FromSlash(change.Path))
 		if change.New == "" {
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				return entry, errors.Join(err, restore())
+				return back(fmt.Sprintf("could not delete %s: %v", change.Path, err))
 			}
 			continue
 		}
+		// Read without following links, hashed as it is copied, and
+		// written only if it is still the content the patch names.
 		src := filepath.Join(patch.Workspace, filepath.FromSlash(change.Path))
-		info, err := os.Stat(src)
-		if err != nil {
-			return entry, errors.Join(err, restore())
-		}
-		if err := tree.CopyFile(src, path, info.Mode().Perm()); err != nil {
-			return entry, errors.Join(err, restore())
+		if _, err := tree.CopyFile(src, path, change.New); err != nil {
+			if errors.Is(err, tree.ErrChanged) || errors.Is(err, tree.ErrNotRegular) {
+				return back(fmt.Sprintf("the worker's copy of %s changed after its patch was made", change.Path))
+			}
+			return back(fmt.Sprintf("could not write %s: %v", change.Path, err))
 		}
 	}
 	if spec.Integration.Build != "" {

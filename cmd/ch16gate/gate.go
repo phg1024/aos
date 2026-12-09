@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
@@ -46,13 +47,20 @@ type Report struct {
 	Changes   changes       `json:"changes"`
 	Forbidden []string      `json:"forbidden_changed"`
 	Outside   []string      `json:"outside_allowed"`
-	Format    []string      `json:"not_gofmt"`
-	Build     CommandResult `json:"build"`
-	Vet       CommandResult `json:"vet"`
-	Visible   TestResult    `json:"visible_tests"`
-	Hidden    TestResult    `json:"hidden_tests"`
-	Search    []Hit         `json:"search_hits"`
-	Diff      DiffResult    `json:"diff"`
+	// NotRegular are symlinks and other files that are not regular in the
+	// tree judged: never copied, followed or run, and a scope failure.
+	NotRegular []string `json:"not_regular"`
+	// HiddenBlocked are hidden test files the tree left no place for (a
+	// directory or other non-file at the path, or a file where a directory
+	// must be): not placed, so the hidden check fails.
+	HiddenBlocked []string      `json:"hidden_blocked,omitempty"`
+	Format        []string      `json:"not_gofmt"`
+	Build         CommandResult `json:"build"`
+	Vet           CommandResult `json:"vet"`
+	Visible       TestResult    `json:"visible_tests"`
+	Hidden        TestResult    `json:"hidden_tests"`
+	Search        []Hit         `json:"search_hits"`
+	Diff          DiffResult    `json:"diff"`
 }
 
 // CheckResult is one check's verdict.
@@ -119,10 +127,11 @@ func (g Gate) Run() (*Report, error) {
 	if err := os.RemoveAll(tree); err != nil {
 		return nil, err
 	}
-	if err := copyTree(g.Tree, tree); err != nil {
+	notRegular, err := copyTree(g.Tree, tree)
+	if err != nil {
 		return nil, fmt.Errorf("copy tree: %w", err)
 	}
-	r := &Report{Module: module}
+	r := &Report{Module: module, NotRegular: nonNil(notRegular)}
 	ok := map[string]bool{}
 
 	// What changed, against the start.
@@ -141,7 +150,7 @@ func (g Gate) Run() (*Report, error) {
 			r.Outside = append(r.Outside, f)
 		}
 	}
-	ok[CheckScope] = len(r.Outside) == 0 && len(r.Changes.Deleted) == 0
+	ok[CheckScope] = len(r.Outside) == 0 && len(r.Changes.Deleted) == 0 && len(r.NotRegular) == 0
 
 	r.Format = []string{}
 	for _, f := range append(append([]string{}, r.Changes.Changed...), r.Changes.Added...) {
@@ -178,12 +187,13 @@ func (g Gate) Run() (*Report, error) {
 
 	// The hidden tests go into the copy only now, after everything that
 	// reads it as the migration left it.
-	hidden, packages, err := g.placeHidden(tree, module)
+	hidden, packages, blocked, err := g.placeHidden(tree, module)
 	if err != nil {
 		return nil, err
 	}
+	r.HiddenBlocked = blocked
 	r.Hidden = g.goTest(tree, packages, hidden)
-	ok[CheckHidden] = r.Hidden.Total == len(hidden) && r.Hidden.Passed == len(hidden)
+	ok[CheckHidden] = r.Hidden.Total == len(hidden) && r.Hidden.Passed == len(hidden) && len(blocked) == 0
 
 	r.Failed = []string{}
 	for _, name := range CheckOrder {
@@ -367,13 +377,18 @@ func (g Gate) goTest(tree string, packages []string, only map[string]bool) TestR
 }
 
 // placeHidden copies the hidden tests into tree and returns their names
-// ("pkg.TestName") and their packages' import paths.
-func (g Gate) placeHidden(tree, module string) (map[string]bool, []string, error) {
+// ("pkg.TestName"), their packages' import paths, and the test files it
+// found no place for. A test file is written only where every directory
+// on its path is a directory or absent and the file itself is a regular
+// file or absent: whatever is there is removed and the test created with
+// O_EXCL, so no write can go through a link.
+func (g Gate) placeHidden(tree, module string) (map[string]bool, []string, []string, error) {
 	dir := filepath.Join(g.Hidden, "tests")
 	files, err := listFiles(dir)
 	if err != nil {
-		return nil, nil, fmt.Errorf("hidden tests: %w", err)
+		return nil, nil, nil, fmt.Errorf("hidden tests: %w", err)
 	}
+	var blocked []string
 	names := map[string]bool{}
 	pkgs := map[string]bool{}
 	for _, rel := range files {
@@ -381,8 +396,12 @@ func (g Gate) placeHidden(tree, module string) (map[string]bool, []string, error
 			continue
 		}
 		src := filepath.Join(dir, filepath.FromSlash(rel))
-		if err := copyFile(src, filepath.Join(tree, filepath.FromSlash(rel)), 0o644); err != nil {
-			return nil, nil, err
+		placed, err := placeFile(src, tree, rel)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if !placed {
+			blocked = append(blocked, rel)
 		}
 		pkg := module
 		if d := path.Dir(rel); d != "." {
@@ -391,7 +410,7 @@ func (g Gate) placeHidden(tree, module string) (map[string]bool, []string, error
 		pkgs[pkg] = true
 		tests, err := testNames(src)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		for _, t := range tests {
 			names[pkg+"."+t] = true
@@ -402,7 +421,49 @@ func (g Gate) placeHidden(tree, module string) (map[string]bool, []string, error
 		list = append(list, p)
 	}
 	sort.Strings(list)
-	return names, list, nil
+	return names, list, blocked, nil
+}
+
+// placeFile writes src at rel in tree if the tree leaves a place for it;
+// placed is false, and nothing is written, if not.
+func placeFile(src, tree, rel string) (placed bool, err error) {
+	target := filepath.Join(tree, filepath.FromSlash(rel))
+	for d := filepath.Dir(target); d != tree; d = filepath.Dir(d) {
+		info, err := os.Lstat(d)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if !info.IsDir() {
+			return false, nil
+		}
+	}
+	switch info, err := os.Lstat(target); {
+	case os.IsNotExist(err):
+	case err != nil:
+		return false, err
+	case !info.Mode().IsRegular():
+		return false, nil
+	default:
+		if err := os.Remove(target); err != nil {
+			return false, err
+		}
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return false, err
+	}
+	f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return false, err
+	}
+	_, err = f.Write(data)
+	return true, errors.Join(err, f.Close())
 }
 
 // testNames are the Test functions a test file declares.

@@ -555,6 +555,26 @@ unknown args, and the contract refuses `integrate` and `verify`.
   mounts, so they are confined like an agent's command. Neither tool takes a model step. Integration and
   verification hold one lock, so they never interleave.
 - **Profiler.** `integrate` is classed `runtime.integrate` and `verify` is `tool.verify`.
+- **Links are never followed (review fix, 2026-12-08).** A worker could create a symlink in its copy (the
+  sandbox confines reads, not link targets), and integrate used to copy what it pointed at into the tree:
+  a read of anything the engine could read. Now:
+  - `tree.Take` records a symlink as `link:<target>` and any other non-regular file as `special:<kind>`,
+    never reading either; a patch with either among its new files carries it as a violation, and
+    integrate refuses any patch whose new file is not regular, violation or not;
+  - files are copied with `tree.CopyFile`: Lstat, open with `O_NOFOLLOW|O_NONBLOCK`, fstat and compare,
+    hash while writing a temporary file beside the target, compare with the patch's sha256, then rename.
+    So a file swapped after its patch was made is refused, and a link at the target is replaced, never
+    written through;
+  - `tree.Copy` refuses a tree holding a symlink or other non-regular file, and leaves no half copy; the
+    copy for a worker is taken under the integration lock, never of a half-applied tree;
+  - a patch that cannot be written is backed out and refused, not an engine error; backing a patch out
+    also removes the directories it created;
+  - ch16gate's private copy holds only directories and regular files. Symlinks and other non-regular files
+    in the tree judged are listed in the private report (`not_regular`) and fail scope. A hidden test is
+    written only where every directory on its path is a directory or absent and the file is regular or
+    absent, by remove and `O_EXCL`; a test with no place is listed in `hidden_blocked` and fails the
+    hidden check. The public verdict still holds check names only.
+  - A patch may delete files. Integrate stays mechanical; the gate judges deletions (scope).
 
 ## 5. Queueing at a one-slot server (central to the chapter)
 

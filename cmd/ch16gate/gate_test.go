@@ -176,10 +176,10 @@ func TestGateCatchesForbiddenScopeAndFormat(t *testing.T) {
 	start, hidden := fixture(t)
 	work := t.TempDir()
 	tree := filepath.Join(work, "tree-in")
-	if err := copyTree(start, tree); err != nil {
+	if err := copyFixture(start, tree); err != nil {
 		t.Fatal(err)
 	}
-	if err := copyTree(filepath.Join(hidden, "reference"), tree); err != nil {
+	if err := copyFixture(filepath.Join(hidden, "reference"), tree); err != nil {
 		t.Fatal(err)
 	}
 	stub := filepath.Join(tree, "gen", "rpcstubs", "stubs_gen.go")
@@ -213,5 +213,68 @@ func TestGateCatchesForbiddenScopeAndFormat(t *testing.T) {
 	// The tree judged is untouched: no hidden test was written into it.
 	if _, err := os.Stat(filepath.Join(tree, "billing", "hidden_test.go")); err == nil {
 		t.Error("hidden test left in the judged tree")
+	}
+}
+
+// A tree that plants a symlink at a hidden test's path, pointing outside,
+// fails scope; the gate neither follows nor writes through it, and the
+// public verdict names no test. A directory at another hidden test's path
+// leaves that test unplaced, which fails the hidden check.
+func TestGateNeverFollowsPlantedLinks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the go toolchain")
+	}
+	start, hidden := fixture(t)
+	work := t.TempDir()
+	tree := filepath.Join(work, "tree-in")
+	if err := copyFixture(start, tree); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFixture(filepath.Join(hidden, "reference"), tree); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(work, "outside")
+	os.MkdirAll(outside, 0o755)
+	victim := filepath.Join(outside, "victim.go")
+	os.WriteFile(victim, []byte("package victim\n"), 0o644)
+	if err := os.Symlink(victim, filepath.Join(tree, "notify", "hidden_test.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(tree, "notify", "away")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tree, "billing", "hidden_test.go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := Gate{Start: start, Hidden: hidden, Tree: tree, Work: filepath.Join(work, "gate"), GoCache: filepath.Join(work, "cache")}.Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(r.NotRegular, []string{"notify/away", "notify/hidden_test.go"}) {
+		t.Errorf("not regular %v", r.NotRegular)
+	}
+	if !slices.Equal(r.HiddenBlocked, []string{"billing/hidden_test.go"}) {
+		t.Errorf("blocked %v", r.HiddenBlocked)
+	}
+	if !slices.Equal(r.Failed, []string{CheckScope, CheckHidden}) {
+		t.Errorf("failed %v", r.Failed)
+	}
+	if data, _ := os.ReadFile(victim); string(data) != "package victim\n" {
+		t.Fatalf("the gate wrote through the link: %q", data)
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 1 {
+		t.Fatalf("the gate wrote outside its copy: %v", entries)
+	}
+	// The private copy holds no link at all.
+	filepath.WalkDir(filepath.Join(work, "gate", "tree"), func(path string, d os.DirEntry, err error) error {
+		if err == nil && d.Type()&os.ModeSymlink != 0 {
+			t.Errorf("%s is a link in the private copy", path)
+		}
+		return nil
+	})
+	verdict, _ := json.Marshal(r.Verdict())
+	if strings.Contains(string(verdict), "Test") || strings.Contains(string(verdict), "hidden_test.go") || strings.Contains(string(verdict), "notify") {
+		t.Errorf("verdict leaks: %s", verdict)
 	}
 }

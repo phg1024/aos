@@ -62,6 +62,42 @@ A worker cancelled with its supervisor, after writing in its copy, leaves no pat
 <li>Integration and verification hold one lock, so a build never runs on a half-applied tree.</li>
 <li>Until G8 lands, no counted or smoke run uses <code>max_parallel</code>.</li>
 </ul>
+<h2>Addendum: links are never followed (review fix)</h2>
+<p>Book's review found that a worker could plant a symlink in its copy. The sandbox confines what a worker reads, not what a link points at. Integrate then copied the link's target into the integrated tree with the engine's own privileges, which let any worker read anything the engine could. ch16gate had the same class of bug: its hidden-test writes followed links planted in the tree being judged.</p>
+<p><b>Patches and worker copies:</b></p>
+<ul>
+<li><code>tree.Take</code> records links and other non-regular files by name, without reading them. A patch with one among its new files carries it as a violation. Integrate refuses any patch whose new file is not a regular file.</li>
+<li><code>tree.CopyFile</code> never follows a link at either end:
+<ol><li>Lstat the source, open it with <code>O_NOFOLLOW|O_NONBLOCK</code>, then fstat and compare the two.</li>
+<li>Hash the content while writing a temporary file beside the target.</li>
+<li>Compare the hash with the patch's sha256.</li>
+<li>Rename the temporary file over the target.</li></ol>
+A file swapped after its patch was made is refused, and a link at the target is replaced rather than written through.</li>
+<li><code>tree.Copy</code> refuses a tree that holds a link and leaves no half copy. A worker's copy is taken under the integration lock.</li>
+<li>A patch that cannot be written is backed out and refused, not reported as an engine error. Backing a patch out now also removes the directories it created.</li>
+</ul>
+<p><b>ch16gate:</b></p>
+<ul>
+<li>Its private copy holds only directories and regular files.</li>
+<li>Links and other non-regular files in the tree being judged are listed in the private report and fail the scope check.</li>
+<li>Hidden tests are written only where the path is clean, by removing what is there and then creating with <code>O_EXCL</code>. A test that has no clean place fails the hidden check.</li>
+<li>The public verdict still names checks only.</li>
+</ul>
+<table>
+<tr><th>Test</th><th>What it shows</th><th>Result</th></tr>
+<tr><td><code>TestSymlinksAndSpecialFilesAreNamedNotFollowed</code></td><td>A link and a named pipe are recorded, never read, and a tree holding them is not copied. CopyFile neither reads nor writes through a link, and a pinned copy with a wrong hash writes nothing.</td><td class=ok>ok</td></tr>
+<tr><td><code>TestWorkerSymlinkNeverFollowed</code></td><td>Two cases, both refused, with the target's bytes never in the tree and the tree holding no link:
+<ul><li>A worker links <code>a/x.txt</code> to a secret file outside its grant. The patch names the link as a violation and integrate refuses it.</li>
+<li>Another patch's file is swapped for a link after the patch was made.</li></ul></td><td class=ok>ok, -race</td></tr>
+<tr><td><code>TestWorkerSpawnRefusedForTreeWithSymlink</code></td><td>A worker spawn on a tree that holds a link is refused, and no half copy is left behind</td><td class=ok>ok</td></tr>
+<tr><td><code>TestIntegrateConflictSemanticAndAcceptedOnce</code></td><td>Extended: the backed-out patch's new directories are gone</td><td class=ok>ok, -race ×3</td></tr>
+<tr><td><code>TestGateNeverFollowsPlantedLinks</code></td><td>The reference migration is judged with three plants: a link at <code>notify/hidden_test.go</code> pointing outside, a link to an outside directory, and a directory at <code>billing/hidden_test.go</code>.
+<ul><li>Scope and hidden fail, and nothing else does.</li>
+<li>The outside file is untouched, nothing is written outside the gate's copy, and the copy holds no link.</li>
+<li>The verdict names checks only.</li></ul></td><td class=ok>ok</td></tr>
+<tr><td>ch16gate self-checks (fleet, fleet-dev)</td><td>Unchanged</td><td class=ok>ok</td></tr>
+</table>
+<p>A patch may still delete files. Integrate stays mechanical, and the gate's scope check judges deletions.</p>
 <h2>Next</h2>
 <p>G8, budgets under concurrency: a pooled run-wide step limit, and the root's wall clock with children's seconds not summed into it.</p>
 </body></html>

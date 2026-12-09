@@ -123,7 +123,7 @@ func RunSelfCheck(start, hidden, work, goBin, goCache string) (*SelfCheck, error
 	if err := freshCopy(start, refTree); err != nil {
 		return nil, err
 	}
-	if err := copyTree(filepath.Join(hidden, "reference"), refTree); err != nil {
+	if err := copyFixture(filepath.Join(hidden, "reference"), refTree); err != nil {
 		return nil, fmt.Errorf("reference: %w", err)
 	}
 	r, _, err = gate("reference", refTree)
@@ -203,5 +203,15 @@ func freshCopy(src, dst string) error {
 	if err := os.RemoveAll(dst); err != nil {
 		return err
 	}
-	return copyTree(src, dst)
+	return copyFixture(src, dst)
+}
+
+// copyFixture copies a fixture's own tree, which holds only files and
+// directories.
+func copyFixture(src, dst string) error {
+	special, err := copyTree(src, dst)
+	if err == nil && len(special) > 0 {
+		err = fmt.Errorf("%s holds files that are not regular: %v", src, special)
+	}
+	return err
 }

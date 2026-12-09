@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"aos/internal/tree"
 )
 
 // Contract is a fixture's CONTRACT.json: the directories a migration may
@@ -169,10 +171,13 @@ func nonNil(list []string) []string {
 	return list
 }
 
-// copyTree copies src into dst, which must not exist. Symlinks are copied
-// as links; nothing outside src is read.
-func copyTree(src, dst string) error {
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+// copyTree copies src's directories and regular files into dst. A symlink
+// or any other file that is not regular is not copied, and never followed:
+// its slash path is returned instead. So nothing outside src is read, and
+// nothing the gate later writes or runs in dst can be sent outside it.
+func copyTree(src, dst string) ([]string, error) {
+	var special []string
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -188,21 +193,21 @@ func copyTree(src, dst string) error {
 		switch {
 		case info.IsDir():
 			return os.MkdirAll(target, 0o755)
-		case info.Mode()&os.ModeSymlink != 0:
-			link, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(link, target)
 		case info.Mode().IsRegular():
 			return copyFile(path, target, info.Mode().Perm())
 		}
+		special = append(special, filepath.ToSlash(rel))
 		return nil
 	})
+	sort.Strings(special)
+	return special, err
 }
 
+// copyFile copies the regular file src to dst without following a symlink
+// at either end: src is opened with tree.OpenRegular, and the copy is
+// written beside dst and renamed over it.
 func copyFile(src, dst string, perm fs.FileMode) error {
-	in, err := os.Open(src)
+	in, _, err := tree.OpenRegular(src)
 	if err != nil {
 		return err
 	}
@@ -210,13 +215,21 @@ func copyFile(src, dst string, perm fs.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm|0o200)
+	out, err := os.CreateTemp(filepath.Dir(dst), ".gate-copy-*")
 	if err != nil {
 		return err
 	}
+	defer os.Remove(out.Name())
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
 		return err
 	}
-	return out.Close()
+	if err := out.Chmod(perm | 0o200); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Rename(out.Name(), dst)
 }
