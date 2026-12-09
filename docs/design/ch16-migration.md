@@ -396,6 +396,29 @@ Book's draft, restated with the measures named:
 
 The prediction under one slot is written down now: **F3 does not win on time.** Section 5.3 gives the bound.
 
+**Frozen by Book, 2026-12-08, after the smokes (ch16-smoke-3) and before any counted trial.** The rule above
+holds as written. These readings settle what it leaves open:
+
+- **Wall** is a trial's aos wall time, `round.wall_s` in its profile: from aos's start to its exit, gate excluded.
+  A trial stopped by the 3,600 s limit counts, at its wall when stopped, and its gate judges the tree it left.
+- **Gate passes** count the trials whose gate status is pass, out of k = 5 per arm.
+- **The risk sum**, per arm, adds over its five trials:
+  - scope violations (check 2);
+  - widened diffs (check 9, a ratio above 1.5), counted once per trial;
+  - hidden tests failed, the per-trial count.
+- **Equal on everything** goes to S, which is the "otherwise".
+- **What does not count:**
+  - A trial that ends in infra_error or precheck_failed is not counted. It is rerun as a new attempt, and both are
+    reported.
+  - The fault's recovery check is reported per trial beside the rule, not inside it.
+- **Fixed settings for every counted trial:**
+  - build `a7b789a`;
+  - fixture `fleet` at its pinned tree hash;
+  - reasoning budget 2048 for every agent;
+  - `max_run_steps` 150 and a strict 3,600 s wall;
+  - one model slot, and the window read from the server;
+  - schedule master seed 20261208.
+
 ## 4. Gaps: what AOS has, what Ch 16 needs
 
 What exists (file:line refs from a source survey; spot-checked):
