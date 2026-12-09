@@ -1,0 +1,233 @@
+{
+  "source": "artifacts",
+  "missing_inputs": [
+    "kernel event log (state/kernel/events.json)",
+    "trace (state/run/trace.jsonl)",
+    "model-call ledger (state/run/calls.jsonl)",
+    "card sampler (cardwatch.json)",
+    "GPU budget files (budget*/gpu.jsonl)"
+  ],
+  "notes": [
+    "artifact-only round: each step (model call, tool and runtime together) is one segment, classed by its tool; the kernel log, trace and model-call ledger would split it"
+  ],
+  "round": {
+    "start": "2026-12-06T10:00:00Z",
+    "end": "2026-12-06T10:01:42.4Z",
+    "wall_s": 102.4,
+    "root": "pid-000001"
+  },
+  "processes": [
+    {
+      "pid": "pid-000001",
+      "agent": "",
+      "start_s": 0,
+      "end_s": 102.4,
+      "wall_s": 102.4,
+      "exited": true,
+      "exit_code": 0,
+      "on_path_s": 0,
+      "classes": {
+        "waiting.child": 102.4
+      },
+      "model_calls": 0,
+      "tool_calls": 0
+    },
+    {
+      "pid": "pid-000002",
+      "agent": "supervisor",
+      "parent": "pid-000001",
+      "start_s": 0,
+      "end_s": 102.4,
+      "wall_s": 102.4,
+      "exited": true,
+      "exit_code": 0,
+      "on_path_s": 2.35,
+      "classes": {
+        "runtime.checkpoint": 0.05,
+        "step.other": 2.3,
+        "waiting.child": 100.05
+      },
+      "model_calls": 0,
+      "tool_calls": 0,
+      "steps": 2
+    },
+    {
+      "pid": "pid-000003",
+      "agent": "auditor",
+      "parent": "pid-000002",
+      "start_s": 1.15,
+      "end_s": 101.1,
+      "wall_s": 99.95,
+      "exited": true,
+      "exit_code": 0,
+      "on_path_s": 99.95,
+      "classes": {
+        "step.other": 99.95
+      },
+      "model_calls": 0,
+      "tool_calls": 0,
+      "steps": 2
+    }
+  ],
+  "delegations": [
+    {
+      "parent": "pid-000001",
+      "children": [
+        "pid-000002"
+      ],
+      "agent": "supervisor",
+      "start_s": 0,
+      "end_s": 102.4,
+      "implicit": true
+    },
+    {
+      "parent": "pid-000002",
+      "children": [
+        "pid-000003"
+      ],
+      "agent": "auditor",
+      "start_s": 1.15,
+      "end_s": 101.2,
+      "via": "spawn_agent",
+      "pairing": "spawn_agent result names the pid"
+    }
+  ],
+  "critical_path": {
+    "wall_s": 102.4,
+    "classes": {
+      "runtime.checkpoint": 0.05,
+      "step.other": 102.25,
+      "unaccounted": 0.1
+    },
+    "groups": {
+      "runtime": 0.05,
+      "step_unsplit": 102.25
+    },
+    "by_process": {
+      "pid-000002": 2.35,
+      "pid-000003": 99.95
+    },
+    "handoff_s": 0.1,
+    "segments": 6
+  },
+  "process_time": {
+    "runtime.checkpoint": 0.05,
+    "step.other": 102.25,
+    "waiting.child": 202.45
+  },
+  "off_path": {
+    "waiting.child": 202.45
+  },
+  "counterfactuals": [
+    {
+      "group": "runtime",
+      "on_path_s": 0.05,
+      "share": 0,
+      "cases": [
+        {
+          "factor": 2,
+          "round_s": 102.375,
+          "saved_s": 0.025,
+          "speedup": 1
+        },
+        {
+          "factor": 4,
+          "round_s": 102.363,
+          "saved_s": 0.038,
+          "speedup": 1
+        },
+        {
+          "factor": 10,
+          "round_s": 102.355,
+          "saved_s": 0.045,
+          "speedup": 1
+        },
+        {
+          "factor": 0,
+          "round_s": 102.35,
+          "saved_s": 0.05,
+          "speedup": 1
+        }
+      ],
+      "classes": [
+        "runtime."
+      ]
+    },
+    {
+      "group": "step_unsplit",
+      "on_path_s": 102.25,
+      "share": 0.999,
+      "cases": [
+        {
+          "factor": 2,
+          "round_s": 51.275,
+          "saved_s": 51.125,
+          "speedup": 1.997
+        },
+        {
+          "factor": 4,
+          "round_s": 25.712,
+          "saved_s": 76.688,
+          "speedup": 3.982
+        },
+        {
+          "factor": 10,
+          "round_s": 10.375,
+          "saved_s": 92.025,
+          "speedup": 9.87
+        },
+        {
+          "factor": 0,
+          "round_s": 0.15,
+          "saved_s": 102.25,
+          "speedup": 682.667
+        }
+      ],
+      "classes": [
+        "step."
+      ]
+    }
+  ],
+  "card": {
+    "busy_source": "",
+    "busy_s": 0,
+    "utilization": 0,
+    "runs": 0
+  },
+  "model": {
+    "calls": 0,
+    "in_flight": 0,
+    "errors": 0,
+    "prompt_tokens": 0,
+    "cached_tokens": 0,
+    "completion_tokens": 0,
+    "wall_s": 0,
+    "median_s": 0,
+    "p90_s": 0
+  }
+}
+---
+round 2026-12-06T10:00:00Z, 1m42s, root pid-000001, from the artifact index alone
+missing: kernel event log (state/kernel/events.json); trace (state/run/trace.jsonl); model-call ledger (state/run/calls.jsonl); card sampler (cardwatch.json); GPU budget files (budget*/gpu.jsonl)
+
+critical path (6 segments; 0.10s of it handoffs between delegator and delegate)
+               class  on path   share  off path
+          step.other    1m42s   99.9%     0.00s
+         unaccounted    0.10s    0.1%     0.00s
+  runtime.checkpoint    0.05s    0.0%     0.00s
+       waiting.child    0.00s    0.0%     3m22s
+               total    1m42s  100.0%          
+
+processes
+pid         agent       parent      start  wall   on path  model calls  tool calls  exit
+pid-000001                          0.00s  1m42s  0.00s    -            0 steps     0
+pid-000002  supervisor  pid-000001  0.00s  1m42s  2.35s    -            2 steps     0
+pid-000003  auditor     pid-000002  1.15s  1m39s  1m39s    -            2 steps     0
+
+if a group were faster (critical path only; an upper bound on the saving)
+         group  on path  share     2x     4x    10x  removed
+       runtime    0.05s   0.0%  1m42s  1m42s  1m42s    1m42s
+  step_unsplit    1m42s  99.9%    51s    26s    10s    0.15s
+
+card: no card record places GPU work in time
+note: artifact-only round: each step (model call, tool and runtime together) is one segment, classed by its tool; the kernel log, trace and model-call ledger would split it

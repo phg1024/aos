@@ -248,6 +248,14 @@ func (b *Builder) DelegateResultStarted(parent, child, startEvent string, at flo
 	b.artifact(parent, "delegate_result", at, map[string]string{"agent_id": b.agents[child], "pid": child}, map[string]any{"agent_id": b.agents[child], "pid": child})
 }
 
+// SpawnRefused records a spawn_agent call by parent from from to to that
+// the runtime refused: its outcome is a tool_error, and it starts no child.
+func (b *Builder) SpawnRefused(parent, agent string, from, to float64) {
+	b.trace(parent, "tool_call", "spawn_agent agent_id="+agent+" goal=work", from)
+	b.trace(parent, "tool_error", "spawn_agent error=refused", to)
+	b.artifact(parent, "tool_error", to, map[string]string{"tool": "spawn_agent"}, map[string]any{"tool": "spawn_agent", "error": "refused"})
+}
+
 // SpawnAgent records a spawn_agent call by parent from from to to, for a
 // child of agent spawned (separately, with Spawn) in between. With
 // handler, it also writes what the delegate handler that spawn_agent runs

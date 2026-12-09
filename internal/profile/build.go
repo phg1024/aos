@@ -81,6 +81,8 @@ type Activity struct {
 	End      time.Time
 	Children []string
 	Args     map[string]any
+	// Failed marks a tool call whose outcome was a tool_error.
+	Failed bool
 }
 
 // Mark is a runtime record at one instant: a checkpoint, a memory write, a
@@ -583,6 +585,10 @@ func (r *Round) addTraceActivities(rec *Records) {
 			// Newer outcome traces name the call's intent; with older ones
 			// it is found by time.
 			r.addTool(p, call.name, call.detail, call.at, t.Time, "", t.KernelEvent)
+			if t.Kind == "tool_error" && call.name == "spawn_agent" {
+				// A refused spawn started no child (foldSpawns).
+				p.Activities[len(p.Activities)-1].Failed = true
+			}
 			tools[t.PID] = nil
 		case "delegate":
 			agent := ""

@@ -1,0 +1,350 @@
+{
+  "source": "records",
+  "missing_inputs": [
+    "card sampler (cardwatch.json)",
+    "GPU budget files (budget*/gpu.jsonl)"
+  ],
+  "notes": [],
+  "round": {
+    "start": "2026-12-06T10:00:00Z",
+    "end": "2026-12-06T10:01:43Z",
+    "wall_s": 103,
+    "root": "pid-000001"
+  },
+  "processes": [
+    {
+      "pid": "pid-000001",
+      "agent": "workflow:synthetic",
+      "start_s": 0,
+      "end_s": 103,
+      "wall_s": 103,
+      "exited": true,
+      "exit_code": 0,
+      "on_path_s": 0.6,
+      "classes": {
+        "runtime.process": 0.6,
+        "waiting.child": 102.4
+      },
+      "model_calls": 0,
+      "tool_calls": 0
+    },
+    {
+      "pid": "pid-000002",
+      "agent": "supervisor",
+      "parent": "pid-000001",
+      "start_s": 0,
+      "end_s": 102.4,
+      "wall_s": 102.4,
+      "exited": true,
+      "exit_code": 0,
+      "on_path_s": 2.4,
+      "classes": {
+        "model.call": 2,
+        "runtime.checkpoint": 0.1,
+        "runtime.process": 0.1,
+        "unaccounted": 0.2,
+        "waiting.child": 100
+      },
+      "model_calls": 2,
+      "tool_calls": 1
+    },
+    {
+      "pid": "pid-000003",
+      "agent": "auditor",
+      "parent": "pid-000002",
+      "start_s": 1.21,
+      "end_s": 101.1,
+      "wall_s": 99.89,
+      "exited": true,
+      "exit_code": 1,
+      "on_path_s": 99.89,
+      "classes": {
+        "model.call": 99,
+        "runtime.process": 0.8,
+        "unaccounted": 0.09
+      },
+      "model_calls": 1,
+      "tool_calls": 0
+    }
+  ],
+  "delegations": [
+    {
+      "parent": "pid-000001",
+      "children": [
+        "pid-000002"
+      ],
+      "agent": "supervisor",
+      "start_s": 0,
+      "end_s": 102.4,
+      "implicit": true
+    },
+    {
+      "parent": "pid-000002",
+      "children": [
+        "pid-000003"
+      ],
+      "agent": "auditor",
+      "start_s": 1.2,
+      "end_s": 101.2,
+      "via": "spawn_agent",
+      "pairing": "process.spawned names the parent, inside the call"
+    }
+  ],
+  "critical_path": {
+    "wall_s": 103,
+    "classes": {
+      "model.call": 101,
+      "runtime.checkpoint": 0.1,
+      "runtime.process": 1.51,
+      "unaccounted": 0.39
+    },
+    "groups": {
+      "model": 101,
+      "runtime": 1.61
+    },
+    "by_process": {
+      "pid-000001": 0.6,
+      "pid-000002": 2.4,
+      "pid-000003": 99.89
+    },
+    "handoff_s": 0.11,
+    "segments": 14
+  },
+  "process_time": {
+    "model.call": 101,
+    "runtime.checkpoint": 0.1,
+    "runtime.process": 1.5,
+    "unaccounted": 0.29,
+    "waiting.child": 202.4
+  },
+  "off_path": {
+    "waiting.child": 202.4
+  },
+  "counterfactuals": [
+    {
+      "group": "model",
+      "on_path_s": 101,
+      "share": 0.981,
+      "cases": [
+        {
+          "factor": 2,
+          "round_s": 52.5,
+          "saved_s": 50.5,
+          "speedup": 1.962
+        },
+        {
+          "factor": 4,
+          "round_s": 27.25,
+          "saved_s": 75.75,
+          "speedup": 3.78
+        },
+        {
+          "factor": 10,
+          "round_s": 12.1,
+          "saved_s": 90.9,
+          "speedup": 8.512
+        },
+        {
+          "factor": 0,
+          "round_s": 2,
+          "saved_s": 101,
+          "speedup": 51.5
+        }
+      ],
+      "classes": [
+        "model.call"
+      ]
+    },
+    {
+      "group": "runtime",
+      "on_path_s": 1.61,
+      "share": 0.016,
+      "cases": [
+        {
+          "factor": 2,
+          "round_s": 102.195,
+          "saved_s": 0.805,
+          "speedup": 1.008
+        },
+        {
+          "factor": 4,
+          "round_s": 101.792,
+          "saved_s": 1.208,
+          "speedup": 1.012
+        },
+        {
+          "factor": 10,
+          "round_s": 101.551,
+          "saved_s": 1.449,
+          "speedup": 1.014
+        },
+        {
+          "factor": 0,
+          "round_s": 101.39,
+          "saved_s": 1.61,
+          "speedup": 1.016
+        }
+      ],
+      "classes": [
+        "runtime."
+      ]
+    }
+  ],
+  "card": {
+    "busy_source": "",
+    "busy_s": 0,
+    "utilization": 0,
+    "runs": 0
+  },
+  "model": {
+    "calls": 3,
+    "in_flight": 0,
+    "errors": 0,
+    "prompt_tokens": 300,
+    "cached_tokens": 0,
+    "completion_tokens": 30,
+    "wall_s": 101,
+    "median_s": 1,
+    "p90_s": 99
+  },
+  "model_tokens": {
+    "estimate": "estimate: an ordinary least-squares fit of each finished, error-free call's wall time on its uncached prompt and completion tokens; the backend reports no prefill/decode times, so the split is a model of the calls, not a measurement",
+    "round": {
+      "pids": [
+        "pid-000002",
+        "pid-000003"
+      ],
+      "calls": 3,
+      "total_s": 101,
+      "median_s": 1,
+      "prompt_tokens": 300,
+      "cached_tokens": 0,
+      "completion_tokens": 30,
+      "cache_hit_rate": 0,
+      "no_fit": "3 finished calls; a fit needs 8",
+      "cache_by_class": [
+        {
+          "class": "first call",
+          "calls": 2,
+          "prompt_tokens": 200,
+          "cached_tokens": 0,
+          "cache_hit_rate": 0
+        },
+        {
+          "class": "after delegate_result",
+          "calls": 1,
+          "prompt_tokens": 100,
+          "cached_tokens": 0,
+          "cache_hit_rate": 0
+        }
+      ]
+    },
+    "by_agent": [
+      {
+        "agent": "supervisor",
+        "pids": [
+          "pid-000002"
+        ],
+        "calls": 2,
+        "total_s": 2,
+        "median_s": 1,
+        "prompt_tokens": 200,
+        "cached_tokens": 0,
+        "completion_tokens": 20,
+        "cache_hit_rate": 0,
+        "no_fit": "2 finished calls; a fit needs 8",
+        "cache_by_class": [
+          {
+            "class": "first call",
+            "calls": 1,
+            "prompt_tokens": 100,
+            "cached_tokens": 0,
+            "cache_hit_rate": 0
+          },
+          {
+            "class": "after delegate_result",
+            "calls": 1,
+            "prompt_tokens": 100,
+            "cached_tokens": 0,
+            "cache_hit_rate": 0
+          }
+        ]
+      },
+      {
+        "agent": "auditor",
+        "pids": [
+          "pid-000003"
+        ],
+        "calls": 1,
+        "total_s": 99,
+        "median_s": 99,
+        "prompt_tokens": 100,
+        "cached_tokens": 0,
+        "completion_tokens": 10,
+        "cache_hit_rate": 0,
+        "no_fit": "1 finished calls; a fit needs 8",
+        "cache_by_class": [
+          {
+            "class": "first call",
+            "calls": 1,
+            "prompt_tokens": 100,
+            "cached_tokens": 0,
+            "cache_hit_rate": 0
+          }
+        ]
+      }
+    ],
+    "prompt_growth": [
+      {
+        "pid": "pid-000002",
+        "agent": "supervisor",
+        "calls": 2,
+        "first_decile_median": 100,
+        "last_decile_median": 100,
+        "ratio": 1
+      },
+      {
+        "pid": "pid-000003",
+        "agent": "auditor",
+        "calls": 1,
+        "first_decile_median": 100,
+        "last_decile_median": 100,
+        "ratio": 1
+      }
+    ]
+  }
+}
+---
+round 2026-12-06T10:00:00Z, 1m43s, root pid-000001, from the kernel log, trace and model-call ledger
+missing: card sampler (cardwatch.json); GPU budget files (budget*/gpu.jsonl)
+
+critical path (14 segments; 0.11s of it handoffs between delegator and delegate)
+               class  on path   share  off path
+          model.call    1m41s   98.1%     0.00s
+     runtime.process    1.51s    1.5%     0.00s
+         unaccounted    0.39s    0.4%     0.00s
+  runtime.checkpoint    0.10s    0.1%     0.00s
+       waiting.child    0.00s    0.0%     3m22s
+               total    1m43s  100.0%          
+
+processes
+pid         agent               parent      start  wall   on path  model calls  tool calls  exit
+pid-000001  workflow:synthetic              0.00s  1m43s  0.60s    0            0           0
+pid-000002  supervisor          pid-000001  0.00s  1m42s  2.40s    2            1           0
+pid-000003  auditor             pid-000002  1.21s  1m39s  1m39s    1            0           1
+
+if a group were faster (critical path only; an upper bound on the saving)
+    group  on path  share     2x     4x    10x  removed
+    model    1m41s  98.1%    52s    27s    12s    2.00s
+  runtime    1.61s   1.6%  1m42s  1m41s  1m41s    1m41s
+
+card: no card record places GPU work in time
+model: 3 calls (0 in flight, 0 errors), 1m41s, median 1.00s, p90 1m39s; 300 prompt (0 cached) and 30 completion tokens
+
+model time by tokens (estimate: an ordinary least-squares fit of each finished, error-free call's wall time on its uncached prompt and completion tokens; the backend reports no prefill/decode times, so the split is a model of the calls, not a measurement)
+                  calls    total  median     prompt     cached   hit completion        a     b ms/1k  c ms/tok    R²  fixed/prefill/dec
+  round               3    1m41s   1.00s        300          0    0%         30  no fit: 3 finished calls; a fit needs 8
+  supervisor          2    2.00s   1.00s        200          0    0%         20  no fit: 2 finished calls; a fit needs 8
+  auditor             1    1m39s   1m39s        100          0    0%         10  no fit: 1 finished calls; a fit needs 8
+  cache hit by what came before the call in its process (since its previous call): round: first call 0% (2 calls), after delegate_result 0% (1 call); supervisor: first call 0% (1 call), after delegate_result 0% (1 call); auditor: first call 0% (1 call)
+  prompt growth (median prompt tokens, first vs last tenth of a run's calls): supervisor pid-000002 100→100 (1.0×); auditor pid-000003 100→100 (1.0×)

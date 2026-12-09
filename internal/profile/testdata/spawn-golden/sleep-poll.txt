@@ -1,0 +1,362 @@
+{
+  "source": "records",
+  "missing_inputs": [
+    "card sampler (cardwatch.json)",
+    "GPU budget files (budget*/gpu.jsonl)"
+  ],
+  "notes": [],
+  "round": {
+    "start": "2026-12-06T10:00:00Z",
+    "end": "2026-12-06T10:03:12Z",
+    "wall_s": 192,
+    "root": "pid-000001"
+  },
+  "processes": [
+    {
+      "pid": "pid-000001",
+      "agent": "workflow:synthetic",
+      "start_s": 0,
+      "end_s": 192,
+      "wall_s": 192,
+      "exited": true,
+      "exit_code": 0,
+      "on_path_s": 1,
+      "classes": {
+        "runtime.process": 1,
+        "waiting.child": 191
+      },
+      "model_calls": 0,
+      "tool_calls": 0
+    },
+    {
+      "pid": "pid-000002",
+      "agent": "trainer",
+      "parent": "pid-000001",
+      "start_s": 0,
+      "end_s": 191,
+      "wall_s": 191,
+      "exited": true,
+      "exit_code": 0,
+      "on_path_s": 191,
+      "classes": {
+        "model.call": 9,
+        "runtime.process": 1,
+        "tool.other": 1,
+        "waiting.sleep": 180
+      },
+      "model_calls": 5,
+      "tool_calls": 4
+    }
+  ],
+  "delegations": [
+    {
+      "parent": "pid-000001",
+      "children": [
+        "pid-000002"
+      ],
+      "agent": "trainer",
+      "start_s": 0,
+      "end_s": 191,
+      "implicit": true
+    }
+  ],
+  "critical_path": {
+    "wall_s": 192,
+    "classes": {
+      "model.call": 9,
+      "runtime.process": 2,
+      "tool.other": 1,
+      "waiting.sleep": 180
+    },
+    "groups": {
+      "model": 9,
+      "runtime": 2,
+      "tool_other": 1,
+      "waiting": 180
+    },
+    "by_process": {
+      "pid-000001": 1,
+      "pid-000002": 191
+    },
+    "handoff_s": 0,
+    "segments": 11
+  },
+  "process_time": {
+    "model.call": 9,
+    "runtime.process": 2,
+    "tool.other": 1,
+    "waiting.child": 191,
+    "waiting.sleep": 180
+  },
+  "off_path": {
+    "waiting.child": 191
+  },
+  "counterfactuals": [
+    {
+      "group": "model",
+      "on_path_s": 9,
+      "share": 0.047,
+      "cases": [
+        {
+          "factor": 2,
+          "round_s": 187.5,
+          "saved_s": 4.5,
+          "speedup": 1.024
+        },
+        {
+          "factor": 4,
+          "round_s": 185.25,
+          "saved_s": 6.75,
+          "speedup": 1.036
+        },
+        {
+          "factor": 10,
+          "round_s": 183.9,
+          "saved_s": 8.1,
+          "speedup": 1.044
+        },
+        {
+          "factor": 0,
+          "round_s": 183,
+          "saved_s": 9,
+          "speedup": 1.049
+        }
+      ],
+      "classes": [
+        "model.call"
+      ]
+    },
+    {
+      "group": "tool_other",
+      "on_path_s": 1,
+      "share": 0.005,
+      "cases": [
+        {
+          "factor": 2,
+          "round_s": 191.5,
+          "saved_s": 0.5,
+          "speedup": 1.003
+        },
+        {
+          "factor": 4,
+          "round_s": 191.25,
+          "saved_s": 0.75,
+          "speedup": 1.004
+        },
+        {
+          "factor": 10,
+          "round_s": 191.1,
+          "saved_s": 0.9,
+          "speedup": 1.005
+        },
+        {
+          "factor": 0,
+          "round_s": 191,
+          "saved_s": 1,
+          "speedup": 1.005
+        }
+      ],
+      "classes": [
+        "tool.other",
+        "tool.verify"
+      ]
+    },
+    {
+      "group": "waiting",
+      "on_path_s": 180,
+      "share": 0.938,
+      "cases": [
+        {
+          "factor": 2,
+          "round_s": 102,
+          "saved_s": 90,
+          "speedup": 1.882
+        },
+        {
+          "factor": 4,
+          "round_s": 57,
+          "saved_s": 135,
+          "speedup": 3.368
+        },
+        {
+          "factor": 10,
+          "round_s": 30,
+          "saved_s": 162,
+          "speedup": 6.4
+        },
+        {
+          "factor": 0,
+          "round_s": 12,
+          "saved_s": 180,
+          "speedup": 16
+        }
+      ],
+      "classes": [
+        "waiting.sleep",
+        "waiting.blocked",
+        "waiting.backoff",
+        "waiting.child",
+        "waiting.await"
+      ]
+    },
+    {
+      "group": "runtime",
+      "on_path_s": 2,
+      "share": 0.01,
+      "cases": [
+        {
+          "factor": 2,
+          "round_s": 191,
+          "saved_s": 1,
+          "speedup": 1.005
+        },
+        {
+          "factor": 4,
+          "round_s": 190.5,
+          "saved_s": 1.5,
+          "speedup": 1.008
+        },
+        {
+          "factor": 10,
+          "round_s": 190.2,
+          "saved_s": 1.8,
+          "speedup": 1.009
+        },
+        {
+          "factor": 0,
+          "round_s": 190,
+          "saved_s": 2,
+          "speedup": 1.011
+        }
+      ],
+      "classes": [
+        "runtime."
+      ]
+    }
+  ],
+  "card": {
+    "busy_source": "",
+    "busy_s": 0,
+    "utilization": 0,
+    "runs": 0
+  },
+  "model": {
+    "calls": 5,
+    "in_flight": 0,
+    "errors": 0,
+    "prompt_tokens": 2500,
+    "cached_tokens": 0,
+    "completion_tokens": 250,
+    "wall_s": 9,
+    "median_s": 2,
+    "p90_s": 2
+  },
+  "model_tokens": {
+    "estimate": "estimate: an ordinary least-squares fit of each finished, error-free call's wall time on its uncached prompt and completion tokens; the backend reports no prefill/decode times, so the split is a model of the calls, not a measurement",
+    "round": {
+      "pids": [
+        "pid-000002"
+      ],
+      "calls": 5,
+      "total_s": 9,
+      "median_s": 2,
+      "prompt_tokens": 2500,
+      "cached_tokens": 0,
+      "completion_tokens": 250,
+      "cache_hit_rate": 0,
+      "no_fit": "5 finished calls; a fit needs 8",
+      "cache_by_class": [
+        {
+          "class": "first call",
+          "calls": 1,
+          "prompt_tokens": 500,
+          "cached_tokens": 0,
+          "cache_hit_rate": 0
+        },
+        {
+          "class": "other",
+          "calls": 4,
+          "prompt_tokens": 2000,
+          "cached_tokens": 0,
+          "cache_hit_rate": 0
+        }
+      ]
+    },
+    "by_agent": [
+      {
+        "agent": "trainer",
+        "pids": [
+          "pid-000002"
+        ],
+        "calls": 5,
+        "total_s": 9,
+        "median_s": 2,
+        "prompt_tokens": 2500,
+        "cached_tokens": 0,
+        "completion_tokens": 250,
+        "cache_hit_rate": 0,
+        "no_fit": "5 finished calls; a fit needs 8",
+        "cache_by_class": [
+          {
+            "class": "first call",
+            "calls": 1,
+            "prompt_tokens": 500,
+            "cached_tokens": 0,
+            "cache_hit_rate": 0
+          },
+          {
+            "class": "other",
+            "calls": 4,
+            "prompt_tokens": 2000,
+            "cached_tokens": 0,
+            "cache_hit_rate": 0
+          }
+        ]
+      }
+    ],
+    "prompt_growth": [
+      {
+        "pid": "pid-000002",
+        "agent": "trainer",
+        "calls": 5,
+        "first_decile_median": 500,
+        "last_decile_median": 500,
+        "ratio": 1
+      }
+    ]
+  }
+}
+---
+round 2026-12-06T10:00:00Z, 3m12s, root pid-000001, from the kernel log, trace and model-call ledger
+missing: card sampler (cardwatch.json); GPU budget files (budget*/gpu.jsonl)
+
+critical path (11 segments; 0.00s of it handoffs between delegator and delegate)
+            class  on path   share  off path
+    waiting.sleep    3m00s   93.8%     0.00s
+       model.call    9.00s    4.7%     0.00s
+  runtime.process    2.00s    1.0%     0.00s
+       tool.other    1.00s    0.5%     0.00s
+    waiting.child    0.00s    0.0%     3m11s
+            total    3m12s  100.0%          
+
+processes
+pid         agent               parent      start  wall   on path  model calls  tool calls  exit
+pid-000001  workflow:synthetic              0.00s  3m12s  1.00s    0            0           0
+pid-000002  trainer             pid-000001  0.00s  3m11s  3m11s    5            4           0
+
+if a group were faster (critical path only; an upper bound on the saving)
+       group  on path  share     2x     4x    10x  removed
+       model    9.00s   4.7%  3m07s  3m05s  3m03s    3m03s
+  tool_other    1.00s   0.5%  3m11s  3m11s  3m11s    3m11s
+     waiting    3m00s  93.8%  1m42s    57s    30s      12s
+     runtime    2.00s   1.0%  3m11s  3m10s  3m10s    3m10s
+
+card: no card record places GPU work in time
+model: 5 calls (0 in flight, 0 errors), 9.00s, median 2.00s, p90 2.00s; 2500 prompt (0 cached) and 250 completion tokens
+
+model time by tokens (estimate: an ordinary least-squares fit of each finished, error-free call's wall time on its uncached prompt and completion tokens; the backend reports no prefill/decode times, so the split is a model of the calls, not a measurement)
+                  calls    total  median     prompt     cached   hit completion        a     b ms/1k  c ms/tok    R²  fixed/prefill/dec
+  round               5    9.00s   2.00s       2500          0    0%        250  no fit: 5 finished calls; a fit needs 8
+  trainer             5    9.00s   2.00s       2500          0    0%        250  no fit: 5 finished calls; a fit needs 8
+  cache hit by what came before the call in its process (since its previous call): round: first call 0% (1 call), other 0% (4 calls); trainer: first call 0% (1 call), other 0% (4 calls)
+  prompt growth (median prompt tokens, first vs last tenth of a run's calls): trainer pid-000002 500→500 (1.0×)

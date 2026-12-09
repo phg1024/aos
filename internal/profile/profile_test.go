@@ -865,3 +865,97 @@ func TestExtraCallsAreCountedByReason(t *testing.T) {
 		t.Fatalf("activity reasons %v", reasons)
 	}
 }
+
+// childlessFirstSpawn is ch16 counted trial 01's shape: the supervisor's
+// first spawn_agent starts no child, and each of its next two starts a
+// worker inside the call; neither result names the pid, there is no
+// handler window, and each worker is joined by a sleep. With refused, the
+// first call's outcome is a tool_error.
+//
+//	pid-000002  model 0-10; spawn_agent 10-10.003 (no child); model 10.02-20;
+//	            spawn_agent 20-20.02; sleep 20.04-50; model 50.02-60;
+//	            spawn_agent 60.02-60.08; sleep 60.1-100; model 100-101; exit 102
+//	pid-000003  spawned 20.008; model 20.1-40; exit 41
+//	pid-000004  spawned 60.05; model 60.1-90; exit 91
+func childlessFirstSpawn(refused bool) *profiletest.Builder {
+	b := profiletest.New()
+	b.Spawn("pid-000001", "", "", 0)
+	b.Spawn("pid-000002", "pid-000001", "supervisor", 0)
+	b.Model("pid-000002", 0, 10, 100, 10)
+	if refused {
+		b.SpawnRefused("pid-000002", "worker", 10, 10.003)
+	} else {
+		b.Tool("pid-000002", "spawn_agent agent_id=worker goal=work", 10, 10.003)
+	}
+	b.Checkpoint("pid-000002", 10.01)
+	b.Model("pid-000002", 10.02, 20, 100, 10)
+	b.Spawn("pid-000003", "pid-000002", "worker", 20.008)
+	b.SpawnAgent("pid-000002", "pid-000003", "worker", 20, 20.02, 0, false, false)
+	b.Model("pid-000003", 20.1, 40, 100, 10)
+	b.Exit("pid-000003", 41, 0)
+	b.Checkpoint("pid-000002", 20.03)
+	b.Tool("pid-000002", "run command=sleep 30", 20.04, 50)
+	b.Checkpoint("pid-000002", 50.01)
+	b.Model("pid-000002", 50.02, 60, 100, 10)
+	b.Checkpoint("pid-000002", 60.01)
+	b.Spawn("pid-000004", "pid-000002", "worker", 60.05)
+	b.SpawnAgent("pid-000002", "pid-000004", "worker", 60.02, 60.08, 0, false, false)
+	b.Model("pid-000004", 60.1, 90, 100, 10)
+	b.Exit("pid-000004", 91, 0)
+	b.Tool("pid-000002", "run command=sleep 40", 60.1, 100)
+	b.Model("pid-000002", 100, 101, 100, 10)
+	b.Exit("pid-000002", 102, 0)
+	b.Exit("pid-000001", 103, 0)
+	return b
+}
+
+// A spawn_agent call that starts no child does not take a later call's
+// child by order: each worker goes to the call that spawned it, the
+// childless call stays a tool call, and no handoff stands in for a child
+// that did not exist yet. Before the fix, pid-000003 went to the first
+// call and pid-000004 to the second, and 40 s of handoff before
+// pid-000004's start was classed runtime.checkpoint.
+func TestAChildlessSpawnTakesNoLaterChild(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		r := load(t, writeRound(t, childlessFirstSpawn(refused)))
+		checkTimelines(t, r)
+		s := r.Summarize()
+		var spawned []profile.DelegationOut
+		for _, d := range s.Delegations {
+			if d.Via == "spawn_agent" {
+				spawned = append(spawned, d)
+			}
+		}
+		if len(spawned) != 2 {
+			t.Fatalf("refused=%t: delegations %+v", refused, s.Delegations)
+		}
+		for i, want := range []struct {
+			child string
+			start float64
+		}{{"pid-000003", 20}, {"pid-000004", 60.02}} {
+			d := spawned[i]
+			if d.Children[0] != want.child || d.Pairing != profile.PairSpawnRecord || !d.Async || d.JoinedS == nil {
+				t.Fatalf("refused=%t: delegation %d = %+v", refused, i, d)
+			}
+			near(t, "call start", d.StartS, want.start)
+		}
+		notes := strings.Join(s.Notes, "\n")
+		wantNote := "names no child the records show"
+		if refused {
+			wantNote = "failed; it started no child"
+		}
+		if !strings.Contains(notes, "spawn_agent call at 2026-") || !strings.Contains(notes, wantNote) {
+			t.Fatalf("refused=%t: notes %v", refused, s.Notes)
+		}
+		cp := s.CriticalPath
+		if cp.Handoff > 0.1 {
+			t.Fatalf("refused=%t: handoff %.3f s, classes %v", refused, cp.Handoff, cp.Classes)
+		}
+		if cp.Classes[profile.RuntimePrefix+"checkpoint"] > 0.1 {
+			t.Fatalf("refused=%t: checkpoint on the path %.3f s", refused, cp.Classes[profile.RuntimePrefix+"checkpoint"])
+		}
+		near(t, "pid-000003 on the path", cp.ByProcess["pid-000003"], 41-20.008)
+		near(t, "pid-000004 on the path", cp.ByProcess["pid-000004"], 91-60.05)
+		near(t, "path sum", sum(cp.Classes), 103)
+	}
+}

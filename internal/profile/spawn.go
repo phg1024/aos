@@ -16,6 +16,15 @@ var agentIDRE = regexp.MustCompile(`\bagent_id=(\S+)`)
 // paired with the call, by a record naming its pid where there is one,
 // else by agent name and order.
 //
+// A parent's calls are paired in passes, each rule over all of them before
+// the next, weakest last: the delegation window inside a call; the call's
+// result naming the pid; the child's spawn record inside the call; and
+// only then agent name and order, among the children still unpaired, for
+// a child that started before the parent's next spawn_agent call of that
+// agent. So a call that started no child (refused, or one whose child the
+// records lack) cannot take a later call's child by order. A call whose
+// outcome was a tool_error pairs with no child.
+//
 // A call that returned only once its child had ended blocked on it: the
 // call becomes the parent's wait on the child (waiting.child), and the path
 // follows the child. A call that returned while its child still ran is
@@ -32,47 +41,67 @@ func (r *Round) foldSpawns(rec *Records) {
 	}
 	for _, pid := range sortedPIDs(r.Processes) {
 		p := r.Processes[pid]
-		drop := map[int]bool{}
+		var calls []*spawnCall
 		for i := range p.Activities {
 			a := &p.Activities[i]
 			if a.Name != "spawn_agent" || !strings.HasPrefix(a.Class, "tool.") {
 				continue
 			}
-			agent := ""
+			call := &spawnCall{index: i, call: *a, window: -1, delegation: -1}
 			if m := agentIDRE.FindStringSubmatch(a.Detail); m != nil {
-				agent = m[1]
+				call.agent = m[1]
 			}
 			// A delegation window inside the call is the handler's own record.
-			window, delegation := -1, -1
 			for j, w := range p.Activities {
 				if w.Class == WaitChild && !w.Start.Before(a.Start) && !w.End.After(a.End) {
-					window = j
+					call.window = j
 					break
 				}
 			}
-			var children []string
-			pairing := ""
-			if window >= 0 {
-				children, pairing = p.Activities[window].Children, PairDelegateResult
-				delegation = r.delegationAt(pid, p.Activities[window].Start)
-				if delegation >= 0 && r.Delegations[delegation].Pairing != "" {
-					pairing = r.Delegations[delegation].Pairing
+			if call.window >= 0 {
+				call.children, call.pairing = p.Activities[call.window].Children, PairDelegateResult
+				call.delegation = r.delegationAt(pid, p.Activities[call.window].Start)
+				if call.delegation >= 0 && r.Delegations[call.delegation].Pairing != "" {
+					call.pairing = r.Delegations[call.delegation].Pairing
+				}
+				for _, c := range call.children {
+					named[c] = true
 				}
 			}
-			if len(children) == 0 {
-				var child string
-				child, pairing = r.spawnChild(p, *a, agent, results, named)
-				if child != "" {
-					children = []string{child}
+			calls = append(calls, call)
+		}
+		for i, call := range calls {
+			for _, later := range calls[i+1:] {
+				if call.agent == "" || later.agent == "" || later.agent == call.agent {
+					call.before = later.call.Start
+					break
 				}
 			}
+		}
+		for rule := range spawnRules {
+			for _, call := range calls {
+				if len(call.children) > 0 || call.call.Failed {
+					continue
+				}
+				if child, pairing := r.spawnChild(p, call, rule, results, named); child != "" {
+					call.children, call.pairing = []string{child}, pairing
+					named[child] = true
+				}
+			}
+		}
+		drop := map[int]bool{}
+		for _, call := range calls {
+			a := &p.Activities[call.index]
+			children := call.children
 			if len(children) == 0 {
-				r.Notes = append(r.Notes, fmt.Sprintf("%s: a spawn_agent call at %s names no child the records show; it stays a tool call", pid, a.Start.UTC().Format(time.RFC3339)))
+				if a.Failed {
+					r.Notes = append(r.Notes, fmt.Sprintf("%s: a spawn_agent call at %s failed; it started no child and stays a tool call", pid, a.Start.UTC().Format(time.RFC3339)))
+				} else {
+					r.Notes = append(r.Notes, fmt.Sprintf("%s: a spawn_agent call at %s names no child the records show; it stays a tool call", pid, a.Start.UTC().Format(time.RFC3339)))
+				}
 				continue
 			}
-			for _, c := range children {
-				named[c] = true
-			}
+			agent := call.agent
 			if agent == "" {
 				agent = r.Processes[children[len(children)-1]].AgentID
 			}
@@ -80,18 +109,18 @@ func (r *Round) foldSpawns(rec *Records) {
 			for _, c := range children {
 				end = maxTime(end, r.Processes[c].End)
 			}
-			if window >= 0 {
-				drop[window] = true
+			if call.window >= 0 {
+				drop[call.window] = true
 			}
-			d := Delegation{Parent: pid, Children: children, Agent: agent, Start: a.Start, End: a.End, Via: "spawn_agent", Pairing: pairing}
+			d := Delegation{Parent: pid, Children: children, Agent: agent, Start: a.Start, End: a.End, Via: "spawn_agent", Pairing: call.pairing}
 			if end.After(a.End) {
 				d.Async = true
 			} else {
 				*a = Activity{Class: WaitChild, Name: agent, Detail: a.Detail, Start: a.Start, End: a.End, Children: children}
 			}
-			if delegation >= 0 {
-				d.StartEvent = r.Delegations[delegation].StartEvent
-				r.Delegations[delegation] = d
+			if call.delegation >= 0 {
+				d.StartEvent = r.Delegations[call.delegation].StartEvent
+				r.Delegations[call.delegation] = d
 			} else {
 				r.Delegations = append(r.Delegations, d)
 			}
@@ -107,6 +136,23 @@ func (r *Round) foldSpawns(rec *Records) {
 		}
 	}
 }
+
+// spawnCall is one spawn_agent call while foldSpawns pairs it.
+type spawnCall struct {
+	index      int
+	call       Activity
+	agent      string
+	window     int
+	delegation int
+	// before is the start of the parent's next spawn_agent call of the
+	// same agent, if any: no child that started after it is this call's.
+	before   time.Time
+	children []string
+	pairing  string
+}
+
+// spawnRules is how many pairing rules spawnChild has, strongest first.
+const spawnRules = 3
 
 // spawnResults are the spawn_agent results whose payload names the child,
 // by their maker.
@@ -128,19 +174,24 @@ type spawnResult struct {
 	child string
 }
 
-// spawnChild pairs a spawn_agent call with its child: the call's result
-// naming the pid; then the
-// process.spawned record naming the parent, with the spawn inside the call; then
-// the parent's first child of that agent spawned after the call began.
-func (r *Round) spawnChild(p *Process, call Activity, agent string, results map[string][]spawnResult, named map[string]bool) (string, string) {
-	// The result is written as the call returns: within a second of the
-	// trace's end of the call.
-	for _, res := range results[p.PID] {
-		if !res.at.Before(call.Start) && !res.at.After(call.End.Add(time.Second)) && !named[res.child] {
-			if _, ok := r.Processes[res.child]; ok {
-				return res.child, PairSpawnResult
+// spawnChild pairs a spawn_agent call with its child by one rule: 0, the
+// call's result naming the pid; 1, the process.spawned record naming the
+// parent, with the spawn inside the call; 2, the parent's first unpaired
+// child of that agent spawned after the call began and before its next
+// call of that agent.
+func (r *Round) spawnChild(p *Process, sc *spawnCall, rule int, results map[string][]spawnResult, named map[string]bool) (string, string) {
+	call, agent := sc.call, sc.agent
+	if rule == 0 {
+		// The result is written as the call returns: within a second of the
+		// trace's end of the call.
+		for _, res := range results[p.PID] {
+			if !res.at.Before(call.Start) && !res.at.After(call.End.Add(time.Second)) && !named[res.child] {
+				if _, ok := r.Processes[res.child]; ok {
+					return res.child, PairSpawnResult
+				}
 			}
 		}
+		return "", ""
 	}
 	var children []*Process
 	for _, pid := range sortedPIDs(r.Processes) {
@@ -149,13 +200,16 @@ func (r *Round) spawnChild(p *Process, call Activity, agent string, results map[
 		}
 	}
 	sort.SliceStable(children, func(i, j int) bool { return children[i].Start.Before(children[j].Start) })
-	for _, c := range children {
-		if !c.Start.Before(call.Start) && !c.Start.After(call.End) && (agent == "" || c.AgentID == agent) {
-			return c.PID, PairSpawnRecord
+	if rule == 1 {
+		for _, c := range children {
+			if !c.Start.Before(call.Start) && !c.Start.After(call.End) && (agent == "" || c.AgentID == agent) {
+				return c.PID, PairSpawnRecord
+			}
 		}
+		return "", ""
 	}
 	for _, c := range children {
-		if agent != "" && c.AgentID == agent && !c.Start.Before(call.Start) {
+		if agent != "" && c.AgentID == agent && !c.Start.Before(call.Start) && (sc.before.IsZero() || c.Start.Before(sc.before)) {
 			return c.PID, PairAgentOrder
 		}
 	}
