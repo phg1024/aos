@@ -22,8 +22,8 @@ const (
 	// is exceeded: the failure goes to the delegator, final.
 	EscalatedEvent = "supervisor.escalated"
 	// NotRestartedEvent is recorded when a retryable exit is not
-	// restarted for another reason: the budget is spent, there is no
-	// checkpoint, or Recover refused.
+	// restarted for another reason: the model endpoint refused the call,
+	// the budget is spent, there is no checkpoint, or Recover refused.
 	NotRestartedEvent = "supervisor.not_restarted"
 )
 
@@ -47,7 +47,10 @@ const RestartIntensityReason = "restart intensity exceeded"
 // intensity, for the delegator to handle;
 // the engine never restarts the delegator itself. A run whose budget is
 // already spent (steps, tokens or a strict time budget, its own or up the
-// chain) is not restarted either; its exit is returned unchanged.
+// chain) is not restarted either; its exit is returned unchanged. Nor is
+// a model call its driver refused for good (kernel.ExitClassRefused): it
+// would be refused again, so its exit goes to the delegator once, and its
+// chain stays open for an operator's Recover.
 func (e *Engine) supervise(ctx context.Context, spec WorkflowSpec, req RunRequest, agent AgentSpec, parentPID string, delegated bool, run AgentRun, err error) (AgentRun, error) {
 	if agent.Restart == nil {
 		return run, err
@@ -68,6 +71,13 @@ func (e *Engine) supervise(ctx context.Context, spec WorkflowSpec, req RunReques
 		now := e.Kernel.Now()
 		if policy.Exceeded(restarts, now) {
 			return e.escalate(agent, run, policy, restarts, now), nil
+		}
+		if run.ExitStatus.Class == kernel.ExitClassRefused {
+			// The model endpoint refused the call for good: a restart would
+			// resend it and be refused again. The chain stays open, so an
+			// operator who fixed the cause can still recover it.
+			e.notRestarted(agent, run, "refused", run.ExitStatus.Reason)
+			return run, nil
 		}
 		checkpoint := run.ExitStatus.Checkpoint
 		if checkpoint == "" {
@@ -183,9 +193,9 @@ func (e *Engine) notRestarted(agent AgentSpec, run AgentRun, cause, detail strin
 		"detail":   detail,
 	})
 	e.emitKernelTrace(agent.ID, run.PID, "not_restarted", cause+": "+detail, event.ID)
-	// An error reading the budget says nothing about the exit, which an
-	// operator may still recover.
-	if cause != "error" {
+	// An error reading the budget says nothing about the exit, and a
+	// refused call is the operator's to fix: either may still be recovered.
+	if cause != "error" && cause != "refused" {
 		e.closeChain(run.PID, cause+": "+detail)
 	}
 }

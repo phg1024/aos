@@ -263,6 +263,9 @@ func (k *Kernel) Exit(pid string, status ExitStatus) (Process, error) {
 		if status.Checkpoint != "" {
 			data["checkpoint"] = status.Checkpoint
 		}
+		if status.Class != "" {
+			data["class"] = status.Class
+		}
 		event := t.appendEvent(pid, "process.exited", data, now)
 		process.State = StateExited
 		process.ExitStatus = &status

@@ -542,3 +542,114 @@ func TestTotalBoundsRestartsTheWindowMisses(t *testing.T) {
 		t.Fatalf("the coordinator saw: %s", note)
 	}
 }
+
+// refusal is a driver error that says the same request fails the same way.
+type refusal struct{}
+
+func (refusal) Error() string   { return "404 model not found" }
+func (refusal) Temporary() bool { return false }
+
+// refusing refuses every call while refuse is set, then answers from script.
+type refusing struct {
+	mu     sync.Mutex
+	refuse bool
+	calls  int
+	script *script
+}
+
+func (r *refusing) Generate(ctx context.Context, request runtime.GenerateRequest) (runtime.GenerateResult, error) {
+	r.mu.Lock()
+	r.calls++
+	refuse := r.refuse
+	r.mu.Unlock()
+	if refuse {
+		return runtime.GenerateResult{}, refusal{}
+	}
+	return r.script.Generate(ctx, request)
+}
+
+// A call the driver refuses for good is not resent by a restart policy: the
+// worker exits once, classed refused, its failure reaches the coordinator
+// once, and supervisor.not_restarted says why. The chain stays open, so an
+// operator who fixed the cause recovers it.
+func TestARefusedCallIsNotRestarted(t *testing.T) {
+	f := newRestartFixture(t)
+	worker := &refusing{refuse: true, script: &script{replies: []func(runtime.GenerateRequest) runtime.GenerateResult{exitStep(0, false, "done after the operator's fix")}}}
+	coordinator := &script{replies: []func(runtime.GenerateRequest) runtime.GenerateResult{delegateStep("worker"), exitStep(0, false, "handled the failure")}}
+	backends := map[string]runtime.Backend{"worker": worker, "coordinator": coordinator}
+	engine := agentflow.Engine{Kernel: f.kernel, Artifacts: f.store, Leases: f.leases, Tools: tools.NewRuntime(), Factory: backendMap(backends)}
+	if _, err := engine.Run(context.Background(), f.spec(&supervisor.RestartPolicy{Max: 3, Within: "10m", Backoff: "0s"}, 8), agentflow.RunRequest{Goal: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	if worker.calls != 1 {
+		t.Fatalf("the refused call went out %d times", worker.calls)
+	}
+	workers := f.workers(t)
+	if len(workers) != 1 {
+		t.Fatalf("%d worker processes", len(workers))
+	}
+	first := workers[0]
+	if status := first.ExitStatus; status == nil || status.Code != 1 || !status.Retryable || status.Class != kernel.ExitClassRefused || status.Checkpoint == "" || first.Closed {
+		t.Fatalf("the worker = %+v (closed %t)", first.ExitStatus, first.Closed)
+	}
+	if n := len(f.events(t, agentflow.RestartEvent)) + len(f.events(t, agentflow.EscalatedEvent)); n != 0 {
+		t.Fatalf("%d restart or escalation events", n)
+	}
+	declined := f.events(t, agentflow.NotRestartedEvent)
+	if len(declined) != 1 || declined[0].ProcessID != first.PID || declined[0].Data["cause"] != "refused" || !strings.Contains(declined[0].Data["detail"], "404 model not found") {
+		t.Fatalf("supervisor.not_restarted = %+v", declined)
+	}
+	exited := 0
+	for _, event := range f.events(t, "process.exited") {
+		if event.ProcessID == first.PID {
+			exited++
+			if event.Data["class"] != kernel.ExitClassRefused {
+				t.Fatalf("process.exited = %+v", event.Data)
+			}
+		}
+	}
+	if exited != 1 {
+		t.Fatalf("the worker exited %d times", exited)
+	}
+	if note := delegateNote(t, coordinator); strings.Count(note, "404 model not found") != 1 || !strings.Contains(note, "exit_retryable=true") {
+		t.Fatalf("the coordinator saw: %s", note)
+	}
+	// The operator fixes the endpoint and recovers the worker.
+	worker.mu.Lock()
+	worker.refuse = false
+	worker.mu.Unlock()
+	operator := &runtime.AgentRuntime{Kernel: f.kernel, Artifacts: f.store, Leases: f.leases, Tools: tools.NewRuntime(), Backend: worker}
+	recovered, err := operator.Recover(context.Background(), first.PID, "", nil, runtime.RunOptions{})
+	if err != nil || recovered.ExitStatus.Code != 0 {
+		t.Fatalf("the operator's Recover = %+v, %v", recovered.ExitStatus, err)
+	}
+}
+
+// An agent cannot class its own exit: the runtime clears Class, so a model
+// cannot exempt a failure from its restart policy.
+func TestAnAgentCannotClassItsExit(t *testing.T) {
+	f := newRestartFixture(t)
+	worker := &script{replies: []func(runtime.GenerateRequest) runtime.GenerateResult{
+		reply(runtime.GenerateResult{Action: runtime.GenerateAction{Type: "exit", ExitStatus: &kernel.ExitStatus{Code: 1, Reason: "flaky", Retryable: true, Class: kernel.ExitClassRefused}}}),
+		exitStep(0, false, "done after restart"),
+	}}
+	coordinator := &script{replies: []func(runtime.GenerateRequest) runtime.GenerateResult{delegateStep("worker"), exitStep(0, false, "coordinated")}}
+	f.run(t, context.Background(), f.spec(&supervisor.RestartPolicy{Max: 2, Within: "1m", Backoff: "0s"}, 8), scripts{"worker": worker, "coordinator": coordinator})
+	if n := len(f.events(t, agentflow.RestartEvent)); n != 1 {
+		t.Fatalf("%d restarts", n)
+	}
+	for _, process := range f.workers(t) {
+		if process.ExitStatus != nil && process.ExitStatus.Class != "" {
+			t.Fatalf("an agent's exit kept class %q", process.ExitStatus.Class)
+		}
+	}
+}
+
+type backendMap map[string]runtime.Backend
+
+func (m backendMap) BackendFor(agent agentflow.AgentSpec, _ agentflow.WorkflowSpec) (runtime.Backend, error) {
+	if backend, ok := m[agent.ID]; ok {
+		return backend, nil
+	}
+	return nil, errors.New("no backend for " + agent.ID)
+}

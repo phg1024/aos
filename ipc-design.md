@@ -1087,8 +1087,8 @@ names its URL.
   retryably exited process. If nothing ever closes it, the mail neither arrives
   nor bounces (the known limit under decision 2). The engine closes the exits
   its restart policy declines, for the causes `budget_spent`, `no_checkpoint`
-  and `not_recoverable`, and on escalation. It does not close cause `error`, an
-  agent with no restart policy, an abandoned child, or a run that returned an
+  and `not_recoverable`, and on escalation. It does not close cause `error` or
+  `refused`, an agent with no restart policy, an abandoned child, or a run that returned an
   error or was cancelled. An operator may still recover those. So those chains
   stay open, and step 3's outcomes will not reach them.
 - **Bounce storms.** A sender with many outstanding messages to a chain
@@ -1676,6 +1676,7 @@ sender.**
 | `not_restarted`, cause `no_checkpoint` | The same | Dropped | Stays | The same |
 | `not_restarted`, cause `not_recoverable`, with a successor (another engine won) | Nobody: `Close` refuses, since the chain goes on | Moved by that Recover | Moved | Sees the original exit |
 | `not_restarted`, cause `error` (the budget check could not read the checkpoint) | Nobody, on purpose: it says nothing about the exit | Kept | Held | Sees the exit |
+| `not_restarted`, cause `refused` (the model endpoint refused the call for good) | Nobody, on purpose: an operator fixes the cause and recovers it | Kept | Held | Sees the exit, once |
 | Retryable, no restart policy, and the delegator delegates to that agent again | The engine, `DelegateHandler` through `closeReplaced`, once the new child can start. *Added 2026-11-04: see [Should the engine close more?](#should-the-engine-close-more)* | Dropped | Stays until the next step anywhere sweeps it; not moved to the new child | Sees the first exit, then the new child's result, then `undelivered:` if it sent any |
 | Retryable, no restart policy, and nobody delegates to it again | Nobody | Kept | Held | Sees the exit |
 | Abandoned, because its delegator finished | Nobody | Kept | Held | Has finished |

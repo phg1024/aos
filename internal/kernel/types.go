@@ -61,6 +61,10 @@ type ExitStatus struct {
 	// exit_origin), or an exit another caller recorded. An agent cannot set
 	// it: the runtime overwrites it at the one place it executes exit actions.
 	Origin string `json:"origin,omitempty"`
+	// Class sorts a runtime exit by what a restart could do about it.
+	// ExitClassRefused marks a model call the endpoint refused for good;
+	// empty is every other exit. Like Origin, an agent cannot set it.
+	Class string `json:"class,omitempty"`
 	// Checkpoint is the process's latest checkpoint when it exited, if any:
 	// where a Recover would resume from.
 	Checkpoint string `json:"checkpoint,omitempty"`
@@ -75,6 +79,14 @@ const (
 	// ExitOriginEngine marks a workflow root's exit, which the engine records.
 	ExitOriginEngine = "engine"
 )
+
+// ExitClassRefused is the class of a retryable exit after a model call
+// its driver refused for good: a wrong endpoint, model or key, a request
+// the server refuses, a refusal, a prompt over the context window after
+// the forced compaction. The same request is refused again, so a restart
+// policy does not restart it; an operator, having fixed the cause, can
+// still recover it.
+const ExitClassRefused = "refused"
 
 type ProcessSpec struct {
 	ParentPID     string             `json:"parent_pid,omitempty"`

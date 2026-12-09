@@ -734,8 +734,11 @@ Built on 2026-11-02, after `41d61dd`.
     `reason`.
   - `supervisor.escalated` is recorded when the intensity is exceeded.
   - `supervisor.not_restarted` is recorded when a retryable exit is not
-    restarted. Its `cause` is one of `budget_spent`, `no_checkpoint`,
-    `not_recoverable` or `error`.
+    restarted. Its `cause` is one of `refused`, `budget_spent`,
+    `no_checkpoint`, `not_recoverable` or `error`. `refused` is an exit
+    the runtime classed `refused` (`kernel.ExitClassRefused`): the model
+    endpoint refused the call for good, so a restart would resend it and
+    be refused again.
 - **What the delegator sees.**
   - A successful restart: the successor's result.
   - The intensity exceeded: a final exit, `restart intensity exceeded: N

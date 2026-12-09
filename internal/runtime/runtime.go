@@ -961,18 +961,23 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 	// a process nobody supervises. For an agent with a restart policy, a spent
 	// budget is the policy's to decline: it closes the chain (not_restarted,
 	// cause budget_spent), and Recover refuses it from then on.
-	budgetExit := func(reason string) (RunResult, error) {
+	// A refusedExit is a budgetExit marked ExitClassRefused: the model
+	// endpoint refused the call for good, so a restart policy does not
+	// resend it, while an operator who fixed the cause can still recover.
+	classExit := func(reason, class string) (RunResult, error) {
 		record, err := r.saveCheckpoint(pid, synced(), latest(), "final", &unacked)
 		if err != nil {
 			return RunResult{}, err
 		}
 		checkpointID = record.ID
-		status := kernel.ExitStatus{Code: 1, Reason: reason, Retryable: true, Checkpoint: checkpointID}
+		status := kernel.ExitStatus{Code: 1, Reason: reason, Retryable: true, Checkpoint: checkpointID, Class: class}
 		if _, err := r.exitProcess(pid, &status); err != nil {
 			return RunResult{}, err
 		}
 		return RunResult{PID: pid, ExitStatus: status, CheckpointID: checkpointID, Session: session}, nil
 	}
+	budgetExit := func(reason string) (RunResult, error) { return classExit(reason, "") }
+	refusedExit := func(reason string) (RunResult, error) { return classExit(reason, kernel.ExitClassRefused) }
 	// stop handles a cancelled ctx: a strict time budget running out ends
 	// the process; anything else (the user's Esc) parks it.
 	stop := func() (RunResult, error) {
@@ -1227,11 +1232,12 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			// endpoint, model or key, a request the server refuses, a prompt
 			// over the context window, a refusal. Another step cannot fix it,
 			// and waiting does not either. Exit retryable with a checkpoint,
-			// so the operator can fix the cause and recover the run.
+			// so the operator can fix the cause and recover the run, but
+			// classed refused, so a restart policy does not resend it.
 			if retried {
-				return budgetExit(fmt.Sprintf("model endpoint refused the call again after a forced compaction, not retried: %v", err))
+				return refusedExit(fmt.Sprintf("model endpoint refused the call again after a forced compaction, not retried: %v", err))
 			}
-			return budgetExit(fmt.Sprintf("model endpoint refused the call, not retried: %v", err))
+			return refusedExit(fmt.Sprintf("model endpoint refused the call, not retried: %v", err))
 		}
 		if err != nil && retry.Attempts >= 0 {
 			// Retries ran out: the endpoint is down, which another step
@@ -1763,6 +1769,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			if options.ExitEndsTurn {
 				ended := *result.Action.ExitStatus
 				ended.Origin = kernel.ExitOriginAgent
+				ended.Class = ""
 				session.Messages = append(session.Messages, runtimeNote("notice", framing.RuntimeNotice, fmt.Sprintf(exitEndsTurnNotice, ended.Reason)))
 				artifactRecord, err := r.saveCheckpoint(pid, synced(), latest(), "yield", &unacked)
 				if err != nil {
@@ -1780,9 +1787,11 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			}
 			checkpointID = artifactRecord.ID
 			// The one place an agent's own exit is recorded; Origin marks it so
-			// whatever the model put there is overwritten.
+			// whatever the model put there is overwritten, and Class is the
+			// runtime's alone.
 			agentExit := *result.Action.ExitStatus
 			agentExit.Origin = kernel.ExitOriginAgent
+			agentExit.Class = ""
 			agentExit.Checkpoint = checkpointID
 			process, err = r.exitProcess(pid, &agentExit)
 			if err != nil {
