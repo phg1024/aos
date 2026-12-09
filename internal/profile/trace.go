@@ -86,6 +86,9 @@ func (r *Round) Trace(opts TraceOptions) []TraceEvent {
 		if s.Handoff {
 			args["handoff"] = true
 		}
+		if s.ViaSlot {
+			args["via"], args["slot_holder"], args["slot_waiter"] = "slot", s.SlotHolder, s.SlotWaiter
+		}
 		events = append(events, TraceEvent{Name: s.Class, Cat: "critical_path", Ph: "X", TS: us(s.Start), Dur: durOf(s.Start, s.End), PID: tracePIDRound, TID: traceTIDPath, Args: args})
 	}
 

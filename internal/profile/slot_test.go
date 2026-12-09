@@ -146,7 +146,111 @@ func TestNoSlotSummaryWithoutTheLimiter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(data, []byte("model_slot")) || bytes.Contains(data, []byte("queued")) {
+	if bytes.Contains(data, []byte("model_slot")) || bytes.Contains(data, []byte("queued")) || bytes.Contains(data, []byte("via_slot")) {
 		t.Errorf("summary mentions the slot: %s", data)
+	}
+	var text bytes.Buffer
+	if err := s.WriteText(&text); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(text.String(), "slot") {
+		t.Errorf("text mentions the slot:\n%s", text.String())
+	}
+	for _, e := range r.Trace(profile.TraceOptions{}) {
+		if _, ok := e.Args["via"]; ok {
+			t.Errorf("trace span marked via: %+v", e)
+		}
+	}
+}
+
+// viaSlot is the trace's critical-path spans marked reached through a slot.
+func viaSlot(t *testing.T, r *profile.Round) []profile.TraceEvent {
+	t.Helper()
+	var out []profile.TraceEvent
+	for _, e := range r.Trace(profile.TraceOptions{}) {
+		if e.Cat == "critical_path" && e.Args["via"] == "slot" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// The path's time reached through a slot wait is reported apart: B's wait
+// behind A's call is A's call on the path, which via_slot_s counts and the
+// trace marks with its holder and waiter. The classes are unchanged.
+//
+//	pid-000003  model A 0.1-4.1; exit 4.2
+//	pid-000002  waits 0.1-4.1 behind A; model B 4.1-5.0; exit 5.1
+func TestTheTimeReachedThroughASlotIsReported(t *testing.T) {
+	b := profiletest.New()
+	b.Spawn("pid-000001", "", "", 0)
+	b.Spawn("pid-000002", "pid-000001", "b", 0.01)
+	b.Spawn("pid-000003", "pid-000001", "a", 0.02)
+	b.Model("pid-000003", 0.1, 4.1, 10, 1) // A: seq 1
+	b.Queued(0, 0)
+	b.Model("pid-000002", 4.1, 5.0, 10, 1) // B
+	b.Queued(4000, 1)
+	b.Exit("pid-000003", 4.2, 0)
+	b.Exit("pid-000002", 5.1, 0)
+	b.Exit("pid-000001", 5.2, 0)
+	r := load(t, writeRound(t, b))
+	checkTimelines(t, r)
+	s := r.Summarize()
+	cp := s.CriticalPath
+	near(t, "path sum", sum(cp.Classes), 5.2)
+	near(t, "A on the path", cp.ByProcess["pid-000003"], 4.0)
+	near(t, "via slot", cp.ViaSlotS, 4.0)
+	near(t, "model on the path", cp.Classes[profile.ModelCall], 4.0+0.9)
+	spans := viaSlot(t, r)
+	if len(spans) != 1 || spans[0].Args["slot_holder"] != "pid-000003" || spans[0].Args["slot_waiter"] != "pid-000002" || spans[0].Args["process"] != "pid-000003" {
+		t.Fatalf("via-slot spans: %+v", spans)
+	}
+	near(t, "via-slot span start", spans[0].TS/1e6, 0.1)
+	near(t, "via-slot span length", *spans[0].Dur/1e6, 4.0)
+	var text bytes.Buffer
+	if err := s.WriteText(&text); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(text.String(), "reached through slot waits") {
+		t.Errorf("text:\n%s", text.String())
+	}
+}
+
+// A wait behind a call that itself waited counts what that wait led to:
+// C waits behind B, which waited behind A, so A and B are both reached
+// through a slot, each marked with the wait it stands in for. A stretch
+// of the waiter's own wait that no holder covers is not.
+//
+//	pid-000003  model A 0.5-2.0; exit 2.1
+//	pid-000004  waits 0.5-2.0 behind A; model B 2.0-4.0; exit 4.1
+//	pid-000002  waits 0.1-4.0 behind B; model C 4.0-5.0; exit 5.1
+func TestTheTimeReachedThroughNestedSlotWaits(t *testing.T) {
+	b := profiletest.New()
+	b.Spawn("pid-000001", "", "", 0)
+	b.Spawn("pid-000002", "pid-000001", "c", 0.01)
+	b.Spawn("pid-000003", "pid-000001", "a", 0.02)
+	b.Spawn("pid-000004", "pid-000001", "b", 0.03)
+	b.Model("pid-000003", 0.5, 2.0, 10, 1) // A: seq 1
+	b.Queued(0, 0)
+	b.Model("pid-000004", 2.0, 4.0, 10, 1) // B: seq 3
+	b.Queued(1500, 1)
+	b.Model("pid-000002", 4.0, 5.0, 10, 1) // C
+	b.Queued(3900, 3)
+	b.Exit("pid-000003", 2.1, 0)
+	b.Exit("pid-000004", 4.1, 0)
+	b.Exit("pid-000002", 5.1, 0)
+	b.Exit("pid-000001", 5.2, 0)
+	r := load(t, writeRound(t, b))
+	checkTimelines(t, r)
+	cp := r.Summarize().CriticalPath
+	near(t, "path sum", sum(cp.Classes), 5.2)
+	near(t, "via slot", cp.ViaSlotS, 1.5+2.0)
+	near(t, "C's own uncovered wait", cp.Classes[profile.WaitModelSlot], 0.4)
+	got := map[string]string{}
+	for _, e := range viaSlot(t, r) {
+		got[e.Args["process"].(string)] = e.Args["slot_holder"].(string) + " for " + e.Args["slot_waiter"].(string)
+	}
+	if len(got) != 2 || got["pid-000003"] != "pid-000003 for pid-000004" || got["pid-000004"] != "pid-000004 for pid-000002" {
+		t.Fatalf("via-slot spans: %v", got)
 	}
 }

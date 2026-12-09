@@ -62,6 +62,13 @@ type Summary struct {
 		ByProcess map[string]float64 `json:"by_process"`
 		Handoff   float64            `json:"handoff_s"`
 		Segments  int                `json:"segments"`
+		// ViaSlotS is the path's time reached through slot waits: the
+		// holders' calls that stand in for a wait (slotPath), and what
+		// those calls' own slot waits led to. Its classes are counted
+		// above as well. Wall minus ViaSlotS bounds from below the
+		// round's wall with a slot for every call, service times held
+		// fixed. Absent when no slot wait is on the path.
+		ViaSlotS float64 `json:"via_slot_s,omitempty"`
 	} `json:"critical_path"`
 	// ProcessTime is every process's life by class, summed: several
 	// processes alive at once count several times.
@@ -207,6 +214,9 @@ func (r *Round) Summarize() *Summary {
 		d := seg.Seconds()
 		cp.WallS += d
 		cp.Classes[seg.Class] += d
+		if seg.ViaSlot {
+			cp.ViaSlotS += d
+		}
 		if seg.Handoff {
 			cp.Handoff += d
 		} else {
@@ -335,6 +345,7 @@ func (r *Round) Summarize() *Summary {
 
 	cp.WallS = round3(cp.WallS)
 	cp.Handoff = round3(cp.Handoff)
+	cp.ViaSlotS = round3(cp.ViaSlotS)
 	roundMap(cp.Classes)
 	roundMap(cp.Groups)
 	roundMap(cp.ByProcess)
@@ -362,6 +373,10 @@ func (s *Summary) WriteText(w io.Writer) error {
 	}
 	fmt.Fprintf(tw, "total\t%s\t100.0%%\t\t\n", dur(s.CriticalPath.WallS))
 	tw.Flush()
+	if s.CriticalPath.ViaSlotS > 0 {
+		fmt.Fprintf(b, "%s of the path is reached through slot waits (calls that held a slot it waited for); wall less that, a lower bound with a slot for every call: %s\n",
+			dur(s.CriticalPath.ViaSlotS), dur(s.CriticalPath.WallS-s.CriticalPath.ViaSlotS))
+	}
 
 	fmt.Fprintf(b, "\nprocesses\n")
 	tw = tabwriter.NewWriter(b, 0, 0, 2, ' ', 0)

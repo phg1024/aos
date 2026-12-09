@@ -21,6 +21,13 @@ type Segment struct {
 	// its delegate's life (spawning it, taking its result): it is the
 	// engine's, not the delegator's own time.
 	Handoff bool
+	// ViaSlot marks a critical-path segment slotPath put in place of a
+	// slot wait: a call of SlotHolder's that held the slot SlotWaiter
+	// waited for, or what that call's own slot wait led to. With slots
+	// enough for every call, none of it would have been on the path.
+	ViaSlot    bool
+	SlotHolder string
+	SlotWaiter string
 }
 
 // Seconds is the segment's length.
@@ -336,7 +343,9 @@ func (r *Round) waitedChildren(s Segment) []string {
 // slotPath is the path through a slot wait: the timeline of the call it
 // waited behind, over the wait, and where that call was itself waiting for
 // the slot, the call it waited behind, and so on. Stretches no holder
-// call covers stay the wait itself.
+// call covers stay the wait itself. Everything else it returns is marked
+// ViaSlot, with the holder and the waiter of the innermost wait it stands
+// in for.
 func (r *Round) slotPath(s Segment, depth int) []Segment {
 	behind := intArg(s.Args, "queued_behind")
 	holder, ok := r.callPID[behind]
@@ -360,10 +369,17 @@ func (r *Round) slotPath(s Segment, depth int) []Segment {
 			continue
 		}
 		rest(h.Start)
+		var via []Segment
 		if h.Class == WaitModelSlot {
-			out = append(out, r.slotPath(h, depth+1)...)
+			via = r.slotPath(h, depth+1)
 		} else {
-			out = append(out, h)
+			via = []Segment{h}
+		}
+		for _, v := range via {
+			if !v.ViaSlot {
+				v.ViaSlot, v.SlotHolder, v.SlotWaiter = true, holder, s.PID
+			}
+			out = append(out, v)
 		}
 		cursor = h.End
 	}
