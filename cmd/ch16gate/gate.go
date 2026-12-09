@@ -83,6 +83,9 @@ type TestResult struct {
 	Failed []string `json:"failed"`
 	// Packages that failed without a failing test: a build failure.
 	PackageFailures []string `json:"package_failures"`
+	// Output is each failed test's and failed package's output, for the
+	// agents' check only: never in a report, which names no output.
+	Output map[string]string `json:"-"`
 }
 
 // DiffResult is the migration's size against the reference's.
@@ -111,6 +114,10 @@ type Gate struct {
 	// Work is a scratch directory the gate owns; Go is the go command;
 	// GoCache, when set, is shared across runs (tests), else Work's own.
 	Work, Go, GoCache string
+	// InPlace runs the go commands with the caller's environment (its
+	// GOCACHE, GOPATH and XDG_CONFIG_HOME), the module settings forced:
+	// the agents' check, in their own tree, under their sandbox.
+	InPlace bool
 }
 
 // Run judges g.Tree. It never writes inside g.Tree or g.Start.
@@ -258,6 +265,9 @@ func round3(v float64) float64 {
 // env is the go commands' environment: the toolchain as installed, the
 // vendored modules only, no network, and a cache of the gate's own.
 func (g Gate) env() []string {
+	if g.InPlace {
+		return inPlaceEnv(os.Environ())
+	}
 	cache := g.GoCache
 	if cache == "" {
 		cache = filepath.Join(g.Work, "gocache")
@@ -269,12 +279,34 @@ func (g Gate) env() []string {
 			keep = append(keep, kv)
 		}
 	}
-	return append(keep,
-		"GOTOOLCHAIN=local", "GOFLAGS=-mod=vendor", "GOPROXY=off", "GONOSUMDB=*",
-		"GOWORK=off", "GO111MODULE=on", "CGO_ENABLED=0", "GOENV=off", "GOTELEMETRY=off",
+	keep = append(keep, moduleEnv...)
+	return append(keep, "GOENV=off", "GOTELEMETRY=off",
 		// Go's telemetry and config live under XDG_CONFIG_HOME, kept out of HOME.
 		"XDG_CONFIG_HOME="+filepath.Join(g.Work, "config"),
 		"GOCACHE="+cache, "GOPATH="+filepath.Join(g.Work, "gopath"), "GOMODCACHE="+filepath.Join(g.Work, "gopath", "pkg", "mod"))
+}
+
+// moduleEnv is what the go commands of the gate and of the agents' check
+// share: the local toolchain, the vendored modules only, no network.
+var moduleEnv = []string{"GOTOOLCHAIN=local", "GOFLAGS=-mod=vendor", "GOPROXY=off", "GONOSUMDB=*",
+	"GOWORK=off", "GO111MODULE=on", "CGO_ENABLED=0"}
+
+// inPlaceEnv is base with moduleEnv in place of base's own settings of
+// those names.
+func inPlaceEnv(base []string) []string {
+	forced := map[string]bool{}
+	for _, kv := range moduleEnv {
+		name, _, _ := strings.Cut(kv, "=")
+		forced[name] = true
+	}
+	var env []string
+	for _, kv := range base {
+		name, _, _ := strings.Cut(kv, "=")
+		if !forced[name] {
+			env = append(env, kv)
+		}
+	}
+	return append(env, moduleEnv...)
 }
 
 // telemetryOff writes "off" to the go command's telemetry mode file in the
@@ -321,7 +353,11 @@ type testEvent struct {
 	Action  string `json:"Action"`
 	Package string `json:"Package"`
 	Test    string `json:"Test"`
+	Output  string `json:"Output"`
 }
+
+// testOutputLimit bounds each failed test's output kept for the check.
+const testOutputLimit = 2048
 
 // goTest runs go test -json on packages. With only nil, every test counts;
 // otherwise only those named in only ("pkg.TestName"), and a named test
@@ -336,11 +372,30 @@ func (g Gate) goTest(tree string, packages []string, only map[string]bool) TestR
 	out, _ := cmd.Output()
 	passed, failed := map[string]bool{}, map[string]bool{}
 	pkgFailed, pkgHasFailedTest := map[string]bool{}, map[string]bool{}
+	output := map[string]*strings.Builder{}
+	note := func(key, text string) {
+		b := output[key]
+		if b == nil {
+			b = &strings.Builder{}
+			output[key] = b
+		}
+		if b.Len() < testOutputLimit {
+			b.WriteString(text)
+		}
+	}
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	scanner.Buffer(make([]byte, 1<<20), 1<<24)
 	for scanner.Scan() {
 		var e testEvent
 		if json.Unmarshal(scanner.Bytes(), &e) != nil {
+			continue
+		}
+		if e.Action == "output" {
+			key := e.Package
+			if e.Test != "" {
+				key = e.Package + "." + strings.SplitN(e.Test, "/", 2)[0]
+			}
+			note(key, e.Output)
 			continue
 		}
 		if e.Test == "" {
@@ -386,6 +441,12 @@ func (g Gate) goTest(tree string, packages []string, only map[string]bool) TestR
 	}
 	sort.Strings(r.Failed)
 	sort.Strings(r.PackageFailures)
+	r.Output = map[string]string{}
+	for _, key := range append(append([]string{}, r.Failed...), r.PackageFailures...) {
+		if b := output[key]; b != nil {
+			r.Output[key] = clean([]byte(b.String()), tree)
+		}
+	}
 	r.Total = r.Passed + len(r.Failed)
 	if only != nil {
 		r.Total = len(only)

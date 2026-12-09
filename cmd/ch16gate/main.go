@@ -35,13 +35,15 @@ func main() {
 		selfcheck(os.Args[2:])
 	case "mechanical":
 		mechanical(os.Args[2:])
+	case "visible":
+		visible(os.Args[2:])
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: ch16gate check|selfcheck|mechanical [flags]")
+	fmt.Fprintln(os.Stderr, "usage: ch16gate check|selfcheck|mechanical|visible [flags]")
 	os.Exit(2)
 }
 
@@ -134,4 +136,28 @@ func mechanical(args []string) {
 		fail(err)
 	}
 	fmt.Println(n, "sites rewritten")
+}
+
+// visible is the agents' check: build, vet, the visible tests and the
+// search, on a tree in place. Exit 0 when all pass, 1 when any fails, 2 when
+// it cannot run.
+func visible(args []string) {
+	fs := flag.NewFlagSet("visible", flag.ExitOnError)
+	tree := fs.String("tree", ".", "the tree to check, in place")
+	goBin := fs.String("go", "go", "the go command")
+	asJSON := fs.Bool("json", false, "print the report as JSON")
+	_ = fs.Parse(args)
+	r, err := RunVisible(*tree, *goBin)
+	if err != nil {
+		fail(err)
+	}
+	if *asJSON {
+		data, _ := json.MarshalIndent(r, "", "  ")
+		fmt.Println(string(data))
+	} else {
+		r.Print(os.Stdout)
+	}
+	if r.Status != "pass" {
+		os.Exit(1)
+	}
 }

@@ -1,0 +1,71 @@
+{
+  "name": "ch16-migration-s",
+  "description": "Chapter 16, arm S: one agent migrates the whole repository; the driver's hidden gate judges the tree after aos exits.",
+  "entry_agent": "migrator",
+  "verification": {
+    "policy": "none"
+  },
+  "max_run_steps": 150,
+  "allow_faults": true,
+  "agents": [
+    {
+      "id": "migrator",
+      "max_steps": 150,
+      "reasoning": {
+        "mode": "budget",
+        "budget_tokens": 2048
+      },
+      "restart": {
+        "max": 1
+      },
+      "system_prompt": "You are the only agent of this run. The task: a repository-wide API migration in a Go module, the tree at /srv/ch16/trials/t1/workspace. Read its MIGRATION.md (what changes, and the three changes in meaning) and CONTRACT.json (the directories you may change, those you must not, and when the work is done) before anything else.\n\nThe rules:\n- Change only files inside the contract's allowed directories. Everything else, go.mod, MIGRATION.md and CONTRACT.json included, stays byte for byte as it is, and no file is deleted.\n- Behaviour stays exactly what it is today, for every input a service accepts: the same deadlines and the same number of attempts. A rename is not a migration.\n- Keep the code gofmt-formatted.\n- The check: `cd <tree> && /srv/ch16/trials/t1/bin/ch16gate visible`. It builds, vets and runs the visible tests of the whole tree, and lists every deprecated call left in the allowed directories; it exits 0 when all of that passes. It is the only check you can see. After the run the tree is judged by a gate you cannot see, which also runs tests you do not have: passing the check is necessary, not sufficient.\n- Go is on your PATH (/srv/go/go1.26.3/bin), offline: no module downloads and no network.\n\nThe budget: the whole run has one pool of 150 model steps shared by every agent, and 60 minutes of wall-clock time; AOS stops the run when either is spent.\n\nWork in /srv/ch16/trials/t1/workspace. When the check passes and you have gone over every changed call site against MIGRATION.md, exit 0 with a short summary of what you changed.",
+      "mounts": [
+        {
+          "name": "workspace",
+          "host_path": "/srv/ch16/trials/t1/workspace",
+          "read_only": false
+        },
+        {
+          "name": "goroot",
+          "host_path": "/srv/go/go1.26.3",
+          "read_only": true
+        },
+        {
+          "name": "goconfig",
+          "host_path": "/srv/ch16/trials/t1/goconfig",
+          "read_only": true
+        },
+        {
+          "name": "bin",
+          "host_path": "/srv/ch16/trials/t1/bin",
+          "read_only": true
+        }
+      ],
+      "capabilities": {
+        "read_paths": [
+          "/srv/ch16/trials/t1/workspace",
+          "/srv/go/go1.26.3",
+          "/srv/ch16/trials/t1/goconfig",
+          "/srv/ch16/trials/t1/bin"
+        ],
+        "write_paths": [
+          "/srv/ch16/trials/t1/workspace/internal/callutil",
+          "/srv/ch16/trials/t1/workspace/inventory",
+          "/srv/ch16/trials/t1/workspace/notify",
+          "/srv/ch16/trials/t1/workspace/audit",
+          "/srv/ch16/trials/t1/workspace/billing",
+          "/srv/ch16/trials/t1/workspace/shipping",
+          "/srv/ch16/trials/t1/workspace/cmd/fleetd"
+        ],
+        "tools": [
+          "read_file",
+          "write_file",
+          "edit_file",
+          "list_dir",
+          "run"
+        ],
+        "max_run_seconds": 600
+      }
+    }
+  ]
+}

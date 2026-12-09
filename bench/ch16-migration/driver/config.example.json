@@ -1,0 +1,11 @@
+{
+  "scratch": "/srv/ch16",
+  "aos_clone": "/srv/ch16/aos",
+  "aos_bin": "/srv/ch16/bin/aos",
+  "gate_bin": "/srv/ch16/bin/ch16gate",
+  "profile_bin": "/srv/ch16/bin/aos-profile",
+  "key_file": "/srv/ch16/keys/strata.key",
+  "base_url": "http://192.0.2.10:8080/v1",
+  "model": "strata-model",
+  "systemd_scope": true
+}

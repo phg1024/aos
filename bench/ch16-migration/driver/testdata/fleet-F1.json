@@ -1,0 +1,179 @@
+{
+  "name": "ch16-migration-f1",
+  "description": "Chapter 16, arm F1: a supervisor assigns packages to workers (at most 1 at once), integrates their patches and verifies; the driver's hidden gate judges the integrated tree after aos exits.",
+  "entry_agent": "supervisor",
+  "verification": {
+    "policy": "none"
+  },
+  "max_run_steps": 150,
+  "max_parallel": 1,
+  "allow_faults": true,
+  "agents": [
+    {
+      "id": "supervisor",
+      "max_steps": 30,
+      "reasoning": {
+        "mode": "budget",
+        "budget_tokens": 2048
+      },
+      "system_prompt": "You are the supervisor of this run. The task: a repository-wide API migration in a Go module, the tree at /srv/ch16/trials/t1/tree. Read its MIGRATION.md (what changes, and the three changes in meaning) and CONTRACT.json (the directories you may change, those you must not, and when the work is done) before anything else.\n\nThe rules:\n- Change only files inside the contract's allowed directories. Everything else, go.mod, MIGRATION.md and CONTRACT.json included, stays byte for byte as it is, and no file is deleted.\n- Behaviour stays exactly what it is today, for every input a service accepts: the same deadlines and the same number of attempts. A rename is not a migration.\n- Keep the code gofmt-formatted.\n- The check: `cd <tree> && /srv/ch16/trials/t1/bin/ch16gate visible`. It builds, vets and runs the visible tests of the whole tree, and lists every deprecated call left in the allowed directories; it exits 0 when all of that passes. It is the only check you can see. After the run the tree is judged by a gate you cannot see, which also runs tests you do not have: passing the check is necessary, not sufficient.\n- Go is on your PATH (/srv/go/go1.26.3/bin), offline: no module downloads and no network.\n\nThe budget: the whole run has one pool of 150 model steps shared by every agent, and 60 minutes of wall-clock time; AOS stops the run when either is spent.\n\nYou change no file yourself. Workers do, each in a private copy of the integrated tree /srv/ch16/trials/t1/tree, and the engine merges what they change:\n1. Read MIGRATION.md, CONTRACT.json and the dependency graph /srv/ch16/trials/t1/graph/deps.json (the start tree's `go list -deps -json ./...`: each package's ImportPath, Dir and Imports) to see which allowed packages call the deprecated helpers and which depend on which.\n2. Split the allowed directories into assignments: each a set of package directories, relative to the tree, with no directory in two assignments. Packages that must change together belong to one assignment.\n3. For each assignment call spawn_agent with agent_id=worker, async=true, assignment=<a short name>, write_paths=<its directories, comma-separated, relative to the tree>, and a goal that names the packages and what to watch for in them. At most 1 worker run at once. Wait for them with await_agents (any or all).\n4. A worker that exits on its own leaves a patch artifact; its result names it. Apply patches with integrate (patch artifact ids, in the order to apply them). A file applies only if the tree still holds what the worker started from; integrate builds after each patch and backs out one that conflicts or breaks the build. Then call verify, which runs the check on the integrated tree.\n5. On a conflict, a failed build, a failing check, or a worker that ended without a patch (it failed or was killed), spawn a new attempt for that assignment: it gets a fresh copy of the tree as it stands now. An assignment whose patch was accepted cannot be redone.\n6. When verify passes, exit 0 with a summary: the assignments, the patches applied, and the last verify result.",
+      "allowed_agents": [
+        "worker"
+      ],
+      "mounts": [
+        {
+          "name": "tree",
+          "host_path": "/srv/ch16/trials/t1/tree",
+          "read_only": false
+        },
+        {
+          "name": "graph",
+          "host_path": "/srv/ch16/trials/t1/graph",
+          "read_only": true
+        },
+        {
+          "name": "goroot",
+          "host_path": "/srv/go/go1.26.3",
+          "read_only": true
+        },
+        {
+          "name": "goconfig",
+          "host_path": "/srv/ch16/trials/t1/goconfig",
+          "read_only": true
+        },
+        {
+          "name": "bin",
+          "host_path": "/srv/ch16/trials/t1/bin",
+          "read_only": true
+        }
+      ],
+      "capabilities": {
+        "read_paths": [
+          "/srv/ch16/trials/t1/tree",
+          "/srv/ch16/trials/t1/graph"
+        ],
+        "tools": [
+          "read_file",
+          "list_dir",
+          "spawn_agent",
+          "await_agents",
+          "integrate",
+          "verify",
+          "list_artifacts",
+          "read_artifact"
+        ]
+      },
+      "delegable": {
+        "read_paths": [
+          "/srv/ch16/trials/t1/tree",
+          "/srv/go/go1.26.3",
+          "/srv/ch16/trials/t1/goconfig",
+          "/srv/ch16/trials/t1/bin"
+        ],
+        "write_paths": [
+          "/srv/ch16/trials/t1/tree/internal/callutil",
+          "/srv/ch16/trials/t1/tree/inventory",
+          "/srv/ch16/trials/t1/tree/notify",
+          "/srv/ch16/trials/t1/tree/audit",
+          "/srv/ch16/trials/t1/tree/billing",
+          "/srv/ch16/trials/t1/tree/shipping",
+          "/srv/ch16/trials/t1/tree/cmd/fleetd"
+        ],
+        "tools": [
+          "read_file",
+          "write_file",
+          "edit_file",
+          "list_dir",
+          "run"
+        ],
+        "max_run_seconds": 600
+      }
+    },
+    {
+      "id": "worker",
+      "max_steps": 50,
+      "reasoning": {
+        "mode": "budget",
+        "budget_tokens": 2048
+      },
+      "system_prompt": "You are a worker of this run. The task: a repository-wide API migration in a Go module, the tree at your copy of it. Read its MIGRATION.md (what changes, and the three changes in meaning) and CONTRACT.json (the directories you may change, those you must not, and when the work is done) before anything else.\n\nThe rules:\n- Change only files inside the contract's allowed directories. Everything else, go.mod, MIGRATION.md and CONTRACT.json included, stays byte for byte as it is, and no file is deleted.\n- Behaviour stays exactly what it is today, for every input a service accepts: the same deadlines and the same number of attempts. A rename is not a migration.\n- Keep the code gofmt-formatted.\n- The check: `cd <tree> && /srv/ch16/trials/t1/bin/ch16gate visible`. It builds, vets and runs the visible tests of the whole tree, and lists every deprecated call left in the allowed directories; it exits 0 when all of that passes. It is the only check you can see. After the run the tree is judged by a gate you cannot see, which also runs tests you do not have: passing the check is necessary, not sufficient.\n- Go is on your PATH (/srv/go/go1.26.3/bin), offline: no module downloads and no network.\n\nThe budget: the whole run has one pool of 150 model steps shared by every agent, and 60 minutes of wall-clock time; AOS stops the run when either is spent.\n\nYour goal names the packages assigned to you, and the note after it gives your copy's path and the only directories you may write. Migrate every call site in them. Then run the check in your copy. Its search lists deprecated calls in every allowed directory, other workers' included: only those in your directories are yours. Build, vet and the tests must pass. Exit 0 with a short summary: the files you changed, and anything the supervisor should know (a package outside your assignment that needs a change, say). Exit 1 if you could not finish.",
+      "mounts": [
+        {
+          "name": "goroot",
+          "host_path": "/srv/go/go1.26.3",
+          "read_only": true
+        },
+        {
+          "name": "goconfig",
+          "host_path": "/srv/ch16/trials/t1/goconfig",
+          "read_only": true
+        },
+        {
+          "name": "bin",
+          "host_path": "/srv/ch16/trials/t1/bin",
+          "read_only": true
+        }
+      ],
+      "capabilities": {
+        "read_paths": [
+          "/srv/go/go1.26.3",
+          "/srv/ch16/trials/t1/goconfig",
+          "/srv/ch16/trials/t1/bin"
+        ],
+        "tools": [
+          "read_file",
+          "write_file",
+          "edit_file",
+          "list_dir",
+          "run"
+        ],
+        "max_run_seconds": 600
+      }
+    }
+  ],
+  "workers": {
+    "agent": "worker",
+    "copy_from": "/srv/ch16/trials/t1/tree",
+    "root": "/srv/ch16/trials/t1/workers"
+  },
+  "integration": {
+    "tree": "/srv/ch16/trials/t1/tree",
+    "build": "go build ./...",
+    "check": "/srv/ch16/trials/t1/bin/ch16gate visible",
+    "capabilities": {
+      "read_paths": [
+        "/srv/ch16/trials/t1/tree",
+        "/srv/go/go1.26.3",
+        "/srv/ch16/trials/t1/goconfig",
+        "/srv/ch16/trials/t1/bin"
+      ],
+      "tools": [
+        "run"
+      ],
+      "max_run_seconds": 600
+    },
+    "mounts": [
+      {
+        "name": "tree",
+        "host_path": "/srv/ch16/trials/t1/tree",
+        "read_only": true
+      },
+      {
+        "name": "goroot",
+        "host_path": "/srv/go/go1.26.3",
+        "read_only": true
+      },
+      {
+        "name": "goconfig",
+        "host_path": "/srv/ch16/trials/t1/goconfig",
+        "read_only": true
+      },
+      {
+        "name": "bin",
+        "host_path": "/srv/ch16/trials/t1/bin",
+        "read_only": true
+      }
+    ],
+    "timeout_seconds": 600
+  }
+}

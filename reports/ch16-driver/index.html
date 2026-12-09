@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Ch 16 phase 7: the node driver</title>
+<style>
+body{font:15px/1.5 -apple-system,system-ui,sans-serif;max-width:960px;margin:2em auto;padding:0 1em;color:#1d1d1f}
+h1{font-size:1.5em}h2{font-size:1.15em;margin-top:1.8em}
+code,pre{font:13px ui-monospace,Menlo,monospace}pre{background:#f6f6f6;padding:.8em;overflow:auto}
+table{border-collapse:collapse;margin:.6em 0}td,th{border-bottom:1px solid #ddd;padding:.25em .6em;text-align:left;vertical-align:top}
+.ok{color:#1a7f37;font-weight:600}
+</style></head><body>
+<h1>Ch 16 phase 7: the node driver</h1>
+<p>Book's driver brief (2026-12-08). Built and tested on the Mac only, with a fake aos, a fake gate, a fake profiler, a fake <code>go</code> and a fake Strata on 127.0.0.1. There was no node work and there were no model calls. Code: <code>bench/ch16-migration/driver/</code>, Python stdlib only.</p>
+
+<h2>Workflows (<code>make_workflow.py</code>)</h2>
+<table>
+<tr><th></th><th>S</th><th>F3 / F1</th></tr>
+<tr><td>Agents</td><td>migrator: 150 steps, restart <code>{max: 1}</code></td><td>supervisor 30 steps; worker 50 steps; <code>max_parallel</code> 3 or 1</td></tr>
+<tr><td>Writes</td><td>the allowed packages of <code>T/workspace</code></td><td>The supervisor writes nothing itself. It may grant the allowed packages of <code>T/tree</code>, and each worker writes only its assignment in its own copy.</td></tr>
+<tr><td>Shared</td><td colspan=2>
+<ul>
+<li>the task text, the tools, reasoning budget 2048 on every agent;</li>
+<li><code>max_run_steps</code> 150, <code>allow_faults</code>, verification <code>none</code>;</li>
+<li>the same <code>check</code>: <code>T/bin/ch16gate visible</code>;</li>
+<li>from the driver: the 3,600 s strict wall and <code>AOS_LLM_SLOTS=1</code>.</li>
+</ul></td></tr>
+<tr><td>F only</td><td></td><td>
+<ul>
+<li><code>T/graph/deps.json</code> (design §3.3: the supervisor reads the graph);</li>
+<li>integrate builds with <code>go build ./...</code>;</li>
+<li>verify runs the check.</li>
+</ul>
+F3 and F1 differ only in k; a test checks this.</td></tr>
+</table>
+<p>A template holds two placeholders, <code>__TRIAL__</code> and <code>__GOROOT__</code>. No agent gets anything outside the trial directory except the toolchain, which is read-only. Six renders, two fixtures × three arms, are kept in <code>testdata/</code>. A Python test keeps them equal to a fresh render, and Go tests load them into aos itself:</p>
+<ul>
+<li><code>TestCh16DriverWorkflowsValidate</code>: aos's <code>Validate</code> accepts all six.</li>
+<li><code>TestCh16ArmSGrants</code>: the rendered S runs under the engine with a scripted migrator.
+<ul>
+<li>The write to <code>orders</code> lands.</li>
+<li>The write to <code>rpc</code> is refused.</li>
+<li><code>check</code> and <code>go</code> run sandboxed from the read-only bin and toolchain.</li>
+</ul></li>
+<li><code>TestCh16ArmFGrants</code>: the rendered F3 runs with a scripted supervisor and worker. The chain is spawn, copy, write, check in the copy, patch, integrate (<code>go build</code>) and verify. It completes with no tool error, and the tree changes.</li>
+</ul>
+
+<h2>The agents' <code>check</code>: <code>ch16gate visible</code> (new)</h2>
+<p>The design said both arms get "the same visible <code>check</code>". That command did not exist, so this phase adds it.</p>
+<ul>
+<li>It runs the gate's checks 4–6 and 8 (build, vet, the visible tests, the search) in place, in the agent's own tree.</li>
+<li>It reads the contract and module from that tree, so it needs no start tree and no hidden directory.</li>
+<li>It prints each failing test with its output, paths relative to the tree, and exits 0 only on a pass.</li>
+<li>It shares the gate's module settings: <code>GOFLAGS=-mod=vendor</code>, <code>GOPROXY=off</code> and the others. It keeps the caller's <code>GOCACHE</code>, which the sandbox puts in TMPDIR.</li>
+</ul>
+<p>Test output is kept on <code>TestResult.Output</code>, tagged <code>json:"-"</code>, so the gate's reports are unchanged byte for byte. Both fixture self-checks still pass.</p>
+
+<h2>A trial (<code>driver.py trial</code>)</h2>
+<ol>
+<li><b>Fresh trial directory T.</b> An existing one is refused. The fixture's tree hash is checked against <code>fixtures.json</code>. The fixture is copied to <code>T/workspace</code> (S) or <code>T/tree</code> (F), and the copy is checked again. Symlinks and special files are refused.</li>
+<li><b>Dependency graph.</b> <code>go list -deps -json ./...</code> runs in <code>T/private/graph-src</code>, which is never granted. The private path, and its realpath, are replaced by the tree's path.</li>
+<li><b>Agents' files.</b> <code>T/goconfig</code> is a copy of <code>&lt;S&gt;/go/config</code>, the agents' <code>XDG_CONFIG_HOME</code>, so no agent writes to the shared one. <code>T/bin/ch16gate</code> is a read-only copy of the gate.</li>
+<li><b>Pre-checks.</b> Each runs, and any problem fails the trial before aos starts (<code>precheck_failed</code>, exit 3):
+<ul>
+<li><b>grants:</b> every mount, read and write path, delegable path, worker root and source, and integration path is refused if it:
+  <ul>
+  <li>is, contains or lies inside the aos clone, the hidden root, the scores dir or the key file;</li>
+  <li>has a <code>hidden</code> component;</li>
+  <li>lies outside T and the toolchain;</li>
+  <li>is T itself.</li>
+  </ul>
+  Ch 14's two Landlock rules are ported: no read-only mount or state dir inside a wider grant, and every write path must exist.</li>
+<li><b>strata:</b> <code>GET /models</code> with the key.</li>
+<li><b>fixture:</b> the tree hash matches its pin.</li>
+<li><b>disk:</b> <code>/home</code> has at least 55 GB free.</li>
+</ul></li>
+<li><b>aos run.</b>
+<ul>
+<li>Flags: <code>--time-budget 3600s --strict-time-budget</code>.</li>
+<li>Environment, built from an allowlist: <code>AOS_LLM_SLOTS=1</code>, <code>AOS_FAULT</code>, <code>GOTOOLCHAIN=local</code>, the pinned GOROOT first on PATH, GOPATH and GOCACHE under <code>&lt;S&gt;/go</code>.</li>
+<li>The key is read from <code>key_file</code> into <code>AOS_LLM_API_KEY</code> only. <code>AOS_LLM_KEY_FILE</code> is not passed on, and aos already strips the key from the agents' commands.</li>
+<li>aos runs in its own process group, optionally in a systemd user scope. It is killed 300 s past the wall.</li>
+</ul></li>
+<li><b>Gate.</b> <code>ch16gate check</code> runs on the final tree. The full report goes to <code>&lt;scores&gt;/&lt;id&gt;/scores.json</code>, and <code>quality.json</code> beside it holds:
+<ul>
+<li>hidden tests failed;</li>
+<li>diff ratio, and whether the diff widened;</li>
+<li>scope violations;</li>
+<li>forbidden changes.</li>
+</ul>
+The public verdict goes to <code>T/verdict.json</code>.</li>
+<li><b>Profile.</b> <code>aos-profile -state T/state</code> writes <code>T/profile.json</code>, including <code>model_slot</code>.</li>
+<li><b>Recovery and summary.</b> The recovery check runs, then <code>T/trial.json</code> is written. It holds what Eval reports: pass/fail and the failed check names, walls, recovery, <code>model_slot</code> and paths. A test checks that no quality or hidden number appears in it.</li>
+</ol>
+
+<h2>Fault and recovery (<code>common.fault_for</code>, <code>recovery.py</code>)</h2>
+<ul>
+<li><b>Seeds.</b> Each trial's seed is sha256 of (master seed, arm, repeat).</li>
+<li><b>S fault.</b> Always <code>kill_after_write:1</code>.</li>
+<li><b>F fault.</b> <code>kill_after_write:N</code>, with N = 1 + seed mod 3. Both F arms spawn at least the three natural groups, so N stays within their spawns.</li>
+<li><b>Fault never fires.</b> An F run with fewer spawns than N reports <code>not_exercised</code>, which is not a failure.</li>
+<li><b>What the check reads.</b> Only <code>state/kernel</code> and <code>state/artifacts</code>, plus the start and final trees. It never reads hidden/ or the scores.</li>
+<li><b>S passes</b> when the fault fired, the killed process exited 137 ("killed"), and it has a successor (<code>superseded_by</code>). Files written before the kill stand by design, so there are no dead files to look for.</li>
+<li><b>F passes</b> when the fault fired and all of these hold:
+<ul>
+<li>the worker was killed with exit 137;</li>
+<li>no patch came from the killed worker;</li>
+<li>no dead files: no file the killed copy changed stands in the final tree with its bytes unless an accepted patch wrote those bytes there;</li>
+<li>no double application: no assignment or patch id appears in two <code>patch.accepted</code> events.</li>
+</ul>
+<code>retried</code> is informational.</li>
+</ul>
+
+<h2>Schedule and pre-flight</h2>
+<ul>
+<li><b><code>schedule.py make</code></b> writes the whole schedule once, with its seed, and refuses to overwrite it.
+<ul>
+<li>Smoke: S, F3 and F1 on fleet-dev, repeat 0.</li>
+<li>Counted: 5 blocks on fleet. Each block holds the three arms in a seeded order.</li>
+</ul></li>
+<li><b><code>schedule.py run</code></b> runs one phase.
+<ul>
+<li>It skips trials the ledger has done.</li>
+<li>It waits when a trial's estimated span (default 75 min) would cross 06:00–07:00 or 08:55–09:10 PT. The windows are wall-clock Pacific, so daylight-saving days work.</li>
+<li>It stops at the first <code>precheck_failed</code> or <code>infra_error</code>. The next run retries that trial as a fresh attempt (<code>-a2</code>).</li>
+</ul></li>
+<li><b><code>preflight.py</code></b> runs Book's five steps in order. Each step logs pass or fail as a JSON line, and the first failure stops it.
+<ol>
+<li><code>go telemetry off</code></li>
+<li><code>go env GOTELEMETRY</code> = off</li>
+<li>The sandbox tests (<code>-count=1 -v</code>, with <code>GOPROXY=off</code>). Every matched test must pass and none may skip, and <code>TestRunCannotLeaveItsProcessGroup</code> must be among them.</li>
+<li>Both fixture self-checks.</li>
+<li><code>GET /props</code> plus one 8-token completion, which must carry <code>timings</code>.</li>
+</ol></li>
+</ul>
+
+<h2>Tests (Mac, keys unset, changed packages only)</h2>
+<table>
+<tr><th>Suite</th><th>What it shows</th><th>Result</th></tr>
+<tr><td><code>test_make_workflow</code> (9)</td><td>
+<ul>
+<li>shared settings;</li>
+<li>S and F grants;</li>
+<li>F3 and F1 differ in k only;</li>
+<li>shared task text;</li>
+<li>bad contracts and bad roots are refused;</li>
+<li><code>grants()</code> covers workers and integration;</li>
+<li><code>testdata</code> equals a fresh render.</li>
+</ul></td><td class=ok>ok</td></tr>
+<tr><td><code>test_driver</code> (16)</td><td>
+<ul>
+<li>Each pre-check refusal on its own:
+  <ul>
+  <li>a grant that reaches the clone (inside or containing), the hidden root, a hidden/ path, the scores dir or the key;</li>
+  <li>a grant outside T, or T itself;</li>
+  <li>Landlock nesting, and a missing write path;</li>
+  <li>Strata down, answering 503, or answering 401 to a wrong key;</li>
+  <li>a fixture hash that does not match, or a missing pin;</li>
+  <li>a short disk.</li>
+  </ul></li>
+<li>All four pre-checks run together.</li>
+<li><code>prepare</code> builds the layout and the graph.</li>
+<li><b>End-to-end dry run:</b>
+  <ul>
+  <li>S on fleet-dev, F3 on fleet and F1 on fleet-dev, plus the smoke phase through <code>schedule.run</code> with the real <code>run_trial</code>;</li>
+  <li>status, verdict, recovery and <code>model_slot</code>;</li>
+  <li>quality numbers stay in the scores dir;</li>
+  <li>what aos got: the key, no key-file variable, slots 1, the fault, the goconfig and PATH;</li>
+  <li>the gate's arguments.</li>
+  </ul></li>
+<li>The key appears in no file anywhere under the scratch dir.</li>
+<li>Pre-check failure stops before aos; trial directories are never reused; exit codes.</li>
+</ul></td><td class=ok>ok</td></tr>
+<tr><td><code>test_recovery</code> (12)</td><td>
+<ul>
+<li>S: resumed, not resumed, not killed, never fired.</li>
+<li>F: retried and clean; identical bytes from the retry are not dead; a dead file; a patch from the killed worker; double application, with and without a fault; the killed copy gone; links refused.</li>
+</ul></td><td class=ok>ok</td></tr>
+<tr><td><code>test_schedule</code> (12)</td><td>
+<ul>
+<li>layout and seeding;</li>
+<li>deterministic by seed, and the order varies with the seed;</li>
+<li>fault N covers 1–3;</li>
+<li>the schedule is written once;</li>
+<li>quiet windows: clear, waits, midnight, UTC input, a DST day;</li>
+<li>the run: order, waits and ledger, stop-and-retry as a2/a3, <code>--max</code>.</li>
+</ul></td><td class=ok>ok</td></tr>
+<tr><td><code>test_preflight</code> (6)</td><td>
+<ul>
+<li>all six steps pass in order;</li>
+<li>the mode file is written;</li>
+<li>Strata sees <code>/props</code> and the completion;</li>
+<li>the key is in no log;</li>
+<li>the first failure stops;</li>
+<li>a skipped, missing or failed sandbox test fails;</li>
+<li>a reply without timings fails.</li>
+</ul></td><td class=ok>ok</td></tr>
+<tr><td>Go</td><td><code>cmd/ch16gate</code>, which adds <code>TestVisibleCheckInPlace</code>:
+<ul>
+<li>the start tree fails only the search, with 14 hits;</li>
+<li>the mechanical rewrite passes;</li>
+<li>a planted failing test is named with its output;</li>
+<li>nothing is written into the tree.</li>
+</ul>
+<code>internal/agentflow</code> adds the three <code>TestCh16*</code> tests.</td><td class=ok>ok</td></tr>
+</table>
+<p>Python: 55 tests, run with <code>-B</code>, no <code>__pycache__</code> left.</p>
+
+<h2>Notes for the node</h2>
+<ul>
+<li><b>Config.</b> Eval writes a config like <code>config.example.json</code> (placeholder paths and 192.0.2.x).
+<ul>
+<li>It needs <code>aos_bin</code>, <code>gate_bin</code> and <code>profile_bin</code> built from the reviewed commit.</li>
+<li><code>systemd_scope: true</code> is recommended, as in Ch 14.</li>
+</ul></li>
+<li><b>Hidden directory.</b> It goes to <code>&lt;S&gt;/hidden/ch16/{fleet,fleet-dev}</code>, outside the clone. The grants pre-check refuses any grant that reaches it.</li>
+<li><b>Sandbox tests.</b> These run in the aos clone with <code>GOPROXY=off</code>. aos requires one module (charmbracelet/x/ansi) that these packages do not import. If the node's Go still asks for it, the step fails rather than downloading.</li>
+<li><b>Not tested here.</b> Landlock and the real seccomp filter: their part of the pre-flight runs on the node. Everything else in the chain ran on the Mac.</li>
+</ul>
+</body></html>

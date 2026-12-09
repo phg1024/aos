@@ -20,3 +20,25 @@ go build -o ch16gate ./cmd/ch16gate
 
 Agents never see anything under `hidden/`. On the node, the hidden directory goes under `<S>/hidden/ch16/`,
 outside every grant. Ch 15's rule applies there: the profiler never reads `hidden/` or `scores/`.
+
+## The driver (`driver/`)
+
+Python stdlib only, like Ch 14's campaign. All commands run as `python3 -I -B <script>`.
+
+- `make_workflow.py`: the three arms' workflows (S, F3, F1). A template is fixture-specific and root-free;
+  `render` fills `__TRIAL__` and `__GOROOT__`. `testdata/` holds renders with fixed roots, which
+  `internal/agentflow`'s `TestCh16*` load into aos's own spec and run with scripted agents.
+- `driver.py trial`: one trial. It makes a fresh trial dir, checks the fixture hash (`fixtures.json`, from
+  `driver.py pin`), builds the dependency graph from a private copy, runs the pre-checks, then aos, the gate, the
+  profiler and the recovery check (`recovery.py`).
+- `schedule.py make|run`: the seeded schedule (smoke, then counted k = 5 interleaved by repeat), the ledger, and
+  the quiet windows (06:00–07:00 and 08:55–09:10 PT).
+- `preflight.py`: the node pre-flight, run once before the smokes.
+- `config.example.json`: the node settings; unset paths come from `scratch`. The key is named by its path only.
+
+The agents' `check` is `ch16gate visible`, run in their own tree. It runs the gate's checks 4–6 and 8, reading
+the contract and module from the tree, and prints failing tests with their output.
+
+```bash
+cd bench/ch16-migration/driver && PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -t tests
+```
