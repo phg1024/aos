@@ -368,14 +368,14 @@ Why k = 3:
 
 One controlled failure per F trial:
 - The engine kills one worker after it has written files and before it exits (G9:
-  `AOS_FAULT=kill_worker_after_writes:1`, armed for one assignment chosen by seed).
+  `AOS_FAULT=kill_after_write:N`, the Nth worker by spawn order, N chosen by seed; see §4.4).
 - Expected outcome: the assignment is retried on a fresh copy, the dead worker's files never reach the
   integrated tree, and no patch is applied twice.
 - A silent continuation, or a duplicate application, is a failure of the trial's recovery check. This is
   scored separately from the gate.
 
-S gets the equivalent: one tool failure injected at the same step index, using the existing seams. The F-only
-fault is not made to cost S anything.
+S gets the equivalent (Book's decision, §7): the same `AOS_FAULT=kill_after_write:1` kills S's one agent
+at its first step after a write, and its restart policy recovers it from that step's checkpoint (§4.4).
 
 ### 3.6 Win rule (proposed; fix before the runs)
 
@@ -418,9 +418,10 @@ What exists (file:line refs from a source survey; spot-checked):
   - an agent's failure comes back as a `delegate_result`;
   - no idempotency for accepted results and no fault-injection hooks outside tests.
 - **Budgets:**
-  - tokens and seconds chain up to ancestors (`runtime/budget.go:28-60`), while steps are per agent;
-  - with concurrent children, charging seconds up the chain would bill the parent for each child's wall
-    time, two parallel minutes as two.
+  - tokens are charged up to ancestors (`runtime/budget.go`), while steps are per agent;
+  - seconds are not charged up: each account's seconds are its own wall clock, so concurrent children cost
+    a parent its own wall time, not the sum (corrected 2026-12-08; this note first said seconds would be
+    billed once per child, and §4.3 shows they are not).
 - **Ledger** (`inference/calls.go`):
   - mutexed, so safe for concurrent writers;
   - `latency_ms` (send to reply), `first_token_ms` (streamed calls only: queue plus prefill) and
@@ -452,7 +453,7 @@ So frozen arms of Chs 12–15 are untouched.
 | **G6** | `integrate` and `verify` runtime tools, deterministic and with no model step: integrate applies patches in the given order with per-file compare-and-swap, builds after each, backs out on failure and writes a merge report; verify runs the workflow's `check` command on the integrated tree | `runtime` (tools), `agentflow` | workflow `integration: {tree, build, check}` |
 | **G7** | accepted-once: integrate records `patch.accepted{assignment, patch_sha256}`; a second patch for an accepted assignment is refused ("already accepted"), and a retried worker for it is refused at spawn | `agentflow`, kernel events | with G6 |
 | **G8** | budgets under concurrency: a pooled run-wide step limit (`max_run_steps`) counted over every agent; the root's time budget measured as its own wall clock, children's seconds not summed into it | `runtime/budget.go` | workflow `max_run_steps`; the wall rule only when `max_parallel` is set |
-| **G9** | fault injection: `AOS_FAULT=kill_worker_after_writes:N` kills the Nth worker (by spawn order) at its first step after a file write | `agentflow` | env; refused unless the workflow allows faults |
+| **G9** | fault injection: `AOS_FAULT=kill_after_write:N` kills the Nth process of the target agent (the workers' agent, else the entry agent; by spawn order) at its first step after a file write | `agentflow` | env; refused unless the workflow allows faults |
 | **G10** | profiler: `waiting.model_slot` from `queued_ms`; on the critical path a slot wait is replaced by the call it waited behind (`queued_behind`), as a child wait is by the child; a wait on several children follows the child that ended last before the wait ended; integrate and verify spans as `runtime.integrate` and `tool.verify`; per-agent totals of model, slot wait, tool and idle | `internal/profile` | data-driven (old records have no such fields) |
 
 What does not need Go code:
@@ -600,6 +601,44 @@ unknown args, and the contract refuses `integrate` and `verify`.
   - `TestRootTimeIsWallClockUnderMaxParallel` pins this behaviour with a fake clock: two children run for
     30 s together under a 50 s strict root budget. Each child records 30 s, the root records 30 s, and the
     root's last time note says 20 s are left.
+
+### 4.4 G9 as built (step 6, 2026-12-08)
+
+- **Arming.** `aos run` reads `AOS_FAULT=kill_after_write:N` into `Engine.Fault`. A run of a workflow without
+  `allow_faults: true` refuses it before anything is spawned. The target is the workers' agent if the
+  workflow has workers (F), otherwise the entry agent (S). The fault is armed on the Nth fresh spawn of the
+  target. Restart successors are not spawns and are never the target, and the fault fires once per run.
+- **The kill.** A new runtime hook, `RunOptions.BeforeStep`, runs before each step and before the step takes
+  from the pool. At the armed process's first step after a write (a `write_file` or `edit_file` result, or a
+  `run` whose result lists changed files), the engine:
+  - records `fault.injected{fault, agent_id, spawn, step}` on that process and traces it;
+  - ends the process as a kill would. It writes no further checkpoint and exits with code 137, reason
+    "killed: by fault injection (…)", retryable, naming the checkpoint of the step that wrote.
+- **F recovery.** A killed worker leaves no patch: its copy holds whatever the kill interrupted. Its leases end
+  with it. The supervisor sees the failed child in its delegate or await result, and the assignment is not
+  accepted, so the supervisor can assign it again: a new attempt on a fresh copy of the integrated tree.
+  Accepted-once (G7) still holds.
+- **S recovery.** S's agent has a restart policy, for example `{"max": 1, "backoff": "1s"}`. `supervise`
+  sees the retryable exit and recovers the agent through `Recover` from the named checkpoint, as a successor
+  that continues the same budget and steps. The files the dead process wrote stay. The S spec must carry
+  the policy, or the kill ends the run.
+- **run.started.** A run of a workflow that allows faults records `fault` (`kill_after_write:N`, or `none`) and
+  `fault_target`. The slot limiter is recorded as `slots` wherever it is set (G2), so every arm's driver sets
+  `AOS_LLM_SLOTS`: S at 1.
+- **Step pool across the kill.** A restart happens inside the same `Run`, so the pool object carries over:
+  steps the dead process took stay taken, and the successor draws on what is left. A successor's
+  `Usage.Steps` already includes its predecessor's. So `ProcessUsage` summed over every process counts a
+  restarted chain twice. A run-level resume, which the engine does not have today, must count only each
+  chain's last process.
+- **setsid and setpgid in normal tools.** Neither Go 1.26.3's toolchain, gofmt, `go test`, the fixtures,
+  nor `bash`/`sh -c` without job control calls them. The exception is the go command's telemetry sidecar,
+  which is started with `Setsid` in mode `local` (the default) or `on`. Under the filter it fails with a
+  stderr line, and the build still passes. `GOTELEMETRY=off` in the environment is never read; the mode file
+  `$XDG_CONFIG_HOME/go/telemetry/mode` is. So ch16gate writes `off` there, and the node pre-flight runs
+  `go telemetry off` for the agents' `XDG_CONFIG_HOME`.
+- **Size.** About 195 lines with comments (`fault.go` 136, the runtime hook 21, engine and `aos run` wiring 20, spec, record and workers 17),
+  plus tests. S's kill-and-resume beyond G9 is about 10 lines (targeting the entry agent when there are no
+  workers); its recovery is the existing restart policy.
 
 ## 5. Queueing at a one-slot server (central to the chapter)
 

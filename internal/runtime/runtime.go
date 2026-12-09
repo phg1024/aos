@@ -634,7 +634,16 @@ type RunOptions struct {
 	OnToolResult       func(tools.Result)
 	OnToolError        func(ToolCall, error)
 	OnAssistantMessage func(string)
+	// BeforeStep, when set, is asked before each step (pid, the step's
+	// number). An error wrapping ErrKilled ends the process as a kill
+	// does: no further checkpoint, exit code 137, retryable from the last
+	// step's checkpoint. Any other error is returned.
+	BeforeStep func(pid string, step int) error
 }
+
+// ErrKilled is a process killed before a step (RunOptions.BeforeStep), as
+// fault injection kills one.
+var ErrKilled = errors.New("killed")
 
 func (r *AgentRuntime) Resume(ctx context.Context, pid, checkpointID string, appended []Message, options RunOptions) (RunResult, error) {
 	session, err := r.ownedCheckpoint(pid, checkpointID)
@@ -1002,6 +1011,18 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 	for step := 0; session.Usage.Steps-session.StepBase < maxSteps; step++ {
 		if ctx.Err() != nil {
 			return stop()
+		}
+		if options.BeforeStep != nil {
+			if err := options.BeforeStep(pid, session.Usage.Steps+1); errors.Is(err, ErrKilled) {
+				// Killed: what the last checkpoint holds is all that is kept.
+				status := kernel.ExitStatus{Code: 137, Reason: err.Error(), Retryable: true, Checkpoint: checkpointID}
+				if _, err := r.exitProcess(pid, &status); err != nil {
+					return RunResult{}, err
+				}
+				return RunResult{PID: pid, ExitStatus: status, CheckpointID: checkpointID, Session: session}, nil
+			} else if err != nil {
+				return RunResult{}, err
+			}
 		}
 		var reading poolReading
 		if pool != nil {

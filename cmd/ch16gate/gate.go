@@ -177,7 +177,10 @@ func (g Gate) Run() (*Report, error) {
 		return nil, err
 	}
 
-	// The go commands, on the private copy.
+	// The go commands, on the private copy, with telemetry off.
+	if err := g.telemetryOff(); err != nil {
+		return nil, err
+	}
 	r.Build = g.goCommand(tree, "build", "./...")
 	ok[CheckBuild] = r.Build.OK
 	r.Vet = g.goCommand(tree, "vet", "./...")
@@ -272,6 +275,20 @@ func (g Gate) env() []string {
 		// Go's telemetry and config live under XDG_CONFIG_HOME, kept out of HOME.
 		"XDG_CONFIG_HOME="+filepath.Join(g.Work, "config"),
 		"GOCACHE="+cache, "GOPATH="+filepath.Join(g.Work, "gopath"), "GOMODCACHE="+filepath.Join(g.Work, "gopath", "pkg", "mod"))
+}
+
+// telemetryOff writes "off" to the go command's telemetry mode file in the
+// gate's config directory. GOTELEMETRY in the environment is only reported
+// by go env, never read: without the file the mode is "local", and the go
+// command may start its telemetry sidecar with setsid, a process that
+// outlives the gate (and that the agents' sandbox refuses). On Linux the
+// file is under XDG_CONFIG_HOME; macOS reads HOME's instead.
+func (g Gate) telemetryOff() error {
+	dir := filepath.Join(g.Work, "config", "go", "telemetry")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "mode"), []byte("off"), 0o644)
 }
 
 func (g Gate) goBin() string {

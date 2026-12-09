@@ -293,6 +293,10 @@ func runWorkflow(ctx context.Context, backend agentflow.JSONCompleter, compactio
 		Budget:       budget,
 		RunRecord:    runRecord,
 	}
+	// An injected fault (Ch 16 G9), refused unless the workflow allows it.
+	if engine.Fault, err = agentflow.ParseFault(os.Getenv(agentflow.FaultEnv)); err != nil {
+		return err
+	}
 	// The trace and the model-call ledger go to disk as the run happens, so
 	// a killed run can still be inspected (aos inspect).
 	traceLog, err := runlog.Open(runlog.Path(stateDir, runlog.TraceFile))

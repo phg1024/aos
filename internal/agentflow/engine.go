@@ -290,6 +290,12 @@ type Engine struct {
 	pool *asyncPool
 	// workers is the run's integration state (spec workers, integration).
 	workers *workerState
+
+	// Fault, when set, is injected into the run (AOS_FAULT, Ch 16 G9); a
+	// workflow that does not allow faults refuses it. faults is its state
+	// for the run.
+	Fault  *Fault
+	faults *faultState
 }
 
 type TraceEvent struct {
@@ -458,6 +464,13 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 	policy, err := spec.VerificationPolicy()
 	if err != nil {
 		return RunSummary{}, err
+	}
+	e.faults = nil
+	if e.Fault != nil {
+		if !spec.AllowFaults {
+			return RunSummary{}, fmt.Errorf("%w: %s is set (%s) and workflow %s does not allow faults (allow_faults)", ErrFaultSpec, FaultEnv, e.Fault, spec.Name)
+		}
+		e.faults = &faultState{fault: *e.Fault, target: faultTarget(spec)}
 	}
 	// Artifacts may only name processes the kernel knows.
 	k := e.Kernel
@@ -630,6 +643,7 @@ func (e *Engine) spawnAgent(spec WorkflowSpec, req RunRequest, agentID, parentPI
 	}
 	startEvent := process.LastEventID
 	e.emitKernelTrace(agent.ID, process.PID, "start", req.Goal, startEvent)
+	e.faults.spawn(agent.ID, process.PID)
 	attached, err := e.grantHandles(process.PID, grantor, handles)
 	if err != nil {
 		return spawned{}, err
@@ -798,7 +812,9 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		OnToolResult: func(result tools.Result) {
 			e.emitKernelTrace(agent.ID, current.PID, "tool_result", formatToolResult(result), intent)
 			intent = ""
+			e.faults.toolResult(current.PID, result)
 		},
+		BeforeStep: e.faultBeforeStep(agent.ID),
 		OnToolError: func(call runtime.ToolCall, err error) {
 			e.emitKernelTrace(agent.ID, current.PID, "tool_error", fmt.Sprintf("%s error=%s", formatToolCall(call), err.Error()), intent)
 			intent = ""

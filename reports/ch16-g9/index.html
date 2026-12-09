@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Ch 16 phase 6: G9, fault injection and S's kill-and-resume</title>
+<style>
+body{font:15px/1.5 -apple-system,system-ui,sans-serif;max-width:960px;margin:2em auto;padding:0 1em;color:#1d1d1f}
+h1{font-size:1.5em}h2{font-size:1.15em;margin-top:1.8em}
+code,pre{font:13px ui-monospace,Menlo,monospace}pre{background:#f6f6f6;padding:.8em;overflow:auto}
+table{border-collapse:collapse;margin:.6em 0}td,th{border-bottom:1px solid #ddd;padding:.25em .6em;text-align:left;vertical-align:top}
+.ok{color:#1a7f37;font-weight:600}
+</style></head><body>
+<h1>Ch 16 phase 6: G9, fault injection and S's kill-and-resume</h1>
+<p>Design: <code>docs/design/ch16-migration.md</code> §3.5 and §4 (gap G9). §4.4 describes what was built. Built and tested on the Mac only. No node work and no model calls.</p>
+
+<h2>One fault, both arms</h2>
+<pre>AOS_FAULT=kill_after_write:N      # workflow must have "allow_faults": true</pre>
+<ul>
+<li><b>Target:</b> the workers' agent if the workflow has workers (F); otherwise the entry agent (S). The fault is armed on the Nth fresh spawn of the target. A restarted successor is never the target, and the fault fires once per run.</li>
+<li><b>The kill:</b> a new runtime hook, <code>BeforeStep</code>, runs before each step and before the step takes from the pool. At the armed process's first step after a write (<code>write_file</code>, <code>edit_file</code>, or a <code>run</code> that changed files), the engine:
+<ul><li>records <code>fault.injected</code>;</li>
+<li>ends the process as a kill would: no further checkpoint, exit code 137, retryable, naming the checkpoint of the step that wrote.</li></ul></li>
+<li><b>F recovery:</b> the killed worker leaves no patch, and its leases end with it. The supervisor assigns the work again, and the new attempt starts from a fresh copy of the integrated tree. Accepted-once still holds.</li>
+<li><b>S recovery:</b> the S spec carries a restart policy, for example <code>"restart": {"max": 1, "backoff": "1s"}</code>. The engine's existing supervisor recovers the agent through <code>Recover</code> from that checkpoint, as a successor that continues the same budget. Files the dead process wrote stay.</li>
+<li><b>run.started:</b> every run of a workflow that allows faults records <code>fault</code> (<code>kill_after_write:N</code> or <code>none</code>) and <code>fault_target</code>. The slot limiter is recorded as <code>slots</code> wherever it is set, so each arm's driver sets <code>AOS_LLM_SLOTS</code>, S at 1.</li>
+</ul>
+
+<h2>Size</h2>
+<p>About 195 lines of code including comments, plus tests:</p>
+<ul>
+<li><code>fault.go</code>: 136</li>
+<li>the runtime hook: 21</li>
+<li>wiring: 20</li>
+<li>spec, record and workers: 17</li>
+</ul>
+<p>S's kill-and-resume beyond G9 is about 10 lines: choosing the entry agent when there are no workers. Its recovery uses the restart policy that already exists, well under Book's limit of ~100 lines.</p>
+
+<h2>The step pool across a kill</h2>
+<p>A restart happens inside the same <code>Run</code>, so the pool carries over. Steps the dead process took stay taken, and the successor draws on what is left.</p>
+<p>A correction to the plan agreed for G8: a successor's <code>Usage.Steps</code> already includes its predecessor's steps. So <code>ProcessUsage</code> summed over every process would count a restarted chain twice. The engine has no run-level resume today. If one is built, it must count only each chain's last process. The S test pins both facts.</p>
+
+<h2>Tests (Mac, keys unset, changed packages only)</h2>
+<table>
+<tr><th>Test</th><th>What it shows</th><th>Result</th></tr>
+<tr><td><code>TestParseFault</code></td><td>The accepted form is <code>kill_after_write:N</code> with N ≥ 1. Other forms are refused, including the design's draft name.</td><td class=ok>ok</td></tr>
+<tr><td><code>TestFaultKillsAWorkerAfterItsWrite</code> (F)</td><td>Worker 1 writes, then is killed before step 2:
+<ul><li>its exit is 137, retryable, with a checkpoint;</li>
+<li>exactly one <code>fault.injected</code> is recorded, at step 2;</li>
+<li>it leaves no patch.</li></ul>
+The supervisor assigns A again:
+<ul><li>attempt 2's patch is the only one, and it is applied once;</li>
+<li>the dead worker's file never reaches the tree;</li>
+<li><code>run.started</code> records <code>fault=kill_after_write:1</code> and <code>fault_target=worker</code>.</li></ul></td><td class=ok>ok, -race ×5</td></tr>
+<tr><td><code>TestFaultKillsSingleAgentRecoveredFromCheckpoint</code> (S)</td><td>The one agent writes, is killed, and is recovered by its restart policy from the checkpoint.
+<ul><li>The successor writes the second file and exits 0, and both files exist.</li>
+<li>A pool of exactly 3 steps is enough across both processes.</li>
+<li>The successor's steps are 3 and the predecessor's are 1: the double count the note warns about.</li></ul></td><td class=ok>ok, -race ×5</td></tr>
+<tr><td><code>TestFaultNeedsAllowFaults</code></td><td>An armed fault is refused without <code>allow_faults</code>. A workflow that allows faults records <code>fault=none</code> when nothing is armed.</td><td class=ok>ok</td></tr>
+<tr><td>full packages</td><td><code>internal/agentflow</code>, <code>internal/runtime</code>, <code>internal/replay</code>, <code>cmd/aos</code></td><td class=ok>ok</td></tr>
+</table>
+
+<h2>Also in this commit</h2>
+<ul>
+<li>The design note's §2 budget line now says that seconds are not charged up the chain. Book asked for this correction after the G8 review.</li>
+<li>§3.5 now records S's fault as Book decided it: a kill with checkpoint recovery, not a tool failure.</li>
+</ul>
+
+<h2>Does anything normal call setsid or setpgid? (Book's check for 59a26d7)</h2>
+<p>I checked the Go 1.26.3 source, the same version as the node's. No library call in <code>cmd/go</code>, the compiler, the linker, vet, <code>gofmt</code>, <code>testing</code> or <code>os</code> sets <code>Setpgid</code> or <code>Setsid</code>. <code>go test</code> starts test binaries plainly. The fleet fixtures and hidden tests do not import <code>os/exec</code> or <code>syscall</code>. <code>bash</code> and <code>sh -c</code> call <code>setpgid</code> only when job control is on (interactive, or <code>-m</code>).</p>
+<p><b>One exception: the go command's telemetry sidecar.</b></p>
+<ul>
+<li>In telemetry mode <code>local</code> or <code>on</code>, a go command may start an upload child with <code>Setsid: true</code> (<code>x/telemetry/start_posix.go</code>). It does this at most once per 24 h per telemetry directory, guarded by an upload token.</li>
+<li>Under the sandbox's filter that start fails with EPERM. The go command only logs <code>can't start telemetry child process: … operation not permitted</code> to stderr. The build or test still succeeds.</li>
+<li>Without the filter, it would be a detached process that outlives the call.</li>
+<li><code>GOTELEMETRY=off</code> in the environment does not prevent this. The go command never reads that variable; <code>go env</code> only reports it. The mode comes from the file <code>$XDG_CONFIG_HOME/go/telemetry/mode</code> on Linux (<code>$HOME/Library/Application Support/…</code> on macOS), and the default is <code>local</code>.</li>
+<li>Checked on the Mac: with a fresh config directory and <code>GOTELEMETRY=off</code>, <code>go env GOTELEMETRY</code> prints <code>local</code>. With a mode file reading <code>off</code>, it prints <code>off</code>.</li>
+</ul>
+<p>Fixes:</p>
+<ul>
+<li>ch16gate now writes <code>off</code> into its own config directory's mode file before any go command runs. Its test checks this.</li>
+<li>The node pre-flight must turn telemetry off for the agents' configuration directory, once, as shown below.</li>
+</ul>
+<h2>Node pre-flight list (for the driver)</h2>
+<p>Every Go invocation uses GOTOOLCHAIN=local, GOCACHE, GOPATH and XDG_CONFIG_HOME set to the <code>&lt;S&gt;/go</code> paths. The one-time setup, then the checks; no counted run starts until all of them pass:</p>
+<pre>XDG_CONFIG_HOME=&lt;S&gt;/go/config go telemetry off      # writes &lt;S&gt;/go/config/go/telemetry/mode
+go env GOTELEMETRY                                  # must print: off
+go test -run 'RunCannotLeaveItsProcessGroup|SocketFilter' ./internal/tools/ ./internal/sandbox/
+the fixture self-checks (ch16gate selfcheck, fleet and fleet-dev)</pre>
+<h2>For the driver</h2>
+<ul>
+<li>F trials: set <code>AOS_FAULT=kill_after_write:N</code>, with N drawn by seed from the planned worker count.</li>
+<li>S trials: set <code>AOS_FAULT=kill_after_write:1</code>, and give the S agent a restart policy.</li>
+<li>Both arms: <code>allow_faults: true</code> and <code>AOS_LLM_SLOTS</code>.</li>
+<li>The recovery check reads <code>fault.injected</code>, the restart events, the patch artifacts and <code>patch.accepted</code>.</li>
+</ul>
+</body></html>

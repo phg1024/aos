@@ -253,7 +253,7 @@ func (e *Engine) leaseWorker(spec WorkflowSpec, g *workerGrant, pid string) erro
 // worker that was killed, cancelled or failed by the engine has none, so
 // nothing of its copy can reach the tree.
 func (e *Engine) finishWorker(g *workerGrant, run *AgentRun, err error) error {
-	if err != nil || run.Status == runtime.DelegateWaiting || run.PID == "" {
+	if err != nil || run.Status == runtime.DelegateWaiting || run.PID == "" || killed(run.ExitStatus) {
 		return nil
 	}
 	now, takeErr := tree.Take(g.copy)
@@ -288,6 +288,12 @@ func (e *Engine) finishWorker(g *workerGrant, run *AgentRun, err error) error {
 	}
 	run.PatchID = record.ID
 	return nil
+}
+
+// killed reports an exit by a kill (runtime.ErrKilled): what its copy
+// holds is whatever the kill interrupted, never a patch.
+func killed(status kernel.ExitStatus) bool {
+	return status.Code == 137 && strings.HasPrefix(status.Reason, runtime.ErrKilled.Error()+":")
 }
 
 // acceptedAssignments are the assignments with an accepted patch, from the

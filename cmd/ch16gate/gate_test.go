@@ -210,6 +210,10 @@ func TestGateCatchesForbiddenScopeAndFormat(t *testing.T) {
 	if strings.Contains(string(verdict), "Test") || strings.Contains(string(verdict), "billing") {
 		t.Errorf("verdict leaks: %s", verdict)
 	}
+	// Go's telemetry is off by its mode file, not by GOTELEMETRY.
+	if data, err := os.ReadFile(filepath.Join(work, "gate", "config", "go", "telemetry", "mode")); err != nil || string(data) != "off" {
+		t.Errorf("telemetry mode %q %v", data, err)
+	}
 	// The tree judged is untouched: no hidden test was written into it.
 	if _, err := os.Stat(filepath.Join(tree, "billing", "hidden_test.go")); err == nil {
 		t.Error("hidden test left in the judged tree")

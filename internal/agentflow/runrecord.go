@@ -235,6 +235,12 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 	for _, agent := range spec.Agents {
 		data["max_steps_"+agent.ID] = strconv.Itoa(maxSteps(agent))
 	}
+	if e.Fault != nil || spec.AllowFaults {
+		// The fault arming (Ch 16 G9), in every run of a workflow that
+		// allows faults, armed or not.
+		data["fault"] = e.Fault.String()
+		data["fault_target"] = faultTarget(spec)
+	}
 	if !e.NoLeaseClock {
 		data[LeaseClockField] = LeaseClockKernel
 	}

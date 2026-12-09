@@ -44,6 +44,9 @@ type WorkflowSpec struct {
 	// none left ends, not retryably. Each agent's own limit still applies.
 	// 0 means no run-wide limit.
 	MaxRunSteps int `json:"max_run_steps,omitempty"`
+	// AllowFaults lets a run of this workflow take an injected fault
+	// (Engine.Fault, AOS_FAULT; Ch 16 G9). Without it a fault is refused.
+	AllowFaults bool `json:"allow_faults,omitempty"`
 	// Workers gives every spawn of one agent spec a private copy of a tree
 	// and write access to the directories the spawn names (Ch 16 G3-G5).
 	// Absent, spawns get the mounts their spec names, as before.
