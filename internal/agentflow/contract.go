@@ -60,6 +60,9 @@ func (s WorkflowSpec) validateContract(version int) error {
 	if s.MaxDelegationDepth < 0 || s.MaxDelegationDepth > MaxDelegationDepthCeiling {
 		problems = append(problems, fmt.Sprintf("max_delegation_depth %d is out of range; give 1 to %d, or leave it out for no limit", s.MaxDelegationDepth, MaxDelegationDepthCeiling))
 	}
+	if s.MaxRunSteps < 0 {
+		problems = append(problems, fmt.Sprintf("max_run_steps %d is negative; give the run's step limit, or leave it out for none", s.MaxRunSteps))
+	}
 	if s.MaxParallel < 0 || s.MaxParallel > MaxParallelCeiling {
 		problems = append(problems, fmt.Sprintf("max_parallel %d is out of range; give 1 to %d, or leave it out for synchronous delegation", s.MaxParallel, MaxParallelCeiling))
 	}

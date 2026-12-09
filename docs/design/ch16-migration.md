@@ -576,6 +576,31 @@ unknown args, and the contract refuses `integrate` and `verify`.
     hidden check. The public verdict still holds check names only.
   - A patch may delete files. Integrate stays mechanical; the gate judges deletions (scope).
 
+### 4.3 G8 as built (step 5, 2026-12-08)
+
+- **Pooled steps.** The workflow's `max_run_steps` makes a pool that every agent of the run shares
+  (`runtime.StepPool`, carried in the run's context):
+  - Each model step of any agent takes one step before it runs, under a lock, so concurrent agents never
+    over-draw it. The agents' steps sum to the pool at most.
+  - An agent that finds the pool empty takes no step. It checkpoints and exits with code 1, reason "run step
+    limit reached: all N steps of the run's pool are used", **not retryable**: nothing in the run can refill
+    it.
+  - In the last tenth of the pool, each agent gets a `budget run_steps=N used=… left=…` note every step and
+    one warning. Outside that window the prompt is unchanged.
+  - An agent's own `max_steps` still applies. Recovery's `SpentBudget` reports an empty pool.
+  - Without `max_run_steps` nothing takes from a pool.
+  - The pool starts at zero in `Run`. A resumed run (G9) must start it at the steps already taken.
+- **Root wall clock.** No code was needed. The §2 premise was wrong:
+  - Only tokens are charged up the account chain.
+  - Each account's seconds are its own wall clock, from `Start` to `Stop`. A parent's account keeps running
+    while its children run, which is why "seconds include delegates" held for synchronous delegation.
+  - Two async children running for the same 30 s cost the root 30 s, not 60.
+  - A child's strict time is still bounded by what is left of its ancestors' wall budgets.
+  - Async children's contexts derive from the root's, so the root's strict timeout cancels them too.
+  - `TestRootTimeIsWallClockUnderMaxParallel` pins this behaviour with a fake clock: two children run for
+    30 s together under a 50 s strict root budget. Each child records 30 s, the root records 30 s, and the
+    root's last time note says 20 s are left.
+
 ## 5. Queueing at a one-slot server (central to the chapter)
 
 ### 5.1 What happens today

@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Ch 16 phase 5: G8, budgets under concurrency</title>
+<style>
+body{font:15px/1.5 -apple-system,system-ui,sans-serif;max-width:960px;margin:2em auto;padding:0 1em;color:#1d1d1f}
+h1{font-size:1.5em}h2{font-size:1.15em;margin-top:1.8em}
+code,pre{font:13px ui-monospace,Menlo,monospace}pre{background:#f6f6f6;padding:.8em;overflow:auto}
+table{border-collapse:collapse;margin:.6em 0}td,th{border-bottom:1px solid #ddd;padding:.25em .6em;text-align:left;vertical-align:top}
+.ok{color:#1a7f37;font-weight:600}
+</style></head><body>
+<h1>Ch 16 phase 5: G8, budgets under concurrency</h1>
+<p>Design: <code>docs/design/ch16-migration.md</code> §4 (gap G8), with the as-built description in §4.3. Built and tested on the Mac only. No node work and no model calls.</p>
+
+<h2>Pooled run-wide steps</h2>
+<p><code>max_run_steps: 150</code> in the workflow makes one pool shared by every agent of the run, supervisor and verifier included.</p>
+<ul>
+<li>Each model step takes one step from the pool before it runs. Taking a step holds a lock, so concurrent agents cannot over-draw the pool.</li>
+<li>An agent that finds the pool empty takes no step. It checkpoints and exits with code 1 and the reason <code>run step limit reached: all N steps of the run's pool are used</code>. The exit is not retryable, because nothing in the run can refill the pool.</li>
+<li>In the last tenth of the pool, every agent sees <code>budget run_steps=N used=… left=…</code> each step and gets one warning. Before that, prompts are unchanged.</li>
+<li>Each agent's own <code>max_steps</code> still applies.</li>
+<li>Without <code>max_run_steps</code>, no step is taken from any pool, and older records replay byte-exact.</li>
+</ul>
+<pre>"max_run_steps": 150,  "max_parallel": 3</pre>
+
+<h2>The root's time is wall clock: already true</h2>
+<p>The design's premise, that seconds are charged up the account chain, was wrong for the code as it stands.</p>
+<ul>
+<li>Only tokens are charged to ancestors. Each account's seconds are its own wall clock.</li>
+<li>A parent's clock keeps running while its children run, which is why a parent's seconds included its synchronous delegates.</li>
+<li>Two async children that run for the same 30 s cost the root 30 s, not 60 s.</li>
+<li>Async children's contexts derive from the root's, so the root's strict timeout ends them too.</li>
+</ul>
+<p>No code change was needed. A test with a fake clock now pins this behaviour.</p>
+
+<h2>Tests (Mac, keys unset, changed packages only)</h2>
+<table>
+<tr><th>Test</th><th>What it shows</th><th>Result</th></tr>
+<tr><td><code>TestStepPoolTakesExactlyItsLimit</code></td><td>100 concurrent takers on a 40-step pool that has already given 3 steps: exactly 37 get a step, each with a distinct count, and an empty pool gives none</td><td class=ok>ok, -race</td></tr>
+<tr><td><code>TestRunStepPoolSharedByEveryAgent</code></td><td>The supervisor and two async workers that never finish share <code>max_run_steps: 12</code>.
+<ul><li>All agents' steps together come to 12.</li>
+<li>Every agent, root included, ends non-retryably with the pool reason.</li>
+<li>The <code>run_steps</code> note appears in the last tenth of the pool.</li></ul></td><td class=ok>ok, -race ×5</td></tr>
+<tr><td><code>TestNoRunStepPoolWithoutMaxRunSteps</code></td><td>Without <code>max_run_steps</code>, no pool note appears and the run is unchanged. A negative value is refused by the contract.</td><td class=ok>ok</td></tr>
+<tr><td><code>TestRootTimeIsWallClockUnderMaxParallel</code></td><td>Two async children run for the same 30 s of fake wall time under a 50 s strict root budget.
+<ul><li>Each child records 30 s, and the root records 30 s.</li>
+<li>The root's last time note reads <code>used=30s left=20s</code>.</li></ul></td><td class=ok>ok, -race ×5</td></tr>
+<tr><td>full packages</td><td><code>internal/agentflow</code>, <code>internal/runtime</code>, <code>internal/replay</code>, <code>internal/framing</code>, <code>cmd/aos</code></td><td class=ok>ok</td></tr>
+</table>
+
+<h2>Consequences</h2>
+<ul>
+<li>With G8 in, the rule "no counted or smoke run uses <code>max_parallel</code> until G8 lands" can be lifted, at Book's call.</li>
+<li>G9 must start a resumed run's pool at the steps the run has already taken. The steps are in each process's latest checkpoint, so <code>ProcessUsage</code> over the run gives the count.</li>
+</ul>
+<h2>Next</h2>
+<p>G9: run identity and fault arming in <code>run.started</code>, and S's process-kill fault with checkpoint resume.</p>
+</body></html>

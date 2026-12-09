@@ -39,6 +39,11 @@ type WorkflowSpec struct {
 	// one process's async children run at once. Absent (0) keeps delegation
 	// synchronous, as before.
 	MaxParallel int `json:"max_parallel,omitempty"`
+	// MaxRunSteps is a step limit shared by every agent of the run (Ch 16
+	// G8): each model step of any agent takes one, and an agent that finds
+	// none left ends, not retryably. Each agent's own limit still applies.
+	// 0 means no run-wide limit.
+	MaxRunSteps int `json:"max_run_steps,omitempty"`
 	// Workers gives every spawn of one agent spec a private copy of a tree
 	// and write access to the directories the spawn names (Ch 16 G3-G5).
 	// Absent, spawns get the mounts their spec names, as before.

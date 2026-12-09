@@ -493,6 +493,9 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 	runAccount.Start()
 	defer runAccount.Stop()
 	ctx = runtime.WithAccount(ctx, runAccount)
+	if spec.MaxRunSteps > 0 {
+		ctx = runtime.WithStepPool(ctx, runtime.NewStepPool(spec.MaxRunSteps, 0))
+	}
 	e.pool = nil
 	if spec.MaxParallel > 0 {
 		e.pool = newAsyncPool()

@@ -998,9 +998,19 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 	var headerLogged map[string]string
 	// Steps count across resumes and recoveries (Usage.Steps is saved), from
 	// the start of the current turn.
+	pool, poolEmpty := StepPoolFrom(ctx), false
 	for step := 0; session.Usage.Steps-session.StepBase < maxSteps; step++ {
 		if ctx.Err() != nil {
 			return stop()
+		}
+		var reading poolReading
+		if pool != nil {
+			used, ok := pool.Take()
+			if !ok {
+				poolEmpty = true
+				break
+			}
+			reading = poolReading{used: used, limit: pool.Limit}
 		}
 		session.Usage.Steps++
 		// The step's one reading of the clock: its budget notes come from
@@ -1010,7 +1020,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			stepNow = r.StepClock(pid, session.Usage.Steps)
 		}
 		_, stepElapsed := account.top().UsedAt(stepNow)
-		session.Messages = append(session.Messages, budgetNotes(account, &session, maxSteps, stepNow, r.verifierPending())...)
+		session.Messages = append(session.Messages, budgetNotes(account, &session, maxSteps, reading, stepNow, r.verifierPending())...)
 		if r.Bus != nil {
 			session.Messages = append(session.Messages, r.undeliveredNotes(pid, &session)...)
 			// The first step also takes messages handed out before but never
@@ -1773,6 +1783,10 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 	}
 	checkpointID = artifactRecord.ID
 	exitStatus := kernel.ExitStatus{Code: 1, Reason: "step limit exceeded", Retryable: true, Checkpoint: checkpointID}
+	if poolEmpty {
+		// Nothing in the run can give the pool more steps, so it is final.
+		exitStatus = kernel.ExitStatus{Code: 1, Reason: runStepsLimitReason(pool.Limit), Checkpoint: checkpointID}
+	}
 	if _, err := r.exitProcess(pid, &exitStatus); err != nil {
 		return RunResult{}, err
 	}

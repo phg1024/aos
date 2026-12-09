@@ -221,7 +221,7 @@ func (m *TokenMeter) Prompt() int { return int(m.prompt.Load()) }
 // last step is always in that stretch, so a limit under ten steps still
 // gets the warning. Time is read once, at now, so the notes depend only on
 // that reading, which the step's model calls record.
-func budgetNotes(account *Account, session *Session, maxSteps int, now time.Time, pending func() string) []Message {
+func budgetNotes(account *Account, session *Session, maxSteps int, pool poolReading, now time.Time, pending func() string) []Message {
 	var notes []Message
 	asked, verifier := false, ""
 	// then is what a warning tells the agent to do, asked of pending once per step.
@@ -242,6 +242,18 @@ func budgetNotes(account *Account, session *Session, maxSteps int, now time.Time
 			if !session.warned("steps") {
 				session.BudgetWarned = append(session.BudgetWarned, "steps")
 				notes = append(notes, runtimeNote("tool", framing.BudgetWarning, fmt.Sprintf("budget warning: %d of %d steps are left, this one included. %s", left, maxSteps, then())))
+			}
+		}
+	}
+	if pool.limit > 0 {
+		// The step just taken is counted, as for the agent's own steps.
+		used := pool.used - 1
+		left := pool.limit - used
+		if float64(left) <= max(float64(pool.limit)*budgetWarningFraction, 1) {
+			notes = append(notes, runtimeNote("tool", framing.BudgetRunSteps, fmt.Sprintf("budget run_steps=%d used=%d left=%d (shared by every agent of the run; strict: no agent takes a step once it is used)", pool.limit, used, left)))
+			if !session.warned("run_steps") {
+				session.BudgetWarned = append(session.BudgetWarned, "run_steps")
+				notes = append(notes, runtimeNote("tool", framing.BudgetWarning, fmt.Sprintf("budget warning: %d of the run's %d steps are left, for every agent of the run, this step included. %s", left, pool.limit, then())))
 			}
 		}
 	}
@@ -303,6 +315,9 @@ func (r *AgentRuntime) SpentBudget(ctx context.Context, pid, checkpointID string
 	if steps := maxSteps + session.Extended.Steps; session.Usage.Steps-session.StepBase >= steps {
 		return fmt.Sprintf("step limit reached: %d of %d steps used", session.Usage.Steps-session.StepBase, steps), nil
 	}
+	if pool := StepPoolFrom(ctx); pool != nil && pool.Used() >= pool.Limit {
+		return runStepsLimitReason(pool.Limit), nil
+	}
 	limit := process.CapabilitySet.Budget
 	if limit.Tokens > 0 {
 		limit.Tokens += session.Extended.Tokens
@@ -319,4 +334,61 @@ func (r *AgentRuntime) SpentBudget(ctx context.Context, pid, checkpointID string
 		return fmt.Sprintf("strict time budget of %s spent: %ds", strict.Owner, strict.Limit), nil
 	}
 	return "", nil
+}
+
+// StepPool is a run-wide step limit shared by every agent of a run
+// (workflow max_run_steps, Ch 16 G8). Each model step of any agent takes
+// one; an agent that finds it empty ends without a step. Steps per agent
+// still count against the agent's own limit as well.
+type StepPool struct {
+	Limit int
+	mu    sync.Mutex
+	used  int
+}
+
+// NewStepPool starts a pool that has already given out used steps.
+func NewStepPool(limit, used int) *StepPool {
+	return &StepPool{Limit: limit, used: used}
+}
+
+// Take takes a step from the pool and returns how many it has given out,
+// this one included; ok is false, and nothing is taken, when it is empty.
+func (p *StepPool) Take() (used int, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.used >= p.Limit {
+		return p.used, false
+	}
+	p.used++
+	return p.used, true
+}
+
+// Used is how many steps the pool has given out.
+func (p *StepPool) Used() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.used
+}
+
+type stepPoolKey struct{}
+
+// WithStepPool makes pool the run-wide step pool of every agent run under
+// ctx.
+func WithStepPool(ctx context.Context, pool *StepPool) context.Context {
+	return context.WithValue(ctx, stepPoolKey{}, pool)
+}
+
+// StepPoolFrom returns the step pool attached to ctx, if any.
+func StepPoolFrom(ctx context.Context) *StepPool {
+	pool, _ := ctx.Value(stepPoolKey{}).(*StepPool)
+	return pool
+}
+
+// poolReading is one step's reading of the run's step pool: the step it
+// took and the pool's limit. Zero when the run has no pool.
+type poolReading struct{ used, limit int }
+
+// runStepsLimitReason is why an agent ended when the pool was empty.
+func runStepsLimitReason(limit int) string {
+	return fmt.Sprintf("run step limit reached: all %d steps of the run's pool are used", limit)
 }
