@@ -174,6 +174,11 @@ const (
 	// InstrumentRulesV2 also binds the record to its producing run: the run
 	// wrote the file with >, and the published bytes are what it left.
 	InstrumentRulesV2 = "v2"
+	// InstrumentRulesV3 also binds the record to a trusted instrument: the
+	// command that wrote it runs a trusted program or script, no other
+	// command names it, and what the run ran hashes the same at the verdict
+	// as when the run ended.
+	InstrumentRulesV3 = "v3"
 	// ReasoningField is the run.started field that says an agent of the run
 	// has a reasoning setting (AgentSpec.Reasoning), sent on its calls and
 	// recorded in each call's params: ReasoningV1. It is there only when one
@@ -327,8 +332,10 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 	case e.NoInstrumentRules:
 	case e.InstrumentRulesV1:
 		data[InstrumentRulesField] = InstrumentRulesV1
-	default:
+	case e.InstrumentRulesV2:
 		data[InstrumentRulesField] = InstrumentRulesV2
+	default:
+		data[InstrumentRulesField] = InstrumentRulesV3
 	}
 	for _, agent := range spec.Agents {
 		if agent.Reasoning != nil {

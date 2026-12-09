@@ -54,10 +54,29 @@ import (
 // worker wrote before it. A record changed after its run, by anyone, is
 // refused.
 //
+// Version 3 binds the record to a trusted instrument (unbound): the one
+// simple command that writes the published file with > must run a program,
+// or an interpreter's script, that lies in verification.trusted. A shell
+// builtin (echo, printf and the rest) is no instrument, and nor is a
+// program only out of the workers' reach (/bin/echo): either could write
+// any number into the record. No other command on the line may write or
+// name the published file. And the run hashes the programs and scripts it
+// ran when it ends (instrumentPrograms, runtime.ProducedByRanAtEndMetadata):
+// each must hash the same at the verdict, so a script changed between the
+// run and the verdict, by the verifier too, is refused. A filter at the end
+// of a pipe (sh REF/bench.sh | tee RECORD) is the writer, and is not the
+// instrument: pipe through a filter inside the trusted script, not after it.
+// The limit kept: a trusted script edited before the run and left so hashes
+// the same at the run's end and at the verdict, and is trusted. Only trusted
+// paths no agent can write would close it; the rules defend against workers
+// forging evidence, and the verifier, who may write its trusted paths, is
+// the judge.
+//
 // The rules see one command line. A trusted script, or a system program,
 // that itself runs or reads a file a worker can write is trusted
 // transitively: what a program does once it runs is not in the command.
-// Files are read when the verdict is reached, not when the command ran.
+// Files other than the programs and scripts (version 3) are read when the
+// verdict is reached, not when the command ran.
 
 // InstrumentNoFile is the account of a named path that is not a regular
 // file: a directory, a device, or nothing.
@@ -109,24 +128,46 @@ func setOf(names ...string) map[string]bool {
 // published the record's file, and writable whether a worker can write a
 // path. An error is the reason the command cannot be accounted for.
 func instrumentAccount(command, dir, pathEnv, published string, writable func(string) bool) (map[string]string, error) {
+	a, err := accountCommand(command, dir, pathEnv, published, writable)
+	if err != nil {
+		return nil, err
+	}
+	return a.ran, nil
+}
+
+// accountCommand is instrumentAccount, with what each simple command is to
+// version 3's binding.
+func accountCommand(command, dir, pathEnv, published string, writable func(string) bool) (*instrumentAccounting, error) {
 	commands, err := tools.ParseCommandLine(command)
 	if err != nil {
 		return nil, err
 	}
-	a := instrumentAccounting{dir: dir, pathEnv: pathEnv, writable: writable, ran: map[string]string{}}
+	a := &instrumentAccounting{dir: dir, pathEnv: pathEnv, writable: writable, ran: map[string]string{}}
 	a.published = a.abs(published)
 	for _, simple := range commands {
 		if err := a.simple(simple); err != nil {
 			return nil, err
 		}
 	}
-	return a.ran, nil
+	return a, nil
 }
 
 type instrumentAccounting struct {
 	dir, pathEnv, published string
 	writable                func(string) bool
 	ran                     map[string]string
+	// commands is each simple command, as the binding reads it.
+	commands []instrumentCommand
+}
+
+// instrumentCommand is one simple command: its program as written, the
+// instrument it runs (its program's path, or an interpreter's script; ""
+// for a shell builtin), the program and script it ran, and whether it
+// writes the published file with > or names it as an argument.
+type instrumentCommand struct {
+	program, instrument string
+	ran                 []string
+	writes, names       bool
 }
 
 func (a *instrumentAccounting) simple(c tools.SimpleCommand) error {
@@ -141,6 +182,7 @@ func (a *instrumentAccounting) simple(c tools.SimpleCommand) error {
 	case wrapperNames[base]:
 		return fmt.Errorf("%s, which runs a command line of its own", base)
 	}
+	bound := instrumentCommand{program: program}
 	if strings.Contains(program, "/") || !shellBuiltins[base] {
 		path, err := a.resolve(program)
 		if err != nil {
@@ -149,9 +191,10 @@ func (a *instrumentAccounting) simple(c tools.SimpleCommand) error {
 		if err := a.account(path, true); err != nil {
 			return err
 		}
+		bound.instrument, bound.ran = path, []string{path}
 	}
 	args := c.Words[1:]
-	interpreter, isInterpreter := interpreters[strings.ToLower(versionSuffix.ReplaceAllString(base, ""))]
+	interpreter, isInterpreter := interpreterOf(base)
 	switch {
 	case base == "find":
 		for _, arg := range args {
@@ -182,6 +225,7 @@ func (a *instrumentAccounting) simple(c tools.SimpleCommand) error {
 		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
 			return fmt.Errorf("%s's script %s is not a file", base, script)
 		}
+		bound.instrument, bound.ran = path, append(bound.ran, path)
 	}
 	for _, arg := range args {
 		candidate := arg
@@ -200,6 +244,7 @@ func (a *instrumentAccounting) simple(c tools.SimpleCommand) error {
 		if candidate == "" {
 			continue
 		}
+		bound.names = bound.names || a.abs(candidate) == a.published
 		if err := a.account(a.abs(candidate), strings.Contains(candidate, "/")); err != nil {
 			return err
 		}
@@ -218,7 +263,92 @@ func (a *instrumentAccounting) simple(c tools.SimpleCommand) error {
 			return fmt.Errorf(">> %s appends to the published file, whose earlier content no instrument accounts for", target)
 		}
 	}
+	for _, target := range c.Outputs {
+		bound.writes = bound.writes || a.abs(target) == a.published
+	}
+	a.commands = append(a.commands, bound)
 	return nil
+}
+
+// interpreterOf is the options base may take before its script, if base
+// is an interpreter, a version suffix (python3.11) dropped.
+func interpreterOf(base string) (string, bool) {
+	allowed, ok := interpreters[strings.ToLower(versionSuffix.ReplaceAllString(base, ""))]
+	return allowed, ok
+}
+
+// unbound is why, under version 3, the record is not bound to a trusted
+// instrument, or "": exactly one simple command writes the published file
+// with >, its instrument is trusted, no other command names the file, and
+// each program and script the line ran hashes at the verdict what it did
+// when the run ended (atRunEnd).
+func (a *instrumentAccounting) unbound(trusted func(string) bool, atRunEnd map[string]string) string {
+	writer := -1
+	for i, c := range a.commands {
+		if !c.writes {
+			continue
+		}
+		if writer >= 0 {
+			return "more than one command writes the published file with >, and only the instrument may"
+		}
+		writer = i
+	}
+	if writer < 0 {
+		return "the command does not write the published file with >, so nothing binds the record to the run"
+	}
+	w := a.commands[writer]
+	switch {
+	case w.instrument == "":
+		return fmt.Sprintf("%s writes the published file, and a shell builtin is no instrument", w.program)
+	case !trusted(w.instrument):
+		return fmt.Sprintf("%s writes the published file and is not in verification.trusted: a program only out of the workers' reach is no instrument", w.instrument)
+	}
+	for i, c := range a.commands {
+		if i != writer && c.names {
+			return fmt.Sprintf("%s names the published file too, and only the instrument may write it", c.program)
+		}
+	}
+	for _, c := range a.commands {
+		for _, path := range c.ran {
+			switch end, now := atRunEnd[path], a.ran[path]; {
+			case end == "":
+				return fmt.Sprintf("the run recorded no hash of %s when it ended", path)
+			case end != now:
+				return fmt.Sprintf("%s changed between the run and the verdict (hash %s at its end, %s now)", path, short(end), short(now))
+			}
+		}
+	}
+	return ""
+}
+
+// instrumentPrograms hashes the programs and interpreter scripts command
+// runs, resolved as the instrument rules resolve them, for a run to record
+// when it ends (tools.Request.HashRan). What does not resolve is left out,
+// and a verdict that needs it refuses the record.
+func instrumentPrograms(command, dir, pathEnv string) map[string]string {
+	commands, err := tools.ParseCommandLine(command)
+	if err != nil {
+		return nil
+	}
+	a := instrumentAccounting{dir: dir, pathEnv: pathEnv, writable: func(string) bool { return false }, ran: map[string]string{}}
+	for _, c := range commands {
+		program, base := c.Words[0], filepath.Base(c.Words[0])
+		if !strings.Contains(program, "/") && shellBuiltins[base] {
+			continue
+		}
+		if path, err := a.resolve(program); err == nil {
+			_ = a.account(path, false)
+		}
+		if allowed, ok := interpreterOf(base); ok {
+			if script, err := interpreterScript(base, allowed, c.Words[1:]); err == nil {
+				_ = a.account(a.abs(script), false)
+			}
+		}
+	}
+	if len(a.ran) == 0 {
+		return nil
+	}
+	return a.ran
 }
 
 // interpreterScript is the script an interpreter's arguments name, after

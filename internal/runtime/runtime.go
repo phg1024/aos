@@ -386,6 +386,11 @@ type AgentRuntime struct {
 	// a run hashes nothing it wrote, and a publication records no
 	// ProducedByOutputMetadata. It is for replaying a record made under v1.
 	PublishProvenanceV1 bool
+	// RunEndFiles, when set, hashes the programs and scripts a run's
+	// command ran when the run ends (tools.Request.HashRan), and a
+	// publication from a file records them (ProducedByRanAtEndMetadata).
+	// The engine sets it under instrument_rules v3.
+	RunEndFiles func(command, dir string) map[string]string
 	// ExitCheck, when set, may refuse this process's exit 0: the error reaches the
 	// model as a tool error and the process goes on. A nonzero exit claims no pass, and
 	// is not checked.
@@ -2690,6 +2695,7 @@ func (r *AgentRuntime) executeToolCall(ctx context.Context, process kernel.Proce
 			Mounts:        process.Mounts,
 			PID:           process.PID,
 			HashOutputs:   call.Name == "run" && !r.NoPublishProvenance && !r.PublishProvenanceV1,
+			HashRan:       r.runEndFiles(call.Name),
 			LeaseHeld:     r.leaseHeld,
 			NoReadPaging:  r.Recall.NoPromptFraming,
 			NoEntryStatus: r.NoDelegateRuns || r.Recall.NoPromptFraming,

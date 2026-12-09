@@ -94,7 +94,7 @@ func (e *Engine) evidenceChecks(spec WorkflowSpec, verifierPID string) ([]Eviden
 				check.Status = EvidenceNotFromFile
 			} else if trusted && e.NoInstrumentRules && !spec.instrumentTrusted(*latest, &check) {
 				check.Status = EvidenceUntrusted
-			} else if trusted && !e.NoInstrumentRules && !spec.instrumentAccounted(*latest, &check, processes, e.scratchRoot(), !e.InstrumentRulesV1) {
+			} else if trusted && !e.NoInstrumentRules && !spec.instrumentAccounted(*latest, &check, processes, e.scratchRoot(), e.instrumentRules()) {
 				check.Status = EvidenceUntrusted
 			} else {
 				pages, err := e.readPages(records, chain, latest.ID)
@@ -387,11 +387,13 @@ func (s WorkflowSpec) instrumentTrusted(record artifact.Artifact, check *Evidenc
 // in spec, and the run scratch root; with unconfined_run anywhere, only a
 // trusted path is out of a worker's reach.
 //
-// With bind (instrument_rules v2) the record must also be what its
+// From rules 2 (instrument_rules v2) the record must also be what its
 // producing run made: that run wrote the file with >, and the published
 // bytes hash to what the run left when it ended. A change after the run, by
-// anyone, makes it untrusted.
-func (s WorkflowSpec) instrumentAccounted(record artifact.Artifact, check *EvidenceCheck, processes []kernel.Process, scratch string, bind bool) bool {
+// anyone, makes it untrusted. From rules 3 the command that wrote it must
+// run a trusted instrument, no other command may name it, and the programs
+// and scripts the run ran must hash what they did when it ended (unbound).
+func (s WorkflowSpec) instrumentAccounted(record artifact.Artifact, check *EvidenceCheck, processes []kernel.Process, scratch string, rules int) bool {
 	check.ProducedBy = record.Metadata[runtime.ProducedByMetadata]
 	check.Command = record.Metadata[runtime.ProducedByCommandMetadata]
 	if check.ProducedBy == "" || check.ProducedBy == runtime.ProducedByNone {
@@ -441,21 +443,44 @@ func (s WorkflowSpec) instrumentAccounted(record artifact.Artifact, check *Evide
 		}
 		return false
 	}
-	ran, err := instrumentAccount(check.Command, dir, os.Getenv("PATH"), runtime.PublishedPath(record), writable)
+	account, err := accountCommand(check.Command, dir, os.Getenv("PATH"), runtime.PublishedPath(record), writable)
 	if err != nil {
 		check.Refused = err.Error()
 		return false
 	}
+	ran := account.ran
 	check.Ran = ran
 	if len(ran) == 0 {
 		check.Refused = "the command runs no file the engine can account for (a shell builtin alone), and an empty account is never trusted"
 		return false
 	}
-	if bind {
-		published := runtime.PublishedPath(record)
+	untrusted := func() bool {
+		for path := range ran {
+			if writable(path) {
+				check.Untrusted = append(check.Untrusted, path)
+			}
+		}
+		slices.Sort(check.Untrusted)
+		return len(check.Untrusted) > 0
+	}
+	published := runtime.PublishedPath(record)
+	if rules >= 2 {
 		check.AtRunEnd, check.Published = record.Metadata[runtime.ProducedByOutputMetadata], runtime.PublishedSHA256(record)
+	}
+	// Rules 3 names a worker's file before anything else, then reads the
+	// binding; rules 2 reads the binding first, as it did.
+	if rules >= 3 {
+		if untrusted() {
+			return false
+		}
+		if why := account.unbound(s.isTrusted, runtime.ParseRan(record.Metadata[runtime.ProducedByRanAtEndMetadata])); why != "" {
+			check.Refused = why
+			return false
+		}
+	}
+	if rules >= 2 {
 		switch {
-		case !writesByRedirect(check.Command, dir, published):
+		case rules < 3 && !writesByRedirect(check.Command, dir, published):
 			check.Refused = "the command does not write the published file with >, so nothing binds the record to the run"
 			return false
 		case check.AtRunEnd == "" || check.AtRunEnd == runtime.ProducedByNone:
@@ -466,13 +491,30 @@ func (s WorkflowSpec) instrumentAccounted(record artifact.Artifact, check *Evide
 			return false
 		}
 	}
-	for path := range ran {
-		if writable(path) {
-			check.Untrusted = append(check.Untrusted, path)
-		}
+	return rules >= 3 || !untrusted()
+}
+
+// instrumentRules is the version of the instrument rules the engine judges
+// by: 1, 2 or 3 (run.started instrument_rules).
+func (e *Engine) instrumentRules() int {
+	switch {
+	case e.InstrumentRulesV1:
+		return 1
+	case e.InstrumentRulesV2:
+		return 2
 	}
-	slices.Sort(check.Untrusted)
-	return len(check.Untrusted) == 0
+	return 3
+}
+
+// runEndFiles is what a run hashes, of the programs and scripts it ran,
+// when it ends: instrumentPrograms from rules 3, nothing before.
+func (e *Engine) runEndFiles() func(command, dir string) map[string]string {
+	if e.NoInstrumentRules || e.instrumentRules() < 3 {
+		return nil
+	}
+	return func(command, dir string) map[string]string {
+		return instrumentPrograms(command, dir, os.Getenv("PATH"))
+	}
 }
 
 // scratchRoot is where run's scratch directories are, or "" if no run has

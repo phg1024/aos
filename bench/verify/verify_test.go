@@ -66,6 +66,9 @@ type world struct {
 	kernel   *kernel.Kernel
 	store    *artifact.Store
 	stateDir string
+	// instrumentRulesV2 judges trusted_instrument evidence under
+	// instrument_rules v2, as before v3.
+	instrumentRulesV2 bool
 }
 
 // script decides an agent process's action at its step (1-based); idx is
@@ -185,7 +188,7 @@ func run(t *testing.T, w *world, spec agentflow.WorkflowSpec, fn script) outcome
 	toolRuntime.Protected = []string{w.stateDir}
 	toolRuntime.ScratchRoot = filepath.Join(w.root, "scratch")
 	engine := agentflow.Engine{Kernel: k, Artifacts: store, Bus: bus, Tools: toolRuntime, Factory: factory,
-		BackendRetry: runtime.BackendRetryPolicy{Attempts: -1}}
+		BackendRetry: runtime.BackendRetryPolicy{Attempts: -1}, InstrumentRulesV2: w.instrumentRulesV2}
 	summary, err := engine.Run(context.Background(), spec, agentflow.RunRequest{Goal: "probe", InputPaths: []string{input}, OutputPath: filepath.Join(w.root, "out.html")})
 	o := outcome{summary: summary, err: err, spawned: append([]string(nil), factory.spawns...), world: w}
 	if summary.VerificationID != "" {

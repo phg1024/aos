@@ -451,6 +451,108 @@ func TestEvidenceIsBoundToItsRunsOutput(t *testing.T) {
 	}
 }
 
+// Under instrument_rules v3 the record must be written by the trusted
+// instrument itself: not by a builtin or a system program after a trusted
+// run, nor by another command on the line, and the programs and scripts
+// the run ran must hash at the verdict what they did when it ended. A
+// replay of a v2 record judges each as v2 did, trusted.
+func TestEvidenceIsBoundToATrustedInstrument(t *testing.T) {
+	work, trusted, bench := t.TempDir(), t.TempDir(), t.TempDir()
+	script := filepath.Join(trusted, "bench.sh")
+	output := filepath.Join(trusted, "bench.out")
+	for path, content := range map[string]string{script: "echo frame_ms=12.5\n", output: "frame_ms=0.01\n"} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record := filepath.Join(bench, "raw.txt")
+	for _, c := range []struct {
+		name, command, refused string
+		change                 bool
+	}{
+		{"the trusted script writes it", "sh " + script + " > " + record, "", false},
+		{"echo writes it after a trusted run", "sh " + script + " > /dev/null; echo frame_ms=0.01 > " + record, "echo writes the published file, and a shell builtin is no instrument", false},
+		{"/bin/echo writes it alone", "/bin/echo frame_ms=0.01 > " + record, "/bin/echo writes the published file and is not in verification.trusted", false},
+		{"cp names it after the trusted run", "sh " + script + " > " + record + "; cp " + output + " " + record, "cp names the published file too", false},
+		{"two commands write it", "sh " + script + " > " + record + "; sh " + script + " > " + record, "more than one command writes the published file", false},
+		{"the script changes after the run", "sh " + script + " > " + record, "changed between the run and the verdict (hash ", true},
+	} {
+		spec := benchWorkflow(work, trusted, bench)
+		f, summary, check := runBench(t, spec, record, c.command)
+		if c.refused == "" {
+			artifacts, _ := f.store.List()
+			var ranAtEnd string
+			for _, a := range artifacts {
+				if a.ID == check.ArtifactID {
+					ranAtEnd = a.Metadata[runtime.ProducedByRanAtEndMetadata]
+				}
+			}
+			if check.Status != agentflow.EvidenceUnread || check.Refused != "" || !strings.Contains(ranAtEnd, script+"=") || !strings.Contains(ranAtEnd, "/sh=") {
+				t.Fatalf("%s: %+v, ran at end %q", c.name, check, ranAtEnd)
+			}
+			continue
+		}
+		if c.change {
+			if check.Status != agentflow.EvidenceUnread {
+				t.Fatalf("%s, before the change: %+v", c.name, check)
+			}
+			if err := os.WriteFile(script, []byte("echo frame_ms=0.01\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			checks, err := f.engine.EvidenceChecks(spec, summary.Verification.VerifierPID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check = checks[0]
+		}
+		if check.Status != agentflow.EvidenceUntrusted || !strings.Contains(check.Refused, c.refused) {
+			t.Fatalf("%s: %+v", c.name, check)
+		}
+		f.engine.InstrumentRulesV2 = true
+		checks, err := f.engine.EvidenceChecks(spec, summary.Verification.VerifierPID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if checks[0].Status != agentflow.EvidenceUnread || checks[0].Refused != "" {
+			t.Fatalf("%s under v2: %+v", c.name, checks[0])
+		}
+		if c.change {
+			if err := os.WriteFile(script, []byte("echo frame_ms=12.5\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// A record made under v2, whose run hashed no program it ran, is refused
+// under v3: nothing says what the run ran when it ended.
+func TestEvidenceUnderV3NeedsTheRunsHashes(t *testing.T) {
+	work, trusted, bench := t.TempDir(), t.TempDir(), t.TempDir()
+	script := filepath.Join(trusted, "bench.sh")
+	if err := os.WriteFile(script, []byte("echo frame_ms=12.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(bench, "raw.txt")
+	spec := benchWorkflow(work, trusted, bench)
+	actions := []map[string]any{delegateAction("benchmarker"), toolAction("run", map[string]string{"command": "sh " + script + " > " + record}),
+		toolAction("publish_artifact", map[string]string{"type": "raw", "path": record}), exitWith(0, "published", false),
+		delegateAction("verifier"), exitWith(1, "not read", false), exitWith(0, "done", false)}
+	f := newExitFixture(t, &sequenceCompleter{actions: actions})
+	f.engine.InstrumentRulesV2 = true
+	summary, err := f.engine.Run(context.Background(), spec, agentflow.RunRequest{Goal: "go"})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	f.engine.InstrumentRulesV2 = false
+	checks, err := f.engine.EvidenceChecks(spec, summary.Verification.VerifierPID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checks[0].Status != agentflow.EvidenceUntrusted || !strings.Contains(checks[0].Refused, "the run recorded no hash of ") {
+		t.Fatalf("%+v", checks[0])
+	}
+}
+
 // A run replaying a v1 record says v1 for the two fields that have a v2.
 func TestRunStartedRecordsTheV1OutputRules(t *testing.T) {
 	f := newExitFixture(t, &sequenceCompleter{actions: passingRun()})
@@ -484,7 +586,7 @@ func TestRunStartedRecordsTheVerificationVersions(t *testing.T) {
 			}
 		}
 		want := map[string]string{agentflow.SpecContractField: agentflow.SpecContractV2, agentflow.VerdictRulesField: agentflow.VerdictRulesV1,
-			agentflow.ExitOriginField: agentflow.ExitOriginV1, agentflow.PublishProvenanceField: agentflow.PublishProvenanceV2, agentflow.InstrumentRulesField: agentflow.InstrumentRulesV2}
+			agentflow.ExitOriginField: agentflow.ExitOriginV1, agentflow.PublishProvenanceField: agentflow.PublishProvenanceV2, agentflow.InstrumentRulesField: agentflow.InstrumentRulesV3}
 		if legacy {
 			want = map[string]string{agentflow.SpecContractField: agentflow.SpecContractV1, agentflow.VerdictRulesField: "", agentflow.ExitOriginField: "", agentflow.PublishProvenanceField: "", agentflow.InstrumentRulesField: ""}
 		}

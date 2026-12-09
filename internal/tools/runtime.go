@@ -64,6 +64,10 @@ type Request struct {
 	// HashOutputs has a run that ends hash the files it wrote by
 	// redirection (Result.Wrote).
 	HashOutputs bool
+	// HashRan, when set on a run, finds the programs and scripts the
+	// command ran, hashed, when it ends (Result.Ran). The engine sets it
+	// under instrument_rules v3; dir is where the command ran.
+	HashRan func(command, dir string) map[string]string
 	// LeaseHeld looks up the live lease on a resource, for a run that
 	// GPURequiresLease gates: who holds it ("" for no one) and how long it
 	// has left. The agent runtime answers it from its lease manager. Nil
@@ -95,6 +99,11 @@ type Result struct {
 	// taken when it ended. A command outside ParseCommandLine's grammar has
 	// none. It is recorded, not shown to the agent.
 	Wrote map[string]string `json:"wrote,omitempty"`
+	// Ran, on a run result asked for with HashRan, is a SHA-256 of each
+	// program and script the command ran, by absolute path, taken when it
+	// ended. A verdict compares it with the files as they are then. It is
+	// recorded, not shown to the agent.
+	Ran map[string]string `json:"ran,omitempty"`
 	// Timing, on a run result (or the result a cut-off run returns with its
 	// error), is where the call's time went. It is recorded, not shown to
 	// the agent.
@@ -594,6 +603,9 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		}
 		if req.HashOutputs {
 			result.Wrote = redirectHashes(command, mountRoot(req.Mounts))
+		}
+		if req.HashRan != nil {
+			result.Ran = req.HashRan(command, mountRoot(req.Mounts))
 		}
 		result.Timing = timing()
 		return result, nil

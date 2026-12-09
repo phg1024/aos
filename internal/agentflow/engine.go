@@ -270,6 +270,11 @@ type Engine struct {
 	// (run.started instrument_rules v1). It is for replaying a record made
 	// under v1.
 	InstrumentRulesV1 bool
+	// InstrumentRulesV2 judges it under the second version, which bound
+	// the record to its run's output but not to a trusted instrument, and
+	// had runs hash no program they ran (run.started instrument_rules v2).
+	// It is for replaying a record made under v2.
+	InstrumentRulesV2 bool
 	// NoReplyCap is AgentRuntime.NoReplyCap, for replaying a record made before
 	// the reply cap took the prompt out of the budget left. When it is off,
 	// run.started says so (reply_cap).
@@ -767,6 +772,7 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 
 		NoPublishProvenance: e.NoPublishProvenance,
 		PublishProvenanceV1: e.PublishProvenanceV1,
+		RunEndFiles:         e.runEndFiles(),
 		ExitCheck:           e.exitCheck(spec, agent),
 		VerifierPending:     e.entryVerifierPending(spec, req, agent, parentPID, delegated, func() string { return current.PID }),
 		AttachOnDelegate:    e.evidenceAttach(spec),

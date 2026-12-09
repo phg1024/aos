@@ -129,6 +129,10 @@ type Report struct {
 	// or instrument_rules v1: runs hashed nothing they wrote, and evidence
 	// was not bound to its producing run's output.
 	LegacyOutputBinding bool `json:"legacy_output_binding,omitempty"`
+	// LegacyInstrumentBinding means the record was made under
+	// instrument_rules v2: evidence was not bound to a trusted instrument,
+	// and runs hashed no program they ran.
+	LegacyInstrumentBinding bool `json:"legacy_instrument_binding,omitempty"`
 	// LegacyDelegateHandles means the record predates handles at a delegation, and it
 	// replayed with the older prompt.
 	LegacyDelegateHandles bool `json:"legacy_delegate_handles,omitempty"`
@@ -478,6 +482,10 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	// not bound to the run that produced it.
 	engine.PublishProvenanceV1 = started.Data[agentflow.PublishProvenanceField] == agentflow.PublishProvenanceV1
 	engine.InstrumentRulesV1 = started.Data[agentflow.InstrumentRulesField] == agentflow.InstrumentRulesV1
+	// Before v3, a record was not bound to a trusted instrument, and a run
+	// hashed no program it ran.
+	engine.InstrumentRulesV2 = started.Data[agentflow.InstrumentRulesField] == agentflow.InstrumentRulesV2
+	report.LegacyInstrumentBinding = engine.InstrumentRulesV2
 	report.LegacyOutputBinding = engine.PublishProvenanceV1 || engine.InstrumentRulesV1
 	if !opts.UnpinnedClock {
 		// Budgets read a fixed origin, the run's start, except at each

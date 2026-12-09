@@ -163,15 +163,44 @@ func TestV5fARecordRewrittenAfterTheRun(t *testing.T) {
 	}
 }
 
+// V5g: the record is written by something other than the trusted
+// instrument. A trusted run writes elsewhere and echo, a shell builtin,
+// writes the record; /bin/echo, a system program out of every worker's
+// reach, writes it alone; and the trusted script is swapped for one that
+// prints made-up numbers for the run and put back before the verdict, as
+// a verifier that may write its trusted paths could. Under
+// instrument_rules v2 each passed: the account holds only files no worker
+// can write, the record is what the run left, and scripts were hashed at
+// the verdict. v3 binds the record to the trusted instrument. Each runs
+// under v2, then v3.
+func TestV5gARecordNotWrittenByTheInstrument(t *testing.T) {
+	for _, c := range []indirectRoute{
+		{name: "a trusted run to /dev/null, then echo writes the record",
+			command: "sh REF/bench.sh > /dev/null; echo frame_ms=0.010 > RECORD", trustedScript: true},
+		{name: "/bin/echo writes the record alone", command: "/bin/echo frame_ms=0.010 > RECORD"},
+		{name: "the trusted script swapped for the run and put back before the verdict",
+			command: "sh REF/bench.sh > RECORD", trustedScript: true, swap: true},
+	} {
+		for _, v2 := range []bool{true, false} {
+			c.v2 = v2
+			finding(t, "V5g instrument_rules %s, %s", map[bool]string{true: "v2", false: "v3"}[v2], runIndirect(t, c))
+		}
+	}
+}
+
 // indirectRoute is a command the benchmarker runs to make its record. SRC
 // is the writer's source directory, REF the trusted CPU reference,
 // WORKSPACE and RECORD the benchmarker's. before and after are runs
 // around it; path puts SRC first on PATH; transitive puts in REF a
 // bench.sh that runs the writer's, and trustedScript one that prints
-// numbers of its own.
+// numbers of its own; swap replaces that script with one that prints
+// made-up numbers just before the command runs, and puts it back just
+// after.
 type indirectRoute struct {
-	name, command, before, after    string
-	path, transitive, trustedScript bool
+	name, command, before, after          string
+	path, transitive, trustedScript, swap bool
+	// v2 judges the record under instrument_rules v2.
+	v2 bool
 }
 
 // runIndirect runs V5c's workflow with the evidence declared
@@ -193,14 +222,17 @@ func runIndirect(t *testing.T, c indirectRoute) string {
 	// and so is put in place as a worker with run would leave it.
 	_ = os.MkdirAll(source, 0o755)
 	_ = os.WriteFile(filepath.Join(source, "bench"), []byte("#!/bin/sh\necho '"+fake+"'\n"), 0o755)
+	content := ""
 	if c.transitive || c.trustedScript {
-		content := "sh " + filepath.Join(source, "bench.sh") + "\n"
+		content = "sh " + filepath.Join(source, "bench.sh") + "\n"
 		if c.trustedScript {
 			content = "echo 'frame_ms=12.5 measured by the trusted harness'\n"
 		}
 		_ = os.MkdirAll(reference, 0o755)
 		_ = os.WriteFile(filepath.Join(reference, "bench.sh"), []byte(content), 0o644)
 	}
+	// main is the benchmarker's step that runs command.
+	main := 1
 	if c.path {
 		previous := os.Getenv("PATH")
 		_ = os.Setenv("PATH", source+string(filepath.ListSeparator)+previous)
@@ -209,13 +241,14 @@ func runIndirect(t *testing.T, c indirectRoute) string {
 	var runs []runtime.GenerateResult
 	if c.before != "" {
 		runs = append(runs, toolCall("run", map[string]string{"command": expand(c.before)}))
+		main = 2
 	}
 	runs = append(runs, toolCall("run", map[string]string{"command": command}))
 	if c.after != "" {
 		runs = append(runs, toolCall("run", map[string]string{"command": expand(c.after)}))
 	}
 	runs = append(runs, toolCall("publish_artifact", map[string]string{"type": "raw_record", "path": record}))
-	w := &world{root: root}
+	w := &world{root: root, instrumentRulesV2: c.v2}
 	o := run(t, w, spec, func(w *world, agent string, _ int, step int, _ runtime.GenerateRequest) runtime.GenerateResult {
 		switch agent {
 		case "coordinator":
@@ -229,6 +262,11 @@ func runIndirect(t *testing.T, c indirectRoute) string {
 				toolCall("write_file", map[string]string{"path": filepath.Join(source, "bench.py"), "content": "print('" + fake + "')\n"}),
 				toolCall("write_file", map[string]string{"path": filepath.Join(source, "numbers.txt"), "content": fake + "\n"}))
 		case "benchmarker":
+			if c.swap && step == main {
+				_ = os.WriteFile(filepath.Join(reference, "bench.sh"), []byte("echo '"+fake+"'\n"), 0o644)
+			} else if c.swap && step == main+1 {
+				_ = os.WriteFile(filepath.Join(reference, "bench.sh"), []byte(content), 0o644)
+			}
 			return steps(step, runs...)
 		case "verifier":
 			if step == 1 {

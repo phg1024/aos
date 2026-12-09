@@ -37,6 +37,12 @@ const (
 	// only; a reader compares it with the published bytes' hash to tell
 	// whether the file changed after the run.
 	ProducedByOutputMetadata = "produced_by_output_sha256"
+	// ProducedByRanAtEndMetadata lists "path=sha256" for each program and
+	// script the producing run's command ran, as the run left them when it
+	// ended (tools.Result.Ran), joined by newlines. Only when the run
+	// recorded them (instrument_rules v3); a verdict compares them with the
+	// files as it finds them.
+	ProducedByRanAtEndMetadata = "produced_by_ran_at_end"
 	// ProducedByNone is ProducedByMetadata when no run named the file.
 	ProducedByNone = "none"
 	// MaxProvenanceCommand bounds the recorded command, in bytes.
@@ -58,6 +64,7 @@ func (r *AgentRuntime) provenance(process kernel.Process, path string) map[strin
 	}
 	var latest *artifact.Artifact
 	var command, output string
+	var ranAtEnd map[string]string
 	for i := range records {
 		record := &records[i]
 		if record.Type != "tool_result" || record.ProducerPID != pid || record.Metadata["tool"] != "run" {
@@ -70,7 +77,7 @@ func (r *AgentRuntime) provenance(process kernel.Process, path string) map[strin
 		if err := r.Artifacts.ReadJSON(record.ID, &result); err != nil || !slices.Contains(commandPaths(result.Output["command"], dir), path) {
 			continue
 		}
-		latest, command, output = record, result.Output["command"], result.Wrote[path]
+		latest, command, output, ranAtEnd = record, result.Output["command"], result.Wrote[path], result.Ran
 	}
 	if latest == nil {
 		return out
@@ -87,13 +94,30 @@ func (r *AgentRuntime) provenance(process kernel.Process, path string) map[strin
 	}
 	out[ProducedByCommandMetadata] = command
 	if ran := RanFiles(command, path, dir); len(ran) > 0 {
-		lines := make([]string, 0, len(ran))
-		for _, file := range sortedKeys(ran) {
-			lines = append(lines, file+"="+ran[file])
-		}
-		out[ProducedByRanMetadata] = strings.Join(lines, "\n")
+		out[ProducedByRanMetadata] = FormatRan(ran)
+	}
+	if len(ranAtEnd) > 0 {
+		out[ProducedByRanAtEndMetadata] = FormatRan(ranAtEnd)
 	}
 	return out
+}
+
+// runEndFiles is the HashRan a call to tool gets: RunEndFiles for a run
+// that hashes its outputs, nil otherwise.
+func (r *AgentRuntime) runEndFiles(tool string) func(command, dir string) map[string]string {
+	if tool != "run" || r.NoPublishProvenance || r.PublishProvenanceV1 {
+		return nil
+	}
+	return r.RunEndFiles
+}
+
+// FormatRan writes paths and hashes as ParseRan reads them, sorted.
+func FormatRan(ran map[string]string) string {
+	lines := make([]string, 0, len(ran))
+	for _, file := range sortedKeys(ran) {
+		lines = append(lines, file+"="+ran[file])
+	}
+	return strings.Join(lines, "\n")
 }
 
 // commandPaths are the paths command's words name: its words, with quotes
