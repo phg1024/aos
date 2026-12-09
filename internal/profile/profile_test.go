@@ -759,6 +759,8 @@ func TestAwaitAgentsIsTheWaitAnAsyncChildEnds(t *testing.T) {
 	b.SpawnAgent("pid-000002", "pid-000004", "worker", 1.5, 2, 1.999, true, true)
 	b.Tool("pid-000002", "await_agents pids=pid-000003,pid-000004", 2, 31.5)
 	b.Model("pid-000002", 31.5, 32.5, 100, 10)
+	b.Tool("pid-000002", "integrate patches=art-000009", 32.5, 32.7)
+	b.Tool("pid-000002", "verify", 32.7, 32.9)
 	b.Exit("pid-000002", 33, 0)
 	b.Exit("pid-000001", 34, 0)
 	r := load(t, writeRound(t, b))
@@ -766,6 +768,8 @@ func TestAwaitAgentsIsTheWaitAnAsyncChildEnds(t *testing.T) {
 	s := r.Summarize()
 	near(t, "supervisor awaits", s.Processes[1].Classes[profile.WaitAwait], 29.5)
 	near(t, "supervisor tool time", s.Processes[1].Classes[profile.ToolOther], 1)
+	near(t, "integrate", s.Processes[1].Classes[profile.RuntimeIntegrate], 0.2)
+	near(t, "verify", s.Processes[1].Classes[profile.ToolVerify], 0.2)
 	for _, d := range s.Delegations[1:] {
 		if !d.Async || d.JoinedS == nil {
 			t.Fatalf("delegation %+v", d)

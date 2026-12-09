@@ -29,6 +29,9 @@ const (
 // returned once is returned again by a later wait naming it.
 type AwaitHandler func(ctx context.Context, parent kernel.Process, pids []string, mode string) ([]DelegateResult, error)
 
+// EngineTool is a tool the engine answers for process.
+type EngineTool func(ctx context.Context, process kernel.Process, call ToolCall) (tools.Result, error)
+
 // ErrAwait is a wait that cannot be answered: a pid that is not an async
 // child of the caller, or no pids.
 var ErrAwait = errors.New("await_agents refused")
@@ -44,6 +47,7 @@ type awaitResult struct {
 	Question  string `json:"question,omitempty"`
 	Summary   string `json:"summary,omitempty"`
 	ResultID  string `json:"result_id,omitempty"`
+	PatchID   string `json:"patch_id,omitempty"`
 }
 
 func (r *AgentRuntime) awaitAgents(ctx context.Context, process kernel.Process, call ToolCall) (tools.Result, error) {
@@ -78,7 +82,7 @@ func (r *AgentRuntime) awaitAgents(ctx context.Context, process kernel.Process, 
 			AgentID: result.AgentID, PID: result.PID,
 			Code: result.ExitStatus.Code, Reason: result.ExitStatus.Reason, Retryable: result.ExitStatus.Retryable,
 			Status: result.Status, Question: result.Question,
-			Summary: result.Summary, ResultID: result.ResultID,
+			Summary: result.Summary, ResultID: result.ResultID, PatchID: result.PatchID,
 		})
 	}
 	var done, running []string

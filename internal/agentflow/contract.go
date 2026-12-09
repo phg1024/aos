@@ -75,6 +75,7 @@ func (s WorkflowSpec) validateContract(version int) error {
 			problems = append(problems, fmt.Sprintf("%s: holds %s without spawn_agent, so it has no children to wait for", where, AwaitAgentsTool))
 		}
 	}
+	problems = append(problems, s.workerProblems()...)
 	paths := s.delegationPaths(s.EntryAgent)
 	for _, agent := range s.Agents {
 		if _, ok := paths[agent.ID]; !ok {
@@ -445,4 +446,50 @@ func effectiveWriteScopes(agent AgentSpec, req RunRequest) []string {
 	}
 	_, write, _ := capability.RunScopes(agentCapabilities(agent, req), agentMounts(agent, req))
 	return write
+}
+
+// workerProblems checks workers and integration (Ch 16 G3-G7).
+func (s WorkflowSpec) workerProblems() []string {
+	var problems []string
+	if w := s.Workers; w != nil {
+		switch {
+		case s.Integration == nil:
+			problems = append(problems, "workers needs an integration: the tree their patches are applied to")
+		case filepath.Clean(w.CopyFrom) != filepath.Clean(s.Integration.Tree):
+			problems = append(problems, fmt.Sprintf("workers copy_from %s is not the integration's tree %s: a worker's base would not be the tree its patch applies to", w.CopyFrom, s.Integration.Tree))
+		}
+		if _, ok := s.Agent(w.Agent); !ok {
+			problems = append(problems, fmt.Sprintf("workers agent %q is not an agent of the workflow", w.Agent))
+		}
+		if w.Agent == s.EntryAgent {
+			problems = append(problems, "workers agent is the entry agent, which nobody spawns")
+		}
+		if !filepath.IsAbs(w.CopyFrom) || !filepath.IsAbs(w.Root) {
+			problems = append(problems, "workers copy_from and root must be absolute paths")
+		} else if pathWithin(w.CopyFrom, w.Root) || pathWithin(w.Root, w.CopyFrom) {
+			problems = append(problems, fmt.Sprintf("workers root %s and copy_from %s must not contain one another", w.Root, w.CopyFrom))
+		}
+	}
+	if in := s.Integration; in != nil {
+		if !filepath.IsAbs(in.Tree) {
+			problems = append(problems, "integration tree must be an absolute path")
+		}
+		if in.Build == "" && in.Check == "" {
+			problems = append(problems, "integration names neither a build nor a check command")
+		}
+		if !slices.Contains(in.Capabilities.Tools, "run") {
+			problems = append(problems, "integration capabilities must grant run, which its build and check commands use")
+		}
+		if in.TimeoutSeconds < 0 {
+			problems = append(problems, "integration timeout_seconds is negative")
+		}
+	}
+	for i, agent := range s.Agents {
+		for _, tool := range []string{IntegrateTool, VerifyTool} {
+			if slices.Contains(agent.Capabilities.Tools, tool) && s.Integration == nil {
+				problems = append(problems, fmt.Sprintf("agents[%d] (%s): holds %s, and the workflow has no integration", i, agent.ID, tool))
+			}
+		}
+	}
+	return problems
 }

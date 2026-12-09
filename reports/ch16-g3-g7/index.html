@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Ch 16 phase 4: G3–G7, worker copies, patches and integration</title>
+<style>
+body{font:15px/1.5 -apple-system,system-ui,sans-serif;max-width:1000px;margin:2em auto;padding:0 1em;color:#1d1d1f}
+h1{font-size:1.5em}h2{font-size:1.15em;margin-top:1.8em}
+code,pre{font:13px ui-monospace,Menlo,monospace}pre{background:#f6f6f6;padding:.8em;overflow:auto}
+table{border-collapse:collapse;margin:.6em 0}td,th{border-bottom:1px solid #ddd;padding:.25em .6em;text-align:left;vertical-align:top}
+.ok{color:#1a7f37;font-weight:600}
+</style></head><body>
+<h1>Ch 16 phase 4: G3–G7, worker copies, patches and integration</h1>
+<p>Design: <code>docs/design/ch16-migration.md</code> §4 (gaps G3–G7), with the as-built description in §4.2. Built and tested on the Mac only. No node work and no model calls.</p>
+
+<h2>The flow</h2>
+<pre>supervisor ── spawn_agent{worker, write_paths: "billing,shipping", assignment, async}
+   │            engine: refuse if the assignment was accepted (G7), if a path is not the supervisor's to grant,
+   │                    or if a live worker holds it; copy the tree → &lt;root&gt;/&lt;assignment&gt;-&lt;attempt&gt; (G3);
+   │                    mount the copy as the workspace, writable only in &lt;copy&gt;/billing, &lt;copy&gt;/shipping;
+   │                    lease &lt;tree&gt;/billing and &lt;tree&gt;/shipping to the worker for its life (G4)
+   ├── worker works in its copy, exits ─► engine: patch artifact {files: path, base_sha256, new_sha256} (G5)
+   ├── await_agents ─► results carry patch_id
+   ├── integrate{patches: p1,p2} ─► per file: tree sha == base sha, else conflict (nothing written);
+   │                                then build; on failure back the patch out (semantic conflict);
+   │                                accepted → kernel event patch.accepted, once per assignment (G6, G7)
+   └── verify ─► check command on the integrated tree → verify_report</pre>
+<p>Everything is off unless the spec has <code>workers</code> and <code>integration</code>. Without them, <code>spawn_agent</code> refuses <code>write_paths</code> and <code>assignment</code> as unknown args, and the contract refuses the <code>integrate</code> and <code>verify</code> tools.</p>
+
+<h2>Tests (Mac, keys unset, changed packages only)</h2>
+<table>
+<tr><th>Test</th><th>What it shows</th><th>Result</th></tr>
+<tr><td><code>internal/tree</code></td><td>Copy (files, directories and symlinks; refuses an existing target), the snapshot hash, Diff (changed, added, deleted), and relative-path checks</td><td class=ok>ok</td></tr>
+<tr><td><code>TestWorkersPatchIntegrateVerify</code></td><td>Two async workers migrate <code>a/</code> and <code>b/</code> in their own copies. Worker B's write to <code>shared/</code> is refused by its grant.
+<ul><li>Both patches integrate, and <code>shared/</code> in the tree is untouched.</li>
+<li><code>verify</code> exits 0, and both assignments are recorded as accepted.</li>
+<li>No lease outlives its worker, and every worker's run carries its patch and a workspace under the workers root.</li></ul></td><td class=ok>ok, -race ×5</td></tr>
+<tr><td><code>TestIntegrateConflictSemanticAndAcceptedOnce</code></td><td>One <code>integrate</code> call with four patches gives applied, conflict, semantic conflict, refused:
+<ul><li>A2 and A were both based on the old <code>a/x.txt</code>, so A2 conflicts once A is in.</li>
+<li>The broken patch is backed out whole: neither of its two files stays.</li>
+<li>Re-applying A is refused as already accepted.</li>
+<li>A later spawn for assignment A is refused.</li></ul></td><td class=ok>ok, -race ×5</td></tr>
+<tr><td><code>TestWorkerSpawnRefusalsAndNoPatchWhenKilled</code></td><td>Four spawns are refused:
+<ul><li>a path the supervisor may not grant;</li>
+<li>a path inside one a live worker holds;</li>
+<li><code>../etc</code>;</li>
+<li>no write_paths.</li></ul>
+A worker cancelled with its supervisor, after writing in its copy, leaves no patch, and the tree is unchanged.</td><td class=ok>ok, -race ×5</td></tr>
+<tr><td><code>TestWorkersContract</code></td><td>The spec contract refuses:
+<ul><li>workers with no integration;</li>
+<li>copy_from that is not the integrated tree;</li>
+<li>a workers root inside the tree;</li>
+<li>an unknown workers agent;</li>
+<li>integration without <code>run</code>;</li>
+<li><code>integrate</code> granted with no integration.</li></ul></td><td class=ok>ok</td></tr>
+<tr><td>profile</td><td><code>integrate</code> counts as <code>runtime.integrate</code> and <code>verify</code> as <code>tool.verify</code></td><td class=ok>ok</td></tr>
+<tr><td>full packages</td><td><code>internal/agentflow</code>, <code>internal/runtime</code>, <code>internal/replay</code> (older records still replay byte-exact), <code>internal/tree</code>, <code>internal/profile</code>, <code>cmd/aos</code>, <code>cmd/aos-profile</code></td><td class=ok>ok</td></tr>
+</table>
+<p>The build and check commands in these tests run through the real <code>run</code> tool, confined by the Mac's sandbox.</p>
+
+<h2>Notes</h2>
+<ul>
+<li>A patch's file contents stay in the worker's copy, by reference. They are re-hashed when applied, and a copy that changed after its patch was made is refused. Nothing else writes a copy after its worker exits.</li>
+<li>A worker that exits non-zero still gets a patch, with its exit code recorded. The supervisor decides whether to integrate it.</li>
+<li>Integration and verification hold one lock, so a build never runs on a half-applied tree.</li>
+<li>Until G8 lands, no counted or smoke run uses <code>max_parallel</code>.</li>
+</ul>
+<h2>Next</h2>
+<p>G8, budgets under concurrency: a pooled run-wide step limit, and the root's wall clock with children's seconds not summed into it.</p>
+</body></html>

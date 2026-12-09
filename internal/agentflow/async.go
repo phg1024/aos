@@ -150,7 +150,13 @@ func (e *Engine) spawnAsync(ctx context.Context, spec WorkflowSpec, req RunReque
 		childReq.Goal = goal
 	}
 	handles := runtime.SplitHandles(call.Artifacts)
-	s, err := e.spawnAgent(spec, childReq, call.AgentID, parent.PID, &grantor, handles, pool.instance(call.AgentID))
+	var grant *workerGrant
+	if isWorker(spec, call.AgentID) {
+		if grant, err = e.prepareWorker(spec, grantor, call); err != nil {
+			return runtime.DelegateResult{}, err
+		}
+	}
+	s, err := e.spawnAgent(spec, childReq, call.AgentID, parent.PID, &grantor, handles, pool.instance(call.AgentID), grant)
 	if err != nil {
 		return runtime.DelegateResult{}, err
 	}
@@ -205,7 +211,7 @@ func (e *Engine) awaitHandler(onChild func(AgentRun)) runtime.AwaitHandler {
 			results = append(results, runtime.DelegateResult{
 				AgentID: result.AgentID, PID: result.PID, ExitStatus: result.ExitStatus,
 				Summary: result.FinalMessage, ResultID: result.ResultID, CheckpointID: result.CheckpointID,
-				Status: result.Status, Question: result.Question,
+				Status: result.Status, Question: result.Question, PatchID: result.PatchID,
 			})
 		}
 		return results, nil

@@ -99,6 +99,8 @@ type AgentRun struct {
 	// engine ended it with an error instead of an exit of the agent's own;
 	// ExitStatus is then what the kernel recorded for it.
 	Error string `json:"error,omitempty"`
+	// PatchID is a worker's patch artifact (spec workers).
+	PatchID string `json:"patch_id,omitempty"`
 	// StartEvent is the kernel event that started this run of the agent:
 	// its spawn, or the resume of a parked process. It is not stored.
 	StartEvent string `json:"-"`
@@ -286,6 +288,8 @@ type Engine struct {
 	// pool holds the run's async children (spec max_parallel); nil keeps
 	// delegation synchronous.
 	pool *asyncPool
+	// workers is the run's integration state (spec workers, integration).
+	workers *workerState
 }
 
 type TraceEvent struct {
@@ -493,6 +497,10 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 	if spec.MaxParallel > 0 {
 		e.pool = newAsyncPool()
 	}
+	e.workers = nil
+	if spec.Workers != nil || spec.Integration != nil {
+		e.workers = &workerState{attempts: map[string]int{}}
+	}
 	summary := RunSummary{
 		Workflow:   spec.Name,
 		RootPID:    root.PID,
@@ -565,7 +573,7 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 // are narrowed to what grantor may grant. The entry agent has no grantor:
 // the workflow spec and run request are the trust root.
 func (e *Engine) runAgent(ctx context.Context, spec WorkflowSpec, req RunRequest, agentID, parentPID string, grantor *kernel.Process, replaces, handles []string) (AgentRun, error) {
-	s, err := e.spawnAgent(spec, req, agentID, parentPID, grantor, handles, "")
+	s, err := e.spawnAgent(spec, req, agentID, parentPID, grantor, handles, "", nil)
 	if err != nil {
 		return AgentRun{}, err
 	}
@@ -578,11 +586,12 @@ type spawned struct {
 	process    kernel.Process
 	startEvent string
 	initial    []runtime.Message
+	grant      *workerGrant
 }
 
 // spawnAgent spawns agentID's process and grants it the handles attached;
 // instance, when set, names it among the async children of one agent spec.
-func (e *Engine) spawnAgent(spec WorkflowSpec, req RunRequest, agentID, parentPID string, grantor *kernel.Process, handles []string, instance string) (spawned, error) {
+func (e *Engine) spawnAgent(spec WorkflowSpec, req RunRequest, agentID, parentPID string, grantor *kernel.Process, handles []string, instance string, grant *workerGrant) (spawned, error) {
 	agent, ok := spec.Agent(agentID)
 	if !ok {
 		return spawned{}, fmt.Errorf("%w: %s", ErrUnknownAgent, agentID)
@@ -599,6 +608,11 @@ func (e *Engine) spawnAgent(spec WorkflowSpec, req RunRequest, agentID, parentPI
 	metadata := agentMetadata(agent, req)
 	if instance != "" {
 		metadata[InstanceMetadata] = instance
+	}
+	if grant != nil {
+		// The copy is the engine's to give, from the spec's workers; what it
+		// may write there was checked against the spawner's grant.
+		mounts, capabilities = grant.apply(mounts, capabilities, metadata)
 	}
 	process, err := e.Kernel.Spawn(kernel.ProcessSpec{
 		ParentPID:     parentPID,
@@ -617,7 +631,15 @@ func (e *Engine) spawnAgent(spec WorkflowSpec, req RunRequest, agentID, parentPI
 	if err != nil {
 		return spawned{}, err
 	}
-	return spawned{agent: agent, process: process, startEvent: startEvent, initial: []runtime.Message{{Role: "user", Content: req.Goal + attached}}}, nil
+	content := req.Goal + attached
+	if grant != nil {
+		if err := e.leaseWorker(spec, grant, process.PID); err != nil {
+			_, _ = e.exitProcess(process.PID, kernel.ExitStatus{Code: 1, Reason: err.Error()})
+			return spawned{}, err
+		}
+		content += grant.note()
+	}
+	return spawned{agent: agent, process: process, startEvent: startEvent, initial: []runtime.Message{{Role: "user", Content: content}}, grant: grant}, nil
 }
 
 // runSpawned runs a spawned agent to its end, under its restart policy.
@@ -630,6 +652,11 @@ func (e *Engine) runSpawned(ctx context.Context, spec WorkflowSpec, req RunReque
 	})
 	run, err = e.supervise(ctx, spec, req, agent, parentPID, delegated, run, err)
 	run.StartEvent = s.startEvent
+	if s.grant != nil {
+		if patchErr := e.finishWorker(s.grant, &run, err); patchErr != nil && err == nil {
+			err = patchErr
+		}
+	}
 	return run, err
 }
 
@@ -729,7 +756,9 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		DelegateHandler: e.DelegateHandler(spec, req, agent, func(child AgentRun) {
 			childRuns = append(childRuns, child)
 		}),
-		Async: spec.MaxParallel > 0,
+		Async:       spec.MaxParallel > 0,
+		Workers:     spec.Workers != nil,
+		EngineTools: e.engineTools(spec),
 		AwaitHandler: e.awaitHandler(func(child AgentRun) {
 			childRuns = append(childRuns, child)
 		}),
@@ -949,7 +978,18 @@ func (e *Engine) DelegateHandler(spec WorkflowSpec, req RunRequest, agent AgentS
 			if replaces, err = e.replacedChains(spec, parent.PID, call.AgentID); err != nil {
 				return runtime.DelegateResult{}, err
 			}
-			childRun, err = e.runAgent(ctx, spec, childReq, call.AgentID, parent.PID, &grantor, replaces, handles)
+			if isWorker(spec, call.AgentID) {
+				var grant *workerGrant
+				if grant, err = e.prepareWorker(spec, grantor, call); err != nil {
+					return runtime.DelegateResult{}, err
+				}
+				var s spawned
+				if s, err = e.spawnAgent(spec, childReq, call.AgentID, parent.PID, &grantor, handles, "", grant); err == nil {
+					childRun, err = e.runSpawned(ctx, spec, childReq, s, parent.PID, true, replaces)
+				}
+			} else {
+				childRun, err = e.runAgent(ctx, spec, childReq, call.AgentID, parent.PID, &grantor, replaces, handles)
+			}
 		}
 		if err != nil {
 			return runtime.DelegateResult{}, err
@@ -984,6 +1024,7 @@ func (e *Engine) DelegateHandler(spec WorkflowSpec, req RunRequest, agent AgentS
 			Question:     childRun.Question,
 			Attached:     e.attachedWord(spec, handles),
 			Runs:         runs,
+			PatchID:      childRun.PatchID,
 		}, nil
 	}
 }

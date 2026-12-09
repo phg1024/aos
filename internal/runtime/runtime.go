@@ -104,6 +104,10 @@ type DelegateCall struct {
 	// Async starts the child and returns its pid at once; await_agents
 	// waits for it. Only spawn_agent sets it, and only with Async on.
 	Async bool `json:"async,omitempty"`
+	// WritePaths (comma-separated directories of the tree) and Assignment
+	// name a worker's grant, with Workers on.
+	WritePaths string `json:"write_paths,omitempty"`
+	Assignment string `json:"assignment,omitempty"`
 	// Artifacts is a comma-separated list of handles, as message_agent's artifacts
 	// is, which the process delegated to may read from its first step.
 	Artifacts string `json:"artifacts,omitempty"`
@@ -302,7 +306,12 @@ type AgentRuntime struct {
 	// async arg, as before.
 	Async        bool
 	AwaitHandler AwaitHandler
-	MaxSteps     int
+	// Workers lets spawn_agent take write_paths and assignment (the
+	// workflow's workers), and EngineTools are tools the engine answers
+	// itself, such as integrate and verify, with no model step of their own.
+	Workers     bool
+	EngineTools map[string]EngineTool
+	MaxSteps    int
 	// Compaction defaults to DefaultCompactionPolicy when left zero.
 	Compaction CompactionPolicy
 	// Recall switches the recall aids; the zero value turns them all on.
@@ -569,6 +578,8 @@ type DelegateResult struct {
 	// Summary, which is its own word. Nil means the delegator is not told:
 	// before delegate_runs, or a frozen probe arm.
 	Runs *RunFacts `json:"runs,omitempty"`
+	// PatchID is a worker's patch artifact: what it changed in its copy.
+	PatchID string `json:"patch_id,omitempty"`
 }
 
 // DelegateWaiting marks a delegated child parked in a wait: blocked with
@@ -2614,7 +2625,7 @@ func (r *AgentRuntime) executeToolCall(ctx context.Context, process kernel.Proce
 	// A frozen probe arm (Recall.NoPromptFraming) behaves as it did when
 	// frozen: no arg check, and read_file without pages.
 	if !r.NoToolArgCheck && !r.Recall.NoPromptFraming {
-		if err := checkToolArgs(call, r.Async); err != nil {
+		if err := checkToolArgs(call, r.Async, r.Workers); err != nil {
 			return tools.Result{}, "", err
 		}
 	}
@@ -2728,7 +2739,7 @@ func (r *AgentRuntime) refuseAction(pid, checkpointID string, session *Session, 
 
 func isRuntimeTool(name string) bool {
 	switch name {
-	case "spawn_agent", "message_agent", "await_agent", AwaitAgentsTool, "checkpoint", "list_artifacts", "publish_artifact", "acquire_lease", "release_lease", "read_memory", "search_memory", "update_memory", "index_memory", "read_artifact":
+	case "spawn_agent", "message_agent", "await_agent", AwaitAgentsTool, "integrate", "verify", "checkpoint", "list_artifacts", "publish_artifact", "acquire_lease", "release_lease", "read_memory", "search_memory", "update_memory", "index_memory", "read_artifact":
 		return true
 	default:
 		return false
@@ -2758,17 +2769,19 @@ func (r *AgentRuntime) executeRuntimeTool(ctx context.Context, process kernel.Pr
 				return tools.Result{}, fmt.Errorf("spawn_agent async must be true or false, not %q", call.Args["async"])
 			}
 		}
-		result, err := r.DelegateHandler(ctx, process, DelegateCall{
-			AgentID:   agentID,
-			Goal:      call.Args["goal"],
-			Artifacts: attached,
-			Async:     async,
-		}, session)
+		delegation := DelegateCall{AgentID: agentID, Goal: call.Args["goal"], Artifacts: attached, Async: async}
+		if r.Workers {
+			delegation.WritePaths, delegation.Assignment = call.Args["write_paths"], strings.TrimSpace(call.Args["assignment"])
+		}
+		result, err := r.DelegateHandler(ctx, process, delegation, session)
 		if err != nil {
 			return tools.Result{}, err
 		}
 		if async {
 			output := map[string]string{"agent_id": result.AgentID, "pid": result.PID, "state": DelegateRunning}
+			if delegation.Assignment != "" {
+				output["assignment"] = delegation.Assignment
+			}
 			if result.Attached != "" {
 				output["attached"] = result.Attached
 			}
@@ -2783,6 +2796,9 @@ func (r *AgentRuntime) executeRuntimeTool(ctx context.Context, process kernel.Pr
 		}
 		if result.Attached != "" {
 			output["attached"] = result.Attached
+		}
+		if result.PatchID != "" {
+			output["patch_id"] = result.PatchID
 		}
 		return tools.Result{
 			Tool:    call.Name,
@@ -2832,6 +2848,12 @@ func (r *AgentRuntime) executeRuntimeTool(ctx context.Context, process kernel.Pr
 		}, nil
 	case AwaitAgentsTool:
 		return r.awaitAgents(ctx, process, call)
+	case "integrate", "verify":
+		tool, ok := r.EngineTools[call.Name]
+		if !ok {
+			return tools.Result{}, fmt.Errorf("%s is not configured in this workflow (no integration)", call.Name)
+		}
+		return tool(ctx, process, call)
 	case "await_agent":
 		pid := strings.TrimSpace(call.Args["pid"])
 		if pid == "" {

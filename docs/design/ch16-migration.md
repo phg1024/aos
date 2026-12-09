@@ -511,6 +511,51 @@ HTML phase report.
   with async children is never replayed, and the "(pid, step) keys" item is not needed yet. A single-agent
   run under `max_parallel` replays as before.
 
+### 4.2 G3–G7 as built (step 4, 2026-12-08)
+
+The spec has two new blocks. Absent, nothing changes: `spawn_agent` refuses `write_paths` and `assignment` as
+unknown args, and the contract refuses `integrate` and `verify`.
+
+```json
+"workers":     {"agent": "worker", "copy_from": "<trial>/tree", "root": "<trial>/workers"},
+"integration": {"tree": "<trial>/tree", "build": "go build ./...", "check": "./check.sh",
+                "capabilities": {"tools": ["run"], "read_paths": [...], "write_paths": ["<trial>/tree", ...]},
+                "mounts": [...], "timeout_seconds": 600}
+```
+
+- **Spawn a worker (G3, G4).** `spawn_agent{agent_id: worker, goal, write_paths: "billing,shipping",
+  assignment?}`, sync or async. The engine:
+  - refuses the spawn if the assignment has an accepted patch (G7);
+  - refuses a write path that is not a clean relative directory, overlaps another in the same spawn, is not
+    in the spawner's grant (its capabilities plus delegable must cover `<tree>/<path>`), or is held by a
+    live worker (any overlap counts, either way);
+  - copies the integrated tree to `<root>/<assignment>-<attempt>` and records its snapshot and an
+    assignment artifact;
+  - spawns the worker with the copy as its `workspace` mount, read access to the copy, and write access to
+    `<copy>/<path>` only. The file tools enforce this with `CanWrite`, and `run` through the sandbox;
+  - leases `<tree>/<path>` to the worker for its life. The lease ends when it exits;
+  - tells it, after its goal, where its copy is and what it may write.
+- **Patch (G5).** When a worker exits on its own, the engine diffs its copy against the copy's base and
+  records a `patch` artifact: `{assignment, attempt, base_tree, worker_pid, worker_exit_code, workspace,
+  write_paths, files: [{path, base_sha256, new_sha256}], violations}`. Its parents are the assignment and
+  the base snapshot. Contents stay in the worker's copy by reference and are re-hashed when applied. A worker
+  that was killed, cancelled or failed by the engine leaves no patch. The patch id comes back as `patch_id`
+  in `spawn_agent`'s result (sync) and in `await_agents`'s results.
+- **integrate (G6, G7).** `integrate{patches}` applies the patches in the order given. For each patch:
+  - refused if it is not a patch, its assignment was already accepted, it has violations, or it is empty;
+  - a **conflict** if any file's current sha256 in the tree is not its base sha256. Nothing is written;
+  - otherwise files are copied from the worker's copy (refused if a copy changed since the patch) and the
+    build runs. On a failure the patch is backed out whole: a **semantic conflict**;
+  - on success `patch.accepted{assignment, patch, patch_sha256, attempt}` is recorded on the kernel. It is
+    the durable record of "accepted once".
+  The `merge_report` artifact lists each patch's outcome and the tree hash before and after.
+- **verify.** Runs the check command on the integrated tree and records a `verify_report`: exit code, output
+  tail, tree hash.
+- **Confinement.** Build and check run through the `run` tool with the integration's own capabilities and
+  mounts, so they are confined like an agent's command. Neither tool takes a model step. Integration and
+  verification hold one lock, so they never interleave.
+- **Profiler.** `integrate` is classed `runtime.integrate` and `verify` is `tool.verify`.
+
 ## 5. Queueing at a one-slot server (central to the chapter)
 
 ### 5.1 What happens today

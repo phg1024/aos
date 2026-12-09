@@ -724,10 +724,14 @@ func (b PromptBackend) systemPrompt() string {
 		builder.WriteString("- ")
 		if tool == "message_agent" && b.handles() {
 			builder.WriteString("message_agent(to, body, artifacts?) (artifacts: comma-separated IDs of artifacts you may read, which the receiver may then read; an ID in the body grants nothing)")
-		} else if tool == "spawn_agent" && b.Workflow.MaxParallel > 0 {
-			builder.WriteString(fmt.Sprintf("spawn_agent(agent_id, goal, artifacts?, async?) (artifacts: as on a delegate action; async: true starts the agent and returns its pid at once, without waiting for it; at most %d of your async agents run at once; wait for them with %s)", b.Workflow.MaxParallel, AwaitAgentsTool))
+		} else if tool == "spawn_agent" && (b.Workflow.MaxParallel > 0 || b.Workflow.Workers != nil) {
+			builder.WriteString(b.spawnSignature())
 		} else if tool == "spawn_agent" && b.offersDelegateHandles() {
 			builder.WriteString("spawn_agent(agent_id, goal, artifacts?) (artifacts: as on a delegate action)")
+		} else if tool == IntegrateTool {
+			builder.WriteString(IntegrateTool + "(patches) (patches: comma-separated patch artifact ids, applied in that order to the integrated tree; a patch applies only if every file it changes is still what its worker started from, and only if the build passes after it, else nothing of it stays; a patch whose assignment was already accepted is refused; the result gives each patch's outcome, the merge report's id and the tree's hash; it takes no model step)")
+		} else if tool == VerifyTool {
+			builder.WriteString(VerifyTool + "() (runs the check command on the integrated tree and returns its exit code, its output and the verify report's id; it takes no model step)")
 		} else if tool == AwaitAgentsTool {
 			builder.WriteString(AwaitAgentsTool + `(pids, mode?) (pids: comma-separated pids that spawn_agent with async=true returned; mode: "all", the default, waits until every one has ended, "any" until at least one has; the result lists each ended agent's exit code, reason, summary and result_id, and the pids still running)`)
 		} else if tool == "read_file" && b.describesReadPaging() {
@@ -785,6 +789,8 @@ var toolArgs = map[string]string{
 	"message_agent":    "to, body",
 	"await_agent":      "pid",
 	"await_agents":     "pids, mode?",
+	"integrate":        "patches",
+	"verify":           "",
 	"checkpoint":       "",
 	"list_artifacts":   "type?, producer_pid?, scope?",
 	"publish_artifact": "type, body",
@@ -1515,4 +1521,20 @@ func previousBrace(input string, before int) int {
 		}
 	}
 	return -1
+}
+
+// spawnSignature is spawn_agent as a workflow with async children or
+// workers offers it.
+func (b PromptBackend) spawnSignature() string {
+	args := "agent_id, goal, artifacts?"
+	notes := []string{"artifacts: as on a delegate action"}
+	if b.Workflow.MaxParallel > 0 {
+		args += ", async?"
+		notes = append(notes, fmt.Sprintf("async: true starts the agent and returns its pid at once, without waiting for it; at most %d of your async agents run at once; wait for them with %s", b.Workflow.MaxParallel, AwaitAgentsTool))
+	}
+	if w := b.Workflow.Workers; w != nil {
+		args += ", write_paths?, assignment?"
+		notes = append(notes, fmt.Sprintf("write_paths: for %s, required: comma-separated directories of the tree, relative to it, that the worker may change, none held by a running worker; it works in a private copy of the tree and its changes come back as a patch artifact (patch_id) when it exits; assignment: a name for the work, default the write_paths joined by +; an assignment whose patch was accepted cannot be assigned again", w.Agent))
+	}
+	return "spawn_agent(" + args + ") (" + strings.Join(notes, "; ") + ")"
 }

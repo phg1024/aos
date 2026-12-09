@@ -39,6 +39,38 @@ type WorkflowSpec struct {
 	// one process's async children run at once. Absent (0) keeps delegation
 	// synchronous, as before.
 	MaxParallel int `json:"max_parallel,omitempty"`
+	// Workers gives every spawn of one agent spec a private copy of a tree
+	// and write access to the directories the spawn names (Ch 16 G3-G5).
+	// Absent, spawns get the mounts their spec names, as before.
+	Workers *WorkersSpec `json:"workers,omitempty"`
+	// Integration is the tree workers' patches are applied to, and the
+	// commands that build and check it (G6, G7): the integrate and verify
+	// tools.
+	Integration *IntegrationSpec `json:"integration,omitempty"`
+}
+
+// WorkersSpec turns a spawn of Agent into a worker. The engine copies
+// CopyFrom into a new directory under Root and mounts the copy as the
+// worker's workspace; the spawn's write_paths, directories relative to the
+// tree, are all the worker may write, and it holds an exclusive lease on
+// each for its life. At its exit the engine records what it changed as a
+// patch artifact.
+type WorkersSpec struct {
+	Agent    string `json:"agent"`
+	CopyFrom string `json:"copy_from"`
+	Root     string `json:"root"`
+}
+
+// IntegrationSpec is the integrated tree and its commands, run confined
+// with Capabilities and Mounts, which must grant run.
+type IntegrationSpec struct {
+	Tree         string             `json:"tree"`
+	Build        string             `json:"build"`
+	Check        string             `json:"check"`
+	Capabilities capability.Set     `json:"capabilities"`
+	Mounts       []capability.Mount `json:"mounts,omitempty"`
+	// TimeoutSeconds bounds each build and check; 0 is 600.
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
 // VerificationSpec names the agent whose recorded kernel exit is the

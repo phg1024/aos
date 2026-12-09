@@ -21,7 +21,7 @@ type Group struct {
 var Groups = []Group{
 	{"model", []string{ModelCall}},
 	{"gpu", []string{ToolGPU, ToolGPUUnmeasured, WaitPollGPU}},
-	{"tool_other", []string{ToolOther}},
+	{"tool_other", []string{ToolOther, ToolVerify}},
 	{"waiting", []string{WaitSleep, WaitBlocked, WaitBackoff, WaitChild, WaitAwait}},
 	{"runtime", []string{RuntimePrefix}},
 	{"step_unsplit", []string{StepPrefix}},
