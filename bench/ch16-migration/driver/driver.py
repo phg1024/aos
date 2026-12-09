@@ -6,8 +6,9 @@
 A trial, in order (design section 3; Book's driver brief, 2026-12-08):
 1. A fresh trial directory T (it must not exist). The fixture's tree hash is checked against fixtures.json, and it is
    copied to T/workspace (S) or T/tree (F); the copy's hash is checked too.
-2. The dependency graph: `go list -deps -json ./...` run in a private copy (T/private/graph-src, never granted),
-   its private path replaced by the tree's, written to T/graph/deps.json (F's supervisor reads it).
+2. The package graph: `ch16gate graph` (`go list -json ./...` and the gate's own search) run on a private copy
+   (T/private/graph-src, never granted), written to T/graph/graph.json: one line per module package, relative paths
+   only (every arm's agents read it).
 3. The agents' Go config: a copy of the node's go_config (telemetry off) at T/goconfig, so no agent writes to the
    shared one; the agents' `check`, a copy of ch16gate, at T/bin.
 4. The workflow: make_workflow's template for the arm, rendered for T.
@@ -18,9 +19,13 @@ A trial, in order (design section 3; Book's driver brief, 2026-12-08):
      toolchain; and the Landlock rules of Ch 14 hold (no read-only mount or state dir inside a wider grant, every
      write path exists);
    - Strata answers (GET <base_url>/models with the key);
+   - Strata's /props gives the context window (default_generation_settings.n_ctx, else n_ctx);
    - the fixture's tree hash matches its pin;
    - the disk (disk_path, /home on the node) has at least disk_min_gb GB free.
-6. aos run, with the strict wall (--time-budget 3600s --strict-time-budget), AOS_LLM_SLOTS=1, the fault armed by
+6. aos run, with the strict wall (--time-budget 3600s --strict-time-budget), AOS_LLM_SLOTS=1,
+   AOS_LLM_CONTEXT_WINDOW set to the window read in step 5 (so AOS compacts on real prompt tokens at 0.8 of it, not
+   by characters; trial.json's compaction says what run.started recorded, and a run that shows no numeric window or
+   a default compaction is infra_error after the gate), the fault armed by
    the seed (AOS_FAULT), the key read from key_file into AOS_LLM_API_KEY only, in a process group of its own
    killed (the whole group) if it outlives the wall by 300 s. An aos that leaves no kernel log (it never started a
    run) ends the trial as infra_error before the gate, so a schedule stops there.
@@ -188,11 +193,40 @@ def check_disk(cfg: dict) -> list:
     return [] if free >= need else [f"disk {cfg['disk_path']}: {free / 1e9:.1f} GB free, under {cfg['disk_min_gb']} GB"]
 
 
-def prechecks(spec: dict, cfg: dict, trial: str, fixture_dir: str, name: str, pins: dict) -> list:
-    """All pre-checks, each run; [] when aos may start."""
+def check_context_window(cfg: dict, found: dict, timeout: float = 10.0) -> list:
+    """Strata's context window, from /props, into found["context_window"] (and the key it came from). Without it
+    AOS falls back to its character compaction (ch16-smoke-2: 73 compactions in S at prompts of 4-9k tokens), so a
+    trial without it does not start."""
+    try:
+        key = common.read_key(cfg)
+    except (OSError, common.ConfigError) as e:
+        return [f"key file: {type(e).__name__}"]
+    req = urllib.request.Request(common.strata_root(cfg["base_url"]) + "/props",
+                                 headers={"Authorization": f"Bearer {key}"})
+    key = None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            props = json.loads(resp.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return [f"Strata: GET /props answered {e.code}"]
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return [f"Strata: GET /props failed ({type(e).__name__})"]
+    window, where = common.context_window(props)
+    if not window:
+        return ["Strata: /props gives no context window (" + " or ".join(".".join(k) for k in common.WINDOW_KEYS) + ")"]
+    found.update(context_window=window, context_window_key=where)
+    return []
+
+
+def prechecks(spec: dict, cfg: dict, trial: str, fixture_dir: str, name: str, pins: dict,
+              found: dict | None = None) -> list:
+    """All pre-checks, each run; [] when aos may start. found gets what a check read that the run needs (the
+    context window)."""
+    found = {} if found is None else found
     out = []
     for check, problems in (("grants", lambda: check_grants(spec, cfg, trial)),
                             ("strata", lambda: check_strata(cfg)),
+                            ("context_window", lambda: check_context_window(cfg, found)),
                             ("fixture", lambda: check_fixture(fixture_dir, name, pins)),
                             ("disk", lambda: check_disk(cfg))):
         out += [{"check": check, "problem": p} for p in problems()]
@@ -210,22 +244,27 @@ def final_tree(trial: str, arm: str) -> str:
     return os.path.join(trial, "workspace" if arm == "S" else "tree")
 
 
-def dependency_graph(cfg: dict, fixture_dir: str, trial: str, tree: str) -> None:
-    """`go list -deps -json ./...` of the start tree, from a private copy, with that copy's path replaced by the
-    tree's, so the graph's Dir fields name what the agents see."""
+GRAPH_MAX_BYTES = 8192  # fleet's is about 1.7 KB; Book's bound is about 4 KB
+
+
+def dependency_graph(cfg: dict, fixture_dir: str, trial: str) -> None:
+    """The start tree's package graph (ch16gate graph), from a private copy. ch16-smoke-2: the raw
+    `go list -deps -json` it replaces was standard library and all, and F1's supervisor could read it only in pages.
+    The graph names relative paths only, so nothing of the private copy shows."""
     src = os.path.join(trial, "private", "graph-src")
     common.copy_tree(fixture_dir, src)
-    env = common.go_env(cfg, cfg["go_config"])
-    proc = subprocess.run([os.path.join(cfg["goroot"], "bin", "go"), "list", "-deps", "-json", "./..."], cwd=src,
-                          env=env, capture_output=True, timeout=600)
-    if proc.returncode != 0:
-        raise RuntimeError(f"go list failed: {proc.stderr.decode(errors='replace')[-2000:]}")
     os.makedirs(os.path.join(trial, "graph"))
-    with open(os.path.join(trial, "graph", "deps.json"), "wb") as f:
-        out = proc.stdout
-        for path in sorted({os.path.realpath(src), src}, key=len, reverse=True):  # /private/var/... before /var/...
-            out = out.replace(path.encode(), tree.encode())
-        f.write(out)
+    out = os.path.join(trial, "graph", "graph.json")
+    proc = subprocess.run([cfg["gate_bin"], "graph", "-tree", src, "-go", os.path.join(cfg["goroot"], "bin", "go"),
+                           "-out", out], cwd=src, env=common.go_env(cfg, cfg["go_config"]), capture_output=True,
+                          timeout=600)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ch16gate graph failed: {proc.stderr.decode(errors='replace')[-2000:]}")
+    with open(out, "rb") as f:
+        data = f.read()
+    if len(data) > GRAPH_MAX_BYTES or src.encode() in data or os.path.realpath(src).encode() in data:
+        raise RuntimeError(f"the package graph is {len(data)} bytes or names the private copy")
+    json.loads(data)
 
 
 def prepare(cfg: dict, arm: str, name: str, trial: str, pins: dict) -> dict:
@@ -243,7 +282,7 @@ def prepare(cfg: dict, arm: str, name: str, trial: str, pins: dict) -> dict:
         raise common.TreeError("the trial's copy of the fixture does not match its pin")
     if arm != "S":
         os.makedirs(os.path.join(trial, "workers"))
-    dependency_graph(cfg, fixture_dir, trial, tree)
+    dependency_graph(cfg, fixture_dir, trial)
     shutil.copytree(cfg["go_config"], os.path.join(trial, "goconfig"), symlinks=False)
     shutil.copy2(cfg["gate_bin"], os.path.join(trial, "bin", "ch16gate"))
     os.chmod(os.path.join(trial, "bin", "ch16gate"), 0o555)
@@ -252,9 +291,12 @@ def prepare(cfg: dict, arm: str, name: str, trial: str, pins: dict) -> dict:
     return spec
 
 
-def aos_env(cfg: dict, trial: str, fault: str) -> dict:
+def aos_env(cfg: dict, trial: str, fault: str, window: int) -> dict:
+    """aos's environment. AOS_LLM_CONTEXT_WINDOW turns on the real-token compaction trigger (75edc7d) at the default
+    ratio, 0.8 of the window, as in Ch 15's Run 2; AOS_COMPACT_RATIO is not passed (go_env is an allowlist)."""
     env = common.go_env(cfg, os.path.join(trial, "goconfig"))
     env.update({
+        "AOS_LLM_CONTEXT_WINDOW": str(int(window)),
         "TMPDIR": os.path.join(trial, "tmp"),
         "AOS_LLM_BASE_URL": cfg["base_url"],
         "AOS_LLM_MODEL": cfg["model"],
@@ -275,13 +317,28 @@ def started(trial: str) -> bool:
         return False
 
 
-def run_aos(cfg: dict, trial: str, fault: str, trial_id: str) -> dict:
+def compaction_record(trial: str) -> dict:
+    """What run.started recorded about the window and compaction. ok: a numeric context_window and a configured
+    (not "default") compaction."""
+    try:
+        with open(os.path.join(trial, "state", "kernel", "events.json")) as f:
+            events = json.load(f)
+    except (OSError, ValueError):
+        events = []
+    data = next((e.get("data") or {} for e in events if e.get("type") == "run.started"), {})
+    out = {k: data.get(k) for k in ("context_window", "compaction_source", "compact_max_chars",
+                                    "compact_max_prompt_tokens", "compact_target_prompt_tokens")}
+    out["ok"] = str(out["context_window"] or "").isdigit() and out["compaction_source"] not in (None, "default")
+    return out
+
+
+def run_aos(cfg: dict, trial: str, fault: str, trial_id: str, window: int) -> dict:
     """Step 6. Returns the exit code, the wall and whether the driver had to kill it."""
     wall = int(cfg["wall_seconds"])
     cmd = [cfg["aos_bin"], "run", "--workflow", os.path.join(trial, "workflow.json"),
            "--state-dir", os.path.join(trial, "state"), "--output", os.path.join(trial, "final.txt"),
            "--report", os.path.join(trial, "report.html"), "--time-budget", f"{wall}s", "--strict-time-budget", GOAL]
-    env = aos_env(cfg, trial, fault)
+    env = aos_env(cfg, trial, fault, window)
     env["AOS_LLM_API_KEY"] = common.read_key(cfg)
     began = time.monotonic()
     killed = False
@@ -350,7 +407,7 @@ def run_profile(cfg: dict, trial: str) -> dict:
     with open(out) as f:
         summary = json.load(f)
     return {"status": "ok", "path": out, "model_slot": summary.get("model_slot"),
-            "wall_s": summary.get("wall_s")}
+            "wall_s": (summary.get("round") or {}).get("wall_s")}
 
 
 def run_trial(cfg: dict, arm: str, name: str, repeat: int, seed: int, trial_id: str) -> dict:
@@ -363,14 +420,16 @@ def run_trial(cfg: dict, arm: str, name: str, repeat: int, seed: int, trial_id: 
     if os.path.lexists(trial) or os.path.lexists(scores):
         raise common.TreeError(f"trial {trial_id} has a directory already; a trial always starts fresh")
     spec = prepare(cfg, arm, name, trial, pins)
-    problems = prechecks(spec, cfg, trial, os.path.join(cfg["fixtures_root"], name), name, pins)
+    found = {}
+    problems = prechecks(spec, cfg, trial, os.path.join(cfg["fixtures_root"], name), name, pins, found)
     if problems:
         summary.update(status="precheck_failed", prechecks=problems)
         common.write_json(os.path.join(trial, "trial.json"), summary)
         return summary
     summary["prechecks"] = []
-    log(f"{trial_id}: aos starts ({arm}, {name}, fault {fault})")
-    summary["aos"] = run_aos(cfg, trial, fault, trial_id)
+    summary.update(found)
+    log(f"{trial_id}: aos starts ({arm}, {name}, fault {fault}, context window {found['context_window']})")
+    summary["aos"] = run_aos(cfg, trial, fault, trial_id, found["context_window"])
     log(f"{trial_id}: aos exited {summary['aos']['exit_code']} after {summary['aos']['wall_s']} s")
     if not started(trial):
         # ch16-smoke-1: aos failed before any run (exit 1 in 3 ms, empty state/), and the gate then judged the
@@ -379,6 +438,7 @@ def run_trial(cfg: dict, arm: str, name: str, repeat: int, seed: int, trial_id: 
                                                    f"after {summary['aos']['wall_s']} s); see {trial}/run.log")
         common.write_json(os.path.join(trial, "trial.json"), summary)
         return summary
+    summary["compaction"] = compaction_record(trial)
     summary["gate"] = run_gate(cfg, name, trial, arm, scores)
     summary["profile"] = run_profile(cfg, trial)
     try:
@@ -389,6 +449,12 @@ def run_trial(cfg: dict, arm: str, name: str, repeat: int, seed: int, trial_id: 
     summary["status"] = "done" if summary["gate"]["status"] in ("pass", "fail") else "infra_error"
     if summary["profile"]["status"] != "ok" and "no kernel log" in summary["profile"].get("error", ""):
         summary.update(status="infra_error", error="aos-profile found no kernel log")
+    elif not summary["compaction"]["ok"]:
+        # ch16-smoke-2: the window was unknown and AOS compacted by characters. The tree is still judged, but the
+        # trial does not count, and the schedule stops.
+        summary.update(status="infra_error", error="run.started shows no context window or a default compaction: "
+                       f"context_window {summary['compaction']['context_window']!r}, "
+                       f"compaction_source {summary['compaction']['compaction_source']!r}")
     common.write_json(os.path.join(trial, "trial.json"), summary)
     return summary
 

@@ -23,7 +23,7 @@ import os
 import stat
 
 FIXTURE_NAMES = ("fleet", "fleet-dev")
-FAULT_SPAWNS = 3  # F's fault picks the Nth worker spawn, N in 1..3: both F arms spawn at least the 3 natural groups
+FAULT_SPAWNS = 3  # F's fault picks the Nth worker to write, N in 1..3: fleet has at least 3 natural groups
 
 DEFAULTS = {
     "goroot": "{scratch}/go/go1.26.3",
@@ -140,8 +140,30 @@ def trial_seed(master: int, arm: str, repeat: int) -> int:
     return int(digest[:16], 16)
 
 
+def strata_root(base_url: str) -> str:
+    """The server's root: base_url without its /v1 (Strata's /props is at the root)."""
+    base = base_url.rstrip("/")
+    return base[: -len("/v1")] if base.endswith("/v1") else base
+
+
+# Where a llama.cpp-style /props answer gives the context window, in tokens: the per-slot n_ctx first.
+WINDOW_KEYS = (("default_generation_settings", "n_ctx"), ("n_ctx",))
+
+
+def context_window(props) -> tuple:
+    """(window, key) from Strata's /props answer; (0, "") if no key holds a positive integer."""
+    for path in WINDOW_KEYS:
+        value = props
+        for part in path:
+            value = value.get(part) if isinstance(value, dict) else None
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value, ".".join(path)
+    return 0, ""
+
+
 def fault_for(arm: str, seed: int) -> str:
-    """S: its one agent, killed at its first step after a write. F: the Nth worker spawn, N drawn by the seed."""
+    """S: its one agent, killed at its first step after a write. F: the Nth worker to write a file (in the order of
+    first writes), killed at its first step after that write; N drawn by the seed."""
     if arm == "S":
         return "kill_after_write:1"
     return f"kill_after_write:{1 + seed % FAULT_SPAWNS}"

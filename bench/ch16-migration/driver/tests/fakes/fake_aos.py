@@ -21,7 +21,8 @@ with open(os.path.join(trial, "fake-aos.json"), "w") as f:
     json.dump({"argv": [a for a in args], "has_key": bool(env.get("AOS_LLM_API_KEY")),
                "key_file_in_env": "AOS_LLM_KEY_FILE" in env, "slots": env.get("AOS_LLM_SLOTS"),
                "fault": env.get("AOS_FAULT"), "xdg": env.get("XDG_CONFIG_HOME"), "toolchain": env.get("GOTOOLCHAIN"),
-               "path": env.get("PATH"), "tmpdir": env.get("TMPDIR"), "cwd": os.getcwd()}, f)
+               "path": env.get("PATH"), "tmpdir": env.get("TMPDIR"), "cwd": os.getcwd(),
+               "context_window": env.get("AOS_LLM_CONTEXT_WINDOW"), "compact_ratio": env.get("AOS_COMPACT_RATIO")}, f)
 
 kernel, arts = os.path.join(state, "kernel"), os.path.join(state, "artifacts")
 os.makedirs(kernel, exist_ok=True)
@@ -55,6 +56,11 @@ def sha(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
+# run.started as aos records it: the window from AOS_LLM_CONTEXT_WINDOW, else "unknown" and the default compaction.
+window = env.get("AOS_LLM_CONTEXT_WINDOW", "")
+event("pid-000001", "run.started", {"context_window": window or "unknown",
+                                    "compaction_source": "configured" if window else "default",
+                                    "compact_max_chars": "8000" if not window else "0"})
 killed = {"code": 137, "reason": "killed: by fault injection", "retryable": True}
 if spec["entry_agent"] == "migrator":
     ws = os.path.join(trial, "workspace")

@@ -13,7 +13,7 @@ table{border-collapse:collapse;margin:.6em 0}td,th{border-bottom:1px solid #ddd;
 <h2>Workflows (<code>make_workflow.py</code>)</h2>
 <table>
 <tr><th></th><th>S</th><th>F3 / F1</th></tr>
-<tr><td>Agents</td><td>migrator: 150 steps, restart <code>{max: 1}</code></td><td>supervisor 30 steps; worker 50 steps; <code>max_parallel</code> 3 or 1</td></tr>
+<tr><td>Agents</td><td>migrator: 150 steps, restart <code>{max: 1}</code></td><td>supervisor 50 steps (30 until ch16-smoke-2); worker 50 steps; <code>max_parallel</code> 3 or 1</td></tr>
 <tr><td>Writes</td><td>the allowed packages of <code>T/workspace</code></td><td>The supervisor writes nothing itself. It may grant the allowed packages of <code>T/tree</code>, and each worker writes only its assignment in its own copy.</td></tr>
 <tr><td>Shared</td><td colspan=2>
 <ul>
@@ -24,7 +24,7 @@ table{border-collapse:collapse;margin:.6em 0}td,th{border-bottom:1px solid #ddd;
 </ul></td></tr>
 <tr><td>F only</td><td></td><td>
 <ul>
-<li><code>T/graph/deps.json</code> (design §3.3: the supervisor reads the graph);</li>
+<li><code>T/graph/graph.json</code>, the start tree's package graph, which every arm's agents read (<code>deps.json</code> until ch16-smoke-2; see the second addendum);</li>
 <li>integrate builds with <code>go build ./...</code>;</li>
 <li>verify runs the check.</li>
 </ul>
@@ -55,7 +55,7 @@ F3 and F1 differ only in k; a test checks this.</td></tr>
 <h2>A trial (<code>driver.py trial</code>)</h2>
 <ol>
 <li><b>Fresh trial directory T.</b> An existing one is refused. The fixture's tree hash is checked against <code>fixtures.json</code>. The fixture is copied to <code>T/workspace</code> (S) or <code>T/tree</code> (F), and the copy is checked again. Symlinks and special files are refused.</li>
-<li><b>Dependency graph.</b> <code>go list -deps -json ./...</code> runs in <code>T/private/graph-src</code>, which is never granted. The private path, and its realpath, are replaced by the tree's path.</li>
+<li><b>Package graph.</b> <code>ch16gate graph</code> runs on <code>T/private/graph-src</code>, which is never granted, and writes relative paths only. (Before ch16-smoke-2's fixes: raw <code>go list -deps -json ./...</code> with the private path replaced.)</li>
 <li><b>Agents' files.</b> <code>T/goconfig</code> is a copy of <code>&lt;S&gt;/go/config</code>, the agents' <code>XDG_CONFIG_HOME</code>, so no agent writes to the shared one. <code>T/bin/ch16gate</code> is a read-only copy of the gate.</li>
 <li><b>Pre-checks.</b> Each runs, and any problem fails the trial before aos starts (<code>precheck_failed</code>, exit 3):
 <ul>
@@ -289,4 +289,53 @@ Terminal-Bench did not use aos's sandbox (<code>unconfined_run</code> inside the
 <li><code>systemd_scope</code> is refused, and the example config no longer names it.</li>
 </ul>
 <p>Python: 58 tests, all pass.</p>
+
+<h2>Addendum 2 (after ch16-smoke-2)</h2>
+<p>Book read the three smoke-2 traces (3adba84). S passed the gate; F3 and F1 failed on the search. One root cause and four F-arm problems were found, and all five are fixed here, with the small one.</p>
+<h3>1. The context window was unknown, so AOS compacted by characters</h3>
+<p>run.started recorded <code>context_window</code> "unknown" and <code>compaction_source</code> "default" (8,000 characters, keep 12). The runs compacted 73 times (S), 30 (F1) and 13 (F3), at prompts of about 4–9k tokens. S re-read the same files for 104 steps before its first edit. F's supervisors forgot what they had read and invented packages.</p>
+<ul>
+<li>A new per-trial pre-check reads Strata's <code>/props</code>: <code>default_generation_settings.n_ctx</code> (the per-slot window), else a top-level <code>n_ctx</code>. If neither holds a positive integer, the trial is <code>precheck_failed</code>.</li>
+<li>aos gets <code>AOS_LLM_CONTEXT_WINDOW</code>, so 75edc7d's real-token trigger applies at the default ratio, 0.8, as in Ch 15's Run 2. <code>AOS_COMPACT_RATIO</code> is not passed.</li>
+<li>trial.json records the window and the key it came from. Under <code>compaction</code>, it records what run.started shows. A run whose run.started has no numeric window, or a default compaction, is <code>infra_error</code>: the gate still judges it, but it does not count and the schedule stops.</li>
+<li>The pre-flight's Strata step logs the window and its key, and fails without one.</li>
+</ul>
+<h3>2. The dependency graph is now a compact module graph</h3>
+<p><code>ch16gate graph</code> runs <code>go list -json ./...</code> and the gate's own AST search on the private copy of the start tree. It writes one line per module package:</p>
+<ul>
+<li>its directory;</li>
+<li>the module packages it imports;</li>
+<li>allowed, forbidden or outside (per CONTRACT.json);</li>
+<li>its deprecated call sites in non-test and in test files.</li>
+</ul>
+<p>Size: fleet 1,699 bytes, fleet-dev 1,451. The allowed packages' counts add up to the check's own search, and a Go test holds that for both fixtures. Every arm's agents get it read-only and are told of it in the shared task text, so S may read it too. The driver refuses a graph over 8 KB, or one that names the private copy.</p>
+<h3>3. F's supervisor prompt states how its tools behave</h3>
+<p>F3's supervisor spawned two workers, looked for patches with <code>list_artifacts</code> twice, found none, and exited. That cancelled its live worker (130), and the killed worker was never retried. The shared F prompt now states five facts about the tools:</p>
+<ul>
+<li>a patch exists only once its worker has exited;</li>
+<li><code>await_agents</code> is how to wait for workers;</li>
+<li>exiting cancels any running worker;</li>
+<li>a killed worker's assignment stays open for a new attempt;</li>
+<li>the supervisor is done when every worker has ended, verify passes, and the search shows no allowed package still using the deprecated API.</li>
+</ul>
+<p>F3 and F1 still differ only in k; a test holds it.</p>
+<h3>4. The supervisor's step limit</h3>
+<p>The supervisor's <code>max_steps</code> goes from 30 to 50. The pooled 150 binds every arm alike.</p>
+<p>F1's 31 model calls against 30 steps come from how a step is counted, not from an off-by-one. The runtime's loop runs while <code>Usage.Steps - StepBase &lt; max_steps</code>, so it allows exactly <code>max_steps</code> steps. A step can make more than one model call:</p>
+<ul>
+<li>a JSON repair call after a malformed reply (agentflow's resolveReply ladder);</li>
+<li>a backend retry after an endpoint error;</li>
+<li>the one resend after a forced compaction.</li>
+</ul>
+<p>The supervisor's ledger should show one of these: a call with source <code>repair</code>, or a <code>backend.retry</code> event.</p>
+<h3>5. F's fault fires on the Nth worker that writes</h3>
+<p>F1's fault was armed on spawn #1, a worker that wrote nothing, so it never fired. <code>kill_after_write:N</code> now counts the target's fresh spawns in the order of their first writes, and kills the Nth at its first step after that write. A worker that never writes is never counted.</p>
+<ul>
+<li><code>fault.injected</code> records <code>spawn</code> (the process's place in spawn order) and <code>writer</code> (N). recovery.py copies both into the trial's recovery result.</li>
+<li>S is unchanged in effect: with one spawn, the two rules are the same.</li>
+<li>The test: a first worker that writes nothing and a second that writes. The fault fires on the second (spawn 2, writer 1). Its assignment is retried and integrated once.</li>
+</ul>
+<h3>Small: wall_s</h3>
+<p>trial.json's <code>profile.wall_s</code> was null in all three smokes, because the driver read a top-level <code>wall_s</code>. It now reads the profile's <code>round.wall_s</code>, and the fake profiler has the real shape.</p>
+<p><b>Tests.</b> Python: 64, all pass. Go, on the Mac: <code>cmd/ch16gate</code>, <code>internal/agentflow</code> (the Ch16 workflow tests included) and <code>cmd/aos</code> all pass. The workflow testdata is re-rendered. With these changes, all three smokes rerun, after the pre-flight and the GPU check.</p>
 </body></html>

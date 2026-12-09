@@ -37,13 +37,15 @@ func main() {
 		mechanical(os.Args[2:])
 	case "visible":
 		visible(os.Args[2:])
+	case "graph":
+		graph(os.Args[2:])
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: ch16gate check|selfcheck|mechanical|visible [flags]")
+	fmt.Fprintln(os.Stderr, "usage: ch16gate check|selfcheck|mechanical|visible|graph [flags]")
 	os.Exit(2)
 }
 
@@ -159,5 +161,29 @@ func visible(args []string) {
 	}
 	if r.Status != "pass" {
 		os.Exit(1)
+	}
+}
+
+// graph writes the module's package graph (graph.go) for the agents: the
+// driver runs it on a private copy of the start tree before a run.
+func graph(args []string) {
+	fs := flag.NewFlagSet("graph", flag.ExitOnError)
+	tree := fs.String("tree", ".", "the tree")
+	goBin := fs.String("go", "go", "the go command")
+	out := fs.String("out", "", "the graph file (required)")
+	_ = fs.Parse(args)
+	if *out == "" {
+		usage()
+	}
+	g, err := BuildGraph(*tree, *goBin)
+	if err != nil {
+		fail(err)
+	}
+	data, err := g.Encode()
+	if err != nil {
+		fail(err)
+	}
+	if err := os.WriteFile(*out, data, 0o644); err != nil {
+		fail(err)
 	}
 }

@@ -48,8 +48,8 @@ esac
 class Strata:
     """A fake Strata on 127.0.0.1: /v1/models, /props and /v1/chat/completions, each wanting the test key."""
 
-    def __init__(self, timings: bool = True, status: int = 200):
-        self.timings, self.status, self.requests = timings, status, []
+    def __init__(self, timings: bool = True, status: int = 200, n_ctx: int | None = 32768):
+        self.timings, self.status, self.requests, self.n_ctx = timings, status, [], n_ctx
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -77,7 +77,10 @@ class Strata:
                 if self.path == "/v1/models":
                     self._answer({"data": [{"id": "m"}]})
                 elif self.path == "/props":
-                    self._answer({"total_slots": 1})
+                    props = {"total_slots": 1}
+                    if outer.n_ctx is not None:
+                        props["default_generation_settings"] = {"n_ctx": outer.n_ctx}
+                    self._answer(props)
                 else:
                     self.send_response(404)
                     self.end_headers()

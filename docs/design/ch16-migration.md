@@ -368,7 +368,9 @@ Why k = 3:
 
 One controlled failure per F trial:
 - The engine kills one worker after it has written files and before it exits (G9:
-  `AOS_FAULT=kill_after_write:N`, the Nth worker by spawn order, N chosen by seed; see §4.4).
+  `AOS_FAULT=kill_after_write:N`, the Nth worker to write a file, N chosen by seed; see §4.4. Until
+  ch16-smoke-2 it was the Nth worker by spawn order, and F1's fault, armed on a first worker that wrote
+  nothing, never fired).
 - Expected outcome: the assignment is retried on a fresh copy, the dead worker's files never reach the
   integrated tree, and no patch is applied twice.
 - A silent continuation, or a duplicate application, is a failure of the trial's recovery check. This is
@@ -607,11 +609,14 @@ unknown args, and the contract refuses `integrate` and `verify`.
 - **Arming.** `aos run` reads `AOS_FAULT=kill_after_write:N` into `Engine.Fault`. A run of a workflow without
   `allow_faults: true` refuses it before anything is spawned. The target is the workers' agent if the
   workflow has workers (F), otherwise the entry agent (S). The fault is armed on the Nth fresh spawn of the
-  target. Restart successors are not spawns and are never the target, and the fault fires once per run.
+  target to write a file, counted in the order of first writes (after ch16-smoke-2; before, the Nth spawn,
+  writer or not). Restart successors are not spawns and are never the target, and the fault fires once per run.
+  For S, with one spawn, the two rules are the same.
 - **The kill.** A new runtime hook, `RunOptions.BeforeStep`, runs before each step and before the step takes
   from the pool. At the armed process's first step after a write (a `write_file` or `edit_file` result, or a
   `run` whose result lists changed files), the engine:
-  - records `fault.injected{fault, agent_id, spawn, step}` on that process and traces it;
+  - records `fault.injected{fault, agent_id, spawn, writer, step}` on that process and traces it (spawn: its
+    place in spawn order; writer: its place among writers, N);
   - ends the process as a kill would. It writes no further checkpoint and exits with code 137, reason
     "killed: by fault injection (…)", retryable, naming the checkpoint of the step that wrote.
 - **F recovery.** A killed worker leaves no patch: its copy holds whatever the kill interrupted. Its leases end

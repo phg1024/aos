@@ -99,17 +99,12 @@ def step_selfcheck(cfg: dict, name: str, workdir: str) -> tuple:
     return p.returncode == 0, f"report {report}" if p.returncode == 0 else _tail(p.stdout + p.stderr)
 
 
-def _root(base_url: str) -> str:
-    base = base_url.rstrip("/")
-    return base[: -len("/v1")] if base.endswith("/v1") else base
-
-
 def step_strata(cfg: dict, timeout: float = 120.0) -> tuple:
     key = common.read_key(cfg)
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     key = None
     try:
-        with urllib.request.urlopen(urllib.request.Request(_root(cfg["base_url"]) + "/props", headers=headers),
+        with urllib.request.urlopen(urllib.request.Request(common.strata_root(cfg["base_url"]) + "/props", headers=headers),
                                     timeout=timeout) as resp:
             props = json.loads(resp.read())
         body = json.dumps({"model": cfg["model"], "messages": [{"role": "user", "content": "Reply with the word ok."}],
@@ -122,8 +117,11 @@ def step_strata(cfg: dict, timeout: float = 120.0) -> tuple:
     except (urllib.error.URLError, OSError, ValueError) as e:
         return False, f"{type(e).__name__}"
     timings = reply.get("timings") if isinstance(reply, dict) else None
-    ok = isinstance(props, dict) and isinstance(timings, dict) and bool(timings)
-    return ok, f"props keys {len(props) if isinstance(props, dict) else 0}; timings {sorted(timings) if isinstance(timings, dict) else None}"
+    window, key = common.context_window(props)
+    ok = isinstance(props, dict) and isinstance(timings, dict) and bool(timings) and window > 0
+    return ok, (f"context window {window or 'not found'}" + (f" ({key})" if key else "") +
+                f"; props keys {len(props) if isinstance(props, dict) else 0};"
+                f" timings {sorted(timings) if isinstance(timings, dict) else None}")
 
 
 def steps(cfg: dict, workdir: str) -> list:

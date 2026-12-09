@@ -107,19 +107,31 @@ class Prechecks(unittest.TestCase):
         got = problems_of(self.run_checks(cfg=dict(self.cfg, disk_min_gb=10**9)), "disk")
         self.assertTrue(got and "GB free" in got[0], got)
 
+    def test_a_graph_naming_the_private_copy_is_refused(self):
+        script = os.path.join(self.node.root, "gate-leaky.sh")
+        with open(script, "w") as f:
+            f.write('#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -tree) t=$2;; -out) o=$2;; esac; shift; done\n'
+                    'printf \'{"dir": "%s"}\' "$t" > "$o"\n')
+        os.chmod(script, 0o755)
+        with self.assertRaises(RuntimeError):
+            driver.prepare(dict(self.cfg, gate_bin=script), "S", "fleet-dev",
+                           os.path.join(self.cfg["trials_dir"], "leaky"), self.pins)
+
     def test_every_check_runs(self):
         cfg = dict(self.cfg, base_url="http://127.0.0.1:9/v1", disk_min_gb=10**9)
         checks = {p["check"] for p in self.run_checks(cfg=cfg, pins={})}
-        self.assertEqual(checks, {"strata", "fixture", "disk"})
+        self.assertEqual(checks, {"strata", "context_window", "fixture", "disk"})
 
     def test_prepare(self):
         t = self.trial
         self.assertEqual(common.tree_hash(os.path.join(t, "tree")), self.pins["fleet-dev"])
-        for sub in ("workers", "graph/deps.json", "goconfig/go/telemetry/mode", "bin/ch16gate", "workflow.json"):
+        for sub in ("workers", "graph/graph.json", "goconfig/go/telemetry/mode", "bin/ch16gate", "workflow.json"):
             self.assertTrue(os.path.exists(os.path.join(t, sub)), sub)
-        with open(os.path.join(t, "graph", "deps.json")) as f:
-            graph = json.loads(f.readline())
-        self.assertEqual(graph["Dir"], os.path.join(t, "tree", "a"))  # the private copy's path is not shown
+        with open(os.path.join(t, "graph", "graph.json")) as f:
+            graph = json.load(f)
+        with open(os.path.join(self.fixture, "CONTRACT.json")) as f:
+            self.assertEqual([p["dir"] for p in graph["packages"]], json.load(f)["allowed"])
+        self.assertNotIn("deps.json", os.listdir(os.path.join(t, "graph")))
         with self.assertRaises(FileExistsError):
             driver.prepare(self.cfg, "F3", "fleet-dev", t, self.pins)
         with self.assertRaises(common.TreeError):
@@ -148,6 +160,11 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(summary["gate"]["failed"], ["hidden_tests"])
         self.assertEqual(summary["recovery"]["status"], "pass", summary["recovery"])
         self.assertEqual(summary["profile"]["model_slot"]["calls"], 9)
+        self.assertEqual(summary["profile"]["wall_s"], 12.5)  # the profile's round.wall_s (null in ch16-smoke-2)
+        self.assertEqual((summary["context_window"], summary["context_window_key"]),
+                         (32768, "default_generation_settings.n_ctx"))
+        self.assertEqual((summary["compaction"]["context_window"], summary["compaction"]["compaction_source"],
+                          summary["compaction"]["ok"]), ("32768", "configured", True))
         with open(os.path.join(trial, "trial.json")) as f:
             self.assertEqual(json.load(f), json.loads(json.dumps(summary)))
         # Quality and hidden numbers are in the scores dir only.
@@ -166,6 +183,7 @@ class EndToEnd(unittest.TestCase):
         self.assertFalse(seen["key_file_in_env"])
         self.assertEqual((seen["slots"], seen["fault"], seen["toolchain"]), ("1", summary["fault"], "local"))
         self.assertEqual(seen["xdg"], os.path.join(trial, "goconfig"))
+        self.assertEqual((seen["context_window"], seen["compact_ratio"]), ("32768", None))
         self.assertTrue(seen["path"].startswith(self.cfg["goroot"] + "/bin:"))
         self.assertIn("--strict-time-budget", seen["argv"])
         self.assertEqual(seen["argv"][seen["argv"].index("--time-budget") + 1], "3600s")
@@ -240,6 +258,26 @@ class EndToEnd(unittest.TestCase):
         driver.run_trial(self.cfg, "S", "fleet-dev", 1, 1, "same")
         with self.assertRaises(common.TreeError):
             driver.run_trial(self.cfg, "S", "fleet-dev", 1, 1, "same")
+
+    def test_no_context_window_stops_before_aos(self):
+        with helpers.Strata(n_ctx=None) as plain:
+            summary = driver.run_trial(dict(self.cfg, base_url=plain.url), "S", "fleet-dev", 1, 1, "nowindow")
+        self.assertEqual(summary["status"], "precheck_failed")
+        self.assertEqual([p["check"] for p in summary["prechecks"]], ["context_window"])
+        self.assertFalse(os.path.exists(os.path.join(summary["paths"]["trial"], "fake-aos.json")))
+
+    def test_a_default_compaction_is_an_infra_error(self):
+        """ch16-smoke-2: run.started showed context_window "unknown" and compaction_source "default". An aos that
+        ignores the window is judged but does not count."""
+        script = os.path.join(self.node.root, "aos-nowindow.sh")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\nunset AOS_LLM_CONTEXT_WINDOW\nexec " + os.path.join(helpers.FAKES, "fake_aos.py") + ' "$@"\n')
+        os.chmod(script, 0o755)
+        summary = driver.run_trial(dict(self.cfg, aos_bin=script), "S", "fleet-dev", 1, 1, "unknownwindow")
+        self.assertEqual(summary["status"], "infra_error")
+        self.assertEqual((summary["compaction"]["context_window"], summary["compaction"]["ok"]), ("unknown", False))
+        self.assertIn("compaction_source 'default'", summary["error"])
+        self.assertIn("gate", summary)
 
     def test_precheck_failure_stops_before_aos(self):
         cfg = dict(self.cfg, disk_min_gb=10**9)

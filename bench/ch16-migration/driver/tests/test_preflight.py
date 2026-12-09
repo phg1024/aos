@@ -4,6 +4,7 @@ import shutil
 import unittest
 from unittest import mock
 
+import common
 import helpers
 import preflight
 
@@ -37,6 +38,7 @@ class Preflight(unittest.TestCase):
         self.assertEqual([s["step"] for s in steps], ["telemetry_off", "telemetry_is_off", "sandbox_tests",
                                                       "selfcheck_fleet", "selfcheck_fleet-dev", "strata_timings"])
         self.assertTrue(all(s["ok"] for s in steps))
+        self.assertTrue(steps[-1]["detail"].startswith("context window 32768 (default_generation_settings.n_ctx)"))
         with open(os.path.join(self.cfg["go_config"], "go", "telemetry", "mode")) as f:
             self.assertEqual(f.read(), "off")
         self.assertIn(("GET", "/props"), self.strata.requests)
@@ -79,9 +81,23 @@ class Preflight(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("timings None", detail)
 
+    def test_no_context_window_fails(self):
+        with helpers.Strata(n_ctx=None) as plain:
+            ok, detail = preflight.step_strata(dict(self.cfg, base_url=plain.url))
+        self.assertFalse(ok)
+        self.assertIn("context window not found", detail)
+
     def test_root_url(self):
-        self.assertEqual(preflight._root("http://192.0.2.1:8080/v1/"), "http://192.0.2.1:8080")
-        self.assertEqual(preflight._root("http://192.0.2.1:8080"), "http://192.0.2.1:8080")
+        self.assertEqual(common.strata_root("http://192.0.2.1:8080/v1/"), "http://192.0.2.1:8080")
+        self.assertEqual(common.strata_root("http://192.0.2.1:8080"), "http://192.0.2.1:8080")
+
+    def test_context_window_keys(self):
+        self.assertEqual(common.context_window({"default_generation_settings": {"n_ctx": 65536}, "n_ctx": 1}),
+                         (65536, "default_generation_settings.n_ctx"))
+        self.assertEqual(common.context_window({"n_ctx": 8192}), (8192, "n_ctx"))
+        for bad in (None, [], {}, {"n_ctx": 0}, {"n_ctx": "8192"}, {"n_ctx": True},
+                    {"default_generation_settings": {"n_ctx": -1}}):
+            self.assertEqual(common.context_window(bad), (0, ""), bad)
 
 
 if __name__ == "__main__":

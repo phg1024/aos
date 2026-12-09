@@ -4,8 +4,9 @@ It reads only the kernel's durable record (state/kernel/events.json, processes.j
 (state/artifacts/index.json and payloads), never hidden/ or the scores, and scores the trial's recovery separately
 from the gate:
 
-- fault_fired: a fault.injected event exists. A trial whose fault never fired (an F run with fewer worker spawns
-  than N) is "not_exercised", not a failure.
+- fault_fired: a fault.injected event exists. A trial whose fault never fired (an F run in which fewer than N
+  workers wrote a file) is "not_exercised", not a failure. spawn and writer say which worker it hit: its place in
+  spawn order and among the workers that wrote (N).
 - killed_seen: the event's process exited 137, killed.
 - S: resumed. The killed migrator has a successor (superseded_by): its restart policy resumed it from its last
   checkpoint, so the files it wrote before the kill stand (Book's decision); there are no dead files to look for.
@@ -105,7 +106,8 @@ def check(state: str, start: str, final: str, arm: str) -> dict:
     event = fired[0]
     pid = event.get("process_id", "")
     data = event.get("data") or {}
-    r.update(killed_pid=pid, agent_id=data.get("agent_id", ""), spawn=data.get("spawn", ""), step=data.get("step", ""))
+    r.update(killed_pid=pid, agent_id=data.get("agent_id", ""), spawn=data.get("spawn", ""),
+             writer=data.get("writer", ""), step=data.get("step", ""))
     proc = processes.get(pid, {})
     exit_status = proc.get("exit_status") or {}
     r["killed_seen"] = exit_status.get("code") == 137 and str(exit_status.get("reason", "")).startswith("killed")

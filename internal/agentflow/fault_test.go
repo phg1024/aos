@@ -91,7 +91,7 @@ func TestFaultKillsAWorkerAfterItsWrite(t *testing.T) {
 		t.Fatalf("killed worker exit %+v", dead.ExitStatus)
 	}
 	injected := events(t, h.k, agentflow.FaultInjectedEvent)
-	if len(injected) != 1 || injected[0].ProcessID != workers[0] || injected[0].Data["step"] != "2" {
+	if len(injected) != 1 || injected[0].ProcessID != workers[0] || injected[0].Data["step"] != "2" || injected[0].Data["spawn"] != "1" || injected[0].Data["writer"] != "1" {
 		t.Fatalf("injected %+v", injected)
 	}
 	if ps := h.patches(t); len(ps) != 1 || ps["A#2"] == "" {
@@ -106,6 +106,64 @@ func TestFaultKillsAWorkerAfterItsWrite(t *testing.T) {
 	started := events(t, h.k, agentflow.RunStartedEvent)
 	if len(started) != 1 || started[0].Data["fault"] != "kill_after_write:1" || started[0].Data["fault_target"] != "worker" {
 		t.Fatalf("run.started %+v", started)
+	}
+}
+
+// F, ch16-smoke-2: the first worker writes nothing and exits. The fault
+// counts writers, not spawns, so kill_after_write:1 passes it by and fires
+// on the second worker, the first to write; the event names both counts.
+func TestFaultSkipsAWorkerThatNeverWrites(t *testing.T) {
+	var h *workerHarness
+	var mu sync.Mutex
+	order := map[string]int{}
+	h = newWorkerHarness(t, scriptFactory{
+		"supervisor": func(_ context.Context, _ kernel.Process, step int) (runtime.GenerateAction, error) {
+			switch step {
+			case 0:
+				return spawnWorker("a", "A", false), nil
+			case 1, 2:
+				return spawnWorker("b", "B", false), nil
+			case 3:
+				return asyncTool(agentflow.IntegrateTool, map[string]string{"patches": h.patches(t)["B#2"]}), nil
+			}
+			return asyncExit(0, "done"), nil
+		},
+		"worker": func(_ context.Context, p kernel.Process, step int) (runtime.GenerateAction, error) {
+			mu.Lock()
+			if _, ok := order[p.PID]; !ok {
+				order[p.PID] = len(order) + 1
+			}
+			first := order[p.PID] == 1
+			mu.Unlock()
+			if first || step > 0 {
+				return asyncExit(0, "done"), nil
+			}
+			ws := p.Metadata[agentflow.WorkspaceMetadata]
+			return asyncTool("write_file", map[string]string{"path": filepath.Join(ws, "b", "y.txt"), "content": "attempt " + p.Metadata[agentflow.AttemptMetadata] + "\n"}), nil
+		},
+	})
+	spec := h.spec(0)
+	spec.AllowFaults = true
+	h.engine.Fault = &agentflow.Fault{Kind: agentflow.FaultKillAfterWrite, N: 1}
+	summary := h.run(t, spec)
+	if summary.ExitStatus.Code != 0 {
+		t.Fatalf("exit %+v", summary.ExitStatus)
+	}
+	workers := h.children(t, summary.EntryPID)
+	if len(workers) != 3 {
+		t.Fatalf("workers %v", workers)
+	}
+	first, _ := h.k.Get(workers[0])
+	killed, _ := h.k.Get(workers[1])
+	if first.ExitStatus.Code != 0 || killed.ExitStatus.Code != 137 || !strings.Contains(killed.ExitStatus.Reason, "spawn #2, writer #1") {
+		t.Fatalf("first %+v killed %+v", first.ExitStatus, killed.ExitStatus)
+	}
+	injected := events(t, h.k, agentflow.FaultInjectedEvent)
+	if len(injected) != 1 || injected[0].ProcessID != workers[1] || injected[0].Data["spawn"] != "2" || injected[0].Data["writer"] != "1" {
+		t.Fatalf("injected %+v", injected)
+	}
+	if got := h.read(t, "b/y.txt"); got != "attempt 2\n" {
+		t.Fatalf("tree %q", got)
 	}
 }
 

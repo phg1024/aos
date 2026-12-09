@@ -29,7 +29,7 @@ Python stdlib only, like Ch 14's campaign. All commands run as `python3 -I -B <s
   `render` fills `__TRIAL__` and `__GOROOT__`. `testdata/` holds renders with fixed roots, which
   `internal/agentflow`'s `TestCh16*` load into aos's own spec and run with scripted agents.
 - `driver.py trial`: one trial. It makes a fresh trial dir, checks the fixture hash (`fixtures.json`, from
-  `driver.py pin`), builds the dependency graph from a private copy, runs the pre-checks, then aos, the gate, the
+  `driver.py pin`), builds the package graph (`ch16gate graph`, T/graph/graph.json) from a private copy, runs the pre-checks, then aos, the gate, the
   profiler and the recovery check (`recovery.py`).
 - `schedule.py make|run`: the seeded schedule (smoke, then counted k = 5 interleaved by repeat), the ledger, and
   the quiet windows (06:00–07:00 and 08:55–09:10 PT).

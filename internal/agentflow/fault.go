@@ -12,12 +12,18 @@ import (
 )
 
 // Fault injection (Ch 16 G9). One fault kind: kill_after_write:N kills the
-// Nth process of the target agent, by spawn order, at its first step after
-// it wrote a file, as a kill would: no further checkpoint, exit 137,
-// retryable from its last step's checkpoint. The target is the workers'
-// agent when the workflow has workers, else the entry agent. It fires
-// once a run; a successor recovered from the killed process is not the
-// target. A workflow takes a fault only if it allows faults.
+// Nth process of the target agent to write a file, counted in the order of
+// their first writes, at its first step after that write, as a kill would:
+// no further checkpoint, exit 137, retryable from its last step's
+// checkpoint. Only fresh spawns of the target count; a process that never
+// writes is never counted, so the fault cannot be spent on a worker that
+// had nothing to do (ch16-smoke-2: F1's first worker wrote nothing, and the
+// fault, then armed on spawn #1, never fired). The target is the workers'
+// agent when the workflow has workers, else the entry agent. It fires once
+// a run; a successor recovered from the killed process is not the target.
+// The fault.injected event records both counts: spawn, the killed
+// process's place in spawn order, and writer, its place among writers
+// (N). A workflow takes a fault only if it allows faults.
 
 // FaultEnv is the environment variable aos run reads a fault from.
 const FaultEnv = "AOS_FAULT"
@@ -66,35 +72,36 @@ func faultTarget(spec WorkflowSpec) string {
 	return spec.EntryAgent
 }
 
-// faultState is a run's armed fault: which spawn of the target it kills,
-// which process that is, whether it has written, and whether it fired.
+// faultState is a run's armed fault: the target's fresh spawns in order,
+// those that have written in the order of their first writes, the process
+// armed (the Nth writer), and whether it fired.
 type faultState struct {
 	fault  Fault
 	target string
 
 	mu      sync.Mutex
-	spawned int
-	armed   string
-	wrote   bool
+	spawns  map[string]int  // pid -> place in spawn order, from 1
+	writers map[string]bool // pids that have written
+	armed   string          // the Nth writer, killed at its next step
 	fired   bool
 }
 
-// spawned counts a fresh spawn of agentID and arms the fault on pid if it
-// is the Nth of the target.
+// spawn notes a fresh spawn of agentID, if it is the target.
 func (f *faultState) spawn(agentID, pid string) {
 	if f == nil || agentID != f.target {
 		return
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.spawned++
-	if f.spawned == f.fault.N {
-		f.armed = pid
+	if f.spawns == nil {
+		f.spawns = map[string]int{}
 	}
+	f.spawns[pid] = len(f.spawns) + 1
 }
 
-// toolResult notes a write by pid: a file tool's, or files a command
-// changed in the workspace.
+// toolResult notes a write by pid (a file tool's, or files a command
+// changed in the workspace) and arms the fault on pid if it is the Nth
+// spawn of the target to write.
 func (f *faultState) toolResult(pid string, result tools.Result) {
 	if f == nil {
 		return
@@ -105,8 +112,15 @@ func (f *faultState) toolResult(pid string, result tools.Result) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if wrote && pid == f.armed {
-		f.wrote = true
+	if _, target := f.spawns[pid]; !wrote || !target || f.writers[pid] {
+		return
+	}
+	if f.writers == nil {
+		f.writers = map[string]bool{}
+	}
+	f.writers[pid] = true
+	if len(f.writers) == f.fault.N {
+		f.armed = pid
 	}
 }
 
@@ -118,17 +132,18 @@ func (e *Engine) faultBeforeStep(agentID string) func(pid string, step int) erro
 	}
 	return func(pid string, step int) error {
 		f.mu.Lock()
-		fire := !f.fired && f.wrote && pid == f.armed
+		fire := !f.fired && f.armed != "" && pid == f.armed
 		if fire {
 			f.fired = true
 		}
+		spawn := f.spawns[pid]
 		f.mu.Unlock()
 		if !fire {
 			return nil
 		}
-		reason := fmt.Sprintf("by fault injection (%s, %s #%d, before step %d)", f.fault.String(), f.target, f.fault.N, step)
+		reason := fmt.Sprintf("by fault injection (%s, %s spawn #%d, writer #%d, before step %d)", f.fault.String(), f.target, spawn, f.fault.N, step)
 		event, _ := e.Kernel.RecordEvent(pid, FaultInjectedEvent, map[string]string{
-			"fault": f.fault.String(), "agent_id": agentID, "spawn": strconv.Itoa(f.fault.N), "step": strconv.Itoa(step),
+			"fault": f.fault.String(), "agent_id": agentID, "spawn": strconv.Itoa(spawn), "writer": strconv.Itoa(f.fault.N), "step": strconv.Itoa(step),
 		})
 		e.emitKernelTrace(agentID, pid, "fault", reason, event.ID)
 		return fmt.Errorf("%w: %s", runtime.ErrKilled, reason)

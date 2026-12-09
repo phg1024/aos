@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
-"""A fake ch16gate `check`: it records its arguments and writes a report and a public verdict of the real shapes."""
+"""A fake ch16gate: `check` records its arguments and writes a report and a public verdict of the real shapes;
+`graph` writes a package graph of the real shape for the tree it is given."""
 
 import json
 import os
 import sys
 
 args = sys.argv[1:]
+if args[0] == "graph":
+    opt = {args[i]: args[i + 1] for i in range(1, len(args), 2)}
+    assert os.path.isdir(opt["-tree"]) and os.path.exists(opt["-go"]), opt
+    with open(os.path.join(opt["-tree"], "CONTRACT.json")) as f:
+        allowed = json.load(f)["allowed"]
+    graph = {"module": "m", "rpc": "m/rpc", "deprecated": ["CallTimeout", "CallRetry"], "note": "fake",
+             "packages": [{"dir": d, "imports": ["rpc"], "contract": "allowed", "calls": 1, "test_calls": 0}
+                          for d in allowed]}
+    with open(opt["-out"], "w") as f:
+        json.dump(graph, f)
+    sys.exit(0)
 assert args[0] == "check", args
 opt = {args[i]: args[i + 1] for i in range(1, len(args), 2)}
 for flag in ("-start", "-hidden", "-tree", "-work", "-report", "-verdict", "-go"):

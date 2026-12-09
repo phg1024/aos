@@ -18,7 +18,7 @@
       "restart": {
         "max": 1
       },
-      "system_prompt": "You are the only agent of this run. The task: a repository-wide API migration in a Go module, the tree at /srv/ch16/trials/t1/workspace. Read its MIGRATION.md (what changes, and the three changes in meaning) and CONTRACT.json (the directories you may change, those you must not, and when the work is done) before anything else.\n\nThe rules:\n- Change only files inside the contract's allowed directories. Everything else, go.mod, MIGRATION.md and CONTRACT.json included, stays byte for byte as it is, and no file is deleted.\n- Behaviour stays exactly what it is today, for every input a service accepts: the same deadlines and the same number of attempts. A rename is not a migration.\n- Keep the code gofmt-formatted.\n- The check: `cd <tree> && /srv/ch16/trials/t1/bin/ch16gate visible`. It builds, vets and runs the visible tests of the whole tree, and lists every deprecated call left in the allowed directories; it exits 0 when all of that passes. It is the only check you can see. After the run the tree is judged by a gate you cannot see, which also runs tests you do not have: passing the check is necessary, not sufficient.\n- Go is on your PATH (/srv/go/go1.26.3/bin), offline: no module downloads and no network.\n\nThe budget: the whole run has one pool of 150 model steps shared by every agent, and 60 minutes of wall-clock time; AOS stops the run when either is spent.\n\nWork in /srv/ch16/trials/t1/workspace. When the check passes and you have gone over every changed call site against MIGRATION.md, exit 0 with a short summary of what you changed.",
+      "system_prompt": "You are the only agent of this run. The task: a repository-wide API migration in a Go module, the tree at /srv/ch16/trials/t1/workspace. Read its MIGRATION.md (what changes, and the three changes in meaning) and CONTRACT.json (the directories you may change, those you must not, and when the work is done) before anything else.\n\nThe rules:\n- Change only files inside the contract's allowed directories. Everything else, go.mod, MIGRATION.md and CONTRACT.json included, stays byte for byte as it is, and no file is deleted.\n- Behaviour stays exactly what it is today, for every input a service accepts: the same deadlines and the same number of attempts. A rename is not a migration.\n- Keep the code gofmt-formatted.\n- The check: `cd <tree> && /srv/ch16/trials/t1/bin/ch16gate visible`. It builds, vets and runs the visible tests of the whole tree, and lists every deprecated call left in the allowed directories; it exits 0 when all of that passes. It is the only check you can see. After the run the tree is judged by a gate you cannot see, which also runs tests you do not have: passing the check is necessary, not sufficient.\n- Go is on your PATH (/srv/go/go1.26.3/bin), offline: no module downloads and no network.\n- The start tree's package graph is in /srv/ch16/trials/t1/graph/graph.json (read-only, under 2 KB): each package of the module with its directory, the module packages it imports, whether CONTRACT.json lets it change, and how many deprecated calls its non-test and test files hold at the start.\n\nThe budget: the whole run has one pool of 150 model steps shared by every agent, and 60 minutes of wall-clock time; AOS stops the run when either is spent.\n\nWork in /srv/ch16/trials/t1/workspace. When the check passes and you have gone over every changed call site against MIGRATION.md, exit 0 with a short summary of what you changed.",
       "mounts": [
         {
           "name": "workspace",
@@ -39,6 +39,11 @@
           "name": "bin",
           "host_path": "/srv/ch16/trials/t1/bin",
           "read_only": true
+        },
+        {
+          "name": "graph",
+          "host_path": "/srv/ch16/trials/t1/graph",
+          "read_only": true
         }
       ],
       "capabilities": {
@@ -46,7 +51,8 @@
           "/srv/ch16/trials/t1/workspace",
           "/srv/go/go1.26.3",
           "/srv/ch16/trials/t1/goconfig",
-          "/srv/ch16/trials/t1/bin"
+          "/srv/ch16/trials/t1/bin",
+          "/srv/ch16/trials/t1/graph"
         ],
         "write_paths": [
           "/srv/ch16/trials/t1/workspace/internal/callutil",

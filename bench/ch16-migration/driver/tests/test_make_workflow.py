@@ -28,6 +28,10 @@ class Templates(unittest.TestCase):
                 self.assertIn("150 model steps", agent["system_prompt"])
                 self.assertIn("60 minutes", agent["system_prompt"])
                 self.assertIn(mw.CHECK, agent["system_prompt"])
+                # Every agent of every arm is told of the package graph and can read it.
+                self.assertIn(f"{mw.GRAPH}/graph.json", agent["system_prompt"])
+                self.assertIn(mw.mount("graph", mw.GRAPH, True), agent["mounts"])
+                self.assertIn(mw.GRAPH, agent["capabilities"]["read_paths"])
 
     def test_s(self):
         spec = mw.template("S", os.path.join(FIXTURES, "fleet"))
@@ -45,7 +49,7 @@ class Templates(unittest.TestCase):
         f1 = mw.template("F1", os.path.join(FIXTURES, "fleet"))
         self.assertEqual((f3["max_parallel"], f1["max_parallel"]), (3, 1))
         sup, worker = f3["agents"]
-        self.assertEqual((sup["id"], sup["max_steps"], worker["id"], worker["max_steps"]), ("supervisor", 30, "worker", 50))
+        self.assertEqual((sup["id"], sup["max_steps"], worker["id"], worker["max_steps"]), ("supervisor", 50, "worker", 50))
         self.assertEqual(sup["capabilities"].get("write_paths"), None)
         self.assertEqual(sup["delegable"]["write_paths"], [f"{mw.TREE}/{p}" for p in allowed("fleet")])
         self.assertEqual(f3["workers"], {"agent": "worker", "copy_from": mw.TREE, "root": mw.WORKERS})
@@ -57,6 +61,19 @@ class Templates(unittest.TestCase):
         norm3 = json.dumps(f3).replace("ch16-migration-f3", "X").replace("arm F3", "arm F").replace("at most 3 at once", "K").replace(
             "At most 3 workers run", "R").replace('"max_parallel": 3', '"max_parallel": 1')
         self.assertEqual(norm, norm3)
+
+    def test_supervisor_is_told_how_its_tools_behave(self):
+        """ch16-smoke-2: F3's supervisor looked for patches with list_artifacts while its workers ran, decided there
+        were none, and exited, which cancelled the live worker. The prompt states the tools' facts."""
+        sup = mw.template("F3", os.path.join(FIXTURES, "fleet"))["agents"][0]["system_prompt"]
+        for fact in ("A worker's patch exists only once the worker has exited",
+                     "await_agents (pids; mode all, the default, or any) is how you wait for workers",
+                     "When you exit, every worker still running is cancelled",
+                     "A worker that ended without a patch (it failed, or was killed) leaves its assignment open",
+                     "You are done when every worker you spawned has ended, verify passes, and its search shows no "
+                     "allowed package still using the deprecated API"):
+            self.assertIn(fact, sup)
+        self.assertNotIn("deps.json", sup)
 
     def test_task_text_is_shared(self):
         s = mw.template("S", os.path.join(FIXTURES, "fleet"))["agents"][0]["system_prompt"]

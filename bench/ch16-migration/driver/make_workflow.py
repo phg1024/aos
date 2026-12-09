@@ -11,7 +11,7 @@ two placeholders, which render fills with absolute paths on the node.
                 T/workspace   S's tree, a copy of the fixture (writable in the allowed packages only)
                 T/tree        F's integrated tree, a copy of the fixture (written by integrate only)
                 T/workers     F's worker copies, made by the engine
-                T/graph       deps.json, `go list -deps -json ./...` of the start tree (F's supervisor)
+                T/graph       graph.json, the start tree's package graph (`ch16gate graph`; every arm reads it)
                 T/goconfig    a copy of the node's Go config directory (telemetry off), the agents' XDG_CONFIG_HOME
                 T/bin         ch16gate, the agents' `check` (its `visible` subcommand)
     __GOROOT__  the pinned Go toolchain, read-only
@@ -22,8 +22,10 @@ allowed (the driver arms one per trial with AOS_FAULT), and the same `check`. Th
 AOS_LLM_SLOTS=1 are the driver's, on aos's command line and environment.
 - **S** has one agent, migrator, with the pool as its own max_steps and a restart policy {max: 1}: the fault kills it
   once, after a write, and it resumes from its last checkpoint.
-- **F3 and F1** have supervisor (the entry agent, 30 steps), which plans assignments, spawns workers (50 steps
+- **F3 and F1** have supervisor (the entry agent, 50 steps), which plans assignments, spawns workers (50 steps
   each) asynchronously, integrates their patches and verifies; max_parallel is 3 or 1. Nothing else differs.
+  The supervisor's limit is a guard, not a fairness term: the pooled 150 binds every arm alike (Book, after
+  ch16-smoke-2, where 30 stopped F1's supervisor).
 
 No agent is granted anything outside T but the toolchain. The hidden tests, the scores, the aos clone and the key are
 never under T: the driver's pre-checks refuse a rendered workflow that grants any of them (driver.py).
@@ -52,7 +54,7 @@ CHECK = f"{BIN}/ch16gate visible"
 RUN_STEPS = 150
 WALL_SECONDS = 3600
 REASONING = {"mode": "budget", "budget_tokens": 2048}
-SUPERVISOR_STEPS = 30
+SUPERVISOR_STEPS = 50
 WORKER_STEPS = 50
 RUN_SECONDS = 600  # one run call (a build, the check)
 ARMS = {"S": 0, "F3": 3, "F1": 1}
@@ -68,6 +70,9 @@ def mount(name: str, path: str, read_only: bool = False) -> dict:
 
 TOOLCHAIN = [mount("goroot", GOROOT, True), mount("goconfig", GOCONFIG, True), mount("bin", BIN, True)]
 TOOLCHAIN_PATHS = [GOROOT, GOCONFIG, BIN]
+# What every agent of every arm reads besides its tree: the toolchain and the start tree's package graph.
+SHARED = [*TOOLCHAIN, mount("graph", GRAPH, True)]
+SHARED_PATHS = [*TOOLCHAIN_PATHS, GRAPH]
 
 
 def read_contract(fixture: str) -> dict:
@@ -93,6 +98,7 @@ The rules:
 - Keep the code gofmt-formatted.
 - The check: `cd <tree> && {CHECK}`. It builds, vets and runs the visible tests of the whole tree, and lists every deprecated call left in the allowed directories; it exits 0 when all of that passes. It is the only check you can see. After the run the tree is judged by a gate you cannot see, which also runs tests you do not have: passing the check is necessary, not sufficient.
 - Go is on your PATH ({GOROOT}/bin), offline: no module downloads and no network.
+- The start tree's package graph is in {GRAPH}/graph.json (read-only, under 2 KB): each package of the module with its directory, the module packages it imports, whether CONTRACT.json lets it change, and how many deprecated calls its non-test and test files hold at the start.
 
 The budget: the whole run has one pool of {RUN_STEPS} model steps shared by every agent, and {WALL_SECONDS // 60} minutes of wall-clock time; AOS stops the run when either is spent."""
 
@@ -115,9 +121,9 @@ Work in {WS}. When the check passes and you have gone over every changed call si
             "reasoning": REASONING,
             "restart": {"max": 1},
             "system_prompt": prompt,
-            "mounts": [mount("workspace", WS), *TOOLCHAIN],
+            "mounts": [mount("workspace", WS), *SHARED],
             "capabilities": {
-                "read_paths": [WS, *TOOLCHAIN_PATHS],
+                "read_paths": [WS, *SHARED_PATHS],
                 "write_paths": [f"{WS}/{p}" for p in allowed],
                 "tools": FILE_TOOLS,
                 "max_run_seconds": RUN_SECONDS,
@@ -129,13 +135,22 @@ Work in {WS}. When the check passes and you have gone over every changed call si
 def spec_f(allowed: list, k: int) -> dict:
     supervisor = f"""You are the supervisor of this run. {task(TREE)}
 
-You change no file yourself. Workers do, each in a private copy of the integrated tree {TREE}, and the engine merges what they change:
-1. Read MIGRATION.md, CONTRACT.json and the dependency graph {GRAPH}/deps.json (the start tree's `go list -deps -json ./...`: each package's ImportPath, Dir and Imports) to see which allowed packages call the deprecated helpers and which depend on which.
-2. Split the allowed directories into assignments: each a set of package directories, relative to the tree, with no directory in two assignments. Packages that must change together belong to one assignment.
-3. For each assignment call spawn_agent with agent_id=worker, async=true, assignment=<a short name>, write_paths=<its directories, comma-separated, relative to the tree>, and a goal that names the packages and what to watch for in them. At most {k} worker{"s" if k != 1 else ""} run at once. Wait for them with await_agents (any or all).
-4. A worker that exits on its own leaves a patch artifact; its result names it. Apply patches with integrate (patch artifact ids, in the order to apply them). A file applies only if the tree still holds what the worker started from; integrate builds after each patch and backs out one that conflicts or breaks the build. Then call verify, which runs the check on the integrated tree.
-5. On a conflict, a failed build, a failing check, or a worker that ended without a patch (it failed or was killed), spawn a new attempt for that assignment: it gets a fresh copy of the tree as it stands now. An assignment whose patch was accepted cannot be redone.
-6. When verify passes, exit 0 with a summary: the assignments, the patches applied, and the last verify result."""
+You change no file yourself. Workers do, each in a private copy of the integrated tree {TREE}, and the engine merges what they change.
+
+How your tools behave:
+- spawn_agent with async=true returns at once with the worker's pid. At most {k} worker{"s" if k != 1 else ""} run at once.
+- A worker's patch exists only once the worker has exited: its result then names the patch artifact. While a worker runs there is no patch of it to find, in list_artifacts or anywhere else.
+- await_agents (pids; mode all, the default, or any) is how you wait for workers: it returns when they have ended (all, or at least one), with each ended worker's exit code, reason, summary and result, and the pids still running.
+- When you exit, every worker still running is cancelled, and its work is lost.
+- A worker that ended without a patch (it failed, or was killed) leaves its assignment open: spawn a new attempt for it, which starts from a fresh copy of the integrated tree as it stands then. An assignment whose patch was accepted cannot be redone.
+- integrate applies patches (artifact ids, in the order to apply them). A file applies only if the tree still holds what the worker started from; integrate builds after each patch and backs out one that conflicts or breaks the build. verify runs the check on the integrated tree, its search included.
+
+The work:
+1. Read MIGRATION.md, CONTRACT.json and {GRAPH}/graph.json to see which allowed packages call the deprecated functions and which depend on which.
+2. Split the allowed packages into assignments: each a set of package directories, relative to the tree, with no directory in two assignments. Packages that must change together belong to one assignment.
+3. For each assignment call spawn_agent with agent_id=worker, async=true, assignment=<a short name>, write_paths=<its directories, comma-separated, relative to the tree>, and a goal that names the packages and what to watch for in them.
+4. Wait for your workers with await_agents, integrate their patches, and spawn a new attempt for any assignment left open by a conflict, a failed build, a failing check, or a worker that ended without a patch.
+5. You are done when every worker you spawned has ended, verify passes, and its search shows no allowed package still using the deprecated API. Then exit 0 with a summary: the assignments, the patches applied, and the last verify result."""
     worker = f"""You are a worker of this run. {task("your copy of it")}
 
 Your goal names the packages assigned to you, and the note after it gives your copy's path and the only directories you may write. Migrate every call site in them. Then run the check in your copy. Its search lists deprecated calls in every allowed directory, other workers' included: only those in your directories are yours. Build, vet and the tests must pass. Exit 0 with a short summary: the files you changed, and anything the supervisor should know (a package outside your assignment that needs a change, say). Exit 1 if you could not finish."""
@@ -159,10 +174,10 @@ Your goal names the packages assigned to you, and the note after it gives your c
                 "allowed_agents": ["worker"],
                 # The tree's mount is writable so the supervisor can grant its directories; its own capabilities
                 # write nothing there.
-                "mounts": [mount("tree", TREE), mount("graph", GRAPH, True), *TOOLCHAIN],
+                "mounts": [mount("tree", TREE), *SHARED],
                 "capabilities": {"read_paths": [TREE, GRAPH], "tools": SUPERVISOR_TOOLS},
                 "delegable": {
-                    "read_paths": [TREE, *TOOLCHAIN_PATHS],
+                    "read_paths": [TREE, *SHARED_PATHS],
                     "write_paths": tree_grants,
                     "tools": FILE_TOOLS,
                     "max_run_seconds": RUN_SECONDS,
@@ -173,8 +188,8 @@ Your goal names the packages assigned to you, and the note after it gives your c
                 "max_steps": WORKER_STEPS,
                 "reasoning": REASONING,
                 "system_prompt": worker,
-                "mounts": list(TOOLCHAIN),
-                "capabilities": {"read_paths": list(TOOLCHAIN_PATHS), "tools": FILE_TOOLS,
+                "mounts": list(SHARED),
+                "capabilities": {"read_paths": list(SHARED_PATHS), "tools": FILE_TOOLS,
                                  "max_run_seconds": RUN_SECONDS},
             },
         ],
