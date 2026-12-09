@@ -63,8 +63,12 @@ class Preflight(unittest.TestCase):
 
     def test_judge_test_output(self):
         good = ("--- PASS: TestRunCannotLeaveItsProcessGroup (0.0s)\n--- PASS: TestSocketFilterDecides (0.0s)\n"
-                "    --- PASS: TestSocketFilterDecides/case (0.0s)\n")
+                "    --- PASS: TestSocketFilterDecides/case (0.0s)\n--- PASS: TestDevIsNamedDevicesOnly (0.0s)\n"
+                "--- PASS: TestConfinedToolsWithNamedDevices (1.7s)\n")
         self.assertTrue(preflight.judge_test_output(good)[0])
+        for name in preflight.REQUIRED_TESTS:  # each Linux-only test is required
+            self.assertFalse(preflight.judge_test_output(good.replace(name, "TestOther"))[0], name)
+        self.assertIn("NamedDevices", preflight.TEST_PATTERN)
         self.assertFalse(preflight.judge_test_output("--- PASS: TestSocketFilterDecides (0.0s)\n")[0])  # not on Linux
         self.assertFalse(preflight.judge_test_output(good + "--- FAIL: TestSocketFilterHelper (0.0s)\n")[0])
         self.assertFalse(preflight.judge_test_output("ok  \taos/internal/tools\t0.1s [no tests to run]\n")[0])

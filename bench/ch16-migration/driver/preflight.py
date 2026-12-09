@@ -9,9 +9,9 @@ JSON line (default <trials_dir>/preflight.jsonl); the first failure stops it.
 1. telemetry_off       `go telemetry off`: writes the mode file in <S>/go/config. GOTELEMETRY in the environment is
                        only reported by go env, never read; the mode file is what turns telemetry off.
 2. telemetry_is_off    `go env GOTELEMETRY` prints off.
-3. sandbox_tests       `go test -count=1 -v -run 'RunCannotLeaveItsProcessGroup|SocketFilter' ./internal/tools/
-                       ./internal/sandbox/` in the aos clone: every matched test passes and none is skipped, and
-                       TestRunCannotLeaveItsProcessGroup (Linux only) is among them. No module download: GOPROXY=off.
+3. sandbox_tests       `go test -count=1 -v -run 'RunCannotLeaveItsProcessGroup|SocketFilter|NamedDevices'
+                       ./internal/tools/ ./internal/sandbox/` in the aos clone: every matched test passes and none is
+                       skipped, and the Linux-only REQUIRED_TESTS are among them. No module download: GOPROXY=off.
 4. selfcheck_fleet,    ch16gate selfcheck on each fixture with its hidden dir: the start tree fails only the
    selfcheck_fleet-dev search, the reference passes, the mechanical rewrite fails the hidden tests, the gate is
                        deterministic.
@@ -36,7 +36,10 @@ sys.path.insert(0, HERE)
 
 import common  # noqa: E402
 
-TEST_PATTERN = "RunCannotLeaveItsProcessGroup|SocketFilter"
+TEST_PATTERN = "RunCannotLeaveItsProcessGroup|SocketFilter|NamedDevices"
+# Linux-only tests that must be among those passed: a run cannot leave its process group, and a confined command
+# reaches only the named devices in /dev while the agents' tools still work.
+REQUIRED_TESTS = ("TestRunCannotLeaveItsProcessGroup", "TestDevIsNamedDevicesOnly", "TestConfinedToolsWithNamedDevices")
 TEST_PACKAGES = ("./internal/tools/", "./internal/sandbox/")
 
 
@@ -72,7 +75,7 @@ def judge_test_output(out: str) -> tuple:
     failed = re.findall(r"^\s*--- FAIL: (\S+)", out, re.M)
     skipped = re.findall(r"^\s*--- SKIP: (\S+)", out, re.M)
     top = [t for t in passed if "/" not in t]
-    ok = (not failed and not skipped and "TestRunCannotLeaveItsProcessGroup" in top
+    ok = (not failed and not skipped and all(t in top for t in REQUIRED_TESTS)
           and any(t.startswith("TestSocketFilter") for t in top))
     return ok, f"passed {top}; failed {failed}; skipped {skipped}"
 

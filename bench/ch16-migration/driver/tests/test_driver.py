@@ -203,6 +203,39 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual((t["fixture"], t["recovery"]["status"]), ("fleet-dev", "pass"))
         self.assertEqual(self.node.files_containing(helpers.TEST_KEY), [])
 
+    def test_an_aos_that_never_started_is_an_infra_error(self):
+        """ch16-smoke-1: aos exited 1 in 3 ms with an empty state/. No gate, no "done", and the schedule stops."""
+        import datetime as dt
+        import schedule
+        cfg = dict(self.cfg, aos_bin=os.path.join(helpers.FAKES, "fake_aos_fail.py"))
+        summary = driver.run_trial(cfg, "S", "fleet-dev", 0, 1, "nostart")
+        self.assertEqual(summary["status"], "infra_error")
+        self.assertEqual(summary["aos"]["exit_code"], 1)
+        self.assertIn("no kernel log", summary["error"])
+        self.assertNotIn("gate", summary)
+        self.assertFalse(os.path.exists(summary["paths"]["scores"]))
+        with open(os.path.join(summary["paths"]["trial"], "run.log")) as f:
+            self.assertIn("No medium found", f.read())
+        clock = lambda: dt.datetime(2026, 12, 9, 10, 0, tzinfo=schedule.PT)  # noqa: E731
+        added = schedule.run(cfg, schedule.make(5), "smoke", clock=clock, sleep=lambda s: None)
+        self.assertEqual([(e["trial"], e["status"]) for e in added], [("smoke-S-r0-a1", "infra_error")])
+
+    def test_a_profile_without_a_kernel_log_is_an_infra_error(self):
+        script = os.path.join(self.node.root, "profile.sh")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\necho 'profile: x has no kernel log and no artifact index' >&2\nexit 1\n")
+        os.chmod(script, 0o755)
+        summary = driver.run_trial(dict(self.cfg, profile_bin=script), "S", "fleet-dev", 0, 1, "noprofile")
+        self.assertEqual((summary["status"], summary["error"]), ("infra_error", "aos-profile found no kernel log"))
+
+    def test_systemd_scope_is_refused(self):
+        raw = {k: self.cfg[k] for k in common.REQUIRED}
+        with self.assertRaises(common.ConfigError):
+            common.make_config(dict(raw, systemd_scope=False))
+        self.assertNotIn("systemd_scope", common.make_config(raw))
+        with open(os.path.join(helpers.DRIVER, "config.example.json")) as f:
+            self.assertNotIn("systemd_scope", json.load(f))
+
     def test_a_trial_never_reuses_a_directory(self):
         driver.run_trial(self.cfg, "S", "fleet-dev", 1, 1, "same")
         with self.assertRaises(common.TreeError):

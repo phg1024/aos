@@ -36,7 +36,7 @@ env)
   ;;
 test)
   case "${FAKE_GO_TEST:-pass}" in
-  pass) printf '=== RUN   TestRunCannotLeaveItsProcessGroup\n--- PASS: TestRunCannotLeaveItsProcessGroup (0.01s)\nok  \taos/internal/tools\n--- PASS: TestSocketFilterDecides (0.00s)\n--- PASS: TestSocketFilterDecides/x (0.00s)\nok  \taos/internal/sandbox\n' ;;
+  pass) printf '=== RUN   TestRunCannotLeaveItsProcessGroup\n--- PASS: TestRunCannotLeaveItsProcessGroup (0.01s)\nok  \taos/internal/tools\n--- PASS: TestSocketFilterDecides (0.00s)\n--- PASS: TestSocketFilterDecides/x (0.00s)\n--- PASS: TestDevIsNamedDevicesOnly (0.01s)\n--- PASS: TestConfinedToolsWithNamedDevices (1.70s)\nok  \taos/internal/sandbox\n' ;;
   skip) printf -- '--- SKIP: TestRunCannotLeaveItsProcessGroup (0.00s)\n--- PASS: TestSocketFilterDecides (0.00s)\nok  \taos/internal/tools\n' ;;
   esac
   ;;

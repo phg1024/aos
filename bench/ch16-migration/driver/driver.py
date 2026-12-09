@@ -22,7 +22,8 @@ A trial, in order (design section 3; Book's driver brief, 2026-12-08):
    - the disk (disk_path, /home on the node) has at least disk_min_gb GB free.
 6. aos run, with the strict wall (--time-budget 3600s --strict-time-budget), AOS_LLM_SLOTS=1, the fault armed by
    the seed (AOS_FAULT), the key read from key_file into AOS_LLM_API_KEY only, in a process group of its own
-   (optionally a systemd user scope), killed if it outlives the wall by 300 s.
+   killed (the whole group) if it outlives the wall by 300 s. An aos that leaves no kernel log (it never started a
+   run) ends the trial as infra_error before the gate, so a schedule stops there.
 7. ch16gate check on the final tree (T/workspace or T/tree): the full report to <scores>/<id>/scores.json, the
    public verdict to T/verdict.json; the quality numbers to <scores>/<id>/quality.json.
 8. aos-profile on T/state: T/profile.json, with model_slot.
@@ -265,14 +266,21 @@ def aos_env(cfg: dict, trial: str, fault: str) -> dict:
     return env
 
 
+def started(trial: str) -> bool:
+    """Whether aos began a run: its kernel log exists and holds at least one event (run.started is the first)."""
+    try:
+        with open(os.path.join(trial, "state", "kernel", "events.json")) as f:
+            return bool(json.load(f))
+    except (OSError, ValueError):
+        return False
+
+
 def run_aos(cfg: dict, trial: str, fault: str, trial_id: str) -> dict:
     """Step 6. Returns the exit code, the wall and whether the driver had to kill it."""
     wall = int(cfg["wall_seconds"])
     cmd = [cfg["aos_bin"], "run", "--workflow", os.path.join(trial, "workflow.json"),
            "--state-dir", os.path.join(trial, "state"), "--output", os.path.join(trial, "final.txt"),
            "--report", os.path.join(trial, "report.html"), "--time-budget", f"{wall}s", "--strict-time-budget", GOAL]
-    if cfg.get("systemd_scope"):
-        cmd = ["systemd-run", "--user", "-q", "--scope", f"--unit=ch16-{trial_id}", "--"] + cmd
     env = aos_env(cfg, trial, fault)
     env["AOS_LLM_API_KEY"] = common.read_key(cfg)
     began = time.monotonic()
@@ -364,6 +372,13 @@ def run_trial(cfg: dict, arm: str, name: str, repeat: int, seed: int, trial_id: 
     log(f"{trial_id}: aos starts ({arm}, {name}, fault {fault})")
     summary["aos"] = run_aos(cfg, trial, fault, trial_id)
     log(f"{trial_id}: aos exited {summary['aos']['exit_code']} after {summary['aos']['wall_s']} s")
+    if not started(trial):
+        # ch16-smoke-1: aos failed before any run (exit 1 in 3 ms, empty state/), and the gate then judged the
+        # untouched start tree as an ordinary "fail". No kernel log means no trial: stop here.
+        summary.update(status="infra_error", error=f"aos left no kernel log (exit {summary['aos']['exit_code']} "
+                                                   f"after {summary['aos']['wall_s']} s); see {trial}/run.log")
+        common.write_json(os.path.join(trial, "trial.json"), summary)
+        return summary
     summary["gate"] = run_gate(cfg, name, trial, arm, scores)
     summary["profile"] = run_profile(cfg, trial)
     try:
@@ -372,6 +387,8 @@ def run_trial(cfg: dict, arm: str, name: str, repeat: int, seed: int, trial_id: 
     except (OSError, ValueError, KeyError) as e:
         summary["recovery"] = {"status": "error", "error": f"{type(e).__name__}: {e}"}
     summary["status"] = "done" if summary["gate"]["status"] in ("pass", "fail") else "infra_error"
+    if summary["profile"]["status"] != "ok" and "no kernel log" in summary["profile"].get("error", ""):
+        summary.update(status="infra_error", error="aos-profile found no kernel log")
     common.write_json(os.path.join(trial, "trial.json"), summary)
     return summary
 

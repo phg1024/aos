@@ -37,7 +37,6 @@ DEFAULTS = {
     "disk_min_gb": 55,
     "wall_seconds": 3600,
     "trial_estimate_seconds": 4500,
-    "systemd_scope": False,
 }
 REQUIRED = ("scratch", "aos_clone", "aos_bin", "gate_bin", "profile_bin", "key_file", "base_url", "model")
 PATH_KEYS = ("scratch", "aos_clone", "aos_bin", "gate_bin", "profile_bin", "key_file", "goroot", "go_config", "gopath",
@@ -58,6 +57,11 @@ def make_config(raw: dict) -> dict:
     missing = [k for k in REQUIRED if not raw.get(k)]
     if missing:
         raise ConfigError(f"config is missing {', '.join(missing)}")
+    if "systemd_scope" in raw:
+        # Removed after ch16-smoke-1: systemd-run --user needs the session bus (XDG_RUNTIME_DIR,
+        # DBUS_SESSION_BUS_ADDRESS), which the driver's allowlisted environment does not carry, and it failed
+        # before aos started. The run tool's process-group kill and the driver's killpg cover what it was for.
+        raise ConfigError("systemd_scope is no longer a setting; remove it from the config")
     cfg = dict(raw)
     for key, value in DEFAULTS.items():
         if key not in cfg:

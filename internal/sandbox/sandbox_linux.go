@@ -75,8 +75,15 @@ const (
 	scopeABI                = 6
 )
 
-var systemReadPaths = []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/proc", "/sys", "/dev", "/run"}
+// systemReadPaths are readable by every confined command. /dev is not one of
+// them: read on all of /dev let a command open any device node read-only, a
+// card's or /dev/kmsg included, and a terminal's /dev/pts/N (Ch 16's node
+// pre-flight). A command gets only the devices below, and a policy's Devices.
+// /dev/fd and /dev/std{in,out,err} need no rule: they are links into /proc.
+var systemReadPaths = []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/proc", "/sys", "/run"}
 
+// devices are every confined command's, read, write and ioctl. A missing one
+// grants nothing (add skips it).
 var devices = []string{"/dev/null", "/dev/zero", "/dev/full", "/dev/tty", "/dev/urandom", "/dev/random"}
 
 func init() {

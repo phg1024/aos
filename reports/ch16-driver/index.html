@@ -76,7 +76,7 @@ F3 and F1 differ only in k; a test checks this.</td></tr>
 <li>Flags: <code>--time-budget 3600s --strict-time-budget</code>.</li>
 <li>Environment, built from an allowlist: <code>AOS_LLM_SLOTS=1</code>, <code>AOS_FAULT</code>, <code>GOTOOLCHAIN=local</code>, the pinned GOROOT first on PATH, GOPATH and GOCACHE under <code>&lt;S&gt;/go</code>.</li>
 <li>The key is read from <code>key_file</code> into <code>AOS_LLM_API_KEY</code> only. <code>AOS_LLM_KEY_FILE</code> is not passed on, and aos already strips the key from the agents' commands.</li>
-<li>aos runs in its own process group, optionally in a systemd user scope. It is killed 300 s past the wall.</li>
+<li>aos runs in its own process group, which is killed 300 s past the wall. (A systemd user scope option was removed after the first smoke; see the addendum.)</li>
 </ul></li>
 <li><b>Gate.</b> <code>ch16gate check</code> runs on the final tree. The full report goes to <code>&lt;scores&gt;/&lt;id&gt;/scores.json</code>, and <code>quality.json</code> beside it holds:
 <ul>
@@ -208,10 +208,77 @@ The public verdict goes to <code>T/verdict.json</code>.</li>
 <li><b>Config.</b> Eval writes a config like <code>config.example.json</code> (placeholder paths and 192.0.2.x).
 <ul>
 <li>It needs <code>aos_bin</code>, <code>gate_bin</code> and <code>profile_bin</code> built from the reviewed commit.</li>
-<li><code>systemd_scope: true</code> is recommended, as in Ch 14.</li>
 </ul></li>
 <li><b>Hidden directory.</b> It goes to <code>&lt;S&gt;/hidden/ch16/{fleet,fleet-dev}</code>, outside the clone. The grants pre-check refuses any grant that reaches it.</li>
 <li><b>Sandbox tests.</b> These run in the aos clone with <code>GOPROXY=off</code>. aos requires one module (charmbracelet/x/ansi) that these packages do not import. If the node's Go still asks for it, the step fails rather than downloading.</li>
 <li><b>Not tested here.</b> Landlock and the real seccomp filter: their part of the pre-flight runs on the node. Everything else in the chain ran on the Mac.</li>
 </ul>
+<h2>Addendum (after the node pre-flight and ch16-smoke-1)</h2>
+<h3>1. The Linux sandbox no longer grants read on all of /dev</h3>
+<p>Eval's manual check found that with an S agent's grants, <code>open(&lt;card's device node&gt;, O_RDONLY)</code> succeeded. O_RDWR was refused and NVML could not start, since Landlock ABI 7 withholds device ioctls. The cause was <code>"/dev"</code> in <code>systemReadPaths</code> (<code>internal/sandbox/sandbox_linux.go</code>). It had been there since the sandbox was first written (d0c944c, 2026-10-28).</p>
+<ul>
+<li><b>The fix.</b> <code>/dev</code> is removed from the system read paths. A confined command now reaches only:
+<ul>
+<li>every command's named devices, with read, write and ioctl: <code>/dev/null</code>, <code>zero</code>, <code>full</code>, <code>tty</code>, <code>urandom</code>, <code>random</code>;</li>
+<li>a policy's own <code>Devices</code>, whose grants are unchanged;</li>
+<li><code>/dev/shm</code>, only with <code>allow_shm</code>, as before.</li>
+</ul>
+A missing device grants nothing; <code>add</code> already skipped absent paths.</li>
+<li><b>Not added:</b>
+<ul>
+<li><code>/dev/fd</code> and <code>/dev/std{in,out,err}</code> need no rule, because they are links into <code>/proc</code>, which stays readable. A rule on <code>/dev/stdin</code> would also resolve to whatever the helper's stdin is.</li>
+<li><code>/dev/pts</code> and <code>/dev/ptmx</code> are left out on purpose. The old read grant let a command open a terminal's <code>/dev/pts/N</code> read-only, which could read another session's input. Nothing the agents run needs them, and a pty would need read and write, which was never granted.</li>
+</ul></li>
+<li><b>What the tools touch (measured).</b> The tests ran under real Landlock: Linux 7.0 in a local Debian bookworm container, images already on disk, no downloads. Go was cross-built from the Mac's go1.26.3 sources. Confined with only the named devices, all of these work:
+<ul>
+<li>sh;</li>
+<li>bash, including process substitution, which goes through <code>/dev/fd</code>;</li>
+<li>python3: <code>os.urandom</code>, <code>subprocess</code> with DEVNULL, <code>tempfile</code>;</li>
+<li>git: init, add, commit, log and status;</li>
+<li>go build, vet and test, and gofmt <code>-w</code> and <code>-l</code>.</li>
+</ul>
+Without the telemetry mode file, go prints that it cannot start its telemetry child, because setsid is refused. The build still succeeds, and the driver's per-trial config sets the mode to off.</li>
+<li><b>Tests</b> (<code>internal/sandbox/devices_linux_test.go</code>, Linux only):
+<ul>
+<li><code>TestDevIsNamedDevicesOnly</code>:
+<ul>
+<li>A confined read-only open fails with "Permission denied" for each character device outside the list that is harmless to open and opens unconfined: <code>/dev/nvidia*</code>, <code>/dev/dri/*</code>, <code>/dev/kmsg</code>, <code>/dev/ptmx</code>, <code>/dev/fuse</code>, <code>/dev/net/tun</code>, whichever are present.</li>
+<li><code>ls /dev</code> fails.</li>
+<li>The listed devices, <code>/dev/stdin</code> and <code>/dev/fd/0</code> work.</li>
+<li>A policy-granted device still opens read-write.</li>
+</ul>
+Built against the old code, it fails exactly as Eval found: <code>/dev/pts/ptmx</code> opened read-only, and <code>/dev</code> listed.</li>
+<li><code>TestConfinedToolsWithNamedDevices</code>: the tool runs above. A missing tool is logged, not skipped.</li>
+<li>Both were added to the pre-flight's sandbox-tests pattern (<code>|NamedDevices</code>) and to its required tests.</li>
+</ul></li>
+<li><b>Existing tests.</b> All of <code>internal/sandbox</code> and <code>internal/tools</code> pass on the Mac. In the container they pass too, with two exceptions that fail identically on the unchanged HEAD build:
+<ul>
+<li><code>TestSocketsAreGrantedByPolicy</code> re-execs the test binary from a path no grant covers there.</li>
+<li>Two run-tool kill tests count unreaped zombies when the test binary is PID 1. With <code>--init</code> they pass.</li>
+</ul></li>
+<li><b>Earlier chapters that ran confined on Linux under the old grant:</b>
+<ul>
+<li>Ch 8: the live IPC runs, with the card granted.</li>
+<li>Ch 13: the tet campaign's live rounds, where the writer, benchmarker and verifier had allow_gpu.</li>
+<li>Ch 14: the flowkpt arms A and B, where the GPU roles had allow_gpu plus gpu_entry.</li>
+</ul>
+Terminal-Bench did not use aos's sandbox (<code>unconfined_run</code> inside the task container). Records and replay are unaffected. The grant was only narrowed after those chapters.</li>
+<li><b>Not changed.</b> The macOS profile also allows file-read on <code>/dev</code>. The Mac runs no counted arms, so it is left as a separate follow-up.</li>
+</ul>
+<h3>2. <code>systemd_scope</code> removed</h3>
+<p>In ch16-smoke-1, <code>systemd-run --user</code> failed in 3 ms with "Failed to connect to bus". The driver's environment is an allowlist, so <code>XDG_RUNTIME_DIR</code> and <code>DBUS_SESSION_BUS_ADDRESS</code> never reached it. Book allowed removing the option, so it is gone. The run tool's process-group kill and the driver's killpg cover what it was for. A config that still names <code>systemd_scope</code> is refused with a message, so a stale config cannot silently carry it.</p>
+<h3>3. A failed aos start is an infrastructure error</h3>
+<p>In the same smoke, aos exited 1 with an empty <code>state/</code>. The gate then judged the untouched start tree as an ordinary "fail", the trial was recorded "done", and the schedule went on. Now:</p>
+<ul>
+<li>If aos leaves no kernel log, meaning <code>state/kernel/events.json</code> is missing or empty, the trial ends <code>infra_error</code> before the gate. Nothing goes to the scores dir.</li>
+<li>An aos-profile error saying "no kernel log" is also <code>infra_error</code>.</li>
+<li>The schedule stops on either.</li>
+</ul>
+<p>Tests:</p>
+<ul>
+<li>A fake aos that exits 1 at once gives <code>infra_error</code> with no gate, and the smoke schedule stops after it.</li>
+<li>A profiler that reports no kernel log gives <code>infra_error</code>.</li>
+<li><code>systemd_scope</code> is refused, and the example config no longer names it.</li>
+</ul>
+<p>Python: 58 tests, all pass.</p>
 </body></html>
