@@ -115,6 +115,13 @@ var gpuInfoRoot = "/proc/driver/nvidia/gpus"
 // Landlock grants a device file, not an ioctl on it, so a process may still see that
 // other cards exist through the control node, and what more it can do there has not
 // been measured.
+//
+// It reads every card's information file under /proc/driver/nvidia/gpus,
+// as text, to find the requested UUIDs' minor numbers; it opens no device
+// node and asks NVML nothing. On a shared machine only the requested card
+// may be named (Book, Ch 16): nothing read about any other card may ever
+// be logged, printed or put in an error. The errors name only the UUID
+// that was requested.
 func ResolveGPUs(uuids []string) ([]string, error) {
 	return resolveGPUs(gpuInfoRoot, uuids)
 }
