@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"aos/internal/inference"
+	"aos/internal/runtime"
 )
 
 // Sampling left at zero is not sent, so the record says the server's
@@ -55,5 +60,33 @@ func TestBackendRecordShowsTheSlotLimiter(t *testing.T) {
 		if _, ok := backendRecord(inference.BackendConfig{Kind: kind})["slots"]; ok {
 			t.Errorf("%s: slots recorded without a limiter", kind)
 		}
+	}
+}
+
+// A run with no known context window says so on stderr and in its record,
+// and keeps the fallback compaction; with --require-context-window it does
+// not start. A window the server reports is used, and its source recorded.
+func TestRunContextWindow(t *testing.T) {
+	unknown := inference.BackendConfig{Kind: inference.BackendAnthropic}
+	var stderr strings.Builder
+	config, record, err := contextWindow(context.Background(), unknown, false, &stderr)
+	if err != nil || config.ContextWindow != 0 || record["context_window_source"] != inference.WindowUnknown ||
+		record["context_window_warning"] != inference.UnknownWindowWarning || !strings.Contains(stderr.String(), "WARNING: no context window is known") {
+		t.Fatalf("unknown: %v %+v %q", err, record, stderr.String())
+	}
+	if config.CompactionPolicy() != (runtime.CompactionPolicy{}) {
+		t.Fatalf("the fallback changed: %+v", config.CompactionPolicy())
+	}
+	stderr.Reset()
+	if _, _, err := contextWindow(context.Background(), unknown, true, &stderr); err == nil || !strings.Contains(err.Error(), "refusing to start") || stderr.Len() != 0 {
+		t.Fatalf("required: %v, stderr %q", err, stderr.String())
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"default_generation_settings":{"n_ctx":262144}}`))
+	}))
+	defer server.Close()
+	config, record, err = contextWindow(context.Background(), inference.BackendConfig{Kind: inference.BackendOpenAICompatible, BaseURL: server.URL + "/v1"}, true, &stderr)
+	if err != nil || config.ContextWindow != 262144 || record["context_window_source"] != "props default_generation_settings.n_ctx" || record["context_window_warning"] != "" || stderr.Len() != 0 {
+		t.Fatalf("from props: %v %d %+v %q", err, config.ContextWindow, record, stderr.String())
 	}
 }

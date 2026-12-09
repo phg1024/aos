@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"maps"
 	"net/url"
 	"os"
@@ -152,6 +153,7 @@ func run(args []string) {
 	var timeBudget time.Duration
 	var strictTime bool
 	var tokenBudget int
+	var requireWindow bool
 	fs.Var(&inputs, "input", "input file path (repeatable)")
 	fs.StringVar(&outputPath, "output", "", "output file path")
 	fs.StringVar(&workflowPath, "workflow", "", "workflow JSON spec path")
@@ -162,6 +164,7 @@ func run(args []string) {
 	fs.DurationVar(&timeBudget, "time-budget", 0, "wall-clock budget for a --workflow run (e.g. 15m); agents see the time used and left each step and are told to commit near the end")
 	fs.BoolVar(&strictTime, "strict-time-budget", false, "enforce --time-budget: stop the run, cancelling the model call or command in flight, when it runs out")
 	fs.IntVar(&tokenBudget, "token-budget", 0, "model tokens (prompt+completion, cached included) the whole --workflow run may use; enforced")
+	fs.BoolVar(&requireWindow, "require-context-window", getenvBool(inference.RequireContextWindowEnv, false), "refuse to start a --workflow run when no context window is known (AOS_LLM_CONTEXT_WINDOW unset and the server reports none)")
 	_ = fs.Parse(args)
 
 	goal := ""
@@ -170,6 +173,14 @@ func run(args []string) {
 	}
 
 	llmConfig := inference.LoadBackendConfig(120 * time.Second)
+	var windowRecord map[string]string
+	if workflowPath != "" {
+		var err error
+		if llmConfig, windowRecord, err = contextWindow(context.Background(), llmConfig, requireWindow, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
 	backend := inference.NewBackendFromConfig(llmConfig, inference.BackendOptions{})
 
 	if workflowPath != "" {
@@ -177,6 +188,7 @@ func run(args []string) {
 		budget.StrictTime = strictTime && budget.Seconds > 0
 		runRecord = buildRecord()
 		maps.Copy(runRecord, backendRecord(llmConfig))
+		maps.Copy(runRecord, windowRecord)
 		ctx, stop := terminationContext(context.Background())
 		defer stop()
 		if err := runWorkflow(ctx, backend, llmConfig.CompactionPolicy(), budget, workflowPath, []string(inputs), outputPath, reportPath, stateDir, goal, trace); err != nil {
@@ -217,6 +229,26 @@ func run(args []string) {
 		fmt.Fprintf(os.Stderr, "verification best_effort: the verifier rejected the output, which is kept at %s: %s\n", result.OutputPath, result.VerificationReason)
 		os.Exit(1)
 	}
+}
+
+// contextWindow is config with the server's context window when none is
+// configured (inference.ResolveContextWindow), and what the run record
+// says of it: context_window_source, and context_window_warning when the
+// window is unknown, which stderr says too. With require, an unknown
+// window is an error and the run does not start. The fallback compaction
+// itself (runtime.DefaultCompactionPolicy) is unchanged.
+func contextWindow(ctx context.Context, config inference.BackendConfig, require bool, stderr io.Writer) (inference.BackendConfig, map[string]string, error) {
+	config, source := inference.ResolveContextWindow(ctx, config, nil)
+	record := map[string]string{"context_window_source": source}
+	if source != inference.WindowUnknown {
+		return config, record, nil
+	}
+	if require {
+		return config, nil, fmt.Errorf("aos run: refusing to start (--require-context-window, %s): %s", inference.RequireContextWindowEnv, inference.NoWindow)
+	}
+	fmt.Fprintln(stderr, "aos run: WARNING: "+inference.UnknownWindowWarning)
+	record["context_window_warning"] = inference.UnknownWindowWarning
+	return config, record, nil
 }
 
 // backendRetry is how agents retry failed model calls; tests shorten it.

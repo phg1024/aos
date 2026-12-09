@@ -256,6 +256,7 @@ AOS now uses backend-agnostic env vars for live model selection:
 - `AOS_LLM_TEMPERATURE` (default `0`), `AOS_LLM_TOP_P`, `AOS_LLM_MAX_TOKENS` optional sampling controls; thinking models such as Qwen should not run greedy, e.g. temperature `0.6` with top_p `0.95`
 - `AOS_LLM_THINKING_BUDGET` optional cap on reasoning tokens, sent as `reasoning_budget_tokens` for llama.cpp-style servers such as Strata
 - `AOS_LLM_CONTEXT_WINDOW` model context size in tokens; when set, workflow runs compact agent history at `AOS_COMPACT_RATIO` (default `0.8`) of it instead of the small built-in limits; a window too small for that to leave room for one 64 KB tool output between compactions is refused at startup
+- When `AOS_LLM_CONTEXT_WINDOW` is unset, `aos run --workflow` asks an OpenAI-compatible server's `/props` for its window (`default_generation_settings.n_ctx`, then `n_ctx`), then vLLM's `/v1/models` (`max_model_len` of the configured model, or of the only model served), and records where the window came from as `context_window_source`. If it still has none, it prints a warning to stderr, records it as `context_window_warning`, and keeps the small built-in limits. `--require-context-window` (or `AOS_REQUIRE_CONTEXT_WINDOW=1`) refuses to start instead
 
 Legacy `AOS_VLLM_*` vars are still supported as fallback for existing scripts.
 
