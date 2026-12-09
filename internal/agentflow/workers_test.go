@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"aos/internal/agentflow"
@@ -477,5 +479,53 @@ func TestWorkerSpawnRefusedForTreeWithSymlink(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(h.root); len(entries) != 0 {
 		t.Fatalf("a half copy was left: %v", entries)
+	}
+}
+
+// A process a worker's run command leaves in the background is killed when
+// the call returns, so nothing of the worker runs once it has exited and
+// its copy cannot change between its patch and integrate.
+func TestWorkerBackgroundProcessDiesWithItsRun(t *testing.T) {
+	var h *workerHarness
+	h = newWorkerHarness(t, scriptFactory{
+		"supervisor": func(_ context.Context, _ kernel.Process, step int) (runtime.GenerateAction, error) {
+			if step == 0 {
+				return spawnWorker("a", "bg", false), nil
+			}
+			return asyncExit(0, "done"), nil
+		},
+		"worker": func(_ context.Context, _ kernel.Process, step int) (runtime.GenerateAction, error) {
+			if step == 0 {
+				return asyncTool("run", map[string]string{"command": "sleep 30 > /dev/null 2>&1 & echo $! > a/child.pid"}), nil
+			}
+			return asyncExit(0, "left a child"), nil
+		},
+	})
+	spec := h.spec(0)
+	spec.Agents[0].Delegable.Tools = append(spec.Agents[0].Delegable.Tools, "run")
+	spec.Agents[1].Capabilities.Tools = append(spec.Agents[1].Capabilities.Tools, "run")
+	summary := h.run(t, spec)
+	if summary.ExitStatus.Code != 0 {
+		t.Fatalf("exit %+v", summary.ExitStatus)
+	}
+	results := h.toolResults("run")
+	if len(results) != 1 || !strings.Contains(results[0].Detail, "background=killed") {
+		t.Fatalf("run %+v", results)
+	}
+	var patch agentflow.Patch
+	if err := h.engine.Artifacts.ReadJSON(h.patches(t)["bg#1"], &patch); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(patch.Workspace, "a", "child.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(pid, 0); err == nil {
+		syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatalf("background child %d outlived its worker", pid)
 	}
 }

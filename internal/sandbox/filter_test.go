@@ -80,6 +80,8 @@ func TestSocketFilterDecides(t *testing.T) {
 			{"io_uring_enter", sysIoUringEnter, 0, 0, false, false, false, false},
 			{"io_uring_register", sysIoUringRegister, 0, 0, false, false, false, false},
 			{"x32 socket", x32SyscallBit + 41, afInet, sockStream, false, false, false, false},
+			{"setsid", arch.setsid, 0, 0, false, false, false, false},
+			{"setpgid", arch.setpgid, 0, 0, false, false, false, false},
 			{"an unrelated syscall", 1000, afUnix, sockStream, true, true, true, true},
 		}
 		for _, policy := range []struct {

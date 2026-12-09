@@ -51,6 +51,21 @@ table{border-collapse:collapse;margin:.6em 0}td,th{border-bottom:1px solid #ddd;
 <li>With G8 in, the rule "no counted or smoke run uses <code>max_parallel</code> until G8 lands" can be lifted, at Book's call.</li>
 <li>G9 must start a resumed run's pool at the steps the run has already taken. The steps are in each process's latest checkpoint, so <code>ProcessUsage</code> over the run gives the count.</li>
 </ul>
+<h2>Addendum: nothing of a worker runs after it exits</h2>
+<p>This answers Book's question from the G3–G7 review. <code>O_NOFOLLOW</code> covers only a path's last component. If a process the worker left running could swap a parent directory for a link between the patch's snapshot and <code>integrate</code>, the link fix could be bypassed.</p>
+<ul>
+<li><b>Already true:</b> the run tool starts every command in its own process group. When the call returns, it kills the whole group, sandbox children included (<code>tools/procgroup_unix.go</code>, tested by <code>TestRunToolReturnKillsBackground</code>). So a worker's background processes die with the <code>run</code> call, well before the worker exits.</li>
+<li><b>The gap:</b> a command could leave its group with <code>setsid()</code> or <code>setpgid()</code>, and the kill would miss it.</li>
+<li><b>Closed on Linux:</b> the sandbox's seccomp filter now refuses <code>setsid</code> and <code>setpgid</code> with EPERM, on both amd64 and arm64. The sandbox helper puts the command in its group before installing the filter, so nothing afterwards needs either call. Agents' commands, the gate, and the integration build and check all run under this filter.</li>
+<li><b>Still open on macOS:</b> sandbox-exec cannot refuse these two calls. The Mac runs unit tests only; every counted run is on the Linux node.</li>
+</ul>
+<table>
+<tr><th>Test</th><th>What it shows</th><th>Result</th></tr>
+<tr><td><code>TestSocketFilterDecides</code> (extended)</td><td>The filter returns EPERM for <code>setsid</code> and <code>setpgid</code> under every policy and on both architectures. The filter is interpreted in Go, so this runs on the Mac.</td><td class=ok>ok</td></tr>
+<tr><td><code>TestWorkerBackgroundProcessDiesWithItsRun</code></td><td>A worker's <code>run</code> leaves <code>sleep 30 &amp;</code> in the background. The result reports it killed, and once the worker has exited the child's pid is gone.</td><td class=ok>ok, -race ×2</td></tr>
+<tr><td><code>TestRunCannotLeaveItsProcessGroup</code> (Linux only)</td><td>A confined <code>setsid</code>, and Python's <code>os.setpgid</code>, are refused, and nothing is left running. This test is compiled and vetted for Linux but not yet run. It runs on the node with the tools suite.</td><td>not run yet</td></tr>
+<tr><td>full packages</td><td><code>internal/sandbox</code>, <code>internal/tools</code></td><td class=ok>ok</td></tr>
+</table>
 <h2>Next</h2>
 <p>G9: run identity and fault arming in <code>run.started</code>, and S's process-kill fault with checkpoint resume.</p>
 </body></html>

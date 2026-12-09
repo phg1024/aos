@@ -26,6 +26,14 @@ import "fmt"
 //   - io_uring makes and connects sockets without calling socket().
 //   - Another architecture's syscall numbers, which include x86-64's 32-bit entry
 //     and x32's, would get past all of this.
+//
+// It also refuses setsid() and setpgid(). The run tool starts each command in a
+// process group of its own and kills the whole group when the call returns, so
+// nothing a command starts outlives it (tools/procgroup_unix.go). A process that
+// made itself a session or group of its own would escape that kill, run on after
+// its agent exited, and could change a worker's copy between the patch's snapshot
+// and integrate (Ch 16 G3-G7 review). The sandbox helper puts the command in its
+// group before the filter is installed; nothing after needs either call.
 const (
 	afUnix  = 1
 	afInet  = 2
@@ -62,11 +70,12 @@ const (
 type filterArch struct {
 	audit              uint32
 	socket, socketpair uint32
+	setsid, setpgid    uint32
 }
 
 var filterArches = map[string]filterArch{
-	"amd64": {audit: 0xc000003e, socket: 41, socketpair: 53},
-	"arm64": {audit: 0xc00000b7, socket: 198, socketpair: 199},
+	"amd64": {audit: 0xc000003e, socket: 41, socketpair: 53, setsid: 112, setpgid: 109},
+	"arm64": {audit: 0xc00000b7, socket: 198, socketpair: 199, setsid: 157, setpgid: 154},
 }
 
 // bpfInstruction is struct sock_filter.
@@ -90,6 +99,8 @@ func socketFilter(goarch string, p Policy) ([]bpfInstruction, error) {
 	a.jump(bpfJumpGe, x32SyscallBit, "deny", "")
 	a.jump(bpfJumpEq, arch.socket, "socket", "")
 	a.jump(bpfJumpEq, arch.socketpair, "socketpair", "")
+	a.jump(bpfJumpEq, arch.setsid, "deny", "")
+	a.jump(bpfJumpEq, arch.setpgid, "deny", "")
 	a.jump(bpfJumpEq, sysIoUringSetup, "deny", "")
 	a.jump(bpfJumpEq, sysIoUringEnter, "deny", "")
 	a.jump(bpfJumpEq, sysIoUringRegister, "deny", "allow")
