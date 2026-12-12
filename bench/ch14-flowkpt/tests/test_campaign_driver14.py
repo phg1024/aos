@@ -28,6 +28,7 @@ wf = sys.argv[sys.argv.index("--workflow") + 1]
 r = os.path.dirname(wf)
 json.load(open(wf))
 open(os.path.join(r, "tmpdir.txt"), "w").write(os.environ["TMPDIR"] if os.path.isdir(os.environ["TMPDIR"]) else "")
+open(os.path.join(r, "ledger-seen.md"), "w").write(open(os.path.join(r, "..", "..", "public", "ledger.md")).read())
 plays = json.load(open(os.environ["AOS_FAKE_SCRIPT"]))
 play = plays.get(os.path.basename(r), {})
 ws = os.path.join(r, "workspace")
@@ -343,8 +344,11 @@ class DriverTest(unittest.TestCase):
             with open(os.path.join(rd, "workspace", "analysis", "dry3", "step_3.pt"), "rb") as f:
                 self.assertEqual(f.read(), b"w" * 64, "the closed round's directory is kept as it was")
             self.assertFalse(os.path.exists(os.path.join(rd, "gate")), "nothing of the new attempt in it")
+            row = f"| 2 | 1 | {how} | no | 40 | {reason} |"
+            with open(os.path.join(camp, "rounds", nxt, "ledger-seen.md")) as f:
+                self.assertIn(row, f.read(), "the next attempt's agents see the closed round")
             with open(os.path.join(camp, "public", "ledger.md")) as f:
-                self.assertIn(f"| 2 | 1 | {how} | no | 40 | {reason} |", f.read())
+                self.assertIn(row, f.read())
             c = self.close(camp, 2, 1, how, reason)
             self.assertEqual(c.returncode, 2, "a closed round is not closed again")
 

@@ -184,6 +184,8 @@ for (( job_round = 1; job_round <= rounds; job_round++ )); do
   elif [[ $mode == live ]]; then
     say "a live round needs a systemd user scope: nothing started"; exit 5
   fi
+  # What agents read, current before the round: an attempt the operator closed shows in it from the next round on.
+  ledger md "$camp" > /dev/null && cp "$camp/ledger.md" "$camp/public/ledger.md" || exit 5
   ledger start "$camp" "$n" "$attempt" > /dev/null || exit 5
   say "round $n attempt $attempt (arm $arm) from $from; inject=$inject$([[ $inject_mode == supp ]] && echo " (supp)")"
   key=
