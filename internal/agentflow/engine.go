@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"aos/internal/artifact"
 	"aos/internal/capability"
@@ -804,7 +807,7 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 	}
 	agentRuntime.Backend = backend
 
-	var intent string
+	var intent, resultArtifact string
 	result, err := start(agentRuntime, runtime.RunOptions{
 		ContinueOnToolError: true,
 		OnRecovered: func(successor kernel.Process) {
@@ -823,12 +826,18 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		OnToolIntent: func(_ runtime.ToolCall, id string) {
 			intent = id
 		},
+		OnToolResultArtifact: func(id string) {
+			resultArtifact = id
+		},
 		OnToolResult: func(result tools.Result) {
-			e.emitKernelTrace(agent.ID, current.PID, "tool_result", formatToolResult(result), intent)
-			intent = ""
+			e.emitKernelTrace(agent.ID, current.PID, "tool_result", formatToolResult(result, resultArtifact), intent)
+			intent, resultArtifact = "", ""
 			e.faults.toolResult(current.PID, result)
 		},
 		BeforeStep: e.faultBeforeStep(agent.ID),
+		OnModelCallFailed: func(failure runtime.ModelCallFailure) {
+			e.emitTrace(agent.ID, current.PID, ModelCallErrorTrace, FormatModelCallFailure(failure))
+		},
 		OnToolError: func(call runtime.ToolCall, err error) {
 			e.emitKernelTrace(agent.ID, current.PID, "tool_error", fmt.Sprintf("%s error=%s", formatToolCall(call), err.Error()), intent)
 			intent = ""
@@ -1271,27 +1280,99 @@ func formatToolCall(call runtime.ToolCall) string {
 	return fmt.Sprintf("%s %s", call.Name, strings.Join(parts, " "))
 }
 
-func formatToolResult(result tools.Result) string {
+// toolResultFirst are the output keys a tool_result trace line shows first:
+// what a run ended with and what it printed.
+var toolResultFirst = []string{"exit_code", "entry_status", "stdout", "stderr", "error"}
+
+// toolResultExcerpt bounds each output value a tool_result trace line shows;
+// the whole result is in the artifact it names.
+const toolResultExcerpt = 160
+
+// formatToolResult is a tool result as its trace line shows it: the tool,
+// the artifact that holds the whole result, and up to four output values
+// (exit code and output streams first, each an excerpt: a stream's last
+// toolResultExcerpt bytes, flattened to one line, unquoted as before), then
+// a run's file changes.
+// The command is the tool_call line's, so it is left out.
+func formatToolResult(result tools.Result, artifactID string) string {
+	line := result.Tool
+	if artifactID != "" {
+		line += " artifact=" + artifactID
+	}
 	if len(result.Output) == 0 {
 		if result.Summary != "" {
-			return summarizeTraceText(result.Summary)
+			return line + " " + summarizeTraceText(result.Summary)
 		}
-		return result.Tool
+		return line
 	}
 	keys := make([]string, 0, len(result.Output))
+	for _, key := range toolResultFirst {
+		if _, ok := result.Output[key]; ok {
+			keys = append(keys, key)
+		}
+	}
+	var rest []string
 	for key := range result.Output {
-		keys = append(keys, key)
+		if key != "command" && !slices.Contains(toolResultFirst, key) {
+			rest = append(rest, key)
+		}
 	}
-	sort.Strings(keys)
-	parts := make([]string, 0, min(3, len(keys)))
-	for _, key := range keys[:min(3, len(keys))] {
-		parts = append(parts, fmt.Sprintf("%s=%s", key, summarizeTraceText(result.Output[key])))
+	sort.Strings(rest)
+	keys = append(keys, rest...)
+	parts := make([]string, 0, min(4, len(keys)))
+	for _, key := range keys[:min(4, len(keys))] {
+		value := result.Output[key]
+		if key == "stdout" || key == "stderr" {
+			value = traceTail(value)
+		} else {
+			value = summarizeTraceText(value)
+		}
+		parts = append(parts, key+"="+value)
 	}
-	line := fmt.Sprintf("%s %s", result.Tool, strings.Join(parts, " "))
+	line += " " + strings.Join(parts, " ")
 	if changes := result.Changes; changes != nil {
 		line += " " + formatChanges(changes)
 	}
 	return line
+}
+
+// traceTail is a stream's last toolResultExcerpt bytes on one line, marked
+// when cut.
+func traceTail(value string) string {
+	value = strings.Join(strings.Fields(value), " ")
+	if len(value) <= toolResultExcerpt {
+		return value
+	}
+	cut := value[len(value)-toolResultExcerpt+3:]
+	for len(cut) > 0 && !utf8.RuneStart(cut[0]) {
+		cut = cut[1:]
+	}
+	return "..." + cut
+}
+
+// ModelCallErrorTrace is the trace kind of a failed model call
+// (runtime.ModelCallFailure).
+const ModelCallErrorTrace = "model_call_error"
+
+// FormatModelCallFailure is a failed model call as its trace line shows it:
+// attempt, status (none when no reply came), kind, latency, then the
+// backoff before the next attempt or "giving up", and the error. Nothing of
+// the request is in it: no header, no key.
+func FormatModelCallFailure(f runtime.ModelCallFailure) string {
+	status := "none"
+	if f.Status != 0 {
+		status = strconv.Itoa(f.Status)
+	}
+	line := fmt.Sprintf("attempt=%d status=%s kind=%s latency=%s", f.Attempt, status, f.Kind, f.Latency.Round(time.Millisecond))
+	if f.RetryAfter > 0 {
+		line += " retry_after=" + f.RetryAfter.String()
+	}
+	if f.Retrying {
+		line += " backoff=" + f.Backoff.String() + " retrying=true"
+	} else {
+		line += " retrying=false"
+	}
+	return line + fmt.Sprintf(" error=%q", f.Error)
 }
 
 // formatChanges is a run result's file changes as the trace shows them.

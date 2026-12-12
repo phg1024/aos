@@ -936,6 +936,11 @@ func interactiveRunOptions(ui render.Palette, stream *render.StreamRenderer, foo
 			stream.PrintStatus(ui.ToolError("tool! " + call.Name + ": " + err.Error()))
 			observe("tool_error", err.Error())
 		},
+		OnModelCallFailed: func(failure runtime.ModelCallFailure) {
+			detail := agentflow.FormatModelCallFailure(failure)
+			stream.PrintStatus(ui.ToolError("model! " + detail))
+			observe(agentflow.ModelCallErrorTrace, detail)
+		},
 	}
 }
 

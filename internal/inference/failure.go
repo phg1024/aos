@@ -52,6 +52,9 @@ func (e *ChatError) Temporary() bool { return temporaryFailure(e.StatusCode, e.T
 // RetryWait is the wait the server asked for.
 func (e *ChatError) RetryWait() time.Duration { return e.RetryAfter }
 
+// HTTPStatus is the server's status (runtime.BackendStatus).
+func (e *ChatError) HTTPStatus() int { return e.StatusCode }
+
 // OverContextWindow reports whether the server refused the prompt as over
 // the model's context window (runtime.ContextOverflow).
 func (e *ChatError) OverContextWindow() bool { return overContextWindow(e.Type, e.Message) }
@@ -212,6 +215,9 @@ func (e *RecordedError) OverContextWindow() bool { return overContextWindow(e.Ty
 
 // RetryWait is the recorded wait.
 func (e *RecordedError) RetryWait() time.Duration { return e.Wait }
+
+// HTTPStatus is the recorded status, 0 when none was.
+func (e *RecordedError) HTTPStatus() int { return e.StatusCode }
 
 // RecordedCallError rebuilds the error an outcome records. An outcome from
 // before drivers classified errors carries no status, type or decision:

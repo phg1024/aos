@@ -635,9 +635,17 @@ type RunOptions struct {
 	// OnToolIntent, when set, receives the tool.started event ID of a call
 	// that recorded an intent, once the call has returned and before
 	// OnToolResult or OnToolError reports it.
-	OnToolIntent       func(ToolCall, string)
-	OnToolResult       func(tools.Result)
-	OnToolError        func(ToolCall, error)
+	OnToolIntent func(ToolCall, string)
+	OnToolResult func(tools.Result)
+	// OnToolResultArtifact, when set, receives the ID of the tool_result
+	// artifact that holds a call's whole result, just before OnToolResult.
+	OnToolResultArtifact func(string)
+	OnToolError          func(ToolCall, error)
+	// OnModelCallFailed, when set, receives each failed model call: every
+	// attempt that is retried (with its backoff) and the one the step gives
+	// up on. The kernel's backend.retry events and the call ledger hold the
+	// same calls; this is what the trace shows of them.
+	OnModelCallFailed  func(ModelCallFailure)
 	OnAssistantMessage func(string)
 	// BeforeStep, when set, is asked before each step (pid, the step's
 	// number). An error wrapping ErrKilled ends the process as a kill
@@ -1154,7 +1162,9 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			meter = &TokenMeter{}
 			info.Meter = meter
 			info.Reason = reason
+			sent := time.Now()
 			result, err = r.Backend.Generate(WithCallInfo(ctx, info), request)
+			latency := time.Since(sent)
 			account.AddTokens(meter.Total())
 			syncUsage()
 			if ctx.Err() != nil {
@@ -1165,8 +1175,16 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 				return budgetExit(err.Error())
 			}
 			var retryAfter time.Duration
+			var failure ModelCallFailure
 			if err != nil {
 				retryable, retryAfter = retryBackendError(err)
+				failure = newModelCallFailure(attempts, err, latency, retryAfter)
+			}
+			reportFailure := func(retrying bool, backoff time.Duration) {
+				if err != nil && options.OnModelCallFailed != nil {
+					failure.Retrying, failure.Backoff = retrying, backoff
+					options.OnModelCallFailed(failure)
+				}
 			}
 			if err == nil || retry.Attempts < 0 || attempts >= retry.Attempts || !retryable {
 				if err != nil && !retryable && !forced && retry.Attempts >= 0 && r.compactionPolicy().MaxPromptTokens > 0 && overContextWindow(err) {
@@ -1180,6 +1198,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 					}
 					session = next
 					if compacted {
+						reportFailure(true, 0)
 						retried = true
 						if session, err = r.indexMemoryRefs(pid, session); err != nil {
 							return RunResult{}, err
@@ -1195,6 +1214,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 						continue call
 					}
 				}
+				reportFailure(false, 0)
 				break
 			}
 			delay := retry.delay(attempts)
@@ -1211,6 +1231,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			if _, recordErr := r.Kernel.RecordEvent(pid, "backend.retry", data); recordErr != nil {
 				return RunResult{}, recordErr
 			}
+			reportFailure(true, delay)
 			if r.Sleep != nil {
 				r.Sleep(ctx, delay)
 			} else {
@@ -1478,6 +1499,9 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			artifactRecord, err := r.Artifacts.CreateJSON("tool_result", pid, toolResult, latest(), outcomeMetadata(toolResult.Tool, intent))
 			if err != nil {
 				return RunResult{}, err
+			}
+			if options.OnToolResultArtifact != nil {
+				options.OnToolResultArtifact(artifactRecord.ID)
 			}
 			if options.OnToolResult != nil {
 				options.OnToolResult(toolResult)

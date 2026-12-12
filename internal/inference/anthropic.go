@@ -454,6 +454,9 @@ func (e *AnthropicError) Temporary() bool { return temporaryFailure(e.StatusCode
 // RetryWait is the wait the server asked for.
 func (e *AnthropicError) RetryWait() time.Duration { return e.Wait }
 
+// HTTPStatus is the API's status (runtime.BackendStatus).
+func (e *AnthropicError) HTTPStatus() int { return e.StatusCode }
+
 // OverContextWindow reports whether the server refused the prompt as over
 // the model's context window (runtime.ContextOverflow).
 func (e *AnthropicError) OverContextWindow() bool { return overContextWindow(e.Type, e.Message) }
