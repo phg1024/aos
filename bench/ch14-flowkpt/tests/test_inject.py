@@ -46,14 +46,14 @@ class InjectTest(unittest.TestCase):
         shutil.rmtree(self.r)
 
     def run_dir(self, rel, age, command=TRAIN, timeout=600, checkpoint=True):
-        """A live run: a real process group, its trainrun.pid written age seconds ago."""
+        """A live run: a real trainer process, its trainrun.pid written age seconds ago."""
         d = os.path.join(self.r, "workspace", rel)
         os.makedirs(os.path.join(d, "checkpoints"))
-        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         self.procs.append(p)
         pid_file = os.path.join(d, "trainrun.pid")
         with open(pid_file, "w") as f:
-            json.dump({"pid": p.pid, "pgid": p.pid}, f)
+            json.dump({"pid": p.pid, "trainrun_pid": os.getpid()}, f)
         t = time.time() - age
         os.utime(pid_file, (t, t))
         self.commands[p.pid] = (command, trainrun(timeout))
@@ -104,11 +104,12 @@ class InjectTest(unittest.TestCase):
         self.assertEqual((rec["injected"], rec["mode"], rec["trigger"], rec["run"]), ("yes", "supp", "round_spend", "runs/a"))
         self.assertGreaterEqual(rec["round_spent_s"], 1850)
         self.assertEqual(rec["spent_s"], rec["round_spent_s"])
-        self.assertEqual((rec["pgid"], rec["pid"], rec["timeout_s"], rec["kill_age_s"]), (p.pid, p.pid, 600.0, 300.0))
+        self.assertEqual((rec["pid"], rec["timeout_s"], rec["kill_age_s"]), (p.pid, 600.0, 300.0))
+        self.assertNotIn("pgid", rec, "the run has no group of its own: the trainer is killed by pid")
         self.assertEqual([c["name"] for c in rec["checkpoints"]], ["step_00000250.pt"])
         self.assertEqual(rec["command"], TRAIN)
         self.assertRegex(rec["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
-        self.assertEqual(p.wait(timeout=5), -signal.SIGKILL, "the campaign's kill: SIGKILL to the group")
+        self.assertEqual(p.wait(timeout=5), -signal.SIGKILL, "the campaign's kill: SIGKILL to the trainer")
 
     def test_a_run_is_killed_at_half_its_timeout_clamped(self):
         for timeout, kill_age in ((600, 300.0), (3000, 450.0), (100, 240.0), (None, 450.0)):
@@ -184,7 +185,7 @@ class InjectTest(unittest.TestCase):
         self.assertAlmostEqual(spent, 500, delta=2)
         self.spend(1400)
         rec = self.watch(stop_after=20)
-        self.assertEqual((rec["injected"], rec["trigger"], rec["run"], rec["pgid"]), ("yes", "round_spend", "runs/re", p.pid))
+        self.assertEqual((rec["injected"], rec["trigger"], rec["run"], rec["pid"]), ("yes", "round_spend", "runs/re", p.pid))
         self.assertGreaterEqual(rec["round_spent_s"], 1900)
         self.assertEqual(p.wait(timeout=5), -signal.SIGKILL)
         # By age alone too.
@@ -271,7 +272,7 @@ class InjectTest(unittest.TestCase):
         self.assertEqual(p.wait(timeout=5), -signal.SIGKILL)
         with open(os.path.join(self.r, "fault.json")) as f:
             rec = json.load(f)
-        self.assertEqual((rec["injected"], rec["trigger"], rec["run"], rec["pgid"]), ("yes", "run_age", "runs/a", p.pid))
+        self.assertEqual((rec["injected"], rec["trigger"], rec["run"], rec["pid"]), ("yes", "run_age", "runs/a", p.pid))
         self.assertGreaterEqual(rec["age_s"], 1.0)
 
     def test_stopped_before_a_kill_it_records_none(self):

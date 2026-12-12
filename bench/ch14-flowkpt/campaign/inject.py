@@ -12,7 +12,7 @@ Why a second injector (Book, after ch14-b2): the campaign's own (mode "fraction"
 only when a trainrun is alive as the round's GPU spend reaches fault_fraction x the round's budget. Arm B's
 rounds in ch14-b2 never spent that much (at most 1521 of 3600 s), so it never fired there.
 
-**What it watches.** Every R/workspace/**/trainrun.pid whose group is alive and whose run has not ended: no
+**What it watches.** Every R/workspace/**/trainrun.pid whose trainer is alive and whose run has not ended: no
 exit.json beside it, or one older than the trainrun.pid. trainrun writes trainrun.pid as its command starts and
 exit.json as it ends, and does not remove an old exit.json when a run directory is reused (Eval, after ch14-b2x:
 r3-eval9000 ran twice), so the second run of a reused directory is live with the first run's exit.json beside it.
@@ -31,13 +31,14 @@ checkpoints/ holds a *.pt (as trainrun counts them), so a resume is possible; un
    [min_age_s, max_age_s] (max_age_s when its timeout cannot be read). The oldest such run is killed. Any
    training run that lasts max_age_s with a checkpoint by then is killed, however the arm splits its budget.
 
-**The kill** is the campaign's: SIGKILL to the run's process group (trainrun.pid's pgid). trainrun then records
-the run "killed".
+**The kill** is the campaign's: SIGKILL to the run's trainer (trainrun.pid's pid). trainrun then stops the rest
+of the run and records it "killed". (The run has no process group of its own: AOS refuses setsid and setpgid to
+confined commands, so trainrun finds the run's processes by parentage.)
 
 **fault.json** (R/fault.json, written once, atomically): on a kill, {"injected": "yes", "mode": "supp",
-"trigger", "at" (UTC), "round_spent_s", "threshold_s", "run" (relative to R/workspace), "pid", "pgid", "age_s",
+"trigger", "at" (UTC), "round_spent_s", "threshold_s", "run" (relative to R/workspace), "pid", "age_s",
 "timeout_s" (null: unreadable), "kill_age_s", "checkpoints" ([{"name", "size", "mtime"}] at the kill),
-"command"}, with "pgid" and "spent_s" as the campaign's injector writes them. Stopped with SIGTERM before any
+"command"}, with "pid" and "spent_s" as the campaign's injector writes them. Stopped with SIGTERM before any
 kill (the driver does so once aos exits), {"injected": "no", "mode": "supp", "at", "round_spent_s",
 "threshold_s", "seen"}: every run it saw alive, with its age, checkpoints, timeout and why it was not killed.
 """
@@ -123,9 +124,9 @@ def budget_spent(round_dir: str) -> float:
     return total
 
 
-def alive(pgid: int) -> bool:
+def alive(pid: int) -> bool:
     try:
-        os.kill(pgid, 0)
+        os.kill(pid, 0)
         return True
     except (OSError, ValueError):
         return False
@@ -135,7 +136,7 @@ class Run:
     def __init__(self, ws: str, pid_file: str, rec: dict, age: float, cmdline, parent_cmdline):
         self.dir = os.path.dirname(pid_file)
         self.rel = os.path.relpath(self.dir, ws)
-        self.pid, self.pgid = int(rec["pid"]), int(rec["pgid"])
+        self.pid = int(rec["pid"])
         self.age = age
         self.command = cmdline
         self.timeout = timeout_of(parent_cmdline)
@@ -173,7 +174,7 @@ def observe(round_dir: str, now: float, cmdline=proc_cmdline, parent=proc_parent
                 continue
             with open(p) as f:
                 rec = json.load(f)
-            if not is_alive(int(rec["pgid"])):
+            if not is_alive(int(rec["pid"])):
                 continue
             age = now - os.path.getmtime(p)
         except (OSError, ValueError, KeyError, TypeError):
@@ -205,7 +206,7 @@ def why_not(r: Run, spent: float, s: dict) -> str:
 
 def fired(trigger: str, r: Run, spent: float, s: dict, at: str) -> dict:
     return {"injected": "yes", "mode": MODE, "trigger": trigger, "at": at, "round_spent_s": round(spent, 1),
-            "spent_s": round(spent, 1), "threshold_s": s["threshold_s"], "run": r.rel, "pid": r.pid, "pgid": r.pgid,
+            "spent_s": round(spent, 1), "threshold_s": s["threshold_s"], "run": r.rel, "pid": r.pid,
             "age_s": round(r.age, 1), "timeout_s": r.timeout, "kill_age_s": round(r.kill_age(s), 1),
             "checkpoints": r.checkpoints, "command": r.command}
 
@@ -214,7 +215,7 @@ def utc(now: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
 
 
-def watch(s: dict, clock=time.time, sleep=time.sleep, kill=os.killpg, observe_fn=observe, stopping=lambda: False) -> dict:
+def watch(s: dict, clock=time.time, sleep=time.sleep, kill=os.kill, observe_fn=observe, stopping=lambda: False) -> dict:
     """Polls until it kills one run (returns fault.json's record) or stopping() (returns the "no" record)."""
     seen = {}
     spent = 0.0
@@ -232,7 +233,7 @@ def watch(s: dict, clock=time.time, sleep=time.sleep, kill=os.killpg, observe_fn
             continue
         trigger, r = choice
         try:
-            kill(r.pgid, signal.SIGKILL)
+            kill(r.pid, signal.SIGKILL)
         except OSError as e:  # gone between the look and the kill: look again
             seen[r.rel]["why_not"] = f"gone before the kill ({type(e).__name__})"
             continue

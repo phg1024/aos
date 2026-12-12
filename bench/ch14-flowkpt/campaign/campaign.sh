@@ -22,8 +22,8 @@
 #      start/; workspace/runs; budget/ and budget-eval/, the round's GPU budget files (trainrun's); workflow.json,
 #      the arm's template rendered for the round;
 #   3. aos run under the agents' strict time budget, in a systemd user scope of its own (live rounds never run
-#      without one), under timeout. In the fault round (ledger: inject=1) a watcher SIGKILLs the trainrun group
-#      named in any trainrun.pid under the workspace once the round has spent fault_fraction of its GPU budget:
+#      without one), under timeout. In the fault round (ledger: inject=1) a watcher SIGKILLs the trainer
+#      named in any trainrun.pid under the workspace (trainrun then stops the rest of its run) once the round has spent fault_fraction of its GPU budget:
 #      what the budget files say plus the running trainruns' elapsed seconds;
 #   4. the scope stopped, so nothing of the round outlives it; then the hidden gate (campaign/gate.py), which
 #      writes the public verdict to NAME/public/verdicts/ and the scores to <S>/hidden/campaigns/NAME/;
@@ -104,9 +104,10 @@ print(lo, hi)' "$camp/inject.json") || { say "$camp/inject.json is not a supp in
   inject_mode=supp
 fi
 
-# Fault injection: SIGKILL a running trainrun's training group once the round has spent its share of the GPU budget.
+# Fault injection: SIGKILL a running trainrun's trainer once the round has spent its share of the GPU budget;
+# trainrun then stops the rest of its run (the run has no group of its own: AOS refuses setsid to confined commands).
 injector() {  # injector ROUND_DIR THRESHOLD_SECONDS
-  local r=$1 threshold=$2 spent pidf now
+  local r=$1 threshold=$2 spent pid
   while :; do
     sleep "${AOS_CH14_INJECT_POLL:-5}"
     spent=$(python3 -I -B - "$r" "$threshold" <<'PY'
@@ -122,18 +123,18 @@ for p in glob.glob(os.path.join(r, "workspace", "**", "trainrun.pid"), recursive
         continue
     try:
         rec = json.load(open(p))
-        os.kill(int(rec["pgid"]), 0)
+        os.kill(int(rec["pid"]), 0)
     except (OSError, ValueError, KeyError):
         continue
     total += time.time() - os.path.getmtime(p)
-    live.append(int(rec["pgid"]))
+    live.append(int(rec["pid"]))
 print(f"{total:.1f} {live[0] if live else 0}")
 PY
 )
-    read -r total pgid <<< "$spent"
-    if [[ $pgid != 0 ]] && python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)" "$total" "$threshold"; then
-      kill -KILL -- "-$pgid" 2> /dev/null
-      printf '{"injected": "yes", "pgid": %s, "spent_s": %s, "threshold_s": %s, "at": "%s"}\n' "$pgid" "$total" "$threshold" \
+    read -r total pid <<< "$spent"
+    if [[ $pid != 0 ]] && python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)" "$total" "$threshold"; then
+      kill -KILL -- "$pid" 2> /dev/null
+      printf '{"injected": "yes", "pid": %s, "spent_s": %s, "threshold_s": %s, "at": "%s"}\n' "$pid" "$total" "$threshold" \
         "$(date -u +%FT%TZ)" > "$r/fault.json"
       return 0
     fi

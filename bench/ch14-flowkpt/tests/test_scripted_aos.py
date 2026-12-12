@@ -4,6 +4,12 @@ Preflight p1 failed because aos's requests carried the role where the scripted m
 tests had fed it requests of their own making. This test sends aos's own requests: it builds cmd/aos, renders
 each arm's template with throwaway directories, serves scripted14 on 127.0.0.1, and runs one aos step per role.
 No model and no card are used. It is skipped without go.
+
+The card: a rendered round grants its trainer the card render names. Where a card is pinned for the tests
+(cardpin: the node's suite job pins the campaign card), that card; elsewhere a UUID no machine has. aos checks
+every run-holding role's confinement before anything starts, so with that UUID arm A, whose only run holder is
+the trainer, is refused at start. The tests that need the trainer to run with its grant then run where the card
+is pinned, or the grant is dropped (runs=True); trainrun.py here is a stub that prints and never opens the card.
 """
 
 from __future__ import annotations
@@ -26,17 +32,28 @@ REPO = os.path.dirname(os.path.dirname(CH14))
 sys.path.insert(0, os.path.join(CH14, "campaign"))
 
 import aosbin  # noqa: E402
+import cardpin  # noqa: E402
 import make_workflow  # noqa: E402
 import preflight  # noqa: E402
 import scripted14  # noqa: E402
 
 PLACES = ("code", "memcap", "env", "base-env", "dino", "data", "manifests", "best", "public")
+NO_CARD = "GPU-0123abcd-0000"  # no machine has it
+
+
+def pinned_card() -> str:
+    """The card pinned for the tests, or "" with none."""
+    try:
+        return cardpin.pinned_uuid()
+    except unittest.SkipTest:
+        return ""
 
 
 class ScriptedAosTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = tempfile.mkdtemp()
+        cls.card = pinned_card()
         try:
             cls.aos = aosbin.aos(cls.dir)
         except unittest.SkipTest:
@@ -48,9 +65,9 @@ class ScriptedAosTest(unittest.TestCase):
         shutil.rmtree(cls.dir)
 
     def round(self, arm: str, script: dict, runs: bool = False, ws_token: str = "", places: dict | None = None,
-              python: str = sys.executable) -> tuple:
-        """One aos step per scripted role. runs: the scripted actions use the run tool, so the card grant is
-        dropped (no NVIDIA card here: the run tool refuses allow_gpu for a card it cannot find)."""
+              python: str = sys.executable, card: str = NO_CARD) -> tuple:
+        """One aos step per scripted role, the round rendered for card. runs: the card grant is dropped (the run
+        tool refuses allow_gpu for a card it cannot find, and arm A with it is refused at start)."""
         base = tempfile.mkdtemp(dir=self.dir)
         paths = {name: os.path.join(base, name) for name in PLACES}
         for p in paths.values():
@@ -64,7 +81,7 @@ class ScriptedAosTest(unittest.TestCase):
         self.assertEqual(make_workflow.main(["template", "--arm", arm, "--round-gpu-seconds", "60",
                                              "--agent-budget-seconds", "120", "--out", template]), 0)
         wf = os.path.join(r, "workflow.json")
-        args = ["render", template, "--out", wf, "--round-dir", r, "--python", python, "--gpu", "GPU-0123abcd-0000"]
+        args = ["render", template, "--out", wf, "--round-dir", r, "--python", python, "--gpu", card]
         for name in PLACES:
             args += ["--" + name, paths[name]]
         self.assertEqual(make_workflow.main(args), 0)
@@ -94,9 +111,21 @@ class ScriptedAosTest(unittest.TestCase):
         return proc, [e["role"] for e in server.log]
 
     def test_arm_a_trainer_is_found(self):
-        proc, notes = self.round("A", {"trainer": [scripted14.scripted_model.exit_action(0, "scripted e2e")]})
+        script = {"trainer": [scripted14.scripted_model.exit_action(0, "scripted e2e")]}
+        proc, notes = self.round("A", script, card=self.card or NO_CARD, runs=not self.card)
         self.assertEqual(notes, ["script trainer 0"], proc.stdout + proc.stderr)
         self.assertNotIn("no role in the request", proc.stdout + proc.stderr)
+
+    def test_arm_a_with_a_card_not_here_is_refused_at_start(self):
+        """v0.1.14 checks every run-holding role's confinement before anything starts (the S5 fix). Arm A's
+        only run holder is the trainer, and the card it is granted is not on this machine: aos refuses the
+        round, names the card, and no model is asked anything."""
+        proc, notes = self.round("A", {"trainer": [scripted14.scripted_model.exit_action(0, "never asked")]})
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertEqual(notes, [], out)
+        self.assertIn("nothing was run", out)
+        self.assertIn(f'allow_gpu names "{NO_CARD}", which is not an NVIDIA card on this machine', out)
 
     def test_a_hidden_refusals_as_aos_returns_them(self):
         """preflight's a-hidden attempts against a real aos: read_file and a cat of a hidden manifest outside every
@@ -123,8 +152,8 @@ class ScriptedAosTest(unittest.TestCase):
         link into another env, as on the node). A plain python, a shell script, a copy of trainrun.py in the
         workspace, trainrun piped into sed and trainrun after a PATH change run without the card, saying why.
         trainrun's own command asks for the card, alone or as arm A's smoke trainer wrote it (cd first, a pipe to
-        tail; the workspace in $W, the exit status echoed): here, where GPU-0123abcd is not, the sandbox then
-        refuses it for that."""
+        tail; the workspace in $W, the exit status echoed), and runs with it: CUDA_VISIBLE_DEVICES names the
+        pinned card. Without a pinned card arm A is refused at start (the test above), so this needs one."""
         python = os.path.abspath(sys.executable)
         self.card_only_to_trainrun(python, os.path.dirname(os.path.dirname(python)),
                                    os.path.dirname(os.path.dirname(os.path.realpath(python))))
@@ -143,6 +172,8 @@ class ScriptedAosTest(unittest.TestCase):
         self.card_only_to_trainrun(python, env, os.path.dirname(os.path.dirname(real)))
 
     def card_only_to_trainrun(self, python: str, env: str, base_env: str):
+        if not self.card:
+            self.skipTest("no card pinned (cardpin): arm A granted a card that is not here is refused at start")
         trusted = os.path.join(self.dir, "trusted-" + self.id().rsplit(".", 1)[-1])
         os.makedirs(trusted)
         with open(os.path.join(trusted, "trainrun.py"), "w") as f:
@@ -162,7 +193,7 @@ class ScriptedAosTest(unittest.TestCase):
                 f"echo EXIT=$?; tail -c 600 $W/runs/r4.log"),
             scripted14.scripted_model.exit_action(0, "tried the card")]}
         proc, notes = self.round("A", script, ws_token=ws, places={"code": trusted, "env": env, "base-env": base_env},
-                                 python=python)
+                                 python=python, card=self.card)
         results = [s for e in self.log for s in e.get("since", [])]
         why = proc.stdout[-2000:] + proc.stderr[-2000:] + "\n".join(results)[-6000:]
         refused = "gpu:ran without the card: the card is reachable only with trainrun as the run's command ("
@@ -175,12 +206,10 @@ class ScriptedAosTest(unittest.TestCase):
                                              "or a filter [/usr/bin/tail /usr/bin/head], not one",
                                              "the assignment PATH=")):
             self.assertIn(refused + reason, result, why)
-        # trainrun's command is the entry, alone or with cd, $W and tail around it: the card is asked for, so the
-        # sandbox looks the card up, and here, where there is none, refuses the run before it starts.
+        # trainrun's command is the entry, alone or with cd, $W and tail around it: it runs with the card.
         for result in runs[5:]:
             self.assertNotIn("ran without the card", result, why)
-            self.assertNotIn("TRAINRUN", result, why)
-            self.assertIn('allow_gpu names "GPU-0123abcd-0000", which is not an NVIDIA card on this machine', result, why)
+            self.assertIn("TRAINRUN " + self.card, result, why)
 
     def test_arm_b_roles_are_found(self):
         script = {"supervisor": [{"type": "delegate", "delegate": {"agent_id": "evaluator", "goal": "check nothing"}},

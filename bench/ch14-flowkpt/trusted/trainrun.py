@@ -35,15 +35,22 @@ While COMMAND runs, trainrun:
     in its sandbox; the run had the card for 2.5 min, then the append failed and left no record at all.)
     Should the record still fail to be written after the run (a full disk), the run ends "failed", its
     reason says the record was lost and how the run itself ended ("run_status"), and a line goes to stderr;
-- **writes DIR/trainrun.pid** ({"pid", "pgid"}) so a driver can inject a fault. A SIGKILL from outside
-  ends the run as "killed";
-- **returns only once the run is off the card.** To stop a run it sends the process group SIGTERM, then
-  SIGKILL after --kill-after; a run that ended by itself gets SIGKILL too, so nothing of it outlives trainrun.
-  It then waits for the whole group to exit and for the card to stop listing any process of the run (a
-  process tearing down its CUDA context stays listed for a while after it exits), each for at most
-  --kill-after. Every process the memcap watch saw in the run's tree is the run's own: never "another
-  process", during teardown included (p6: a run stopped at the budget counted its own trainer as foreign and
-  ended card_busy, and the next run found that trainer on the card). Its GPU seconds run until then.
+- **writes DIR/trainrun.pid** ({"pid", "trainrun_pid"}) so a driver can inject a fault: a SIGKILL to "pid",
+  the trainer, from outside ends the run as "killed", and trainrun then stops the rest of the run;
+- **returns only once the run is off the card.** The run is every process trainrun started and all their
+  descendants. To stop a run it sends each of them SIGTERM, then SIGKILL after --kill-after; a run that ended
+  by itself gets SIGKILL too, so nothing of it outlives trainrun. It then waits for every process of the run to
+  exit and for the card to stop listing any process of the run (a process tearing down its CUDA context stays
+  listed for a while after it exits), each for at most --kill-after. Every process the memcap watch saw in the
+  run's tree is the run's own: never "another process", during teardown included (p6: a run stopped at the
+  budget counted its own trainer as foreign and ended card_busy, and the next run found that trainer on the
+  card). Its GPU seconds run until then.
+
+**The run stays in the caller's process group.** AOS refuses setsid() and setpgid() to every confined command
+(a command must not leave the group its run call kills), so trainrun cannot give the trainer a group of its own.
+It finds the run by parentage instead: on Linux it is the child subreaper of its descendants
+(PR_SET_CHILD_SUBREAPER), so a process the trainer leaves behind when it dies is reparented to trainrun and
+stays in the run, and trainrun reaps it.
 
 At the end, DIR/exit.json holds {"status", "exit_code", "seconds", "last_step", "steps_seen", "checkpoints":
 [{"path", "step", "size", "sha256"}], "memcap": {...}, "teardown": {...}, "reason"}. "seconds" is always there:
@@ -230,22 +237,99 @@ class Checkpoints:
         return [v[1] for _, v in sorted(self.seen.items())]
 
 
-def kill_group(pid: int, sig: int) -> None:
-    try:
-        os.killpg(pid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
+PR_SET_CHILD_SUBREAPER = 36
 
 
-def group_alive(pgid: int) -> bool:
-    """Whether any process is left in the group (zombies included, until their parent reaps them)."""
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
+def subreaper(on: bool = True) -> bool:
+    """Linux: processes of the run orphaned by their parent's death are reparented to trainrun, not to init, so
+    they stay among its descendants. Whether it took; elsewhere (the Mac runs unit tests only) False."""
+    if not sys.platform.startswith("linux"):
         return False
-    except PermissionError:
-        return True
-    return True
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.prctl(PR_SET_CHILD_SUBREAPER, 1 if on else 0, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def process_table(proc: str = "/proc") -> dict:
+    """{pid: (ppid, state)} of every process this one can see: /proc on Linux, ps elsewhere."""
+    out = {}
+    if os.path.isdir(proc) and os.path.exists(os.path.join(proc, "self", "stat")):
+        for name in os.listdir(proc):
+            if not name.isdigit():
+                continue
+            try:
+                with open(os.path.join(proc, name, "stat")) as f:
+                    stat = f.read()
+            except OSError:
+                continue
+            # The command name is in parentheses and may hold spaces; the fields after it are plain.
+            fields = stat[stat.rfind(")") + 2:].split()
+            out[int(name)] = (int(fields[1]), fields[0])
+        return out
+    ps = subprocess.Popen(["ps", "-A", "-o", "pid=,ppid=,stat="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True)
+    listing = ps.communicate()[0]
+    for line in listing.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit() and int(parts[0]) != ps.pid:
+            out[int(parts[0])] = (int(parts[1]), parts[2][0])
+    return out
+
+
+def descendants(root: int, table: dict) -> set:
+    """Every process under root in table, root itself not included."""
+    out, frontier = set(), [root]
+    while frontier:
+        pid = frontier.pop()
+        for child, (ppid, _) in table.items():
+            if ppid == pid and child not in out:
+                out.add(child)
+                frontier.append(child)
+    return out
+
+
+class Run:
+    """The processes of one run: what trainrun started and their descendants, found by parentage. Its own
+    descendants from before the run (none when run as a program) are never the run's."""
+
+    def __init__(self):
+        self.me = os.getpid()
+        self.before = descendants(self.me, process_table())
+        self.child = None
+
+    def pids(self) -> dict:
+        """{pid: state} of the run's processes now, zombies included until they are reaped."""
+        table = process_table()
+        return {pid: table[pid][1] for pid in descendants(self.me, table) - self.before}
+
+    def reap(self, pids: dict) -> None:
+        """Reaps the run's zombies reparented to trainrun; never the trainer, which Popen waits for."""
+        for pid, state in pids.items():
+            if state == "Z" and pid != (self.child.pid if self.child else None):
+                try:
+                    os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    pass
+
+    def signal(self, sig: int) -> None:
+        pids = self.pids()
+        if self.child is not None and self.child.poll() is None:
+            pids.setdefault(self.child.pid, "R")
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        self.reap(pids)
+
+    def alive(self) -> bool:
+        """Whether any process of the run is left (zombies included, until they are reaped)."""
+        pids = self.pids()
+        self.reap(pids)
+        return bool(self.pids())
 
 
 def wait_until(done, seconds: float, step: float, clock=time.monotonic) -> bool:
@@ -283,8 +367,12 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
            "steps_seen": 0, "checkpoints": [], "exit_code": None, "seconds": 0.0}
     ckpts = Checkpoints(a.run_dir, a.keep_last)
     budget = None  # the budget file, open for append from before the run until its record is written
+    reaping = []  # set once trainrun is the run's subreaper; cleared on the way out (a test calls run in-process)
 
     def finish(status: str, reason: str = "") -> int:
+        if reaping:
+            subreaper(False)
+            reaping.clear()
         if budget is not None and not budget.closed:
             try:
                 budget.close()
@@ -330,6 +418,9 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
     except memcap.NvmlError as e:
         return finish("usage", str(e))
     me = os.getpid()
+    if subreaper():
+        reaping.append(True)
+    run_procs = Run()
     rec["foreign_before"] = memcap.foreign(nvml.processes(card), memcap.tree(me))
     if rec["foreign_before"]:
         return finish("card_busy", "another process holds the card")
@@ -338,12 +429,13 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
     stopped, reason = None, ""
     t0 = clock()
     with open(os.path.join(a.run_dir, "stdout.txt"), "ab") as so, open(os.path.join(a.run_dir, "stderr.txt"), "ab") as se:
-        child = subprocess.Popen(cmd, stdout=so, stderr=se, stdin=subprocess.DEVNULL, start_new_session=True,
-                                 cwd=a.run_dir, env=env)
-        write_json(os.path.join(a.run_dir, "trainrun.pid"), {"pid": child.pid, "pgid": child.pid})
+        # No new session or group: AOS refuses both (see above). The run is found by parentage.
+        child = subprocess.Popen(cmd, stdout=so, stderr=se, stdin=subprocess.DEVNULL, cwd=a.run_dir, env=env)
+        run_procs.child = child
+        write_json(os.path.join(a.run_dir, "trainrun.pid"), {"pid": child.pid, "trainrun_pid": me})
         last_progress = t0
         with memcap.Watch(lambda: nvml.processes(card), root_pid=child.pid, limit_mib=a.limit_mib,
-                          on_over=lambda: kill_group(child.pid, signal.SIGKILL), tree_of=memcap.tree) as watch:
+                          on_over=lambda: run_procs.signal(signal.SIGKILL), tree_of=memcap.tree) as watch:
             while child.poll() is None:
                 time.sleep(a.poll)
                 now = clock()
@@ -358,15 +450,18 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
                     stopped = "budget" if timeout < a.timeout else "timeout"
                     reason = f"{timeout:g} s" + (" (the GPU budget left)" if stopped == "budget" else "")
                 if stopped:
-                    kill_group(child.pid, signal.SIGTERM)
-                    if not wait_until(lambda: child.poll() is not None and not group_alive(child.pid), a.kill_after,
+                    run_procs.signal(signal.SIGTERM)
+                    if not wait_until(lambda: child.poll() is not None and not run_procs.alive(), a.kill_after,
                                       min(a.poll, 0.1)):
-                        kill_group(child.pid, signal.SIGKILL)
+                        run_procs.signal(signal.SIGKILL)
                     break
             rc = child.wait()
-            kill_group(child.pid, signal.SIGKILL)  # nothing of the run outlives it
             step = min(a.poll, 0.1)
-            group_gone = wait_until(lambda: not group_alive(child.pid), a.kill_after, step)
+
+            def gone() -> bool:  # nothing of the run outlives it: SIGKILL to what is left, until nothing is
+                run_procs.signal(signal.SIGKILL)
+                return not run_procs.alive()
+            group_gone = wait_until(gone, a.kill_after, step)
             own = lambda: set(getattr(watch, "seen_own", ())) | {child.pid}
 
             def off_card() -> bool:

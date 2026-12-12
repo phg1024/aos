@@ -38,8 +38,8 @@ if play.get("train_seconds"):
     if play.get("checkpoint"):
         os.makedirs(os.path.join(run, "checkpoints"))
         open(os.path.join(run, "checkpoints", "step_00000250.pt"), "wb").write(b"w")
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
-    json.dump({"pid": child.pid, "pgid": child.pid}, open(os.path.join(run, "trainrun.pid"), "w"))
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    json.dump({"pid": child.pid, "trainrun_pid": os.getpid()}, open(os.path.join(run, "trainrun.pid"), "w"))
     t0 = time.time()
     try:
         child.wait(timeout=play["train_seconds"])
@@ -273,7 +273,7 @@ class DriverTest(unittest.TestCase):
         r = self.drive(name="f1", AOS_CH14_FAULT_ROUND="1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("inject=1\n", r.stdout)
-        self.assertEqual(sorted(self.fault("f1", "01-1")), ["at", "injected", "pgid", "spent_s", "threshold_s"])
+        self.assertEqual(sorted(self.fault("f1", "01-1")), ["at", "injected", "pid", "spent_s", "threshold_s"])
         self.assertFalse(os.path.exists(os.path.join(self.s, "campaigns", "f1", "rounds", "01-1", "watch.json")))
         for bad in ({"mode": "fraction", "min_age_s": 1, "max_age_s": 2}, {"mode": "supp", "min_age_s": 3, "max_age_s": 2},
                     {"mode": "supp"}):

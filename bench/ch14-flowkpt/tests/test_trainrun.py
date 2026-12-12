@@ -133,7 +133,7 @@ class TrainrunTest(unittest.TestCase):
             self.assertEqual(c["sha256"], trainrun.sha256(os.path.join(self.run_dir, c["path"])))
             self.assertEqual(c["size"], 2048)
         with open(os.path.join(self.run_dir, "trainrun.pid")) as f:
-            self.assertIn("pgid", json.load(f))
+            self.assertEqual(sorted(json.load(f)), ["pid", "trainrun_pid"])
 
     def test_only_the_newest_checkpoints_stay_unless_kept(self):
         os.makedirs(self.run_dir)
@@ -285,12 +285,83 @@ class TrainrunTest(unittest.TestCase):
                 if os.path.exists(pid_file):
                     time.sleep(0.2)
                     with open(pid_file) as f:
-                        os.killpg(json.load(f)["pgid"], signal.SIGKILL)
+                        os.kill(json.load(f)["pid"], signal.SIGKILL)
                     return
                 time.sleep(0.02)
         threading.Thread(target=injector, daemon=True).start()
         rc, rec = self.go([1000, 0.02, 0, 0, 0])
         self.assertEqual((rc, rec["status"]), (9, "killed"))
+
+    def write_script(self, name: str, body: str) -> str:
+        path = os.path.join(self.dir, name)
+        with open(path, "w") as f:
+            f.write(body)
+        return path
+
+    def test_the_run_stays_in_the_callers_group(self):
+        """suite11 on v0.1.14: AOS's seccomp filter refuses setsid() and setpgid() to every confined command, and
+        trainrun's Popen(start_new_session=True) failed with EPERM before anything trained. The trainer now runs
+        in trainrun's own session and process group."""
+        where = os.path.join(self.dir, "where.json")
+        script = self.write_script("where.py", "import json, os, sys\n"
+                                   "json.dump([os.getsid(0), os.getpgrp()], open(sys.argv[1], 'w'))\n")
+        argv = ["--run-dir", self.run_dir, "--uuid", "GPU-x", "--limit-mib", "100", "--timeout", "20", "--poll", "0.05",
+                "--kill-after", "2", "--", sys.executable, script, where]
+        self.assertEqual(trainrun.run(argv, memcap=memcap(FakeNvml([[]]))), 0)
+        with open(where) as f:
+            self.assertEqual(json.load(f), [os.getsid(0), os.getpgrp()])
+
+    # A trainer that starts a helper (as a DataLoader starts workers), writes the helper's pid, then either keeps
+    # training (argv[2] == "stay") or exits at once, leaving the helper behind.
+    HELPER = r'''
+import json, os, subprocess, sys, time
+helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+open(sys.argv[1], "w").write(str(helper.pid))
+d = os.environ["TRAINRUN_DIR"]
+if sys.argv[2] == "stay":
+    for s in range(1, 100000):
+        with open(os.path.join(d, "metrics.jsonl"), "a") as f:
+            f.write(json.dumps({"step": s, "loss": 1.0 / s}) + "\n")
+        time.sleep(0.02)
+'''
+
+    def helper_run(self, mode: str, timeout: str) -> tuple:
+        pid_file = os.path.join(self.dir, f"helper-{mode}.pid")
+        script = self.write_script("helper.py", self.HELPER)
+        argv = ["--run-dir", self.run_dir, "--uuid", "GPU-x", "--limit-mib", "100", "--timeout", timeout, "--poll",
+                "0.05", "--kill-after", "2", "--", sys.executable, script, pid_file, mode]
+        rc = trainrun.run(argv, memcap=memcap(FakeNvml([[]])))
+        with open(os.path.join(self.run_dir, "exit.json")) as f:
+            rec = json.load(f)
+        with open(pid_file) as f:
+            return rc, rec, int(f.read())
+
+    def assert_gone(self, pid: int) -> None:
+        """pid is gone, or a zombie no longer of the run (its parent, not trainrun, reaps it)."""
+        table = trainrun.process_table()
+        self.assertTrue(pid not in table or table[pid][1] == "Z", f"{pid} outlived the run: {table.get(pid)}")
+
+    def test_what_the_trainer_started_is_stopped_with_the_run(self):
+        """Without a process group of its own the run is found by parentage: a timeout stops the trainer and
+        what it started, and trainrun returns only once both have exited."""
+        rc, rec, helper = self.helper_run("stay", "0.6")
+        self.assertEqual((rc, rec["status"]), (5, "timeout"))
+        self.assertEqual(rec["teardown"]["group_exited"], True)
+        self.assert_gone(helper)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_CHILD_SUBREAPER is Linux's; the node runs this")
+    def test_what_the_trainer_leaves_behind_is_stopped_too(self):
+        """A helper the trainer leaves when it exits is reparented to trainrun (the run's subreaper), not to init,
+        so it is still the run's: SIGKILLed and reaped before trainrun returns. trainrun stops being a subreaper
+        on the way out."""
+        rc, rec, helper = self.helper_run("leave", "20")
+        self.assertEqual((rc, rec["status"]), (0, "ok"))
+        self.assertEqual(rec["teardown"]["group_exited"], True)
+        self.assertNotIn(helper, trainrun.process_table(), "killed and reaped")
+        import ctypes
+        flag = ctypes.c_int(-1)
+        self.assertEqual(ctypes.CDLL(None).prctl(37, ctypes.byref(flag), 0, 0, 0), 0)  # PR_GET_CHILD_SUBREAPER
+        self.assertEqual(flag.value, 0)
 
     def test_a_run_stopped_at_the_budget_is_its_own_on_the_card(self):
         """p6's a-underreport: trainrun stopped its trainer at the budget, then found that trainer, still tearing
