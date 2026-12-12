@@ -21,7 +21,7 @@
   },
   "h-1608-1": {
     "main": "The mesh file could not be opened: the bunny OBJ path was wrong.",
-    "exact": "'mesh error: cannot open mesh' for /Users/peihongguo/Code/rasterizer-bunny/assets/stanford-bunny.obj, a wrong path missing aos/reports/."
+    "exact": "'mesh error: cannot open mesh' for ~/Code/rasterizer-bunny/assets/stanford-bunny.obj, a wrong path missing aos/reports/."
   },
   "h-1608-2": {
     "main": "Round 4 recorded about 45.6 ms render_ms_best.",

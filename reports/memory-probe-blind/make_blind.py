@@ -1,5 +1,5 @@
 import json, random, re, hashlib, sys
-root="/Users/peihongguo/Code/aos/"
+root="~/Code/aos/"
 def rd(p): return [dict(json.loads(l),_src=p) for l in open(root+p) if l.strip()]
 P1=rd("reports/memory-probe-baseline/samples-rescored.jsonl")+rd("reports/memory-probe-phase2/archive-x6/samples-phase1.jsonl")
 P2a=rd("reports/memory-probe-phase2/samples-rescored.jsonl")+rd("reports/memory-probe-phase2/archive-x6/samples-phase2.jsonl")

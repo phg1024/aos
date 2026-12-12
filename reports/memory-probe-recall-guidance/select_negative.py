@@ -18,7 +18,7 @@ import random
 import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PAYLOADS = "/Users/peihongguo/Code/aos/reports/pathtracer-bunny-phase3/.aos-state/artifacts/payloads"
+PAYLOADS = "~/Code/aos/reports/pathtracer-bunny-phase3/.aos-state/artifacts/payloads"
 SEGMENTS = {
     "art-000414": "art-000648", "art-000507": "art-000648", "art-000557": "art-000648", "art-000646": "art-000648",
     "art-001608": "art-001768", "art-001661": "art-001768", "art-001766": "art-001768",

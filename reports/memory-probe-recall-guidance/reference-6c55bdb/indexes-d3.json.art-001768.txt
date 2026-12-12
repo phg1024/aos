@@ -28,7 +28,7 @@ Here is your task context.
 }
 
 Archive: your messages 1-167 are in 3 segments, out of the live history below. When you need something from them, such as an exact number, an error message, or what you already tried, call search_memory with words the message would contain (a message matches when it holds all of them; | separates alternatives; re: for a regexp), then read_memory from=N to=M for the messages around a hit, rather than redoing the work. A later message supersedes an earlier one.
-Index (recorded by the runtime, not a summary: tools called, and paths passed to read_file, write_file and edit_file; files that run commands touched are not listed; paths are under /Users/peihongguo/Code/aos/reports/pathtracer-bunny-phase3/):
+Index (recorded by the runtime, not a summary: tools called, and paths passed to read_file, write_file and edit_file; files that run commands touched are not listed; paths are under ~/Code/aos/reports/pathtracer-bunny-phase3/):
 Indented lines under a segment are your own index of it, written when it was archived. The runtime checked only that their message numbers are in the segment; they are a map, not the record: read the messages they cite before relying on details.
 - messages 1-29 (art-001608, archived 2026-10-30 01:24:28): run x8, read_file x4, list_dir x1; paths pathtracer/shaders/pt_trace.metal, pathtracer/include/pt_gpu_types.hpp, pathtracer/shaders/pt_integrator.metal, pathtracer/src/pt_metal_host.mm
   1: task goal round 5, best 45.220/44.907 round4, rejected/kept lists, constraints

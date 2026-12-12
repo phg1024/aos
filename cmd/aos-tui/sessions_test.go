@@ -145,7 +145,7 @@ func TestResumeShowsArchivedConversation(t *testing.T) {
 		{Role: "user", Content: "find the host running Uptime Kuma", Seq: 1},
 		{Role: "assistant", Content: `{"action":{"type":"tool","tool_call":{"name":"run"}}}`, Seq: 2},
 		{Role: "tool", Content: "run:...", Seq: 3},
-		{Role: "assistant", Content: "Uptime Kuma runs on 10.0.0.5", Seq: 4},
+		{Role: "assistant", Content: "Uptime Kuma runs on 192.0.2.5", Seq: 4},
 	}
 	segment, err := store.CreateJSON("memory_segment", process.PID, map[string]any{"process_id": process.PID, "messages": archived}, nil, nil)
 	if err != nil {
@@ -163,7 +163,7 @@ func TestResumeShowsArchivedConversation(t *testing.T) {
 	for _, turn := range conversation(withArchive(store, live)) {
 		said = append(said, turn.text)
 	}
-	want := []string{"find the host running Uptime Kuma", "Uptime Kuma runs on 10.0.0.5", "and its port?", "port 3001"}
+	want := []string{"find the host running Uptime Kuma", "Uptime Kuma runs on 192.0.2.5", "and its port?", "port 3001"}
 	if !reflect.DeepEqual(said, want) {
 		t.Fatalf("conversation = %q", said)
 	}

@@ -90,7 +90,7 @@ func TestReportReadsEachCallAsTheStepDid(t *testing.T) {
 		{agent: "review_partner", pid: "pid-5", api: inference.APIAnthropicMessages, model: "claude-sonnet-5-5", err: `Post "http://gpu-box.local:8080/v1/messages": dial tcp 10.1.2.3:8080: connect: refused`},
 	}
 	writeTrial(t, root, "sonnet/good/trial-1", meta{Arm: "sonnet", Set: "good", Trial: 1, Profile: "claude", Model: "claude-sonnet-5-5"}, "pass", steps, page)
-	writeTrial(t, root, "strata/good/trial-1", meta{Arm: "strata", Set: "good", Trial: 1, Profile: "strata-phg", Model: "qwen"}, "fail",
+	writeTrial(t, root, "strata/good/trial-1", meta{Arm: "strata", Set: "good", Trial: 1, Profile: "strata-gpu", Model: "qwen"}, "fail",
 		[]step{{agent: "merger", pid: "pid-3", model: "qwen", reply: `{"action":{"type":"message","message":"<html>x</html>"}}`, usage: [4]int{100, 400, 0, 0}},
 			{agent: "file_writer", pid: "pid-4", model: "qwen", reply: `{"action":{"type":"tool","tool_call":{"name":"write_file","args":{"content":"&lt;html>x</html>"}}}}`}}, "&lt;html>x</html>")
 	htmlOut, jsonOut := filepath.Join(root, "compare.html"), filepath.Join(root, "compare.json")
@@ -184,7 +184,7 @@ func TestReportRefusesKeysAndAddresses(t *testing.T) {
 	}
 
 	root := t.TempDir()
-	writeTrial(t, root, "strata/good/trial-1", meta{Arm: "strata", Set: "good", Trial: 1, Profile: "strata-phg", Model: key}, "pass", nil, "")
+	writeTrial(t, root, "strata/good/trial-1", meta{Arm: "strata", Set: "good", Trial: 1, Profile: "strata-gpu", Model: key}, "pass", nil, "")
 	htmlOut := filepath.Join(root, "compare.html")
 	if err := report(root, htmlOut, filepath.Join(root, "compare.json")); err == nil || !strings.Contains(err.Error(), "ANTHROPIC_API_KEY") {
 		t.Fatalf("err %v", err)

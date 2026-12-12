@@ -26,7 +26,7 @@ from datetime import datetime
 HERE = os.path.dirname(os.path.abspath(__file__))
 RELAY = "http://127.0.0.1:18080"
 MODEL = "qwen3.8-flash-next-nvfp4-nvfp4"
-STARTED = 1793427905  # the phg-gpu server's start time (A0)
+STARTED = 1793427905  # the gpu-node server's start time (A0)
 PLANNED = 72
 
 # The strings AOS shows or records (A1, from 1574f69's runtime/budget.go).

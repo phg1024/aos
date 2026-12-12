@@ -760,8 +760,8 @@ class ArgvTest(unittest.TestCase):
         cams = self.full_cams()
         self.assertEqual(len(cams), 200 + guardcal.SEEDS * sum(renderqual.POSES.values()))
         self.assertGreater(len(json.dumps(cams)), 110 * 1024)  # all of them in one argument: near the cap already
-        spec = {"renderer": "tetref", "mesh": "/home/phg/bench-ch13/phase2/reference/ficus-mesh.npz",
-                "params": "/home/phg/bench-ch13/phase2/reference/ficus-model.npz", "dtype": "float32"}
+        spec = {"renderer": "tetref", "mesh": "~/bench-ch13/phase2/reference/ficus-mesh.npz",
+                "params": "~/bench-ch13/phase2/reference/ficus-model.npz", "dtype": "float32"}
         frame_mib = poses.SIZE * poses.SIZE * 3 * 4 / 2 ** 20
         for rows in (None, 16, 8):
             children = []

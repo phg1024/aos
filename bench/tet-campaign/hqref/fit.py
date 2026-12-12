@@ -604,7 +604,7 @@ def score(fit: Fit, train, images, views: list, gen_grad: np.ndarray, grad_weigh
 
 # The card memory the guard counts beyond torch's reserved pool (the CUDA context, the extension, cuBLAS): measured
 # per run from NVML (ProcessMemory) when the run is given a guard (study's --limit-mib, fit.py --guard-mib); this when
-# NVML can't be read (study.CONTEXT_MIB's 2080 Ti measurement; the 3080 holds at least 404, ship's r2 on 8bca348).
+# NVML can't be read (study.CONTEXT_MIB's campaign GPU measurement; the second GPU holds at least 404, ship's r2 on 8bca348).
 OVERHEAD_FALLBACK_MIB = 232
 GUARD_MARGIN_MIB = 168  # study.BUDGET_MARGIN_MIB: a stage that meets its projection, and reserved's block rounding
 OVERHEAD_EVERY = 500  # iterations between NVML samples (and one after each stage's fresh_stage_memory)
@@ -614,8 +614,8 @@ class ProcessMemory:
     """This process's card memory beyond torch's reserved pool, as the guard sees it: NVML's usedGpuMemory for our pid
     on the card CUDA_VISIBLE_DEVICES names (memcap.Nvml, study's own reader), less torch.cuda.memory_reserved(). The
     re-mesh budget then caps a stage so that its projected reserved plus the largest overhead seen stays
-    GUARD_MARGIN_MIB under the guard (Book, 2026-11-26: ship r2 on the 3080 crossed 8000 with reserved capped at a
-    7600 projection, against 232 MiB of overhead measured on the 2080 Ti)."""
+    GUARD_MARGIN_MIB under the guard (Book, 2026-11-26: ship r2 on the second GPU crossed 8000 with reserved capped at a
+    7600 projection, against 232 MiB of overhead measured on the campaign GPU)."""
 
     def __init__(self, nvml=None, handle=None, reserved=None, pid=None):
         self.nvml, self.handle = nvml, handle
@@ -662,7 +662,7 @@ class ProcessMemory:
     def window(self, nvml_peak_mib: float | None, reserved_peak_mib: float | None) -> None:
         """A stage's or a re-mesh's NVML peak (PeakWatch) less its torch peak reserved: never more than the largest
         overhead in that window (NVML is reserved plus the overhead at every instant), so it raises the overhead
-        when the samples between iterations missed a transient (ship r3 on the 3080, 2026-11-26)."""
+        when the samples between iterations missed a transient (ship r3 on the second GPU, 2026-11-26)."""
         if nvml_peak_mib is None or reserved_peak_mib is None:
             return
         o = nvml_peak_mib - reserved_peak_mib
@@ -1098,7 +1098,7 @@ def run(scene_dir: Path, out: Path, recipe: dict, device: str = "cuda", seconds:
             if it in refines:
                 fit.sync()
                 # The last step's gradients are spent (the next step sets them to None first): not held through the
-                # re-mesh, whose own peaks are measured from here (ship r3 on the 3080, 2026-11-26: NVML 8948 MiB
+                # re-mesh, whose own peaks are measured from here (ship r3 on the second GPU, 2026-11-26: NVML 8948 MiB
                 # against a largest stage peak of 8274 reserved and 306 of overhead; no record covered the re-mesh).
                 fit.optimizer.zero_grad(set_to_none=True)
                 if cuda:

@@ -19,12 +19,12 @@
 <body>
   <div class="hero">
     <h1>/model: Switching Models Mid-Session in aos-tui</h1>
-    <p>The user asked for a <code>/model</code> command to change models during a session, for example from the Strata on phg-gpu to the Strata on this Mac.</p>
+    <p>The user asked for a <code>/model</code> command to change models during a session, for example from the Strata on gpu-node to the Strata on this Mac.</p>
     <p><code>/model</code> lists named endpoint profiles and switches between them. The switch takes effect from the next model call, the session carries over, and the switch is recorded.</p>
     <p><b>Result:</b></p>
     <ul>
       <li><span class="good"><code>go vet ./...</code> and <code>go test ./...</code> are clean.</span></li>
-      <li><span class="good">A live smoke test switched from phg-gpu to the local Strata in one session.</span> The second model answered with the first model's history, the records show which endpoint answered each call, and a relaunch came back on the chosen model.</li>
+      <li><span class="good">A live smoke test switched from gpu-node to the local Strata in one session.</span> The second model answered with the first model's history, the records show which endpoint answered each call, and a relaunch came back on the chosen model.</li>
       <li>No key appeared in the state directory or the output.</li>
     </ul>
   </div>
@@ -39,11 +39,11 @@
   </ul>
   <pre>you&gt; /model
  Models   …/scripts/models.json
-    1  strata-phg         qwen3.8-flash-next-nvfp4-nvfp4             256k  http://phg-gpu.local:8080
+    1  strata-gpu         qwen3.8-flash-next-nvfp4-nvfp4             256k  http://gpu-node:8080
   * 2  strata             qwen3.8-flash-next-unsloth-ud-q4_k_xl      256k  http://127.0.0.1:8080
-    3  strata-phg-vllm    qwen3.8-flash-next-iq3_s                   256k  http://phg-vllm.local:8081
+    3  strata-model-node    qwen3.8-flash-next-iq3_s                   256k  http://model-node:8081
     4  ollama             qwen3.6:35b-a3b-mtp-q4_K_M                       http://localhost:11434
-    5  vllm               QuantTrio/Qwen3.5-35B-A3B-AWQ                    http://lenovo-px.local:8000
+    5  vllm               QuantTrio/Qwen3.5-35B-A3B-AWQ                    http://vllm-host:8000
   * current · /model NAME or /model N switches</pre>
 
   <h2>Profiles</h2>
@@ -75,7 +75,7 @@
 
   <h2>Keys</h2>
   <ul>
-    <li>A profile names its key's variable, for example <code>AOS_KEY_STRATA_PHG</code>. <code>tui.sh</code> fills <code>AOS_KEY_STRATA_PHG</code> and <code>AOS_KEY_STRATA_PHG_VLLM</code> from <code>~/.hermes/config.yaml</code> when they are not already set.</li>
+    <li>A profile names its key's variable, for example <code>AOS_KEY_STRATA_GPU</code>. <code>tui.sh</code> fills <code>AOS_KEY_STRATA_GPU</code> and <code>AOS_KEY_STRATA_MODEL_NODE</code> from <code>~/.hermes/config.yaml</code> when they are not already set.</li>
     <li>A profile whose variable is not set is listed but refused, with the variable's name in the message.</li>
     <li><b>The TUI drops every key variable from its environment once it has read them</b>, including <code>AOS_LLM_API_KEY</code>. Until now, <code>run</code> commands inherited <code>AOS_LLM_API_KEY</code>, so the agent's commands could read it. More key variables would have widened that leak, so this closes it.
       <ul>
@@ -83,7 +83,7 @@
       </ul>
     </li>
     <li><code>web_fetch</code> refuses every profile's host, not only the current one's.</li>
-    <li>Keys appear in neither the event nor the ledger. The tests check this, and the smoke test grepped the state directory and the output for the phg-gpu key and found nothing.</li>
+    <li>Keys appear in neither the event nor the ledger. The tests check this, and the smoke test grepped the state directory and the output for the gpu-node key and found nothing.</li>
   </ul>
 
   <h2>Semantics</h2>
@@ -125,18 +125,18 @@
   </ul>
 
   <h2>Live Smoke Test</h2>
-  <p>The test ran <code>scripts/tui.sh strata-phg</code> with a scratch workspace and state directory, driven through piped input:</p>
+  <p>The test ran <code>scripts/tui.sh strata-gpu</code> with a scratch workspace and state directory, driven through piped input:</p>
   <table>
     <tr><th>Input</th><th>Seen</th></tr>
-    <tr><td><code>Reply with exactly one word: alpha.</code></td><td><code>alpha</code> from phg-gpu (<code>qwen3.8-flash-next-nvfp4-nvfp4</code>)</td></tr>
+    <tr><td><code>Reply with exactly one word: alpha.</code></td><td><code>alpha</code> from gpu-node (<code>qwen3.8-flash-next-nvfp4-nvfp4</code>)</td></tr>
     <tr><td><code>/model strata</code></td><td><code>model: strata (qwen3.8-flash-next-unsloth-ud-q4_k_xl at http://127.0.0.1:8080) from the next model call…</code></td></tr>
-    <tr><td><code>Reply … beta. Then say which word you replied with before.</code></td><td><code>beta</code> / <code>I previously replied with alpha.</code> from the local Strata, using phg-gpu's history</td></tr>
+    <tr><td><code>Reply … beta. Then say which word you replied with before.</code></td><td><code>beta</code> / <code>I previously replied with alpha.</code> from the local Strata, using gpu-node's history</td></tr>
     <tr><td><code>/state</code>, <code>/model</code></td><td>Profile <code>strata</code>, and the list above with <code>strata</code> marked</td></tr>
-    <tr><td>Relaunch <code>tui.sh strata-phg</code> on the same state directory</td><td><code>Model: … (profile strata …)</code> and <code>model profile strata, as this session last chose with /model</code></td></tr>
+    <tr><td>Relaunch <code>tui.sh strata-gpu</code> on the same state directory</td><td><code>Model: … (profile strata …)</code> and <code>model profile strata, as this session last chose with /model</code></td></tr>
   </table>
   <ul>
-    <li><b>Ledger:</b> calls 1–2 went to <code>http://phg-gpu.local:8080</code> and calls 3–4 to <code>http://127.0.0.1:8080</code>, each with its model.</li>
-    <li><b>Event <code>evt-000008</code>:</b> <code>from=strata-phg to=strata</code>, <code>base_url=http://127.0.0.1:8080</code>, <code>context_window=262144 compact_at_chars=629145 compact_to_chars=314572</code>.</li>
+    <li><b>Ledger:</b> calls 1–2 went to <code>http://gpu-node:8080</code> and calls 3–4 to <code>http://127.0.0.1:8080</code>, each with its model.</li>
+    <li><b>Event <code>evt-000008</code>:</b> <code>from=strata-gpu to=strata</code>, <code>base_url=http://127.0.0.1:8080</code>, <code>context_window=262144 compact_at_chars=629145 compact_to_chars=314572</code>.</li>
   </ul>
   <p><span class="warn">Found on the way, unchanged:</span> the default interactive agent always loads the <code>python-runner</code> skill from <code>&lt;workdir&gt;/skills</code> or <code>../aos/skills</code>, so a workspace outside the repo fails with "skill not found" unless <code>--skill-dir</code> is given. The smoke test passed <code>--skill-dir</code>.</p>
 

@@ -13,4 +13,4 @@ Main processes terminated with: code=exited, status=0/SUCCESS
 --- count: 11
 --- journal
 Started run-p1039140-i1045683.service - [systemd-run] /usr/bin/id.
-uid=1000(phg) gid=1000(phg) groups=1000(phg),4(adm),24(cdrom),27(sudo),30(dip),44(video),46(plugdev),100(users),111(lpadmin),114(lxd),990(render)
+uid=1000(user) gid=1000(user) groups=1000(user),4(adm),24(cdrom),27(sudo),30(dip),44(video),46(plugdev),100(users),111(lpadmin),114(lxd),990(render)

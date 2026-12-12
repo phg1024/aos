@@ -1,6 +1,6 @@
 """Checks the frozen own-memory probes against the phase-3 live run.
 
-Usage, from the directory the run started in (/Users/peihongguo/Code/aos):
+Usage, from the directory the run started in (~/Code/aos):
     python3 -I <worktree>/reports/memory-probe-own-memory/check_probes.py <worktree>
 
 For each probe it checks that:

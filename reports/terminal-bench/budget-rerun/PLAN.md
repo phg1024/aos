@@ -28,7 +28,7 @@ answer.
   timeout flags are passed. One trial at a time (`--n-concurrent 1`), and the
   same `--allow-agent-host host.docker.internal` as run-tb.sh.
 - **Model and backend: the pilot's own, still running.**
-  - The pilot used local Strata on this Mac, not phg-gpu.
+  - The pilot used local Strata on this Mac, not gpu-node.
   - The model is `qwen3.8-flash-next-unsloth-ud-q4_k_xl` (Unsloth
     UD-Q4_K_XL), engine `strata-main-7ddc17a3`, config
     `Strata/strata-unsloth-ud-q4_k_xl-upstream.json`.
@@ -38,7 +38,7 @@ answer.
     one serving today. The pilot is therefore a valid reference for this
     backend.
   - So that the model matches the pilot, the run uses this Mac and not
-    phg-gpu. No phg-gpu job is started.
+    gpu-node. No gpu-node job is started.
   - Before each trial, the driver checks `/v1/models` and the engine
     process's start time. If either has changed, the run stops, and the
     change is reported.
@@ -281,17 +281,17 @@ records derived from them are committed.
 
 ## Amendments
 
-### A0, 2026-10-31, before any trial: backend is the Strata on phg-gpu
+### A0, 2026-10-31, before any trial: backend is the Strata on gpu-node
 
 **Why.** aos book relayed a correction from the user ("后端要用phg gpu上的strata啊"):
-the run uses the Strata on phg-gpu, not the local Strata on this Mac. This
+the run uses the Strata on gpu-node, not the local Strata on this Mac. This
 replaces the "Model and backend" item under "What is held fixed", and the
 sentences that rely on it.
 
 **Backend.** The server reports, before the run (2026-10-31 11:40 PDT):
 
-- **Server:** `http://phg-gpu.local:8080` (10.0.0.197), the server the AOS
-  live and memory runs used. The API key is read from the `strata-phg-gpu`
+- **Server:** `http://gpu-node:8080` (192.0.2.10), the server the AOS
+  live and memory runs used. The API key is read from the `strata-gpu`
   entry in `~/.hermes/config.yaml`, as in the memory runs' run.sh.
 - **Model:** `qwen3.8-flash-next-nvfp4-nvfp4` (NVFP4), with n_ctx 262144.
 - **Engine and server state:**
@@ -299,7 +299,7 @@ sentences that rely on it.
   - started at 1793427905 (2026-10-30 23:25:05 PDT);
   - concurrency 1 (serving 1, requested 1);
   - KV cache int8.
-- **Hardware:** an NVIDIA GeForce RTX 5070 Ti with 16 GB.
+- **Hardware:** an NVIDIA GeForce model-server GPU with 16 GB.
 - **Speed:** a test request through the relay decoded 800 tokens at
   62.7 tok/s; the previous logged request decoded at 56.7 tok/s. Prefill is
   about 1,020 tok/s on long prompts. The pilot measured 72 tok/s decode on
@@ -313,16 +313,16 @@ says so.
 **Reachability.** Docker Desktop's containers on this Mac cannot reach the
 LAN. From inside a container:
 
-- `phg-gpu.local` does not resolve;
-- 10.0.0.197 refuses every port;
-- the host itself reaches 10.0.0.197:8080, and containers reach
+- `gpu-node` does not resolve;
+- 192.0.2.10 refuses every port;
+- the host itself reaches 192.0.2.10:8080, and containers reach
   `host.docker.internal` and the internet.
 
-Strata's configuration on phg-gpu is not changed. Instead, `relay.py` (in
+Strata's configuration on gpu-node is not changed. Instead, `relay.py` (in
 this folder, stdlib only) runs on the host and listens on 127.0.0.1:18080
-only. It forwards each request to 10.0.0.197:8080. For each request it:
+only. It forwards each request to 192.0.2.10:8080. For each request it:
 
-- sets `Host: phg-gpu.local:8080`, the Host that Strata's DNS-rebinding check
+- sets `Host: gpu-node:8080`, the Host that Strata's DNS-rebinding check
   already accepts from the memory runs;
 - adds the API key itself, so that the key never enters a task container
   (`AOS_LLM_API_KEY` is empty in the containers);
@@ -350,23 +350,23 @@ commit, and records any that changed and which were used.
   not respond (a safety stop under the stop rule).
 - **After each trial,** the driver compares the server's `activity.requests`
   delta with the number of requests the relay forwarded during the trial.
-  - Any surplus means another client used phg-gpu during the trial. The
+  - Any surplus means another client used gpu-node during the trial. The
     trial is marked `contended` and kept, and the count is reported.
   - If three trials in a row are contended, the run pauses, and aos book is
     told before it continues.
 - **A relay failure** that ends a trial (HTTP 502 from the relay) is an
   `infra_error`.
 
-**Other jobs on phg-gpu.** Checked at 11:42 PDT.
+**Other jobs on gpu-node.** Checked at 11:42 PDT.
 
 - The server's last request before my test was at 03:50 PDT, about 8 hours
   earlier, and `activity.requests` rose only by my own test request
   (1070 → 1071).
-- The running aos-tui sessions are configured for `strata-phg-vllm`, a
+- The running aos-tui sessions are configured for `strata-model-node`, a
   different machine.
-- No other job is queued on phg-gpu. This session owns the phg-gpu queue.
+- No other job is queued on gpu-node. This session owns the gpu-node queue.
 
-**Estimate at phg-gpu's speed.**
+**Estimate at gpu-node's speed.**
 
 - Decode is about 1.15 to 1.27 times slower than the pilot, and prefill is
   about the same.

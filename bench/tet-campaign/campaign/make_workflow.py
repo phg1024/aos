@@ -26,7 +26,7 @@ node but the round number and the card:
     __BAR__        frozen-gate/: the photo bar, photo.json, the gate and the verifier only
     __DATA__       phase0/data, beside the reference: unpack.py, whose tree hash renderqual checks each test split
                    with against the bar's; the gate and the verifier only
-    __GPU_UUID__   the 2080 Ti's UUID
+    __GPU_UUID__   the campaign GPU's UUID
 
 Every gate check prints its JSON report on stdout and nothing on stderr, and
 writes the same bytes to its --report file, so the driver can check each saved
@@ -126,7 +126,7 @@ TASK = (
     f"Round __ROUND__ of a performance campaign on rendering a fitted model faster: a tetrahedral mesh with a log "
     f"density and a degree-1 spherical-harmonics colour per vertex, each interpolated linearly inside a tet, fitted "
     f"once to multi-view images of a scene, rendered on one "
-    f"NVIDIA RTX 2080 Ti (sm_75, 11 GB). This campaign may change the model as well as the renderer: it starts from "
+    f"NVIDIA GPU (sm_75, 11 GB). This campaign may change the model as well as the renderer: it starts from "
     f"a renderer an earlier campaign made for per-tet models, ported to these per-vertex reference models (its "
     f"speedup on them is in the freeze, under \"start\"), and a "
     f"candidate may simplify, re-mesh or re-fit each scene's model, as long as it stays a tetrahedral mesh and its "

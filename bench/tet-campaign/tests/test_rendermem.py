@@ -65,7 +65,7 @@ class PoolTest(unittest.TestCase):
         # The pool is the card's guard less the context, as card_start2 keeps its own.
         self.assertEqual(renderchild.POOL_MIB, fitrun.LIMIT_MIB - renderchild.CONTEXT_MIB)
         self.assertEqual((renderchild.POOL_MIB, renderchild.CONTEXT_MIB), (7000, 1000))
-        torch = FakeTorch(11264.0)  # the 2080 Ti's 11 GiB
+        torch = FakeTorch(11264.0)  # the campaign GPU's 11 GiB
         self.assertAlmostEqual(renderchild.cap_pool(torch, "cuda", renderchild.POOL_MIB), 7000 / 11264)
         self.assertEqual(torch.cuda.set, [(7000 / 11264, 0)])
         torch = FakeTorch(11264.0)

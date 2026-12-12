@@ -57,7 +57,7 @@ SOURCES = {".cpp", ".cc", ".cu"}
 HEADERS = {".h", ".cuh", ".hpp"}
 CXX_FLAGS = ["-O3", "-std=c++17"]
 CUDA_FLAGS = ["-O3", "-std=c++17", "-lineinfo"]
-ARCH_LIST = "7.5"  # phase0/env/versions.env's TORCH_CUDA_ARCH_LIST: the 2080 Ti
+ARCH_LIST = "7.5"  # phase0/env/versions.env's TORCH_CUDA_ARCH_LIST: the campaign GPU
 MAX_JOBS = 3
 # Of the gate's 1200 s for this check: the rest is for hashing and the report.
 TIME_LIMIT = 900.0

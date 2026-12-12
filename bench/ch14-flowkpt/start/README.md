@@ -39,7 +39,7 @@ the current directory and `PYTHONPATH` off the path, so running a `flowkpt` modu
   Train-time validation is a monitor: a fixed 1,000-item subset of it every 500 steps
   (`train.monitor_items`, `train.eval_interval_steps`).
 - **Precision** is `train.precision` and `eval.precision`: fp16 by default, with a GradScaler for
-  training. fp32 and bf16 are options. On the 2080 Ti bf16 is emulated and about 4x slower.
+  training. fp32 and bf16 are options. On the campaign GPU bf16 is emulated and about 4x slower.
 - **Frames.** `data.frames` is on: 300-VW frames are read as pre-extracted jpg from `paths.frames`
   (`AOS_CH14_FRAMES`), not decoded from the video per sample.
 - **Feature cache.** `data.feature_cache` is off: it holds cached DINOv2 features

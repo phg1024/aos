@@ -20,12 +20,12 @@ terminal-bench • aos
 Job Info
 Total runtime: 1m 16s
 Results written to 
-/Users/peihongguo/Code/aos/.claude/worktrees/competent-heyrovsky-566e83/reports/
+~/Code/aos/.claude/worktrees/competent-heyrovsky-566e83/reports/
 terminal-bench/jobs/tb2-budget-conn-smoke/result.json
 Inspect results by running `harbor view 
-/Users/peihongguo/Code/aos/.claude/worktrees/competent-heyrovsky-566e83/reports/
+~/Code/aos/.claude/worktrees/competent-heyrovsky-566e83/reports/
 terminal-bench/jobs`
 Share results by running `harbor upload 
-/Users/peihongguo/Code/aos/.claude/worktrees/competent-heyrovsky-566e83/reports/
+~/Code/aos/.claude/worktrees/competent-heyrovsky-566e83/reports/
 terminal-bench/jobs/tb2-budget-conn-smoke`
 

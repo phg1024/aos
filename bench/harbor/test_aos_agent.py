@@ -30,7 +30,7 @@ class ContainerBaseURLTest(unittest.TestCase):
         self.assertEqual(container_base_url("http://localhost:11434/v1"), "http://host.docker.internal:11434/v1")
 
     def test_keeps_remote_hosts(self):
-        self.assertEqual(container_base_url("http://phg-gpu.local:8080"), "http://phg-gpu.local:8080")
+        self.assertEqual(container_base_url("http://gpu-node:8080"), "http://gpu-node:8080")
 
 
 class ParseRunSummaryTest(unittest.TestCase):

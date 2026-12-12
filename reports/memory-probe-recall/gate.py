@@ -8,7 +8,7 @@ The probe phase runs only if both hold:
   (b) for each truth segment of the primary probes, art-000414
       (r2-verify-dir, #37-38) and art-001661 (r5-register-counts, #31-35),
       at least 2 of its 3 draws kept one line or more.
-Otherwise the A1 arm would differ little from C, and phg-gpu is not spent
+Otherwise the A1 arm would differ little from C, and gpu-node is not spent
 on it.
 
 Prints PASS or FAIL with the counts; exit status 0 for PASS, 1 for FAIL.

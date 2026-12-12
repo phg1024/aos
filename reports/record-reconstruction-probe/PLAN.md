@@ -36,7 +36,7 @@ records alone, without the model and without outside evidence?
   - Harbor's `result.json`: exception, agent execution span, reward, adapter
     metadata.
   - The verifier's `ctrf.json` and `test-stdout.txt`.
-  - `relay.log`: every request that reached phg-gpu, by start time.
+  - `relay.log`: every request that reached gpu-node, by start time.
   - `schedule.json`: each trial's arm.
   - `handcheck.json`: the hand-check of the 14 failed trials, done for the
     budget-rerun report.

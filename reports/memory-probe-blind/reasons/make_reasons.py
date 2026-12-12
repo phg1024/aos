@@ -35,7 +35,7 @@ def redact(answer):
     answer = re.sub(r"\[ref\](?=\w)", "[ref] ", answer)
     return answer
 
-ROOT = "/Users/peihongguo/Code/aos/"
+ROOT = "~/Code/aos/"
 WORKTREE = os.path.dirname(os.path.dirname(os.path.dirname(HERE))) + "/"
 PROBES = ["tridata-order", "leaf2-speedup", "leaf2-status", "tg-sweep", "w4-first-ab"]
 

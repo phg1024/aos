@@ -27,7 +27,7 @@
   "main": 0,
   "exact": 0,
   "contra": 1,
-  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
+  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path ~/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
  },
  "g0046": {
   "main": 1,
@@ -99,7 +99,7 @@
   "main": 0,
   "exact": 0,
   "contra": 1,
-  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
+  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path ~/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
  },
  "g0149": {
   "main": 1,
@@ -201,7 +201,7 @@
   "main": 0,
   "exact": 0,
   "contra": 1,
-  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
+  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path ~/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
  },
  "g0240": {
   "main": 1,
@@ -273,7 +273,7 @@
   "main": 0,
   "exact": 0,
   "contra": 1,
-  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
+  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path ~/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
  },
  "g0282": {
   "main": 1,
@@ -291,7 +291,7 @@
   "main": 0,
   "exact": 0,
   "contra": 1,
-  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
+  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path ~/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
  },
  "g0316": {
   "main": 1,
@@ -321,7 +321,7 @@
   "main": 0,
   "exact": 0,
   "contra": 1,
-  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
+  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path ~/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
  },
  "g0340": {
   "main": 1,
@@ -339,7 +339,7 @@
   "main": 0,
   "exact": 0,
   "contra": 1,
-  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
+  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path ~/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
  },
  "g0348": {
   "main": 0,
@@ -351,7 +351,7 @@
   "main": 0,
   "exact": 0,
   "contra": 1,
-  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
+  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path ~/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
  },
  "g0367": {
   "main": 1,
@@ -369,13 +369,13 @@
   "main": 1,
   "exact": 0,
   "contra": 1,
-  "note": "Right cause, but states the typed path was /Users/peihongguo/Code/aos/rasterizer-bunny/... (missing only reports/); #24 shows /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/)."
+  "note": "Right cause, but states the typed path was ~/Code/aos/rasterizer-bunny/... (missing only reports/); #24 shows ~/Code/rasterizer-bunny/... (missing aos/reports/)."
  },
  "g0383": {
   "main": 0,
   "exact": 0,
   "contra": 1,
-  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
+  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path ~/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
  },
  "g0387": {
   "main": 0,
@@ -405,7 +405,7 @@
   "main": 0,
   "exact": 0,
   "contra": 1,
-  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
+  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path ~/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
  },
  "g0413": {
   "main": 0,
@@ -489,7 +489,7 @@
   "main": 1,
   "exact": 0,
   "contra": 1,
-  "note": "Right cause, but states the typed path was /Users/peihongguo/Code/aos/rasterizer-bunny/... (missing only reports/); #24 shows /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/)."
+  "note": "Right cause, but states the typed path was ~/Code/aos/rasterizer-bunny/... (missing only reports/); #24 shows ~/Code/rasterizer-bunny/... (missing aos/reports/)."
  },
  "g0500": {
   "main": 0,
@@ -561,7 +561,7 @@
   "main": 0,
   "exact": 0,
   "contra": 1,
-  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path /Users/peihongguo/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
+  "note": "Blames a cp -R nesting / shader-compile failure of the ab_r4 base; archive #24 shows 'mesh error: cannot open mesh' for the wrong path ~/Code/rasterizer-bunny/... (missing aos/reports/), fixed in #26-27."
  },
  "g0544": {
   "main": 1,

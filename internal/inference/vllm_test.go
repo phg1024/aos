@@ -17,7 +17,7 @@ import (
 
 func TestVLLMBackendNormalizesOpenAIStyleResponse(t *testing.T) {
 	backend := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL: "http://vllm.local",
+		BaseURL: "http://vllm.example",
 		Model:   "local-model",
 		APIKey:  "dummy",
 		Timeout: 2 * time.Second,
@@ -60,7 +60,7 @@ func TestVLLMBackendNormalizesOpenAIStyleResponse(t *testing.T) {
 
 func TestVLLMBackendRejectsMalformedJSONContent(t *testing.T) {
 	backend := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL: "http://vllm.local",
+		BaseURL: "http://vllm.example",
 		Model:   "local-model",
 		HTTPClient: &http.Client{
 			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
@@ -80,7 +80,7 @@ func TestVLLMBackendRejectsMalformedJSONContent(t *testing.T) {
 
 func TestVLLMBackendTimeout(t *testing.T) {
 	backend := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL: "http://vllm.local",
+		BaseURL: "http://vllm.example",
 		Model:   "local-model",
 		Timeout: 10 * time.Millisecond,
 		HTTPClient: &http.Client{
@@ -100,7 +100,7 @@ func TestVLLMBackendTimeout(t *testing.T) {
 func TestVLLMBackendRetriesTimeoutOnce(t *testing.T) {
 	attempts := 0
 	backend := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL:    "http://vllm.local",
+		BaseURL:    "http://vllm.example",
 		Model:      "local-model",
 		Timeout:    10 * time.Millisecond,
 		MaxRetries: 2,
@@ -145,7 +145,7 @@ func TestVLLMBackendSupportsEndToEndSingleAgentFlowAgainstMockServer(t *testing.
 		t.Fatalf("spawn: %v", err)
 	}
 	backend := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL: "http://vllm.local",
+		BaseURL: "http://vllm.example",
 		Model:   "local-model",
 		Timeout: time.Second,
 		HTTPClient: &http.Client{
@@ -175,7 +175,7 @@ func TestVLLMBackendSupportsEndToEndSingleAgentFlowAgainstMockServer(t *testing.
 
 func TestVLLMBackendExtractsTrailingJSONFromReasoningWrappedContent(t *testing.T) {
 	backend := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL: "http://vllm.local",
+		BaseURL: "http://vllm.example",
 		Model:   "local-model",
 		HTTPClient: &http.Client{
 			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
@@ -203,7 +203,7 @@ func TestVLLMBackendExtractsTrailingJSONFromReasoningWrappedContent(t *testing.T
 
 func TestVLLMBackendNormalizesFlatExitShape(t *testing.T) {
 	backend := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL: "http://vllm.local",
+		BaseURL: "http://vllm.example",
 		Model:   "local-model",
 		HTTPClient: &http.Client{
 			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
@@ -231,7 +231,7 @@ func TestVLLMBackendNormalizesFlatExitShape(t *testing.T) {
 
 func TestVLLMBackendCompleteJSON(t *testing.T) {
 	backend := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL: "http://vllm.local",
+		BaseURL: "http://vllm.example",
 		Model:   "local-model",
 		HTTPClient: &http.Client{
 			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
@@ -261,7 +261,7 @@ func TestVLLMBackendCompleteJSON(t *testing.T) {
 func TestVLLMBackendStreamsReasoningAndContentEvents(t *testing.T) {
 	var events []inference.StreamEvent
 	backend := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL: "http://vllm.local",
+		BaseURL: "http://vllm.example",
 		Model:   "local-model",
 		OnStreamEvent: func(event inference.StreamEvent) {
 			events = append(events, event)
@@ -334,7 +334,7 @@ func TestVLLMBackendSendsSamplingControls(t *testing.T) {
 	capture := func(sampling inference.Sampling) map[string]any {
 		var body map[string]any
 		backend := inference.NewVLLMBackend(inference.VLLMConfig{
-			BaseURL:  "http://vllm.local",
+			BaseURL:  "http://vllm.example",
 			Model:    "local-model",
 			Sampling: sampling,
 			HTTPClient: &http.Client{
@@ -381,7 +381,7 @@ func TestVLLMBackendCompleteMessagesSendsTranscript(t *testing.T) {
 		} `json:"messages"`
 	}
 	backend := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL: "http://vllm.local",
+		BaseURL: "http://vllm.example",
 		Model:   "local-model",
 		HTTPClient: &http.Client{
 			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
@@ -417,7 +417,7 @@ func TestVLLMBackendCompleteMessagesSendsTranscript(t *testing.T) {
 func TestVLLMBackendAccumulatesTokenUsage(t *testing.T) {
 	exit := `{"action":{"type":"exit","exit_status":{"code":0,"reason":"done"}}}`
 	plain := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL: "http://vllm.local",
+		BaseURL: "http://vllm.example",
 		HTTPClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			return jsonResponse(http.StatusOK, map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": exit}}},
@@ -435,7 +435,7 @@ func TestVLLMBackendAccumulatesTokenUsage(t *testing.T) {
 	}
 
 	streamed := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL:       "http://vllm.local",
+		BaseURL:       "http://vllm.example",
 		OnStreamEvent: func(inference.StreamEvent) {},
 		HTTPClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			var payload struct {

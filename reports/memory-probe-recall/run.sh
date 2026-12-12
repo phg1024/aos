@@ -2,7 +2,7 @@
 # Runs the frozen A1 evaluation (PLAN.md): 27 handoffs that write the
 # indexes, then the 11 own-memory probes in arm C (RecallOff) and arm A1
 # (a1 on, with draw 1, 2 and 3's indexes, 3 samples each).
-# Run from the directory the live run started in (/Users/peihongguo/Code/aos):
+# Run from the directory the live run started in (~/Code/aos):
 #   zsh <worktree>/reports/memory-probe-recall/run.sh <worktree> <commit>
 # Results go to <worktree>/reports/memory-probe-recall/.
 set -u
@@ -14,8 +14,8 @@ BIN=.cache/bin/aos-eval-$COMMIT
 STATE=reports/pathtracer-bunny-phase3/.aos-state
 WF=.cache/workflows/pathtracer-bunny-phase3.json
 CHECKPOINTS=art-000410,art-000503,art-000553,art-000642,art-001605,art-001657,art-001762,art-003059,art-003129
-K=$(awk '/^  strata-phg-gpu:/{f=1;next} f&&/^  [a-z]/{exit} f&&/api_key:/{print $2; exit}' ~/.hermes/config.yaml | tr -d "\"'")
-export AOS_LLM_BACKEND=openai-compatible AOS_LLM_BASE_URL=http://phg-gpu.local:8080 \
+K=$(awk '/^  strata-gpu:/{f=1;next} f&&/^  [a-z]/{exit} f&&/api_key:/{print $2; exit}' ~/.hermes/config.yaml | tr -d "\"'")
+export AOS_LLM_BACKEND=openai-compatible AOS_LLM_BASE_URL=http://gpu-node:8080 \
   AOS_LLM_MODEL=qwen3.8-flash-next-nvfp4-nvfp4 AOS_LLM_API_KEY="$K" \
   AOS_LLM_CONTEXT_WINDOW=65536 AOS_COMPACT_RATIO=0.8 AOS_LLM_TIMEOUT_SECONDS=3600 \
   AOS_LLM_TEMPERATURE=0.6 AOS_LLM_TOP_P=0.95 AOS_LLM_MAX_TOKENS=32768 AOS_LLM_THINKING_BUDGET=16384

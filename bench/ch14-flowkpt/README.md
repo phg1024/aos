@@ -1,7 +1,7 @@
 # Chapter 14: flow-matching facial landmarks (S1: pinned source and sizing)
 
 The chapter trains the flow-matching landmark model from `phg1024/generative-facial-keypoints` on the node's
-2080 Ti, with AOS agents. This directory holds S1: the source pinned (`upstream/`), the cleaned version the agents start from
+campaign GPU, with AOS agents. This directory holds S1: the source pinned (`upstream/`), the cleaned version the agents start from
 (`start/`, S1b), an environment, and a sizing run on `start/` that tells Book what a round costs. Nothing here has run on the card yet.
 
 ## Layout

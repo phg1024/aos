@@ -201,7 +201,7 @@ speed (680 s) times frames and must stay alone on the card with the CPU quiet. D
 - **Reasoning text.** AOS reads `message.reasoning_content`, `reasoning` or `thinking`, records it and never parses
   it. The profiler's reasoning share comes from those characters.
 
-**The open question that matters first.** If phg-gpu Strata is vLLM, it is unlikely to know
+**The open question that matters first.** If gpu-node Strata is vLLM, it is unlikely to know
 `reasoning_budget_tokens`. vLLM's OpenAI server ignores unknown fields, and only its own log says so. In that case
 the "2048 budget" in Ch 12 and Ch 13 has been inert, and their reasoning was never bounded.
 

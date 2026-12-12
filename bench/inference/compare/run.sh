@@ -15,7 +15,7 @@
 # ~/aos-compare-runs, outside the repository; analyze reads it.
 #
 # The arms differ only in their profile, from $AOS_MODELS_FILE (default
-# scripts/models.json): $AOS_COMPARE_STRATA_PROFILE (default strata-phg) and
+# scripts/models.json): $AOS_COMPARE_STRATA_PROFILE (default strata-gpu) and
 # $AOS_COMPARE_SONNET_PROFILE (default claude). The profile names its base
 # URL, model, sampling and the variable its key is in; this script copies the
 # key from that variable into the one aos reads and never prints it. Every
@@ -50,7 +50,7 @@ token_budget=250000
 time_budget=15m
 cap=${AOS_COMPARE_CAP_USD:-5}
 case $arm in
-  strata) profile=${AOS_COMPARE_STRATA_PROFILE:-strata-phg} ;;
+  strata) profile=${AOS_COMPARE_STRATA_PROFILE:-strata-gpu} ;;
   sonnet) profile=${AOS_COMPARE_SONNET_PROFILE:-claude} ;;
 esac
 

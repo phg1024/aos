@@ -1,5 +1,5 @@
 #!/bin/bash
-# The campaign driver; Ray runs it as the entrypoint, on the 2080 Ti. Usage:
+# The campaign driver; Ray runs it as the entrypoint, on the campaign GPU. Usage:
 #   campaign.sh <campaign name> [rounds for this job]
 # Each round is its own gated `aos run` of workflows/tet-round.json. The ledger
 # (<scratch>/campaigns/<name>/ledger.jsonl, campaign/ledger.py) is written before and after each

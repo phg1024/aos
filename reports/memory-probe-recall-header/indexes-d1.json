@@ -310,7 +310,7 @@
   {
    "from": 24,
    "to": 24,
-   "text": "mesh path typo (must be /Users/peihongguo/Code/aos/reports/rasterizer-bunny/assets/stanford-bunny.obj)"
+   "text": "mesh path typo (must be ~/Code/aos/reports/rasterizer-bunny/assets/stanford-bunny.obj)"
   },
   {
    "from": 27,

@@ -1,6 +1,6 @@
 #!/bin/bash
 # The Ray entrypoint for booktiles.py (Book's tiles of Part 2 on the high-quality reference). Run by Eval as one
-# Ray job with the whole 2080 Ti (one GPU, 8 CPUs, the campaign's entrypoint resources), after Ch 14's sizing,
+# Ray job with the whole campaign GPU (one GPU, 8 CPUs, the campaign's entrypoint resources), after Ch 14's sizing,
 # outside the quiet windows. Usage:
 #   AOS_CH13_SCRATCH=<scratch> booktiles.sh OUT_DIR [booktiles.py's --cand/--bake/--diff/--gsplat/--views ...]
 # It refuses to start in or near a quiet window (an hour's span), while a campaign round or driver runs, or if

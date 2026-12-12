@@ -1,7 +1,7 @@
 Compile only, on the target machine, 2026-11-05 Pacific. Nothing ran on the card.
 nvcc: Cuda compilation tools, release 13.3, V13.3.73
 driver: 595.99.02, CUDA Version: 13.2
-card, from nvidia-smi compute_cap: NVIDIA GeForce RTX 3080, 8.6
+card, from nvidia-smi compute_cap: NVIDIA Second GPU, 8.6
 
 nvcc -O2 -std=c++17 --dryrun check.cu
   __CUDA_ARCH__=750

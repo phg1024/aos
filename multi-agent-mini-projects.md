@@ -142,7 +142,7 @@ Each mini project is considered complete only when:
 
 ```bash
 cd /Users/claw/Code/aos
-AOS_VLLM_BASE_URL=http://lenovo-px.local:8001 \
+AOS_VLLM_BASE_URL=http://vllm-host:8001 \
 AOS_VLLM_MODEL=Qwen/Qwen3.5-27B \
 AOS_VLLM_API_KEY=dummy \
 go run ./cmd/aos-mini-projects

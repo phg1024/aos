@@ -22,7 +22,7 @@ import (
 func TestCallLedgerRebuildsEachRequest(t *testing.T) {
 	var sent []string
 	backend := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL: "http://vllm.local",
+		BaseURL: "http://vllm.example",
 		Model:   "local-model",
 		HTTPClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			body, _ := io.ReadAll(r.Body)
@@ -109,7 +109,7 @@ func TestCallLedgerShowsCallsInFlight(t *testing.T) {
 	log, _ := runlog.Open(path)
 	var startsSeen int
 	backend := inference.NewVLLMBackend(inference.VLLMConfig{
-		BaseURL: "http://vllm.local",
+		BaseURL: "http://vllm.example",
 		Model:   "local-model",
 		HTTPClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			records, _ := runlog.Read[inference.CallRecord](path)

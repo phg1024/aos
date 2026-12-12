@@ -91,8 +91,8 @@ MIN_BUDGET_MIB = 4800
 # BUDGET_MARGIN_MIB covers a stage that meets its projection, plus reserved's block rounding.
 CONTEXT_MIB = 232
 BUDGET_MARGIN_MIB = 168
-MAX_BUDGET_MIB = LIMIT_MIB - CONTEXT_MIB - BUDGET_MARGIN_MIB  # 7600, at the 2080 Ti's limit
-# The guard per card (Book, 2026-11-26): the 2080 Ti under Ray's 8500 reservation, the 3080 lent whole (about 9.4 GB
+MAX_BUDGET_MIB = LIMIT_MIB - CONTEXT_MIB - BUDGET_MARGIN_MIB  # 7600, at the campaign GPU's limit
+# The guard per card (Book, 2026-11-26): the campaign GPU under Ray's 8500 reservation, the second GPU lent whole (about 9.4 GB
 # usable, a foreign process beside us). --limit-mib overrides; a card not named here gets LIMIT_MIB. fit.py gets the
 # same limit as --guard-mib and caps each re-mesh by its own measured overhead (fit.ProcessMemory), so CONTEXT_MIB is
 # only the plan-time check's assumption.
@@ -295,12 +295,12 @@ ARMS.update({
 })
 # Lever 1, per-vertex colour (decision 23; MEMO-edges.md): refine-js-logd-vden with colour per vertex under the
 # const colour term (Book, 2026-11-26, after the edge ball: test +0.43 and held-out +0.47 over vden, within 0.01 of
-# exact). Calib r2 (calib_vcolour on 1935229, 2080 Ti, vden's fitted drums and lego): a step is 2.27 and 2.30 times
+# exact). Calib r2 (calib_vcolour on 1935229, campaign GPU, vden's fitted drums and lego): a step is 2.27 and 2.30 times
 # vden's (0.917 and 0.862 s/it against 0.404 and 0.375), the scoring render 1.25 and 1.26 times (COLOR_FACTOR's
 # vertex 1.5 covers it); torch peak allocated 220 and 86 MiB under vden's (per-vertex colour's parameters and Adam
 # state are a sixth of per-tet's), reserved 320 MiB over. fit_seconds: vden-drums' loop (15556 s) at 2.27 is about
 # 35.3k s, 53000 is 1.5x that. The -10k arm is the same run stopped at 10k (fit.py stop_at; Book: one night on the
-# 2080 Ti, against vden-drums' own 10k snapshot): vden-drums' 10k loop (3221 s) at 2.27 is about 7.3k s, 11000 is
+# campaign GPU, against vden-drums' own 10k snapshot): vden-drums' 10k loop (3221 s) at 2.27 is about 7.3k s, 11000 is
 # 1.5x that.
 _VCOL = dict(ARMS["refine-js-logd-vden"]["recipe"], color="vertex", colour_term="const")
 ARMS.update({
@@ -310,9 +310,9 @@ ARMS.update({
                                 "fit_seconds": 11000, "expect_tets": 6_000_000},
 })
 # The control for ship vcol-10k r2 (Book, 2026-11-27): it tested 0.205 under vden-ship r3's 10k snapshot, but r3 ran
-# on the 3080 (guard 9000) and r2 on the 2080 Ti (8000, budget 7600, 24.5% fewer tets). refine-js-logd-vden-10k is
+# on the second GPU (guard 9000) and r2 on the campaign GPU (8000, budget 7600, 24.5% fewer tets). refine-js-logd-vden-10k is
 # vden stopped at 10k, the same card and budget as r2, so vcol is the only difference. fit_seconds: r3's 10k loop
-# (2791 s on the 3080) times the 2080 Ti's 1.41 (vden-ship on b13c970, stages 0 to 3) is about 3.9k s; 6000 is 1.5x.
+# (2791 s on the second GPU) times the campaign GPU's 1.41 (vden-ship on b13c970, stages 0 to 3) is about 3.9k s; 6000 is 1.5x.
 ARMS.update({
     "refine-js-logd-vden-10k": {"recipe": dict(ARMS["refine-js-logd-vden"]["recipe"], stop_at=10000),
                                 "budget_from_limit": True, "fit_seconds": 6000, "expect_tets": 6_000_000},

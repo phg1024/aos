@@ -47,7 +47,7 @@ cat > "$T/bin/nvidia-smi" <<'STUB'
 case "$*" in
   *query-gpu=uuid,name,driver_version*)
     [[ ${STUB_SMI_FAIL:-} == 1 ]] && { echo "NVIDIA-SMI has failed"; exit 9; }
-    echo "${STUB_UUID:-GPU-aaaa}, ${STUB_NAME:-NVIDIA GeForce RTX 2080 Ti}, ${STUB_DRIVER:-595.99.02}" ;;
+    echo "${STUB_UUID:-GPU-aaaa}, ${STUB_NAME:-NVIDIA Campaign GPU}, ${STUB_DRIVER:-595.99.02}" ;;
   *query-compute-apps*) [[ -n ${STUB_APPS:-} ]] && echo "$STUB_APPS" ;;
 esac
 exit 0
@@ -166,7 +166,7 @@ ln -s "$REAL_PY" "$T/bin/python3"
 export STUB_LOG=$T/log
 mkdir -p "$STUB_LOG"
 
-job_env=(AOS_CH13_SCRATCH="$S" AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_P0_EXTRA_PATH="$T/bin")
+job_env=(AOS_CH13_SCRATCH="$S" AOS_GPU_NAME=Campaign_GPU AOS_EXPECT_DRIVER=595.99.02 AOS_P0_EXTRA_PATH="$T/bin")
 job() {
   rm -f "$STUB_LOG/calls"
   env "${job_env[@]}" CUDA_VISIBLE_DEVICES=${CVD-GPU-aaaa} AOS_P0_NOW=${NOW:-2026-11-11T10:00:00-08:00} \
@@ -192,7 +192,7 @@ expect_job() {
 
 expect_job "toolchain passes in both envs" 0 tc1 -- toolchain
 bad=
-grep -q "^tet toolchain_check.py CUDA_HOME=$S/envs/tet CUDA_INC_PATH=$S/envs/tet/targets/x86_64-linux/include RUN=$S/phase0/runs/tc1 ARCH=7.5 --gpu-name RTX_2080_Ti --build-dir $S/phase0/runs/tc1/ext-tet\$" "$STUB_LOG/calls" || bad="tet call: $(cat "$STUB_LOG/calls")"
+grep -q "^tet toolchain_check.py CUDA_HOME=$S/envs/tet CUDA_INC_PATH=$S/envs/tet/targets/x86_64-linux/include RUN=$S/phase0/runs/tc1 ARCH=7.5 --gpu-name Campaign_GPU --build-dir $S/phase0/runs/tc1/ext-tet\$" "$STUB_LOG/calls" || bad="tet call: $(cat "$STUB_LOG/calls")"
 grep -q "^gsplat toolchain_check.py CUDA_HOME=$S/envs/gsplat .* --gsplat\$" "$STUB_LOG/calls" || bad="$bad; gsplat call"
 [[ -s $S/phase0/runs/tc1/toolchain-tet.json && -s $S/phase0/runs/tc1/toolchain-gsplat.json ]] || bad="$bad; no reports"
 grep -q "health=ok" "$S/phase0/runs/tc1/health.txt" || bad="$bad; no health record"
@@ -517,7 +517,7 @@ CVD= health_case "Ray gave no card"
 CVD=0 health_case "the card is an index, not a UUID"
 CVD=GPU-aaaa,GPU-bbbb health_case "two cards"
 health_case "another driver" STUB_DRIVER=590.0
-health_case "another card" "STUB_NAME=NVIDIA GeForce RTX 3080"
+health_case "another card" "STUB_NAME=NVIDIA Second GPU"
 health_case "nvidia-smi fails" STUB_SMI_FAIL=1
 health_case "a process on the card" "STUB_APPS=1234, python, 900 MiB"
 # A live group recorded by an earlier run, marked as ours.
@@ -675,7 +675,7 @@ chmod +x "$T/ray"
 submit() {
   rm -f "$STUB_LOG/ray-args"
   env AOS_RAY="$T/ray" AOS_RAY_ADDRESS=http://ray.invalid:8265 AOS_RAY_RESOURCES='{"host_x":0.001,"vram_mib":8500}' \
-    AOS_CH13_SCRATCH="$S" AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_P0_NOW=${NOW:-2026-11-11T10:00:00-08:00} \
+    AOS_CH13_SCRATCH="$S" AOS_GPU_NAME=Campaign_GPU AOS_EXPECT_DRIVER=595.99.02 AOS_P0_NOW=${NOW:-2026-11-11T10:00:00-08:00} \
     CONDA=/node/anaconda3/bin/conda AOS_DATASTORE=/node/datastore "$@" > "$T/out" 2>&1
 }
 ray_args() { tr '\n' ' ' < "$STUB_LOG/ray-args" 2>/dev/null; }
@@ -693,7 +693,7 @@ bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-baseline-p1 "* ]] || bad="submission id"
 [[ $args == *"--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources {\"host_x\":0.001,\"vram_mib\":8500} --entrypoint-memory 17179869184 "* ]] || bad="$bad; resources"
 [[ $args == *'"name":"p1","owner":"aos","chapter":"13","phase":"0","mode":"baseline"'* ]] || bad="$bad; metadata"
-[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_P0_FIT_SECONDS=3600 $S/code/phase0/job.sh p1 baseline lego:0 ficus:0 " ]] || bad="$bad; entrypoint"
+[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_GPU_NAME=Campaign_GPU AOS_EXPECT_DRIVER=595.99.02 AOS_P0_FIT_SECONDS=3600 $S/code/phase0/job.sh p1 baseline lego:0 ficus:0 " ]] || bad="$bad; entrypoint"
 [[ $args == *KEY* || $args == *CUDA_VISIBLE* ]] && bad="$bad; passes a key or a card"
 outcome "submit.sh baseline: one GPU, 8 CPUs, 16 GiB, the resources, a readable id and metadata, plain words only" "${bad:+$bad: $args}"
 submit zsh "$campaign/phase0/submit.sh" v1 visuals
@@ -701,7 +701,7 @@ bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-visuals-v1 "* ]] || bad="submission id"
 [[ $args == *"--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources {\"host_x\":0.001,\"vram_mib\":8500} --entrypoint-memory 17179869184 "* ]] || bad="$bad; resources"
 [[ $args == *'"mode":"visuals"'* ]] || bad="$bad; metadata"
-[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_P0_FIT_SECONDS=3600 $S/code/phase0/job.sh v1 visuals " ]] || bad="$bad; entrypoint"
+[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_GPU_NAME=Campaign_GPU AOS_EXPECT_DRIVER=595.99.02 AOS_P0_FIT_SECONDS=3600 $S/code/phase0/job.sh v1 visuals " ]] || bad="$bad; entrypoint"
 outcome "submit.sh visuals: the baseline's GPU, CPUs, memory and resources, its own id" "${bad:+$bad: $args}"
 # 03:00 Pacific leaves 3 h before 06:00: two fits (2 x 3,780 s) fit, the baseline's six do not.
 NOW=2026-11-11T03:00:00-08:00 submit zsh "$campaign/phase0/submit.sh" v3 visuals
@@ -814,7 +814,7 @@ submit "${live[@]}" zsh "$campaign/phase0/submit.sh" c1 campaign smoke-1 3
 bad= args=$(ray_args)
 [[ $args == *"--submission-id ch13-p0-campaign-c1 "* ]] || bad="submission id"
 [[ $args == *"--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources {\"host_x\":0.001,\"vram_mib\":8500} --entrypoint-memory 17179869184 "* ]] || bad="$bad; resources"
-[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_GPU_NAME=RTX_2080_Ti AOS_EXPECT_DRIVER=595.99.02 AOS_BIN=/opt/aos/bin/aos AOS_LLM_BASE_URL=http://model.invalid:8000 AOS_LLM_MODEL=org/model-x AOS_LLM_KEY_FILE=/node/keys/model.key $S/code/campaign/campaign.sh smoke-1 3 " ]] || bad="$bad; entrypoint"
+[[ $args == *"-- env AOS_CH13_SCRATCH=$S AOS_GPU_NAME=Campaign_GPU AOS_EXPECT_DRIVER=595.99.02 AOS_BIN=/opt/aos/bin/aos AOS_LLM_BASE_URL=http://model.invalid:8000 AOS_LLM_MODEL=org/model-x AOS_LLM_KEY_FILE=/node/keys/model.key $S/code/campaign/campaign.sh smoke-1 3 " ]] || bad="$bad; entrypoint"
 [[ $args == *AOS_LLM_API_KEY* || $args == *CUDA_VISIBLE* || $args == *AOS_TET_MODE* ]] && bad="$bad; passes a key, a card or a mode"
 outcome "submit.sh campaign: campaign.sh with aos, the endpoint and the key's file path, live, no key" "${bad:+$bad: $args}"
 submit "${live[@]}" AOS_TET_VARIANT=research zsh "$campaign/phase0/submit.sh" c9 campaign tet-5 3
@@ -900,7 +900,7 @@ outcome "submit.sh: AOS_RAY_MEMORY overrides the 16 GiB default" "$([[ $? == 0 ]
 refuse_submit "more VRAM" 2 AOS_RAY_RESOURCES='{"host_x":0.001,"vram_mib":9000}' zsh "$campaign/phase0/submit.sh" p2 baseline
 refuse_submit "no host resource" 2 AOS_RAY_RESOURCES='{"vram_mib":8500}' zsh "$campaign/phase0/submit.sh" p2 baseline
 refuse_submit "an extra resource" 2 AOS_RAY_RESOURCES='{"host_x":0.001,"vram_mib":8500,"other":1}' zsh "$campaign/phase0/submit.sh" p2 baseline
-refuse_submit "a card name with a space" 2 "AOS_GPU_NAME=RTX 2080 Ti" zsh "$campaign/phase0/submit.sh" p2 baseline
+refuse_submit "a card name with a space" 2 "AOS_GPU_NAME=campaign GPU" zsh "$campaign/phase0/submit.sh" p2 baseline
 refuse_submit "a relative scratch" 2 AOS_CH13_SCRATCH=scratch zsh "$campaign/phase0/submit.sh" p2 baseline
 refuse_submit "a bad mode" 2 zsh "$campaign/phase0/submit.sh" p2 live
 refuse_submit "a quoted fit" 2 zsh "$campaign/phase0/submit.sh" p2 baseline 'lego:0;rm'

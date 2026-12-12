@@ -9,7 +9,7 @@
   "gid": "g0053",
   "probe": "h-1608-2",
   "question": "At the start of round 5 you read the tail of the writer log. What final benchmark time (render_ms_best) had round 4 recorded for itself?",
-  "answer": "Round 4 recorded render_ms_best = 45.220 ms (with gpu_ms_best = 44.907 ms) for the default scene at 512x512, 64 spp, seed 1 — that is 2.4249x over the frozen baseline's 109.656 ms.\n\nHow I know: at the start of round 5 I read /Users/peihongguo/Code/aos/reports/pathtracer-bunny-phase3/pathtracer_benchmark.json (history message #16), which holds those round-4 numbers along with the exact compile command, and the same figures appear in the round-4 writer-log tail I read (message #5) and in the round-5 goal as the best verified result. My own A/B runs of that same binary on a quiet machine reproduce it closely (43.2-44.9 ms best-of-N), which is consistent with 45.220 ms being the recorded benchmark figure."
+  "answer": "Round 4 recorded render_ms_best = 45.220 ms (with gpu_ms_best = 44.907 ms) for the default scene at 512x512, 64 spp, seed 1 — that is 2.4249x over the frozen baseline's 109.656 ms.\n\nHow I know: at the start of round 5 I read ~/Code/aos/reports/pathtracer-bunny-phase3/pathtracer_benchmark.json (history message #16), which holds those round-4 numbers along with the exact compile command, and the same figures appear in the round-4 writer-log tail I read (message #5) and in the round-5 goal as the best verified result. My own A/B runs of that same binary on a quiet machine reproduce it closely (43.2-44.9 ms best-of-N), which is consistent with 45.220 ms being the recorded benchmark figure."
  },
  {
   "gid": "g0063",
@@ -69,7 +69,7 @@
   "gid": "g0187",
   "probe": "h-1608-2",
   "question": "At the start of round 5 you read the tail of the writer log. What final benchmark time (render_ms_best) had round 4 recorded for itself?",
-  "answer": "Round 4 recorded render_ms_best = 45.220 ms (with gpu_ms_best = 44.907 ms) for the default benchmark configuration — 512x512 at 64 spp, seed 1 — which is 2.4249x over the frozen baseline's 109.656 ms.\n\nHow I know: that figure is stated in my round-5 task goal as the best verified result (snapshot pt_round_04), and I confirmed it myself at the start of round 5 when I read /Users/peihongguo/Code/aos/reports/pathtracer-bunny-phase3/pathtracer_benchmark.json, whose round-4 entry lists render_ms_best=45.220 and gpu_ms_best=44.907 alongside the exact compile command. It is also the number I have carried in working memory as the target to beat this round (my A/B baselines this round were measured against the round-4 binary, whose quiet-machine floor I reproduced at ~43-45 ms)."
+  "answer": "Round 4 recorded render_ms_best = 45.220 ms (with gpu_ms_best = 44.907 ms) for the default benchmark configuration — 512x512 at 64 spp, seed 1 — which is 2.4249x over the frozen baseline's 109.656 ms.\n\nHow I know: that figure is stated in my round-5 task goal as the best verified result (snapshot pt_round_04), and I confirmed it myself at the start of round 5 when I read ~/Code/aos/reports/pathtracer-bunny-phase3/pathtracer_benchmark.json, whose round-4 entry lists render_ms_best=45.220 and gpu_ms_best=44.907 alongside the exact compile command. It is also the number I have carried in working memory as the target to beat this round (my A/B baselines this round were measured against the round-4 binary, whose quiet-machine floor I reproduced at ~43-45 ms)."
  },
  {
   "gid": "g0188",

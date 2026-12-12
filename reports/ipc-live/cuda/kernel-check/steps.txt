@@ -1,4 +1,4 @@
-job: card NVIDIA GeForce RTX 3080 GPU-<card>, 471 MiB free
+job: card NVIDIA Second GPU GPU-<card>, 471 MiB free
 job: ~/aos-ipc-live/test-steps.X/reports/ipc-live/runs/steps/workflow.json
 nvcc: Cuda compilation tools, release 13.3, V13.3.73
 driver: CUDA Version: 13.2

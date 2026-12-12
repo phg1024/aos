@@ -13,7 +13,7 @@ named in your task.
 
 ## Files (all plain text)
 
-Directory D = /private/tmp/claude-501/-Users-peihongguo-Code-aos--claude-worktrees-competent-heyrovsky-566e83/fdd47170-a4d5-4d70-bc51-ba9fca64e981/scratchpad/live
+Directory D = /private/tmp/claude-501/-Users-user-Code-aos--claude-worktrees-competent-heyrovsky-566e83/fdd47170-a4d5-4d70-bc51-ba9fca64e981/scratchpad/live
 
 - `D/p3/<pid>-<agent>.txt`: the FULL history of a process: every message, in
   order, as `=== #<seq> <role> (<artifact holding it>)`. Message numbers
@@ -28,7 +28,7 @@ Directory D = /private/tmp/claude-501/-Users-peihongguo-Code-aos--claude-worktre
   history at the message numbers you need.
 - Shared files the agents read and write (final state; earlier rounds'
   sections were available to later rounds):
-  `/Users/peihongguo/Code/aos/reports/pathtracer-bunny-phase3/pathtracer_writer_log.txt`,
+  `~/Code/aos/reports/pathtracer-bunny-phase3/pathtracer_writer_log.txt`,
   `.../pathtracer_coordinator_log.txt`, `.../pathtracer_benchmarker_log.txt`.
   Each round's delegation goal is the first user message (#1) of its process.
 

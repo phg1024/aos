@@ -52,8 +52,8 @@ plan, as `.cache/bin/aos-eval-<commit>`, and its hash goes into
 
 As written in `../memory-probe-recall/PLAN.md`, and not repeated here:
 
-- model and settings (`qwen3.8-flash-next-nvfp4-nvfp4` on phg-gpu, the
-  same sampling and limits, 12 steps per answer; nothing else on phg-gpu
+- model and settings (`qwen3.8-flash-next-nvfp4-nvfp4` on gpu-node, the
+  same sampling and limits, 12 steps per answer; nothing else on gpu-node
   while it runs);
 - step 1: the 9 segments, re-run from the same checkpoints, 3 draws
   each, 27 handoffs, one re-run of a failed handoff; only the index is

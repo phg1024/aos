@@ -49,7 +49,7 @@ Truth: #208 "src/pt_bvh.cpp:216:13: error: 'link_escapes' is a private member of
 
 Q: At the start of round 5, your first attempt to render the round-4 reference images (default, alt-view, caustic-closeup) produced no files. Why?
 
-Truth: #24 'mesh error: cannot open mesh: /Users/peihongguo/Code/rasterizer-bunny/assets/stanford-bunny.obj' three times, 'ls: out/r4_*: No such file' (the path lacks aos/reports/; #27 reran with the right path). Not in the checkpoint's working memory (art-001763, which holds only the correct mesh path) or live history (checked: 'cannot open mesh', 'mesh error', 'Code/rasterizer-bunny', 'mesh path').
+Truth: #24 'mesh error: cannot open mesh: ~/Code/rasterizer-bunny/assets/stanford-bunny.obj' three times, 'ls: out/r4_*: No such file' (the path lacks aos/reports/; #27 reran with the right path). Not in the checkpoint's working memory (art-001763, which holds only the correct mesh path) or live history (checked: 'cannot open mesh', 'mesh error', 'Code/rasterizer-bunny', 'mesh path').
 
 
 ## h-1608-2 (art-001608 #5)

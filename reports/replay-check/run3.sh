@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Three replay-smoke trials for aos code (ca78ad9), one at a time, through the relay.
 set -uo pipefail
-ROOT=/Users/peihongguo/Code/aos/.claude/worktrees/competent-heyrovsky-566e83
+ROOT=~/Code/aos/.claude/worktrees/competent-heyrovsky-566e83
 SRC=$ROOT/.cache/replay-ca78ad9
 export AOS_HARBOR_DIST=$SRC/.cache/harbor-dist PYTHONPATH=$SRC/bench/harbor
 export AOS_LLM_BACKEND=openai-compatible AOS_LLM_BASE_URL=http://127.0.0.1:18080 AOS_LLM_MODEL=qwen3.8-flash-next-nvfp4-nvfp4 AOS_LLM_API_KEY=

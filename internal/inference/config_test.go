@@ -23,7 +23,7 @@ func TestLoadBackendConfigDefaultsToVLLM(t *testing.T) {
 	if config.Kind != inference.BackendVLLM {
 		t.Fatalf("unexpected kind %q", config.Kind)
 	}
-	if config.BaseURL != "http://lenovo-px.local:8001" {
+	if config.BaseURL != "http://localhost:8001" {
 		t.Fatalf("unexpected base URL %q", config.BaseURL)
 	}
 	if config.Model != "Qwen/Qwen3.5-27B" {
@@ -39,7 +39,7 @@ func TestLoadBackendConfigDefaultsToVLLM(t *testing.T) {
 
 func TestLoadBackendConfigSupportsOllamaOverrides(t *testing.T) {
 	t.Setenv("AOS_LLM_BACKEND", "ollama")
-	t.Setenv("AOS_LLM_BASE_URL", "http://lenovo-px.local:11434/v1")
+	t.Setenv("AOS_LLM_BASE_URL", "http://vllm-host:11434/v1")
 	t.Setenv("AOS_LLM_MODEL", "gemma4:26b")
 	t.Setenv("AOS_LLM_API_KEY", "")
 	t.Setenv("AOS_LLM_TIMEOUT_SECONDS", "180")
@@ -52,7 +52,7 @@ func TestLoadBackendConfigSupportsOllamaOverrides(t *testing.T) {
 	if config.Kind != inference.BackendOllama {
 		t.Fatalf("unexpected kind %q", config.Kind)
 	}
-	if config.BaseURL != "http://lenovo-px.local:11434" {
+	if config.BaseURL != "http://vllm-host:11434" {
 		t.Fatalf("unexpected base URL %q", config.BaseURL)
 	}
 	if config.Model != "gemma4:26b" {
@@ -72,7 +72,7 @@ func TestLoadBackendConfigFallsBackToLegacyVLLMEnv(t *testing.T) {
 	t.Setenv("AOS_LLM_MODEL", "")
 	t.Setenv("AOS_LLM_API_KEY", "")
 	t.Setenv("AOS_LLM_TIMEOUT_SECONDS", "")
-	t.Setenv("AOS_VLLM_BASE_URL", "http://legacy.local:9000/v1")
+	t.Setenv("AOS_VLLM_BASE_URL", "http://legacy.example:9000/v1")
 	t.Setenv("AOS_VLLM_MODEL", "legacy-model")
 	t.Setenv("AOS_VLLM_API_KEY", "legacy-key")
 	t.Setenv("AOS_VLLM_TIMEOUT_SECONDS", "99")
@@ -81,7 +81,7 @@ func TestLoadBackendConfigFallsBackToLegacyVLLMEnv(t *testing.T) {
 	if config.Kind != inference.BackendVLLM {
 		t.Fatalf("unexpected kind %q", config.Kind)
 	}
-	if config.BaseURL != "http://legacy.local:9000" {
+	if config.BaseURL != "http://legacy.example:9000" {
 		t.Fatalf("unexpected base URL %q", config.BaseURL)
 	}
 	if config.Model != "legacy-model" {

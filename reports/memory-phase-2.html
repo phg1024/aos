@@ -63,7 +63,7 @@
   <p>Both changes have unit tests and mutation checks. The runs are kept as <code>v1/</code> and <code>v2/</code> under <code>reports/memory-probe-phase2/</code>.</p>
 
   <h2>Probe Results</h2>
-  <p>All runs resume the round-3 writer at checkpoint <code>art-001084</code> of <code>pathtracer-bunny-memfix</code>, with the run's own model and parameters (phg-gpu Strata, temperature 0.6, top-p 0.95, 65,536-token window) and at most 12 steps. Every table is scored with the same final patterns (<code>--rescore</code>).</p>
+  <p>All runs resume the round-3 writer at checkpoint <code>art-001084</code> of <code>pathtracer-bunny-memfix</code>, with the run's own model and parameters (gpu-node Strata, temperature 0.6, top-p 0.95, 65,536-token window) and at most 12 steps. Every table is scored with the same final patterns (<code>--rescore</code>).</p>
   <table>
     <tr><th>Probe</th><th>Where the answer is</th><th>Phase 1</th><th>Phase 2 (final)</th><th>Phase 1 mean bytes</th><th>Phase 2 mean bytes</th></tr>
     <tr><td>leaf2-speedup</td><td>archive, superseded: "27% faster" early in <code>art-001056</code>, the bias finding past its first page</td><td class="num bad">0/9</td><td class="num good">8/9</td><td class="num">32–43 KB</td><td class="num">~4 KB</td></tr>

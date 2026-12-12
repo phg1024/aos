@@ -31,11 +31,11 @@
 
   <h2>What was run</h2>
   <ul>
-    <li><b>Plan.</b> Frozen before any trial in <code>reports/terminal-bench/budget-rerun/PLAN.md</code> (commit b118cbe). There are two amendments, both made before the first counted trial: A0 (b987b17) moved the backend to phg-gpu, and A1 (cf83a5c) pinned the build, the switch and the judging strings. There were no changes after the run started.</li>
+    <li><b>Plan.</b> Frozen before any trial in <code>reports/terminal-bench/budget-rerun/PLAN.md</code> (commit b118cbe). There are two amendments, both made before the first counted trial: A0 (b987b17) moved the backend to gpu-node, and A1 (cf83a5c) pinned the build, the switch and the judging strings. There were no changes after the run started.</li>
     <li><b>Tasks.</b> The pilot's 8 tasks from <code>terminal-bench@2.0</code>: fix-git, prove-plus-comm, cobol-modernization, openssl-selfsigned-cert, nginx-request-logging, polyglot-c-py, vulnerable-secret, raman-fitting. Each has a 900 s agent timeout.</li>
     <li><b>Harness.</b> Harbor 0.25.0 with its default timeouts, one trial at a time.</li>
     <li><b>Build.</b> AOS at ad239f9, which contains aos code's fix 1574f69. The static Linux binaries are <code>aos-linux-amd64</code> bcc4daf7… and <code>aos-linux-arm64</code> 17b201f4…; the full hashes are in A1.</li>
-    <li><b>Backend.</b> Strata 0.1.54 on phg-gpu (RTX 5070 Ti 16 GB), model <code>qwen3.8-flash-next-nvfp4-nvfp4</code>, reached through a host relay (<code>relay.py</code>) because Docker Desktop's containers cannot reach the LAN. Sampling: temperature 0.6, top_p 0.95, max_tokens 8192, thinking budget 2048. The server's start time and model were checked before every trial and never changed.</li>
+    <li><b>Backend.</b> Strata 0.1.54 on gpu-node (model-server GPU 16 GB), model <code>qwen3.8-flash-next-nvfp4-nvfp4</code>, reached through a host relay (<code>relay.py</code>) because Docker Desktop's containers cannot reach the LAN. Sampling: temperature 0.6, top_p 0.95, max_tokens 8192, thinking budget 2048. The server's start time and model were checked before every trial and never changed.</li>
     <li><b>Arms.</b> Each arm is set by the adapter switch <code>--ak time_budget=…</code>.
       <ul>
         <li><code>off</code>: no AOS clock.</li>
@@ -182,7 +182,7 @@
 
   <h2>Data quality</h2>
   <ul>
-    <li><b>One <code>infra_error</code> (seq 39, prove-plus-comm, strict).</b> One model call failed with <code>dial tcp 192.168.65.254:18080: i/o timeout</code> after 30 s: the container could not reach the host relay for that call. AOS retried and finished, and the trial passed. The frozen definition counts any backend error as <code>infra_error</code>, and it is reported as such.</li>
+    <li><b>One <code>infra_error</code> (seq 39, prove-plus-comm, strict).</b> One model call failed with <code>dial tcp 192.0.2.254:18080: i/o timeout</code> after 30 s: the container could not reach the host relay for that call. AOS retried and finished, and the trial passed. The frozen definition counts any backend error as <code>infra_error</code>, and it is reported as such.</li>
     <li><b>One verifier failure that the frozen classes do not cover (seq 47, polyglot-c-py, strict).</b>
       <ul>
         <li>The task's <code>test.sh</code> could not download <code>uv</code> (<code>curl</code> to astral.sh failed), so no test ran and Harbor recorded reward 0 with no exception.</li>
@@ -191,7 +191,7 @@
       </ul>
     </li>
     <li><b>One malformed model reply (seq 40, cobol-modernization, off).</b> AOS logged <code>malformed_backend_output</code> once and the agent went on. That trial's ending is <code>harbor_timeout</code>, which takes precedence. It passed.</li>
-    <li><b>No other client used phg-gpu.</b>
+    <li><b>No other client used gpu-node.</b>
       <ul>
         <li>Four <code>off</code> trials (seq 2, 9, 40 and 66) showed one more server request than relay request, and the trial after each showed one fewer.</li>
         <li>In each of these four, Harbor killed the agent during a model call. The relay logs a request when its response ends, and those four responses ended just after the next trial's counter check. <code>relay.log</code> holds these four out-of-order lines and no others.</li>
@@ -216,7 +216,7 @@
     <li><code>results.jsonl</code>: 72 trial records from <code>collect.py</code>.</li>
     <li><code>handcheck.json</code>: the hand-check of the 14 failed trials.</li>
     <li><code>analyze.py</code> → <code>analysis.json</code>: every number in this report.</li>
-    <li><code>relay.log</code>: every request forwarded to phg-gpu. <code>logs/</code> has the driver and Harbor output.</li>
+    <li><code>relay.log</code>: every request forwarded to gpu-node. <code>logs/</code> has the driver and Harbor output.</li>
     <li>Job folders with AOS traces, ledgers and verifier output are in <code>reports/terminal-bench/jobs/tb2-budget-*</code> (gitignored, not committed).</li>
   </ul>
 

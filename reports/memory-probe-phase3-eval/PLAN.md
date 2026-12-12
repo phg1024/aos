@@ -13,7 +13,7 @@ report shows the frozen and the revised scores side by side.
 - Run: `reports/pathtracer-bunny-memfix` (binary `eceb917`), run from the
   directory it started in, with workflow
   `.cache/workflows/pathtracer-bunny-memfix.json`.
-- Model and parameters as the run and phases 1-2: phg-gpu,
+- Model and parameters as the run and phases 1-2: gpu-node,
   `qwen3.8-flash-next-nvfp4-nvfp4`, temperature 0.6, top-p 0.95,
   65,536-token window, compact ratio 0.8, max tokens 32,768, thinking
   budget 16,384, at most 12 steps per answer.

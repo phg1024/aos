@@ -1,5 +1,5 @@
 #!/bin/bash
-# One Phase 0 job on the 2080 Ti; Ray runs it as the entrypoint. Usage:
+# One Phase 0 job on the campaign GPU; Ray runs it as the entrypoint. Usage:
 #   job.sh <run name> toolchain                 both envs proved on the card (toolchain_check.py)
 #   job.sh <run name> baseline [options] [scene:seed ...]  gsplat fits, by default lego:0 lego:1 lego:2 ficus:0
 #                                                          ship:0 drums:0

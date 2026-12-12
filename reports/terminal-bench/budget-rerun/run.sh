@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the budget rerun's trials in schedule.json order, one Harbor job each,
-# against the Strata on phg-gpu through relay.py (which must be running on
+# against the Strata on gpu-node through relay.py (which must be running on
 # 127.0.0.1:18080; see PLAN.md, A0). Before each trial it checks the backend.
 # After each trial, collect.py appends the trial's record to results.jsonl
 # and applies the stop rule. Trials already in results.jsonl are skipped, so

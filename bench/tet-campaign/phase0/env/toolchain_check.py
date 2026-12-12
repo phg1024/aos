@@ -10,7 +10,7 @@ counts only the latter: an idle card already shows memory in use.
 
     <env>/bin/python -I toolchain_check.py --gpu-name NAME [--gsplat] [--build-dir DIR]
 
-NAME is part of the card's name with its spaces as underscores (RTX_2080_Ti).
+NAME is part of the card's name with its spaces as underscores (Campaign_GPU).
 Prints one JSON report. CUDA_VISIBLE_DEVICES is Ray's and is never changed here.
 Exit status: 0 every check passed, 1 otherwise.
 """

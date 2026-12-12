@@ -503,7 +503,7 @@ refine-js-logd-vden on drums ran on 515de92. The 40k fit took 16,063 s wall and 
   - Ficus and drums ran on 515de92, so lego, ficus and drums share one recipe and one cap behaviour (the stale
     peak). Lego stopped at 5.04M and drums at 5.57M; ficus reached max_tets. Lego says the cap costs little under
     per-vertex density.
-  - Ship ran on the 3080 (r3, 192d5d4, under fresh_stage_memory and the measured-overhead guard), so its tet
+  - Ship ran on the second GPU (r3, 192d5d4, under fresh_stage_memory and the measured-overhead guard), so its tet
     count is not directly comparable to the other three's.
 - **Ficus, at 40k.** test 29.821 (place-sum 28.950, +0.87), held-out 30.130 (+0.76). Edges +0.81 dB, inside
   +1.32. The bar is 32.23, so it is 2.41 short. Fit wall 12,910 s against 5,818 (2.22×); render 226 ms against 212.
@@ -1150,8 +1150,8 @@ against the vden fit that grew that mesh.
 
 | scene | card, seed | refit test | vden test | test | held-out | train | at 10k |
 |---|---|---|---|---|---|---|---|
-| drums | 2080 Ti, 0 (vden's) | 25.124 | 25.450 | −0.33 | −0.29 | −0.25 | −0.40 |
-| lego | 3080, 1 (vden: 2080 Ti, 0) | 33.029 | 32.878 | +0.15 | +0.07 | +0.31 | +0.13 |
+| drums | campaign GPU, 0 (vden's) | 25.124 | 25.450 | −0.33 | −0.29 | −0.25 | −0.40 |
+| lego | second GPU, 1 (vden: campaign GPU, 0) | 33.029 | 32.878 | +0.15 | +0.07 | +0.31 | +0.13 |
 
 - **Drums is the clean pair:** same card, seed and mesh (5,567,238 tets). The refit trails at every snapshot.
 - **The loss is spread.** By errsplit on the 200 test views, edges fall 18.91 to 18.58 and insides 22.73 to 22.38.
@@ -1165,7 +1165,7 @@ Rows: reports/tet-campaign/hqref/sanity-vertex-drums/ and sanity-vertex-lego-308
 
 ## Calib r2 and the vcol arms (2026-11-26)
 
-Calib r2 is calib_vcolour (format 2) on 1935229, on the 2080 Ti, run on vden's fitted drums (5,567,238 tets) and
+Calib r2 is calib_vcolour (format 2) on 1935229, on the campaign GPU, run on vden's fitted drums (5,567,238 tets) and
 lego (5,038,270) models. Overall "passed" is false on both.
 
 **Forward and speed** (drums / lego):
@@ -1207,9 +1207,9 @@ belong to the check on fitted 5M-tet models, not to the colour path. Under float
 
 **The arms (study.py):**
 - **refine-js-logd-vcol**: refine-js-logd-vden with color vertex and colour_term const. Nothing else differs.
-  - budget_from_limit: 7600 MiB under the 2080 Ti's 8000 guard, and 8600 under the 3080's 9000.
+  - budget_from_limit: 7600 MiB under the campaign GPU's 8000 guard, and 8600 under the second GPU's 9000.
   - fit_seconds 53000: vden-drums' 15,556 s loop at 2.27 is about 35.3k s, and 53000 is 1.5× that. The planned
-    span is 54,756 s. On the 3080, eval can pass --fit-seconds for that card.
+    span is 54,756 s. On the second GPU, eval can pass --fit-seconds for that card.
 - **refine-js-logd-vcol-10k**: the same recipe with stop_at 10000.
   - fit.py's new stop_at ends the loop after that many iterations of the full 40k schedule: rates decayed for 40k
     and re-meshes at 1500 to 9000 as before. The 10k model is the full run's state there.
@@ -1217,7 +1217,7 @@ belong to the check on fitted 5M-tet models, not to the colour path. Under float
   - planned_seconds counts only the 10k snapshot: 11,939 s (3.32 h). Expected about 2.2 h: fit wall about 7.8k s,
     plus scoring about 110 s (vden's 89 at 1.25×; limit 272) and LPIPS about 60 s.
 - **Scoring needs no new factor.** COLOR_FACTOR's vertex 1.5 covers const's 1.25 to 1.26.
-- **One caveat for the 10k comparison.** The 2080 Ti budget is now 7600, where vden-drums ran at 8200, and const
+- **One caveat for the 10k comparison.** The campaign GPU budget is now 7600, where vden-drums ran at 8200, and const
   reserves about 320 MiB more. So the vcol mesh may stop growing below vden's 5.57M tets. Compare at the tets
   each reached.
 
@@ -1325,9 +1325,9 @@ and the reading that lego's shortfall is mostly fitting, are provisional until g
   and "lego's shortfall is mostly fitting" are not findings. Job A measures gsplat's error by class on exactly our
   views, pooled as ours is, and settles both.
 
-## Ship r3, and the 3080's memory margin (2026-11-26)
+## Ship r3, and the second GPU's memory margin (2026-11-26)
 
-**The result.** refine-js-logd-vden on ship, on the 3080 under the 9000 MiB guard (192d5d4), completed. At 40k:
+**The result.** refine-js-logd-vden on ship, on the second GPU under the 9000 MiB guard (192d5d4), completed. At 40k:
 test 29.523, held-out 29.565, train 33.565, at 4,149,400 tets. Place-sum ship (4,134,949 tets) had test 28.912,
 held-out 29.092, train 33.534.
 - So test +0.61 and held-out +0.47 at about the same tet count, SSIM 0.8924 against 0.8876, and LPIPS (VGG)
@@ -1364,7 +1364,7 @@ floor of 168 (GUARD_MARGIN_MIB). The re-mesh budget was 8526 (9000 − 306 − 1
   - 8948 − 306 = 8642 reserved at the peak, 530 over stage 5's peak. That is the right size for this.
   - That is an inference, not a measurement. The other in-stage candidates (snapshots, cross-checks) fall inside
     a stage's reserved peak.
-- **The earlier runs don't separate it.** Every 2080 Ti arm before fresh_stage_memory shows NVML = largest stage
+- **The earlier runs don't separate it.** Every campaign GPU arm before fresh_stage_memory shows NVML = largest stage
   peak + 232 exactly. But their peaks were cumulative (no reset), so a re-mesh peak would have been inside a
   stage's. Ship r1 and r2 were stopped in a stage after a completed re-mesh, so theirs was a stage overrun (the
   overhead that ProcessMemory now measures).
@@ -1399,9 +1399,9 @@ peak that remains.
   - The window overhead.
   - PeakWatch's windows and thread.
   - A guarded refining fit's rows. Off the card q is 1 and no peaks are read.
-  - The card path itself (the peaks, the watch) runs only on the card. The first 3080 run is its test.
+  - The card path itself (the peaks, the watch) runs only on the card. The first second GPU run is its test.
 
-**The expected margin for vcol drums on the 3080.**
+**The expected margin for vcol drums on the second GPU.**
 - By construction, at least 168 MiB under the guard at every stage and re-mesh. That holds as long as the overhead
   doesn't first jump in the last stage (31k iterations with no re-mesh after it).
 - r3's stage 6 came in 252 under its projection. So expect an NVML peak of about 8580 to 8830, a margin of about
@@ -1411,7 +1411,7 @@ peak that remains.
   - its q (expected above vden's, since vcol has no per-tet colour in training but the probe is per tet).
 - vcol's extra reserve only lowers the tets the budget allows. It doesn't lower the margin.
 
-## vcol-10k on drums (2026-11-26, 2080 Ti, d05c2ee)
+## vcol-10k on drums (2026-11-26, campaign GPU, d05c2ee)
 
 **The result.** refine-js-logd-vcol-10k is vden's recipe with colour per vertex under the const term, stopped at
 10k. On drums it is positive on every split except train. Against vden-drums at 10k, at 5,022,235 tets against
@@ -1471,7 +1471,7 @@ per-hit cost over a stage that has more than twice the hits of any later one.
 - Reducing the per-hit cost itself (fewer saved per-hit tensors in the const path) is kernel and autograd work. It
   is not cheap before lego 40k.
 
-## Jobs A and B: gsplat's error by class, and ficus's SH scaled (2026-11-26, 2080 Ti, 64e8307)
+## Jobs A and B: gsplat's error by class, and ficus's SH scaled (2026-11-26, campaign GPU, 64e8307)
 
 **The models.** Job A rendered the saved gsplat models nearest to p1 with gsplat_renders: lego o2 and ficus o1,
 both at step 30000, SH degree 3, 400 px. They are labelled substitutes. Their test PSNR is 35.40 and 32.97, 0.25
@@ -1537,7 +1537,7 @@ s, scored on the same views.
 **What is left for ficus's inside, ranked** (no card runs; each with a screen):
 1. **Wait for vcol on ficus.** Per-vertex colour shares colour across a vertex's tets, which is the kind of
    constraint the inside lacks. On drums at 10k it gained +0.47 inside on test against vden's 40k.
-   - Cost: none beyond a ficus vcol-10k (about 2.5 h on the 2080 Ti), whose rimcheck and errsplit give the inside
+   - Cost: none beyond a ficus vcol-10k (about 2.5 h on the campaign GPU), whose rimcheck and errsplit give the inside
      rows directly.
    - Screen: already passed on the ball (vcol generalised there).
 2. **A desk check on existing renders: inside error against camera gap.** Use the test and held-out per-view
@@ -1614,7 +1614,7 @@ it as a CPU job on the node, and its rows are in reports/tet-campaign/hqref/insi
 
 ## The ficus vcol-10k NaN, and resuming a fit (2026-11-27, 36d1a89)
 
-**What stopped it.** ficus vcol-10k (d05c2ee, 2080 Ti) stopped at iteration 881, in stage 0, on a non-finite loss.
+**What stopped it.** ficus vcol-10k (d05c2ee, campaign GPU) stopped at iteration 881, in stage 0, on a non-finite loss.
 Three of the image's 480,000 values were non-finite, every param was finite, and 18k of the 200k vertex density
 gradients were non-finite. The lead, from the code: per-vertex colour is the only path that divides by the plane
 barycentrics' sum (trainer.unit_sum, and vdensity.render's c_in and c_out). On a sliver the float32 barycentrics
@@ -1642,7 +1642,7 @@ at the cause all the same:
   give 3 non-finite values unguarded and none guarded.
 - The card-side confirmation is the same script with the CUDA hits (--device cuda, bc6a5e5). Its result follows.
 
-**The card confirms it (vcol_nonfinite.py --device cuda on the 2080 Ti, bc6a5e5, 2026-11-27 03:54, under a minute;
+**The card confirms it (vcol_nonfinite.py --device cuda on the campaign GPU, bc6a5e5, 2026-11-27 03:54, under a minute;
 vcol_nonfinite-cuda.json).** Same dump and view, with the card's hits (find_hits) through trainer.render_vertex,
 once with the plain weights and once with the guarded ones:
 - **The plain weights reproduce the stop.** There is one non-finite colour hit: pixel [217, 196], tet 486291. Its
@@ -1653,7 +1653,7 @@ once with the plain weights and once with the guarded ones:
   is the card's row at the next pixel, [218, 196]. Every coordinate in the card's four rows for this tet is a small whole multiple of its one-ulp swing
   (0.585, 0.296, 0.706, 0.175). float32 resolves the position across the sliver only to whole ulps of t, and
   the last bits of t decide which pixel gets the zero row.
-- **The cause is confirmed:** a zero barycentric sum in the 2080 Ti's float32 hits on the mesh's thinnest tet.
+- **The cause is confirmed:** a zero barycentric sum in the campaign GPU's float32 hits on the mesh's thinnest tet.
 - **The guard takes 3 rows on the card, against 0 on the CPU.** All three are hits on tet 486291, with sums of 0,
   0.477 and 0.646. Every finite pixel is bit-identical either way (pixels_differing 0, image_diff_max_on_finite 0).
   The two non-zero rows' tau is 1.8e-6 and 7.7e-6.
@@ -1691,7 +1691,7 @@ A NaN late in a 14 h 40k run therefore costs the whole run.
 - **Cost:** 4 to 6 hours of work, plus one CPU test fit. Snapshots grow by Adam's moments, about 2x the model.
 - **When:** Book decides when a long run actually dies, or at the freeze.
 
-## vcol-10k on ficus (2026-11-27, 2080 Ti, 36d1a89, r2)
+## vcol-10k on ficus (2026-11-27, campaign GPU, 36d1a89, r2)
 
 **The result.** refine-js-logd-vcol-10k on ficus, rerun on the guarded colour weights after the NaN stop. It ran
 01:50 to 03:54 and passed iteration 881. Unlike drums, it is ahead of vden at 10k on every split, train included.
@@ -1749,9 +1749,9 @@ At 10k vcol has 5,961,263 tets and vden 5,974,630:
 **What's next is Book's call.** Item 5 (motion with a Laplacian penalty on top of vcol, on the ball first) was
 gated on this run. It targets thin-leaf geometry, which would act on the edges as well as the inside.
 
-## vcol 40k on lego (2026-11-27, 2080 Ti, 36d1a89)
+## vcol 40k on lego (2026-11-27, campaign GPU, 36d1a89)
 
-**The result.** refine-js-logd-vcol on lego ran the full 40k from 09:10 to 18:35 on the 2080 Ti, the card vden-lego
+**The result.** refine-js-logd-vcol on lego ran the full 40k from 09:10 to 18:35 on the campaign GPU, the card vden-lego
 ran on. It completed with no nonfinite stop. The rows are in reports/.../refine-js-logd-vcol-lego/.
 
 | split | vden 40k | vcol 40k | change |
@@ -1829,7 +1829,7 @@ part of the gap in tets comes from the budget, not from vcol's cost:
 
 ## Ship vcol-10k's stage 0: over the guard, and HIT_CHUNK (2026-11-27, 93faafe)
 
-**What happened.** refine-js-logd-vcol-10k on ship (36d1a89, 2080 Ti, limit 8000, budget 7600) went over the
+**What happened.** refine-js-logd-vcol-10k on ship (36d1a89, campaign GPU, limit 8000, budget 7600) went over the
 8000 MiB guard 41.7 s into the fit, inside stage 0, before any stage record. NVML read 8106 MiB. Its mesh build took
 9.5 s, so it failed about 25 to 30 iterations in. I had projected 7,620 to 7,650.
 
@@ -1851,7 +1851,7 @@ part of the gap in tets comes from the budget, not from vcol's cost:
   for this method. It wasn't: lego's bands are not ship's. That line is corrected.
 
 **Drums at 09:10 on 11-28 is unaffected** (36d1a89, budget 7600, as planned). Its stage 0 is measured, not
-projected: drums vcol-10k's stage 0 on the 2080 Ti reserved 6876 MiB with NVML 7116. That is the same mesh, seed and
+projected: drums vcol-10k's stage 0 on the campaign GPU reserved 6876 MiB with NVML 7116. That is the same mesh, seed and
 views, and it covers every view over 1500 iterations. Later stages are under 79fd61a's re-mesh cap. Lego 40k on
 36d1a89 peaked at 6844 in stage 6.
 
@@ -1880,26 +1880,26 @@ views, and it covers every view over 1500 iterations. Later stages are under 79f
   be growth-bound at 1.4 instead of lego's budget-bound 1.093, and later stages will grow further. So ship vcol's
   tets per stage won't follow lego, drums and ficus's pattern on 36d1a89. There is no unchunked ship run to compare
   against: it can't run on this card. Its tets per stage go next to vden-ship's when it reports. Book accepted this
-  (2026-11-27). vden-ship r3 ran on the 3080 under budget 8526, so that comparison is card- and budget-relative
+  (2026-11-27). vden-ship r3 ran on the second GPU under budget 8526, so that comparison is card- and budget-relative
   anyway.
 
-## Ship vcol-10k r2, its control, and the floater cone (2026-11-27, 2080 Ti, 93faafe and e14302f)
+## Ship vcol-10k r2, its control, and the floater cone (2026-11-27, campaign GPU, 93faafe and e14302f)
 
 **r2 against vden r3.** Ship vcol-10k r2 (93faafe, guard 8000, budget 7600) ran clean. Stage 0 peaked at NVML 6128
-MiB, inside HIT_CHUNK's expected 5.5 to 6.5 GB. Against vden-ship r3's 10k snapshot (3080, guard 9000, budget
+MiB, inside HIT_CHUNK's expected 5.5 to 6.5 GB. Against vden-ship r3's 10k snapshot (second GPU, guard 9000, budget
 8600):
 
 | at 10k | tets | test | held-out | train | LPIPS |
 |---|---|---|---|---|---|
-| vcol r2 (2080 Ti) | 3.13M | 28.837 / .8947 | 28.969 / .8946 | 31.831 / .9250 | .106 |
-| vden r3 (3080) | 4.15M | 29.042 / .8894 | 29.113 / .8919 | 32.546 / .9454 | .109 |
-| vden control (2080 Ti, e14302f) | 3.17M | 28.828 / .8869 | 28.894 / .8892 | 32.142 / .9395 | .113 |
+| vcol r2 (campaign GPU) | 3.13M | 28.837 / .8947 | 28.969 / .8946 | 31.831 / .9250 | .106 |
+| vden r3 (second GPU) | 4.15M | 29.042 / .8894 | 29.113 / .8919 | 32.546 / .9454 | .109 |
+| vden control (campaign GPU, e14302f) | 3.17M | 28.828 / .8869 | 28.894 / .8892 | 32.142 / .9395 | .113 |
 
 - Every re-mesh of r2 was budget-bound (Book's reading: an effective budget of about 7,250 in stages 1 to 5).
   HIT_CHUNK section's guess that re-mesh 1 would turn growth-bound was wrong: r2 went 1.34M to 1.43M.
 - Tets per stage: r2 1.34 / 1.43 / 1.76 / 2.22 / 2.51 / 2.73 / 3.13M; the control 1.34 / 1.34 / 1.80 / 2.31 / 2.61 /
   2.84 / 3.17M; r3 1.34 / 1.60 / 2.17 / 3.00 / 3.56 / 3.96 / 4.15M. An earlier partial run, vden-ship-r2 (8bca348,
-  3080, the same 7600 budget, killed in stage 4 before 79fd61a's re-mesh cap existed), had 1.34 / 1.41 / 1.88 /
+  second GPU, the same 7600 budget, killed in stage 4 before 79fd61a's re-mesh cap existed), had 1.34 / 1.41 / 1.88 /
   2.43 / 2.92M: the budget, not the colour layout, sets ship's mesh.
 - Loops: r2 11,980 s, the control 3,612 s (3.3x; stages 1 on at 1.08 to 1.21 s/it against 0.31 to 0.39).
 
@@ -1948,7 +1948,7 @@ vcol wins inside and on edge interiors and loses the rim and the background by a
   2.0e-3 and 1.8e-3). The vertex rule is far cheaper and far weaker (eps 0.1: .0022 of the floaters). A finding
   for later, parked by decision 25: the tet rule at eps 0.1 removes 45% of ship's arc floater weight for 0.2% of its
   test-object weight, over the 0.1% bar and unchecked on lego, ficus and drums (their rule-cost runs were dropped).
-- undercone.py peaked at 9,808 MiB on the 2080 Ti with no guard: a diagnosis tool that uses the card gets a memory
+- undercone.py peaked at 9,808 MiB on the campaign GPU with no guard: a diagnosis tool that uses the card gets a memory
   cap before its next run (Book).
 
 **Known issue: the start hull carves with the held-out silhouettes.** hull.py's visual hull uses every train-split
@@ -2125,5 +2125,5 @@ and it has now failed. Every other lever is settled:
   inside gap doesn't depend on camera gap, and degree 2 or 3 is "not now" (MEMO-capacity).
 
 Nothing else on the list is waiting to be screened. **The bar question goes to the user** with the vcol 40k
-numbers: lego's is in ("vcol 40k on lego" above), and drums reruns on the 2080 Ti from 09:10 on 11-28, after
-the 3080 fault.
+numbers: lego's is in ("vcol 40k on lego" above), and drums reruns on the campaign GPU from 09:10 on 11-28, after
+the second GPU fault.

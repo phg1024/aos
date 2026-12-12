@@ -535,7 +535,7 @@
     "lpips": "",
     "python": "3.11.18",
     "driver": "595.99.02",
-    "gpu": "NVIDIA GeForce RTX 2080 Ti",
+    "gpu": "NVIDIA Campaign GPU",
     "cuda_visible_devices": "GPU-82b7e24a-57a5-339e-18d3-eaf5b019d27a"
   },
   "ssim_check_differences": {

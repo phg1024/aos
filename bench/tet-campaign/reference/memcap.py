@@ -19,7 +19,7 @@ limit_mib is killed by on_over, and its section fails memcap.
 
 The limit counts only the memory NVML lists against the child's own processes,
 never the card's used total: an idle card already shows memory in use (282 MiB
-on the node's 2080 Ti, with no compute process), and that is not the child's.
+on the node's campaign GPU, with no compute process), and that is not the child's.
 """
 
 from __future__ import annotations

@@ -48,7 +48,7 @@ campaigns/<name>/
 ## Running it
 
 ```
-AOS_CH13_SCRATCH=... AOS_BIN=.../aos AOS_GPU_NAME=2080_Ti AOS_EXPECT_DRIVER=595.99.02 \
+AOS_CH13_SCRATCH=... AOS_BIN=.../aos AOS_GPU_NAME=<card-name> AOS_EXPECT_DRIVER=595.99.02 \
 AOS_LLM_BASE_URL=... AOS_LLM_MODEL=... AOS_LLM_KEY_FILE=... \
   campaign.sh <campaign> [rounds for this job]
 ```

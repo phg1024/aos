@@ -21,7 +21,7 @@ print own job, canary lines: 0
 rc 0 error 22
 --- unaffected under the rule
 metal: device Apple M5 Max, compiled yes
-id: peihongguo
+id: user
 --- no bootstrap port, then the profile
 print: Could not print domain: 141: Reentrancy avoided
 direct disable: rc 32

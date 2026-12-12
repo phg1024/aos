@@ -137,7 +137,7 @@
   <pre>go test -count=1 ./internal/framing ./internal/kernel ./internal/ipc ./internal/artifact ./internal/runtime ./internal/agentflow ./internal/replay ./internal/tools ./internal/inspect ./internal/statedir ./internal/scheduler ./internal/lease ./cmd/aos ./cmd/aos-tui
 AOS_IPC_TRIALS=25 go test -tags ipcaudit -count=1 -v -run 'B1|B2|B3|B4|B5|B6|B8|B10|B11|B12|B13|B14' -timeout 1800s ./bench/ipc/
 
-# End to end through the real command, with a scripted model and no phg-gpu:
+# End to end through the real command, with a scripted model and no gpu-node:
 go build -buildvcs=false -o /tmp/aos ./cmd/aos
 reports/ipc-step-4-e2e/run.sh /tmp/aos /tmp/step4-state</pre>
   <table>

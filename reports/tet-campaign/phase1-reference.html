@@ -85,7 +85,7 @@
   <p>Eval synced 24043b1 and ran <code>test_tet*.py</code> on the node's CPU in the tet env: 32 tests, 0 failures, 2.6 s, and PyTorch never initialised CUDA. That covers the renderer against the oracle, the analytic cases, chunk invariance, the float64 gradient check, the fit, the resume and the SSIM. Book reviewed <code>vectorized.py</code> and approved it for the sizing job.</p>
 
   <h2>Two variants, and the sizing job (step 4)</h2>
-  <p>Book's review raised two speed points: the 2080 Ti runs float64 at 1/32 of float32, and the renderer sorts twice. Both are now options of <code>render</code>, and the sizing job times them. The defaults are unchanged. Whichever is fastest with the same images becomes the reference before the freeze.</p>
+  <p>Book's review raised two speed points: the campaign GPU runs float64 at 1/32 of float32, and the renderer sorts twice. Both are now options of <code>render</code>, and the sizing job times them. The defaults are unchanged. Whichever is fastest with the same images becomes the reference before the freeze.</p>
   <ul>
     <li><b><code>sort="key"</code></b>: one sort of an int64 key, pixel &times; 2<sup>31</sup> plus the entry quantised to 2<sup>31</sup> steps, in place of two stable sorts.</li>
     <li><b><code>scan="float32"</code></b>: each pixel's segments are scattered into one row of a dense [runs, longest run] matrix and summed along the row. No sum is then larger than one pixel's total, so float32 stays accurate. A global float32 running sum minus per-run offsets would not: the running total over a band reaches the hundreds of thousands.</li>

@@ -36,15 +36,15 @@ It is about 7.4 dB below gsplat on lego. It has four limits, roughly in order of
   density and a linear colour per tet. Vertices move, with the Delaunay rebuilt every 10 iterations. It
   densifies every 500 iterations by per-tet SSIM and variance error scores. A new vertex goes where the two
   worst rays meet, or at random in the tet. Per-tet values come from an Instant-NGP field queried at the
-  centroids during training. It reaches 4 to 9M tets, trains 2.5 to 4.5 GPU-hours on a 4090, and is within
+  centroids during training. It reaches 4 to 9M tets, trains 2.5 to 4.5 GPU-hours on a high-end GPU, and is within
   0.3 to 0.5 dB of 3DGS on Mip-NeRF 360.
 - **Tetra-NeRF** (Kulhanek and Sattler, ICCV 2023, arXiv:2304.09987) interpolates vertex features
   barycentrically and decodes them with an MLP. It averages 32.5 dB on Blender. The MLP is ruled out for us
   by decision 14, but it supports interpolated colour.
 
 All three reach near-3DGS quality with **millions of cells, refinement driven by image error, and (two of
-them) moving vertices**. They do it with CUDA renderers on a 4090 in hours. We have `tetref` (PyTorch,
-0.4 to 0.6 s an iteration) on a 2080 Ti in at most 3 h, under 8000 MiB. A 3-hour fit therefore gets about 18
+them) moving vertices**. They do it with CUDA renderers on a high-end GPU in hours. We have `tetref` (PyTorch,
+0.4 to 0.6 s an iteration) on a campaign GPU in at most 3 h, under 8000 MiB. A 3-hour fit therefore gets about 18
 to 25k iterations.
 
 ## Candidate recipes
@@ -138,7 +138,7 @@ times. They are measured with the real tools for the proposed recipe only, befor
 
 A and B together should recover a good part of the gap. My guess for lego is 29 to 31 dB. The bar, within
 1 dB of gsplat (34.70 on lego, decision 20; this said 2 dB before), probably needs moving vertices or C, and
-may not fit 3 h on the 2080 Ti with `tetref`.
+may not fit 3 h on the campaign GPU with `tetref`.
 The study's curves (snapshot PSNR against time) show where each arm flattens.
 
 ## Where the code lives

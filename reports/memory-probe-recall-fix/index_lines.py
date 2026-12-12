@@ -15,7 +15,7 @@ import os
 import random
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ARCHIVE = "/Users/peihongguo/Code/aos/reports/pathtracer-bunny-phase3/.aos-state/artifacts/payloads"
+ARCHIVE = "~/Code/aos/reports/pathtracer-bunny-phase3/.aos-state/artifacts/payloads"
 
 # unrecorded probe -> (segment, truth messages), from the probe file
 TRUTH = {

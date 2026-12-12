@@ -28,7 +28,7 @@
   </ul>
 
   <h2>Real-Model Findings (<code>7549070</code>, <code>055f9fa</code>)</h2>
-  <p><code>live-reviewed-merge</code> was run on the phg-vllm Strata model with good and contradictory inputs.</p>
+  <p><code>live-reviewed-merge</code> was run on the model-node Strata model with good and contradictory inputs.</p>
   <table>
     <tr><th>Finding</th><th>Fix</th></tr>
     <tr><td>The coordinator re-ran the verifier and the latest pass counted.</td><td>A verifier's non-retryable failure stands until a work-changing agent runs again. A retryable failure (step limit, crash) can still be retried.</td></tr>

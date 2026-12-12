@@ -2,7 +2,7 @@
 
 Scripts for the plan's Phase 0 (`ch13-tet-campaign-plan.md`, draft 3): the two
 envs, the dataset, and gsplat fits of lego, ficus, ship and drums at 400 × 400
-on the 2080 Ti. The steps that download need the user's approval first: the
+on the campaign GPU. The steps that download need the user's approval first: the
 dataset, each env, and the LPIPS weights.
 
 ## Environment
@@ -13,7 +13,7 @@ dataset, each env, and the LPIPS weights.
 | `AOS_CH13_HOST` | `sync.sh` | the node's ssh name |
 | `CONDA` | `submit.sh` build | the absolute path of conda or mamba on the node, for the tet and gsplat builds (it is not on the jobs' PATH) |
 | `AOS_DATASTORE` | `submit.sh` data | the absolute DataStore directory on the node |
-| `AOS_GPU_NAME` | `job.sh`, `submit.sh` | part of the card's name, spaces as underscores: `RTX_2080_Ti` |
+| `AOS_GPU_NAME` | `job.sh`, `submit.sh` | part of the card's name, spaces as underscores: `Campaign_GPU` |
 | `AOS_EXPECT_DRIVER` | `job.sh`, `submit.sh` | the recorded driver version: `595.99.02` |
 | `AOS_RAY`, `AOS_RAY_ADDRESS` | `submit.sh` | the ray command and the cluster address |
 | `AOS_RAY_RESOURCES` | `submit.sh` | `{"<host resource>":0.001,"vram_mib":8500}`; a build uses the host resource alone |

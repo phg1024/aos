@@ -22,4 +22,4 @@ Where the Gaussians sit (opacity > 0.05), the widest fit per scene and step:
 | ship | 7000 | 1.358 | 1.369 |
 | ship | 30000 | 1.363 | 1.369 |
 
-Versions: gsplat 1.5.3, torch 2.7.1+cu128, torch_cuda 12.8, lpips , driver 595.99.02, gpu NVIDIA GeForce RTX 2080 Ti, size 800, opacity_reset 3dgs, opacities_lr 0.05, loss_ssim_padding same, init_colors 3dgs, init_quats identity
+Versions: gsplat 1.5.3, torch 2.7.1+cu128, torch_cuda 12.8, lpips , driver 595.99.02, gpu NVIDIA Campaign GPU, size 800, opacity_reset 3dgs, opacities_lr 0.05, loss_ssim_padding same, init_colors 3dgs, init_quats identity

@@ -31,8 +31,8 @@ class ScriptTest(unittest.TestCase):
         os.symlink(REPO, os.path.join(self.scratch, "code"))
         self.bin = os.path.join(self.dir, "bin")
         os.makedirs(self.bin)
-        stub(os.path.join(self.bin, "nvidia-smi"), 'printf "%s\\n" "0, GPU-0123abcd-0000, NVIDIA GeForce RTX 2080 Ti" '
-             '"1, GPU-99999999-0000, NVIDIA GeForce RTX 3080"')
+        stub(os.path.join(self.bin, "nvidia-smi"), 'printf "%s\\n" "0, GPU-0123abcd-0000, NVIDIA Campaign GPU" '
+             '"1, GPU-99999999-0000, NVIDIA Second GPU"')
         stub(os.path.join(self.bin, "ray"), 'echo ray "$@"')
 
     def tearDown(self):
@@ -44,7 +44,7 @@ class ScriptTest(unittest.TestCase):
         return e
 
     def job(self, *args, **kw):
-        env = self.env(AOS_CH14_DRY_RUN="1", CUDA_VISIBLE_DEVICES="0", AOS_GPU_NAME="NVIDIA_GeForce_RTX_2080_Ti",
+        env = self.env(AOS_CH14_DRY_RUN="1", CUDA_VISIBLE_DEVICES="0", AOS_GPU_NAME="NVIDIA_Campaign_GPU",
                        AOS_CH14_NOW=QUIET_OK)
         env.update(kw)
         return subprocess.run(["bash", os.path.join(ROOT, "node", "job.sh"), *args], env=env,
@@ -54,7 +54,7 @@ class ScriptTest(unittest.TestCase):
         if not shutil.which("zsh"):
             self.skipTest("submit.sh is a zsh script, run from the Mac; this host has no zsh")
         env = self.env(AOS_RAY=os.path.join(self.bin, "ray"), AOS_RAY_ADDRESS="http://ray.invalid:8265",
-                       AOS_RAY_RESOURCES='{"vram_mib":8500,"host_x":0.001}', AOS_GPU_NAME="NVIDIA_GeForce_RTX_2080_Ti",
+                       AOS_RAY_RESOURCES='{"vram_mib":8500,"host_x":0.001}', AOS_GPU_NAME="NVIDIA_Campaign_GPU",
                        AOS_CH14_NOW=QUIET_OK)
         env.update(kw)
         return subprocess.run(["zsh", os.path.join(ROOT, "node", "submit.sh"), *args], env=env,
@@ -74,11 +74,11 @@ class ScriptTest(unittest.TestCase):
 
     def test_the_card_by_uuid_or_index_and_its_name_by_substring(self):
         for dev in ("GPU-0123abcd-0000", "0"):
-            r = self.job("s1a", "sizing", CUDA_VISIBLE_DEVICES=dev, AOS_GPU_NAME="RTX_2080_Ti")
+            r = self.job("s1a", "sizing", CUDA_VISIBLE_DEVICES=dev, AOS_GPU_NAME="Campaign_GPU")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("--uuid GPU-0123abcd-0000", r.stdout)
         r = self.job("s1a", "sizing", CUDA_VISIBLE_DEVICES="GPU-99999999-0000")
-        self.assertEqual(r.returncode, 2, "the 3080 is not the card asked for")
+        self.assertEqual(r.returncode, 2, "the second GPU is not the card asked for")
         for dev in ("GPU-0123abcd-0000,GPU-99999999-0000", "GPU-ffffffff-0000", "7", ""):
             self.assertEqual(self.job("s1a", "sizing", CUDA_VISIBLE_DEVICES=dev).returncode, 2, dev)
 
@@ -186,7 +186,7 @@ class ScriptTest(unittest.TestCase):
                          "timeout --signal=TERM --kill-after=60 3600", "/envs/flowkpt/bin/python -B -m unittest discover -v -s",
                          "/bench/ch14-flowkpt/tests"):
                 self.assertIn(part, r.stdout)
-            self.assertIn(f"job: card: Ray's CUDA_VISIBLE_DEVICES={dev} -> GPU-0123abcd-0000 (NVIDIA GeForce RTX 2080 Ti)",
+            self.assertIn(f"job: card: Ray's CUDA_VISIBLE_DEVICES={dev} -> GPU-0123abcd-0000 (NVIDIA Campaign GPU)",
                           r.stderr)
         for dev in ("0,1", "GPU-0123abcd-0000,GPU-99999999-0000", ""):
             self.assertEqual(self.job("t1", "suite", CUDA_VISIBLE_DEVICES=dev, AOS_BIN="/x/aos").returncode, 2, dev)
@@ -195,7 +195,7 @@ class ScriptTest(unittest.TestCase):
         r = self.submit("t1", "suite", AOS_BIN="/x/aos")
         self.assertEqual(r.returncode, 0, r.stderr)
         for part in ("--submission-id ch14-s1-suite-t1", "--entrypoint-num-gpus 1", "AOS_BIN=/x/aos",
-                     "AOS_GPU_NAME=NVIDIA_GeForce_RTX_2080_Ti", "job.sh t1 suite"):
+                     "AOS_GPU_NAME=NVIDIA_Campaign_GPU", "job.sh t1 suite"):
             self.assertIn(part, r.stdout)
         self.assertEqual(self.submit("t1", "suite").returncode, 2, "needs AOS_BIN")
 
@@ -223,7 +223,7 @@ class ScriptTest(unittest.TestCase):
         r = self.submit("e1", "examples", *specs, AOS_BIN="/x/aos")
         self.assertEqual(r.returncode, 0, r.stderr)
         for part in ("--submission-id ch14-s1-examples-e1", "--entrypoint-num-gpus 1", "AOS_BIN=/x/aos",
-                     "AOS_GPU_NAME=NVIDIA_GeForce_RTX_2080_Ti", "job.sh e1 examples " + " ".join(specs)):
+                     "AOS_GPU_NAME=NVIDIA_Campaign_GPU", "job.sh e1 examples " + " ".join(specs)):
             self.assertIn(part, r.stdout)
         self.assertEqual(self.submit("e1", "examples", *specs).returncode, 2, "needs AOS_BIN")
         self.assertEqual(self.submit("e1", "examples", specs[0], specs[1], "x;y", AOS_BIN="/x/aos").returncode, 2)
@@ -232,7 +232,7 @@ class ScriptTest(unittest.TestCase):
         r = self.submit("s1a", "sizing")
         self.assertEqual(r.returncode, 0, r.stderr)
         for part in ("--submission-id ch14-s1-sizing-s1a", "--entrypoint-num-gpus 1", "--entrypoint-num-cpus 8",
-                     "--entrypoint-memory 17179869184", "AOS_GPU_NAME=NVIDIA_GeForce_RTX_2080_Ti",
+                     "--entrypoint-memory 17179869184", "AOS_GPU_NAME=NVIDIA_Campaign_GPU",
                      "/code/bench/ch14-flowkpt/node/job.sh s1a sizing"):
             self.assertIn(part, r.stdout)
 

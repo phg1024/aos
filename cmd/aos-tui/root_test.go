@@ -89,7 +89,7 @@ func exitDone() runtime.GenerateResult {
 // Recover and Resume still refuse the exited agent.
 func TestExitedRootContinuesInANewAgent(t *testing.T) {
 	f := newRootFixture(t)
-	backend := &runtime.FakeBackend{Steps: []runtime.GenerateResult{message("Uptime Kuma runs on 10.0.0.5"), exitDone(), message("port 3001")}}
+	backend := &runtime.FakeBackend{Steps: []runtime.GenerateResult{message("Uptime Kuma runs on 192.0.2.5"), exitDone(), message("port 3001")}}
 	r := f.runtime(backend)
 	first, err := f.spawn("")
 	if err != nil {
@@ -124,7 +124,7 @@ func TestExitedRootContinuesInANewAgent(t *testing.T) {
 		}
 	}
 	got := strings.Join(said, " | ")
-	for _, want := range []string{"find the host running Uptime Kuma", "Uptime Kuma runs on 10.0.0.5", "thanks", "and its port?"} {
+	for _, want := range []string{"find the host running Uptime Kuma", "Uptime Kuma runs on 192.0.2.5", "thanks", "and its port?"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("the new agent should see %q; it saw %s", want, got)
 		}
@@ -279,7 +279,7 @@ func TestExitEndsTheTurnInTheSameAgent(t *testing.T) {
 		t.Fatalf("interactive options: ExitEndsTurn=%t StopOnAssistantMessage=%t", options.ExitEndsTurn, options.StopOnAssistantMessage)
 	}
 	f := newRootFixture(t)
-	backend := &runtime.FakeBackend{Steps: []runtime.GenerateResult{message("Uptime Kuma runs on 10.0.0.5"), exitDone(), message("port 3001")}}
+	backend := &runtime.FakeBackend{Steps: []runtime.GenerateResult{message("Uptime Kuma runs on 192.0.2.5"), exitDone(), message("port 3001")}}
 	r := f.runtime(backend)
 	first, _ := f.spawn("")
 	root := tuiRoot{process: first}

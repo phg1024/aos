@@ -19,7 +19,7 @@ func writeProfiles(t *testing.T, body string) string {
 
 func TestLoadProfilesNormalizesAndChecks(t *testing.T) {
 	path := writeProfiles(t, `{"profiles": [
-		{"name": "remote", "backend": "openai", "base_url": "http://gpu.local:8080/v1/", "model": "m1", "api_key_env": "REMOTE_KEY",
+		{"name": "remote", "backend": "openai", "base_url": "http://gpu.example:8080/v1/", "model": "m1", "api_key_env": "REMOTE_KEY",
 		 "context_window": 131072, "compact_ratio": 0.7, "timeout_seconds": 90, "sampling": {"temperature": 0.6, "thinking_budget": 2048}},
 		{"name": "local", "base_url": "http://127.0.0.1:8080", "model": "m2"}
 	]}`)
@@ -27,7 +27,7 @@ func TestLoadProfilesNormalizesAndChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(profiles) != 2 || profiles[0].BaseURL != "http://gpu.local:8080" || profiles[0].Backend != BackendOpenAICompatible || profiles[1].Backend != BackendVLLM {
+	if len(profiles) != 2 || profiles[0].BaseURL != "http://gpu.example:8080" || profiles[0].Backend != BackendOpenAICompatible || profiles[1].Backend != BackendVLLM {
 		t.Fatalf("profiles = %+v", profiles)
 	}
 	config := profiles[0].Config("k", time.Minute)
@@ -63,10 +63,10 @@ func TestLoadProfilesNormalizesAndChecks(t *testing.T) {
 
 // The environment's backend, as a profile, configures the same backend.
 func TestEnvProfileRoundTrips(t *testing.T) {
-	env := BackendConfig{Kind: BackendOpenAICompatible, BaseURL: "http://phg-gpu.local:8080", Model: "m", APIKey: "k",
+	env := BackendConfig{Kind: BackendOpenAICompatible, BaseURL: "http://gpu-node:8080", Model: "m", APIKey: "k",
 		Timeout: 3600 * time.Second, ContextWindow: 262144, CompactRatio: 0.8,
 		Sampling: Sampling{Temperature: 0.6, TopP: 0.95, MaxTokens: 32768, ThinkingBudget: 16384}}
-	profile := EnvProfile("strata-phg", env)
+	profile := EnvProfile("strata-gpu", env)
 	if got := profile.Config("k", time.Minute); got != env {
 		t.Fatalf("config %+v, want %+v", got, env)
 	}
@@ -86,8 +86,8 @@ func TestCheckedInProfiles(t *testing.T) {
 	for _, profile := range profiles {
 		byName[profile.Name] = profile
 	}
-	if byName["strata-phg"].BaseURL != "http://phg-gpu.local:8080" || byName["strata-phg"].APIKeyEnv == "" {
-		t.Fatalf("strata-phg = %+v", byName["strata-phg"])
+	if byName["strata-gpu"].BaseURL != "http://gpu-node:8080" || byName["strata-gpu"].APIKeyEnv == "" {
+		t.Fatalf("strata-gpu = %+v", byName["strata-gpu"])
 	}
 	if byName["strata"].BaseURL != "http://127.0.0.1:8080" || byName["strata"].APIKeyEnv != "" || byName["strata"].ContextWindow != 262144 {
 		t.Fatalf("strata = %+v", byName["strata"])

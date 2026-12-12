@@ -36,7 +36,7 @@
     <li><b>Binary:</b> <code>.cache/bin/aos-eval-74510b7</code>, built by this session from <code>74510b7</code>. Its SHA-256 starts <code>2726d018335b</code>.</li>
     <li><b>Probes:</b> <code>bench/memory/pathtracer-bunny-memfix-phase3-eval-probes.json</code> (sha256 <code>7bd5079d937c…</code>), committed in <code>4b2514c</code>. The plan is <code>reports/memory-probe-phase3-eval/PLAN.md</code>. <code>TestEvalProbesPointWhereTheySay</code> checks every message number the new probes cite against the run.</li>
     <li><b>Run probed:</b> <code>reports/pathtracer-bunny-memfix</code>, the round-3 writer (pid-000009) and round-4 writer (pid-000012).</li>
-    <li><b>Model:</b> phg-gpu, <code>qwen3.8-flash-next-nvfp4-nvfp4</code>, temperature 0.6, top-p 0.95, 65,536-token window, compact ratio 0.8, max tokens 32,768, thinking budget 16,384, at most 12 steps per answer, one attempt per call.</li>
+    <li><b>Model:</b> gpu-node, <code>qwen3.8-flash-next-nvfp4-nvfp4</code>, temperature 0.6, top-p 0.95, 65,536-token window, compact ratio 0.8, max tokens 32,768, thinking budget 16,384, at most 12 steps per answer, one attempt per call.</li>
     <li><b>Conditions:</b> 9 samples per probe in each.
       <ul>
         <li><code>memory,check-rule</code>: the default.</li>
@@ -44,7 +44,7 @@
         <li><code>no-memory,check-rule</code>: no working memory.</li>
       </ul></li>
     <li><b>When:</b> 2026-10-29T19:06:50Z to 2026-10-30T00:00:24Z (<code>run.log</code>), one request at a time. All 270 samples finished, with no errors.</li>
-    <li><b>Overlap:</b> phg-gpu was shared the whole time with the phase-3 live run (<code>reports/pathtracer-bunny-phase3</code>). Until 20:34:00Z it was also shared with aos code's probe loop. aos book approved the overlap after a check: the live client's timeout is 3600 s, the worst latency seen was 278 s, there are no retries, and the workflow has no wall-clock budget. Overlap can slow responses, but it does not change their content.</li>
+    <li><b>Overlap:</b> gpu-node was shared the whole time with the phase-3 live run (<code>reports/pathtracer-bunny-phase3</code>). Until 20:34:00Z it was also shared with aos code's probe loop. aos book approved the overlap after a check: the live client's timeout is 3600 s, the worst latency seen was 278 s, there are no retries, and the workflow has no wall-clock budget. Overlap can slow responses, but it does not change their content.</li>
     <li><b>What "no memory" exposed.</b> All three conditions ran on the <code>74510b7</code> binary, before this session's harness change <code>e528cde</code> (which makes <code>--no-working-memory</code> also strip a checkpoint's own working memory). That change cannot affect this run:
       <ul>
         <li>The memfix run was made by the pre-phase-1 binary <code>eceb917</code>. Its state has no working_memory artifacts, no <code>memory.*</code> events, and no update_memory calls or handoff notices in any history.</li>

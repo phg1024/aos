@@ -11,23 +11,23 @@
       "sampling": {"temperature": 0.6, "top_p": 0.95, "max_tokens": 32768, "thinking_budget": 16384}
     },
     {
-      "name": "strata-phg",
-      "description": "Strata on phg-gpu (5070 Ti, NVFP4)",
+      "name": "strata-gpu",
+      "description": "Strata on gpu-node (model-server GPU, NVFP4)",
       "backend": "openai-compatible",
-      "base_url": "http://phg-gpu.local:8080",
+      "base_url": "http://gpu-node:8080",
       "model": "qwen3.8-flash-next-nvfp4-nvfp4",
-      "api_key_env": "AOS_KEY_STRATA_PHG",
+      "api_key_env": "AOS_KEY_STRATA_GPU",
       "context_window": 262144,
       "timeout_seconds": 3600,
       "sampling": {"temperature": 0.6, "top_p": 0.95, "max_tokens": 32768, "thinking_budget": 16384}
     },
     {
-      "name": "strata-phg-vllm",
-      "description": "Strata on phg-vllm (Intel B70); swaps models on demand, so a first call may wait",
+      "name": "strata-model-node",
+      "description": "Strata on model-node (Intel GPU); swaps models on demand, so a first call may wait",
       "backend": "openai-compatible",
-      "base_url": "http://phg-vllm.local:8081",
+      "base_url": "http://model-node:8081",
       "model": "qwen3.8-flash-next-iq3_s",
-      "api_key_env": "AOS_KEY_STRATA_PHG_VLLM",
+      "api_key_env": "AOS_KEY_STRATA_MODEL_NODE",
       "context_window": 262144,
       "timeout_seconds": 3600,
       "sampling": {"temperature": 0.6, "top_p": 0.95, "max_tokens": 32768, "thinking_budget": 16384}
@@ -51,9 +51,9 @@
     },
     {
       "name": "vllm",
-      "description": "vLLM on lenovo-px",
+      "description": "vLLM on vllm-host",
       "backend": "vllm",
-      "base_url": "http://lenovo-px.local:8000",
+      "base_url": "http://vllm-host:8000",
       "model": "QuantTrio/Qwen3.5-35B-A3B-AWQ",
       "api_key_env": "AOS_KEY_VLLM",
       "timeout_seconds": 600

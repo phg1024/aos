@@ -37,7 +37,7 @@
 # options are job.sh's (--size 400|800, --opacity-reset, and the recipe's choices), passed through.
 #   submit.sh <run name> build <tet|gsplat|lpips-weights> [--from-lock DIR]
 #   submit.sh <run name> data <Drive file id> [--license-id <Drive file id>]
-# The submission id is ch13-p0-<mode>-<name>. toolchain, baseline and visuals take the whole 2080 Ti: one GPU,
+# The submission id is ch13-p0-<mode>-<name>. toolchain, baseline and visuals take the whole campaign GPU: one GPU,
 # 8 CPUs and AOS_RAY_RESOURCES, which must hold vram_mib 8500 and one host_* resource of 0.001, or the
 # driver could land on the head or beside another job. build takes no GPU, 4 CPUs and only that host
 # resource, and needs CONDA, the absolute path of conda or mamba on the node, for tet and gsplat.

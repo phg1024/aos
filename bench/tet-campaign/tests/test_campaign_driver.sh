@@ -98,7 +98,7 @@ case "\$*" in
     # STUB_SICK: a file the stub aos makes when the node goes bad during the round.
     driver=\${STUB_DRIVER:-595.99.02}
     [[ -n \${STUB_SICK-} && -e \$STUB_SICK ]] && driver=590.00.00
-    echo "$UUID, NVIDIA GeForce RTX 2080 Ti, \$driver" ;;
+    echo "$UUID, NVIDIA Campaign GPU, \$driver" ;;
   *query-compute-apps*) ;;
 esac
 STUB
@@ -280,7 +280,7 @@ exit 0
 STUB
 chmod +x "$T/bin/"* "$T/aos" "$S/envs/tet/bin/python3"
 
-base_env=(AOS_CH13_SCRATCH="$S" AOS_BIN="$T/aos" AOS_GPU_NAME=2080_Ti AOS_EXPECT_DRIVER=595.99.02
+base_env=(AOS_CH13_SCRATCH="$S" AOS_BIN="$T/aos" AOS_GPU_NAME=Campaign_GPU AOS_EXPECT_DRIVER=595.99.02
   AOS_LLM_BASE_URL=http://127.0.0.1:9 AOS_LLM_MODEL=scripted AOS_TET_MODE=scripted AOS_TET_START="$S/start"
   AOS_P0_EXTRA_PATH="$T/bin" AOS_P0_NOW=2026-11-11T12:00:00-08:00 CUDA_VISIBLE_DEVICES=$UUID
   STUB_REF="$S/code/reference" STUB_LOG="$T/aos.log" STUB_SYSTEMD="$T/systemd.log" STUB_ACTIVE="$T/active-units"

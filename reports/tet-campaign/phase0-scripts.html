@@ -21,7 +21,7 @@
 <body>
   <div class="hero">
     <h1>Chapter 13, Phase 0: the gsplat baseline, ready to run</h1>
-    <p><b>The scripts for Phase 0 of the tet-splatting plan (draft 3) are written and tested.</b> They cover both envs, the dataset, a gsplat trainer for the Blender format, and the Ray job for the 2080 Ti. Written 2026-11-11.</p>
+    <p><b>The scripts for Phase 0 of the tet-splatting plan (draft 3) are written and tested.</b> They cover both envs, the dataset, a gsplat trainer for the Blender format, and the Ray job for the campaign GPU. Written 2026-11-11.</p>
     <p><b>Nothing has run on the node.</b> Nothing was downloaded, submitted to Ray or sent to a model. The eval session runs these steps, in order, once the user approves each download: the dataset, the two envs, and the LPIPS weights.</p>
     <p><b>Tests:</b> <span class="pass">38 unit tests pass, and 75 script tests on the Mac and 62 on Linux</span>. The Linux run used a local Debian image, offline, as a non-root user, and covers what needs GNU <code>timeout</code> and <code>/proc</code>; the <code>submit.sh</code> cases need zsh, so they run on the Mac. Stubs stand in for the card, Ray, conda, curl and systemd. Neither PyTorch nor gsplat ran: the trainer's GPU path is checked first on the node, by the toolchain job.</p>
     <p><b>Updated after the independent review</b> (all 15 points) and home lab's answers. See "Review fixes" below.</p>

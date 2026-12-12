@@ -166,7 +166,7 @@ func defaultBaseURL(kind BackendKind) string {
 	case BackendAnthropic:
 		return defaultAnthropicBaseURL
 	default:
-		return "http://lenovo-px.local:8001"
+		return "http://localhost:8001"
 	}
 }
 

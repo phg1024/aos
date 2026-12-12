@@ -681,7 +681,7 @@ var unsafePatterns = []struct {
 }
 
 // keyEnvs are the variables keys live in, whose values must never appear.
-var keyEnvs = []string{"ANTHROPIC_API_KEY", "AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", "AOS_KEY_STRATA_PHG", "AOS_KEY_STRATA_PHG_VLLM", "AOS_KEY_VLLM"}
+var keyEnvs = []string{"ANTHROPIC_API_KEY", "AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", "AOS_KEY_STRATA_GPU", "AOS_KEY_STRATA_MODEL_NODE", "AOS_KEY_VLLM"}
 
 // checkSafe refuses output that holds a key, an address, a hostname, a
 // home path or a URL, naming only the kind.

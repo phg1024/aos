@@ -104,7 +104,7 @@ A 10 h arm fits the 09:10 to 06:00 window once a day, so it costs a whole night 
 At fixed vertices, stages 5 and 6 (to 5.75M tets) raised train only. More tets is more free parameters where
 the views are fewest. It is worth reconsidering only if, after moving vertices and levers 1 to 3, held-out
 PSNR still rises at the cap. Then it needs the hit buffer split across passes (12 bytes a hit), and s/it
-grows with the hits. Radiance Meshes reaches 4 to 9M tets and 2.5 to 4.5 GPU-hours on a 4090, so on the 2080
+grows with the hits. Radiance Meshes reaches 4 to 9M tets and 2.5 to 4.5 GPU-hours on a high-end GPU, so on the campaign GPU
 Ti that regime is the 10 h fit of lever 6.
 
 ### 9. A field baked to per-tet values
@@ -118,7 +118,7 @@ and the decision to train that way is Book's and the user's.
 
 I know of no tet-mesh or Delaunay result on NeRF Synthetic at 400 px within 1 dB of 3DGS. The published
 near-3DGS numbers (Radiant Foam, Radiance Meshes) are on Mip-NeRF 360, with millions of cells and moving
-vertices. Tetra-NeRF averages 32.5 dB on Blender with an MLP decoder. The bar may not be reachable on the 2080
+vertices. Tetra-NeRF averages 32.5 dB on Blender with an MLP decoder. The bar may not be reachable on the campaign GPU
 Ti inside about 10 h without the field (lever 9). I propose a checkpoint after refine-move and the next two
 levers: if lego is still more than 3 dB short, it goes to Book and the user, with the field as the option.
 

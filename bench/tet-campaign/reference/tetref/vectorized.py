@@ -19,7 +19,7 @@ params: {"density": [T] raw densities, "sh": [T, 4, 3]}, or a vertex density, {"
    band's pixels, and the background times exp(-total tau). scan="float64" takes one global float64
    running sum minus each run's start (a float32 running sum over millions of pairs would lose the
    small differences); scan="float32" sums each pixel's run in its own row of a dense matrix, so
-   float32 stays accurate (the 2080 Ti runs float64 at 1/32 of float32).
+   float32 stays accurate (the campaign GPU runs float64 at 1/32 of float32).
 The bands are the chunks: a band's candidate pairs are built, intersected and composited, and only
 its surviving segments stay in the graph. chunk_rows is the reference's one size knob; the freeze
 sets it to the fastest value that fits, and records it. pair_budget bounds a band's working set: the
@@ -40,7 +40,7 @@ import torch
 from . import spec
 
 CHUNK_ROWS = 64
-# Candidate pairs per band at most (bands()); None: fixed bands only. Measured on the 2080 Ti on ficus (5.96M tets,
+# Candidate pairs per band at most (bands()); None: fixed bands only. Measured on the campaign GPU on ficus (5.96M tets,
 # 400 x 400, float32 no_grad, through renderchild): about 0.8 GiB stays allocated between poses (the mesh, its colours,
 # the model), and a band costs 280 to 325 bytes a candidate pair at its peak (band_pairs's indices and segments()'s
 # normals, n . d and b - n . o). The test, ring and bench poses (34 to 38M pairs a frame) hold at most 11.1M pairs in a
@@ -212,7 +212,7 @@ def row_pairs(c0, c1, r0, r1, H: int):
     shared-memory histogram on the card for H + 1 bins) weighted by the widths in float64: every partial sum is an
     integer far under 2^53, so the counts are exact in any order and the same on every run. Its first form, two
     index_add_ into the H + 1 bins (6M global atomics each on so few addresses), measured 1.4 to 1.6% of a frame on the
-    2080 Ti on ficus's test and ring poses (4.6 to 5.3 ms against 0.31 to 0.33 s); the same counts by bincount are
+    campaign GPU on ficus's test and ring poses (4.6 to 5.3 ms against 0.31 to 0.33 s); the same counts by bincount are
     tests/tetref_bands.py --time's to measure."""
     width = c1 - c0 + 1
     w = torch.where((width > 0) & (r1 >= r0), width, torch.zeros_like(width)).to(torch.float64)

@@ -4,7 +4,7 @@
 # concurrent sequences over the same probe subsets (probes-d<draw>-n<n>.json,
 # from cells.py), each with its draw's indexes from the header re-test
 # (d9e653e). The backend-error stop rule is applied after each run.
-# Run from the directory the live run started in (/Users/peihongguo/Code/aos):
+# Run from the directory the live run started in (~/Code/aos):
 #   zsh <worktree>/reports/memory-probe-recall-guidance/run.sh <worktree> <commit>
 # where <commit> is the plan commit the binaries were built from:
 # .cache/bin/aos-eval-<commit> and .cache/bin/aos-headercheck-<commit>.
@@ -20,8 +20,8 @@ BUDGET=6144
 # The guidance switch (283a92e): recall aid a1p, the partial-index note.
 RECALL_OFF=a1
 RECALL_ON=a1,a1p
-K=$(awk '/^  strata-phg-gpu:/{f=1;next} f&&/^  [a-z]/{exit} f&&/api_key:/{print $2; exit}' ~/.hermes/config.yaml | tr -d "\"'")
-export AOS_LLM_BACKEND=openai-compatible AOS_LLM_BASE_URL=http://phg-gpu.local:8080 \
+K=$(awk '/^  strata-gpu:/{f=1;next} f&&/^  [a-z]/{exit} f&&/api_key:/{print $2; exit}' ~/.hermes/config.yaml | tr -d "\"'")
+export AOS_LLM_BACKEND=openai-compatible AOS_LLM_BASE_URL=http://gpu-node:8080 \
   AOS_LLM_MODEL=qwen3.8-flash-next-nvfp4-nvfp4 AOS_LLM_API_KEY="$K" \
   AOS_LLM_CONTEXT_WINDOW=65536 AOS_COMPACT_RATIO=0.8 AOS_LLM_TIMEOUT_SECONDS=3600 \
   AOS_LLM_TEMPERATURE=0.6 AOS_LLM_TOP_P=0.95 AOS_LLM_MAX_TOKENS=32768 AOS_LLM_THINKING_BUDGET=16384

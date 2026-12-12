@@ -101,7 +101,7 @@
     <tr><td><code>nvcc -O2 -std=c++17 -arch=sm_86</code></td><td>Binary for <code>sm_86</code>, PTX for <code>sm_86</code></td><td>860</td></tr>
   </table>
   <p>The card reports compute capability 8.6. <code>nvcc</code> is release 13.3 and writes PTX 9.3. The driver reports CUDA 13.2. <a href="cuda/kernel-check/nvcc-targets.txt">Output</a>.</p>
-  <p>So the default build does carry PTX, according to <code>nvcc --dryrun</code>, and the earlier lead that it had none does not hold as stated. On a 3080 it would have to be compiled by the driver when it loads. One candidate cause is that a 13.2 driver does not accept PTX 9.3. That is an inference, and nothing here has tested it.</p>
+  <p>So the default build does carry PTX, according to <code>nvcc --dryrun</code>, and the earlier lead that it had none does not hold as stated. On a second GPU it would have to be compiled by the driver when it loads. One candidate cause is that a 13.2 driver does not accept PTX 9.3. That is an inference, and nothing here has tested it.</p>
   <h3>What the check does now</h3>
   <ul>
     <li><b>Names the failure:</b> it checks <code>cudaGetLastError</code> after the launch and <code>cudaDeviceSynchronize</code> after that, and prints the error's name. A wrong result prints the first wrong value, how many were wrong, and how many still hold a marker written before the launch, which separates a kernel that never ran from a wrong answer. It also prints the launch time.</li>

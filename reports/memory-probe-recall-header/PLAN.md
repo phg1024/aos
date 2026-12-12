@@ -29,7 +29,7 @@ split into them. Applying the new rule to the 338 stored lines, 2 would be
 split (draw 1 art-001608: 1 line into 12; draw 3 art-000507: 1 line into
 18), so the stored draws are not what the frozen runtime writes. G1
 failed. As the rule says, the 27 handoffs are re-run on the frozen binary
-(about 30 min and 5.3M tokens on phg-gpu), and gates G0, G2 and G3 are
+(about 30 min and 5.3M tokens on gpu-node), and gates G0, G2 and G3 are
 checked on the new draws by `run.sh` before any probe call. Re-parsing the
 two lines instead was considered and not done: it would change the gate's
 remedy after the gate failed.
@@ -106,9 +106,9 @@ draw for 16 of 23) stay as a record and are not used.
   continuity check, the 8 recorded and recorded-wrong ones as the
   regression check.
 - Model and settings as in the follow-up (`qwen3.8-flash-next-nvfp4-nvfp4`
-  on phg-gpu, context 65536, compaction 0.8, temperature 0.6, top_p 0.95,
+  on gpu-node, context 65536, compaction 0.8, temperature 0.6, top_p 0.95,
   thinking budget 16384, 12 steps per answer); other recall aids off in
-  both arms; nothing else on phg-gpu while it runs.
+  both arms; nothing else on gpu-node while it runs.
 
 ## New probes
 
@@ -203,7 +203,7 @@ are minor values; 9 answers keep about 0.7 power at a quarter covered.
 (The old draws stated the fact in 13, 12 and 8 of 23 per draw, about
 half; the new draws are not known until they are written.)
 Cost: 27 handoffs (about 30 min, 5.3M tokens) and 23 x 18 + 11 x 18 =
-612 answers (about 5 h, 28M tokens) on phg-gpu.
+612 answers (about 5 h, 28M tokens) on gpu-node.
 
 ## Scoring
 

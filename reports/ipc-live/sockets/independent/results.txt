@@ -231,7 +231,7 @@ systemctl --user is-system-running: rc 1 Failed to connect to user scope bus via
 exit 0
 holder count after: 1
 
-######## gpu: 3080 granted, no network (count before 1)
+######## gpu: second GPU granted, no network (count before 1)
 NoNewPrivs:	1
 Seccomp:	2
 Seccomp_filters:	1

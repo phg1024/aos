@@ -5,7 +5,7 @@ Superseded by ../least-privilege-probes.html (all cases, controls, exposure); ke
 Scripted backend through the real `runtime.AgentRuntime` (ContinueOnToolError,
 as agentflow runs), `tools.Runtime` with `Protected = [state, state.lock]` as
 `cmd/aos` sets it, a throwaway `t.TempDir()` workspace and state dir on this
-Mac's APFS (case-insensitive) volume. No model, no phg-gpu. Records:
+Mac's APFS (case-insensitive) volume. No model, no gpu-node. Records:
 `results/P1.json` .. `results/P4.json`.
 
 Commands, from the repository root, in this order:

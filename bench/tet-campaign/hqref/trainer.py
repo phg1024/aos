@@ -55,7 +55,7 @@ BAND_ROWS = 100
 # autograd graph) runs over at most HIT_CHUNK hits at a time within a band; the band's kernel call is unchanged.
 # Each hit's values are elementwise in that hit, so the image is bit for bit the unchunked one, and the gradients
 # differ only in the order float32 sums reach the vertex logs and corner colours. The peak then follows the chunk,
-# not the band: ship's stage 0 (2080 Ti, 36d1a89) went over the 8000 MiB guard with its hits piled into two of the
+# not the band: ship's stage 0 (campaign GPU, 36d1a89) went over the 8000 MiB guard with its hits piled into two of the
 # four bands (MEMO-edges, "Ship vcol-10k's stage 0").
 HIT_CHUNK = 4_000_000
 EXTENSION = "hqref_tettrain"

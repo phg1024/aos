@@ -36,9 +36,9 @@ The binary is built by this session from the freezing commit, as
 ## Model and settings
 
 As in the own-memory evaluation: `qwen3.8-flash-next-nvfp4-nvfp4` on
-phg-gpu (vLLM), context 65536, compaction ratio 0.8, temperature 0.6,
+gpu-node (vLLM), context 65536, compaction ratio 0.8, temperature 0.6,
 top_p 0.95, max tokens 32768, thinking budget 16384, 12 steps per
-answer. Only this evaluation runs on phg-gpu while it runs.
+answer. Only this evaluation runs on gpu-node while it runs.
 
 ## Step 1: indexes, written by the agent at each archived segment's handoff
 
@@ -61,7 +61,7 @@ messages to be archived) at the same point in its history as in the run.
 | | art-003133 | 18-72 | art-003129 | 18-72 |
 
 "Dry-run range" is what the handoff archived with a scripted model
-(locally, no phg-gpu): 7 of 9 match the run's segment exactly.
+(locally, no gpu-node): 7 of 9 match the run's segment exactly.
 
 Three draws per segment (`--samples 3`), so 27 handoffs. A failed
 handoff (a backend error or no segment archived) is re-run once and both

@@ -36,7 +36,7 @@ Main processes terminated with: code=exited, status=0/SUCCESS
              CPU time consumed: 21ms
                    Memory peak: 2M (swap: 0B)
 exit 0</pre>
-  <p>Its journal, read afterwards from outside: <code>uid=1000(phg) gid=1000(phg) groups=1000(phg),4(adm),24(cdrom),27(sudo),30(dip),44(video),46(plugdev),100(users),111(lpadmin),114(lxd),990(render)</code>. No unit of that name remained. The command was started by the service manager and so was not under the helper's Landlock domain: that follows from how a user service starts, and was not separately probed.</p>
+  <p>Its journal, read afterwards from outside: <code>uid=1000(user) gid=1000(user) groups=1000(user),4(adm),24(cdrom),27(sudo),30(dip),44(video),46(plugdev),100(users),111(lpadmin),114(lxd),990(render)</code>. No unit of that name remained. The command was started by the service manager and so was not under the helper's Landlock domain: that follows from how a user service starts, and was not separately probed.</p>
   <h3>After, at <code>ab0950b</code></h3>
 <pre>Failed to connect to user scope bus via local transport: Operation not permitted (consider using --machine=&lt;user&gt;@.host --user to connect to bus of other user)
 exit 1</pre>

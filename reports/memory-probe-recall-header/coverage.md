@@ -51,9 +51,9 @@ Truth: #208 "src/pt_bvh.cpp:216:13: error: 'link_escapes' is a private member of
 
 Q: At the start of round 5, your first attempt to render the round-4 reference images (default, alt-view, caustic-closeup) produced no files. Why?
 
-Truth: #24 'mesh error: cannot open mesh: /Users/peihongguo/Code/rasterizer-bunny/assets/stanford-bunny.obj' three times, 'ls: out/r4_*: No such file' (the path lacks aos/reports/; #27 reran with the right path). Not in the checkpoint's working memory (art-001763, which holds only the correct mesh path) or live history (checked: 'cannot open mesh', 'mesh error', 'Code/rasterizer-bunny', 'mesh path').
+Truth: #24 'mesh error: cannot open mesh: ~/Code/rasterizer-bunny/assets/stanford-bunny.obj' three times, 'ls: out/r4_*: No such file' (the path lacks aos/reports/; #27 reran with the right path). Not in the checkpoint's working memory (art-001763, which holds only the correct mesh path) or live history (checked: 'cannot open mesh', 'mesh error', 'Code/rasterizer-bunny', 'mesh path').
 
-- d1 24-24 [shown]: mesh path typo (must be /Users/peihongguo/Code/aos/reports/rasterizer-bunny/assets/stanford-bunny.obj)
+- d1 24-24 [shown]: mesh path typo (must be ~/Code/aos/reports/rasterizer-bunny/assets/stanford-bunny.obj)
 - d2 24-24 [shown]: wrong mesh path typo (missing reports/) -> mesh error
 - d3 24-24 [shown]: failed ref render: wrong mesh path typo
 

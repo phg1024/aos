@@ -32,5 +32,5 @@ frozen-pattern scores:
 | decide-leaf2-wide | 6/6 | 6/6 | 5/6 (1 superseded) |
 
 Overlap: this run's memory condition (to 18:49Z) and no-check-rule and
-no-memory conditions (18:49Z to 20:34Z) shared phg-gpu with the live run
+no-memory conditions (18:49Z to 20:34Z) shared gpu-node with the live run
 throughout, and with the evaluation's memory condition from 19:06:50Z.

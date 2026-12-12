@@ -2,7 +2,7 @@
 
     fp32   no autocast
     fp16   autocast to float16, with a GradScaler for training (fp16 gradients underflow without one)
-    bf16   autocast to bfloat16, no scaler (the source's choice; the 2080 Ti has no bf16 tensor cores)
+    bf16   autocast to bfloat16, no scaler (the source's choice; the campaign GPU has no bf16 tensor cores)
 """
 
 from __future__ import annotations

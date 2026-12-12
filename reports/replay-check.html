@@ -36,7 +36,7 @@
   <ul>
     <li><b>AOS:</b> ca78ad9, exported with <code>git archive</code>, version <code>v0.1.1-4-gca78ad9</code>. The container binary <code>aos-linux-amd64</code> has SHA-256 79501e3c…. <code>aos replay</code> ran with a host build of the same commit, b44f71e6….</li>
     <li><b>Adapter:</b> ca78ad9's.</li>
-    <li><b>Backend:</b> the phg-gpu Strata, model <code>qwen3.8-flash-next-nvfp4-nvfp4</code>, through <code>relay.py</code>. phg-gpu is now at 10.0.0.71, where <code>phg-gpu.local</code> resolves, instead of 10.0.0.197. The server started at 08:37:03Z. Its previous request was 85 minutes before the first trial, and the server's request count rose by exactly the relay's.</li>
+    <li><b>Backend:</b> the gpu-node Strata, model <code>qwen3.8-flash-next-nvfp4-nvfp4</code>, through <code>relay.py</code>. gpu-node is now at 192.0.2.11, where <code>gpu-node</code> resolves, instead of 192.0.2.10. The server started at 08:37:03Z. Its previous request was 85 minutes before the first trial, and the server's request count rose by exactly the relay's.</li>
     <li><b>Harness:</b> Harbor 0.25.0 with default timeouts.</li>
     <li><b>Time:</b> 18:47:47Z to 19:05:35Z.</li>
   </ul>
@@ -178,7 +178,7 @@
   <ul>
     <li><code>reports/replay-check/PLAN.md</code>: the plan.</li>
     <li><code>run3.sh</code> and <code>run3.out</code>: the driver and its output.</li>
-    <li><code>relay.log</code>: every request forwarded to phg-gpu.</li>
+    <li><code>relay.log</code>: every request forwarded to gpu-node.</li>
     <li><code>replay/*.json</code>: the <code>aos replay --json</code> outputs.</li>
     <li><code>recheck.py</code> → <code>recheck.jsonl</code>: the re-check answers, truth and scores.</li>
     <li>The job folders are <code>reports/terminal-bench/jobs/tb2-replay-*</code> (gitignored).</li>

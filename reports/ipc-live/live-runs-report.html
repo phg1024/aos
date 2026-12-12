@@ -20,7 +20,7 @@
 <body>
   <div class="hero">
     <h1>The Six Live IPC Runs, live1 to live6</h1>
-    <p>After <code>v0.1.5</code> the IPC contract ran six times with a real model. The task was to write a CUDA rasterizer for the Stanford bunny, time it against a CPU baseline, and verify it. A coordinator delegates, in rounds, to a writer, a benchmarker and a verifier. Their commands run confined on a Linux machine with one RTX 3080, and only that card is granted. live1 to live4 each changed AOS. live5 was interrupted, and live6 ran clean. This page stands on its own: the run records are gitignored and are not in the repository.</p>
+    <p>After <code>v0.1.5</code> the IPC contract ran six times with a real model. The task was to write a CUDA rasterizer for the Stanford bunny, time it against a CPU baseline, and verify it. A coordinator delegates, in rounds, to a writer, a benchmarker and a verifier. Their commands run confined on a Linux machine with one second GPU, and only that card is granted. live1 to live4 each changed AOS. live5 was interrupted, and live6 ran clean. This page stands on its own: the run records are gitignored and are not in the repository.</p>
     <ul>
       <li><span class="good">live6:</span> verdict pass, <code>art-000418</code> by verifier pid-000008. <code>analyze.py</code> calls it CLEAN. Each of the four delegations with handles put them inside <code>delegate</code>, and all eight handles were granted.</li>
       <li><span class="bad">live2 and live3:</span> the kernel recorded a pass from a verifier that never read the benchmarker's record. Only <code>analyze.py</code> caught it.</li>

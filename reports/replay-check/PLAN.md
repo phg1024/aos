@@ -19,10 +19,10 @@ statistics.
   - the host build used for `aos replay`:
     b44f71e695fe12ab6bdc99f61770cadf195eb8b79407fe5097e9787287a9acff
 - **Adapter:** `bench/harbor/aos_agent.py` at ca78ad9.
-- **Backend:** the Strata on phg-gpu, through the budget rerun's `relay.py`
-  on 127.0.0.1:18080. phg-gpu came back at a new address:
-  - **Address:** 10.0.0.71, where `phg-gpu.local` now resolves, instead of
-    10.0.0.197.
+- **Backend:** the Strata on gpu-node, through the budget rerun's `relay.py`
+  on 127.0.0.1:18080. gpu-node came back at a new address:
+  - **Address:** 192.0.2.11, where `gpu-node` now resolves, instead of
+    192.0.2.10.
   - **Model:** `qwen3.8-flash-next-nvfp4-nvfp4`, engine 0.1.54.
   - **Server start:** 1793522223 (2026-11-01 08:37:03Z).
   - **Before the run:** the server's last request was 85 min earlier, so no

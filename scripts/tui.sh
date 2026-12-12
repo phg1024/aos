@@ -15,6 +15,19 @@ if [[ $# -gt 0 && "$1" != -* ]]; then
   shift
 fi
 
+# Site settings stay out of the checkout: an optional env file (default
+# ~/.config/aos/tui.env) sets the hosts behind the presets and the provider
+# names in ~/.hermes/config.yaml, for example
+#   AOS_STRATA_GPU_URL=http://<host>:8080   AOS_STRATA_GPU_PROVIDER=<provider>
+#   AOS_STRATA_MODEL_NODE_URL=...           AOS_STRATA_MODEL_NODE_PROVIDER=...
+#   AOS_VLLM_HOST_URL=http://<host>:8000
+# The placeholders below are used when it does not.
+AOS_TUI_ENV="${AOS_TUI_ENV:-${XDG_CONFIG_HOME:-$HOME/.config}/aos/tui.env}"
+# shellcheck source=/dev/null
+[[ -f "$AOS_TUI_ENV" ]] && source "$AOS_TUI_ENV"
+STRATA_GPU_PROVIDER="${AOS_STRATA_GPU_PROVIDER:-strata-gpu}"
+STRATA_MODEL_NODE_PROVIDER="${AOS_STRATA_MODEL_NODE_PROVIDER:-strata-model-node}"
+
 # hermes_api_key PROVIDER prints that provider's api_key from ~/.hermes/config.yaml.
 hermes_api_key() {
   [[ -f "$HOME/.hermes/config.yaml" ]] || return 0
@@ -42,7 +55,7 @@ case "$BACKEND" in
     ;;
   vllm)
     export AOS_LLM_BACKEND="vllm"
-    export AOS_LLM_BASE_URL="${AOS_LLM_BASE_URL:-http://lenovo-px.local:8000}"
+    export AOS_LLM_BASE_URL="${AOS_LLM_BASE_URL:-${AOS_VLLM_HOST_URL:-http://vllm-host:8000}}"
     export AOS_LLM_MODEL="${AOS_LLM_MODEL:-QuantTrio/Qwen3.5-35B-A3B-AWQ}"
     export AOS_LLM_API_KEY="${AOS_LLM_API_KEY:-dummy}"
     export AOS_LLM_TIMEOUT_SECONDS="${AOS_LLM_TIMEOUT_SECONDS:-600}"
@@ -55,33 +68,33 @@ case "$BACKEND" in
     export AOS_LLM_API_KEY="${AOS_LLM_API_KEY:-}"
     strata_sampling_defaults
     ;;
-  strata-phg)
+  strata-gpu)
     export AOS_LLM_BACKEND="openai-compatible"
-    export AOS_LLM_BASE_URL="${AOS_LLM_BASE_URL:-http://phg-gpu.local:8080}"
+    export AOS_LLM_BASE_URL="${AOS_LLM_BASE_URL:-${AOS_STRATA_GPU_URL:-http://gpu-node:8080}}"
     export AOS_LLM_MODEL="${AOS_LLM_MODEL:-qwen3.8-flash-next-nvfp4-nvfp4}"
-    export AOS_LLM_API_KEY="${AOS_LLM_API_KEY:-$(hermes_api_key strata-phg-gpu)}"
+    export AOS_LLM_API_KEY="${AOS_LLM_API_KEY:-$(hermes_api_key "$STRATA_GPU_PROVIDER")}"
     if [[ -z "$AOS_LLM_API_KEY" ]]; then
-      echo "strata-phg: set AOS_LLM_API_KEY or add strata-phg-gpu to ~/.hermes/config.yaml" >&2
+      echo "strata-gpu: set AOS_LLM_API_KEY or add $STRATA_GPU_PROVIDER to ~/.hermes/config.yaml" >&2
       exit 1
     fi
     strata_sampling_defaults
     ;;
-  strata-phg-vllm)
-    # Strata on phg-vllm (Intel B70). It also serves an image model and swaps
+  strata-model-node)
+    # Strata on model-node (Intel GPU). It also serves an image model and swaps
     # models on demand, so the first request may wait for the chat model to load.
     export AOS_LLM_BACKEND="openai-compatible"
-    export AOS_LLM_BASE_URL="${AOS_LLM_BASE_URL:-http://phg-vllm.local:8081}"
+    export AOS_LLM_BASE_URL="${AOS_LLM_BASE_URL:-${AOS_STRATA_MODEL_NODE_URL:-http://model-node:8081}}"
     export AOS_LLM_MODEL="${AOS_LLM_MODEL:-qwen3.8-flash-next-iq3_s}"
-    export AOS_LLM_API_KEY="${AOS_LLM_API_KEY:-$(hermes_api_key strata-phg-vllm)}"
+    export AOS_LLM_API_KEY="${AOS_LLM_API_KEY:-$(hermes_api_key "$STRATA_MODEL_NODE_PROVIDER")}"
     if [[ -z "$AOS_LLM_API_KEY" ]]; then
-      echo "strata-phg-vllm: set AOS_LLM_API_KEY or add strata-phg-vllm to ~/.hermes/config.yaml" >&2
+      echo "strata-model-node: set AOS_LLM_API_KEY or add $STRATA_MODEL_NODE_PROVIDER to ~/.hermes/config.yaml" >&2
       exit 1
     fi
     strata_sampling_defaults
     ;;
   *)
     echo "unsupported backend: $BACKEND" >&2
-    echo "usage: $0 [ollama|vllm|strata|strata-phg|strata-phg-vllm] [extra aos-tui args...]" >&2
+    echo "usage: $0 [ollama|vllm|strata|strata-gpu|strata-model-node] [extra aos-tui args...]" >&2
     exit 1
     ;;
 esac
@@ -107,8 +120,8 @@ export_key() {
   [[ -n "$value" ]] && export "$name=$value"
   return 0
 }
-export_key AOS_KEY_STRATA_PHG strata-phg-gpu
-export_key AOS_KEY_STRATA_PHG_VLLM strata-phg-vllm
+export_key AOS_KEY_STRATA_GPU "$STRATA_GPU_PROVIDER"
+export_key AOS_KEY_STRATA_MODEL_NODE "$STRATA_MODEL_NODE_PROVIDER"
 [[ -n "${AOS_KEY_VLLM:-}" ]] || export AOS_KEY_VLLM=dummy
 
 echo "backend: $AOS_LLM_BACKEND"

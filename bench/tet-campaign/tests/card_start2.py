@@ -1,6 +1,6 @@
 """Card test for reference/start2 on the per-vertex layout (decision 25's reference) and the per-tet one: start2's
 frames against tetref's on reference-sized meshes, under an NVML memory cap, with a timing line. For the node's
-2080 Ti; never on the Mac (test_start2.py is the CPU side).
+campaign GPU; never on the Mac (test_start2.py is the CPU side).
 
     python3 -I card_start2.py --build BUILD --scene NAME:MESH.npz:MODEL.npz [--scene ...] --out REPORT.json
         [--cap-mib 7600] [--vertex-culls 0] [--seed 0] [--ring 4] [--near 4] [--frame 2]
@@ -60,7 +60,7 @@ CAMPAIGN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CAMPAIGN / "reference"))
 
 CAP_MIB = 7600  # under the card's 8000 MiB guard
-# Kept outside torch's pool for the CUDA context, the extension and cuBLAS (232 MiB on the 2080 Ti, fit.py's
+# Kept outside torch's pool for the CUDA context, the extension and cuBLAS (232 MiB on the campaign GPU, fit.py's
 # OVERHEAD_FALLBACK_MIB) and margin under the NVML watch. The caching allocator lets its reserved pool grow to the
 # fraction before it frees cached blocks (it frees them and retries rather than fail), so on a mesh of millions of
 # tets reserved sits near the fraction at the peaks, and the watch must not see that plus the context as over.

@@ -13,7 +13,7 @@
  },
  "g0273": {
   "from_index": "partly",
-  "line": "24-24: mesh path typo (must be /Users/peihongguo/Code/aos/reports/rasterizer-bunny/assets/stanford-bunny.obj) | 68-76: A/B base ab_r4 produced no output: cp -R nesting bug created ab_r4/include/include so round-3 header (float[3] PtTri) mismatched round-4 shaders -> silent shader compile failure",
+  "line": "24-24: mesh path typo (must be ~/Code/aos/reports/rasterizer-bunny/assets/stanford-bunny.obj) | 68-76: A/B base ab_r4 produced no output: cp -R nesting bug created ab_r4/include/include so round-3 header (float[3] PtTri) mismatched round-4 shaders -> silent shader compile failure",
   "index_line_wrong": false,
   "note": "Nesting cause comes from working memory/68-76 (another event); the d1 24-24 line gives only the correct path, not the typed one, and the answer filled the gap by inventing that the typo pointed under phase3."
  },

@@ -27,7 +27,7 @@ internal/runtime internal/agentflow internal/tools` is empty). Binary
 
 `reports/pathtracer-bunny-phase3` (binary `74510b7`), probed only after it
 has finished, so the state copied for each probe is not being written and
-the probes do not share phg-gpu with it.
+the probes do not share gpu-node with it.
 
 ## Checkpoints
 
@@ -128,6 +128,6 @@ reported beside it.
 ## Queue
 
 After the phase-3 probe conditions and the live-run analysis, both done.
-The live run ended at 2026-10-30T10:31:19Z. Nothing else on phg-gpu runs
+The live run ended at 2026-10-30T10:31:19Z. Nothing else on gpu-node runs
 alongside it. 11 probes x 9 samples x 2 arms = 198 samples, run A then B,
 by `run.sh` in this folder.

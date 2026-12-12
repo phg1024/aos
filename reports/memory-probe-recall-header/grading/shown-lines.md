@@ -74,7 +74,7 @@
 - 18-18: ab_r3 = frozen round-3 base layout (binary+include+shaders); live build OK w/ fastMath warning
 - 20-20: ab_r4 frozen base created; binary md5 5c318568 == pt_round_04
 - 22-22: live sources diff-identical to pt_round_04
-- 24-24: mesh path typo (must be /Users/peihongguo/Code/aos/reports/rasterizer-bunny/assets/stanford-bunny.obj)
+- 24-24: mesh path typo (must be ~/Code/aos/reports/rasterizer-bunny/assets/stanford-bunny.obj)
 - 27-27: round-4 reference PFMs out/r4_{default,alt-view,caustic-closeup}.pfm md5 53600ca.../1f0de1.../0e38e7...
 - 29-29: pt_metal_host.mm (single dispatch+wait+readback in timed region, PT_TG knob, runtime shader concat order trace,tonemap,integrator)
 

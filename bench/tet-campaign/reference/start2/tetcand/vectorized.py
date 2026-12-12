@@ -19,7 +19,7 @@ params: {"density": [T] raw densities, "sh": [T, 4, 3]}, or a vertex density, {"
    band's pixels, and the background times exp(-total tau). scan="float64" takes one global float64
    running sum minus each run's start (a float32 running sum over millions of pairs would lose the
    small differences); scan="float32" sums each pixel's run in its own row of a dense matrix, so
-   float32 stays accurate (the 2080 Ti runs float64 at 1/32 of float32).
+   float32 stays accurate (the campaign GPU runs float64 at 1/32 of float32).
 The bands are the chunks: a band's candidate pairs are built, intersected and composited, and only
 its surviving segments stay in the graph. chunk_rows is the reference's one size knob; the freeze
 sets it to the fastest value that fits, and records it.

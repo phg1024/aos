@@ -103,7 +103,7 @@ Integrity checks:
 
 - **The default is fp16, for training and evaluation: a speed default chosen from sizing s1b (Book,
   2026-12-05), not a recipe change.** The source used bf16.
-  - On the 2080 Ti, bf16 is emulated, not native. Per batch of 32, fp16 against bf16 is: DINO 49 ms
+  - On the campaign GPU, bf16 is emulated, not native. Per batch of 32, fp16 against bf16 is: DINO 49 ms
     against 226, a full training step 75 against 292, the 25-step sampler 202 against 563.
   - bf16 and fp32 stay as options.
 - Tests: `PrecisionTest` checks the options and that no hard-coded autocast is left.

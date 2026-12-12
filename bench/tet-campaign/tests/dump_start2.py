@@ -1,5 +1,5 @@
 """Per-pixel segment dump of reference/start2 against tetref: the diagnosis of card_start2's misses (S6). For the
-node's 2080 Ti, under the same NVML cap as card_start2 (its parent); never on the Mac (test_start2.py has the CPU
+node's campaign GPU, under the same NVML cap as card_start2 (its parent); never on the Mac (test_start2.py has the CPU
 side of the helpers).
 
     python3 -I dump_start2.py --build BUILD --scene NAME:MESH.npz:MODEL.npz [--scene ...]

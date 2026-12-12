@@ -26,7 +26,7 @@ import random
 import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PAYLOADS = "/Users/peihongguo/Code/aos/reports/pathtracer-bunny-phase3/.aos-state/artifacts/payloads"
+PAYLOADS = "~/Code/aos/reports/pathtracer-bunny-phase3/.aos-state/artifacts/payloads"
 
 # segment -> probe checkpoint, from the first A1 plan
 SEGMENTS = {

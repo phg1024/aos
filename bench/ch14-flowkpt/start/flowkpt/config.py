@@ -77,7 +77,7 @@ class Train:
     num_warmup_steps_ratio: float = 0.05
     max_warmup_steps: int = 100
     # fp32, fp16 (autocast with a GradScaler) or bf16 (autocast, no scaler). The source hard-coded bf16. fp16 is
-    # the default from sizing s1b on the 2080 Ti, where bf16 is emulated: a full step takes 75 ms in fp16 and
+    # the default from sizing s1b on the campaign GPU, where bf16 is emulated: a full step takes 75 ms in fp16 and
     # 292 ms in bf16.
     precision: str = "fp16"
     max_steps: int = 0            # 0: epochs decide

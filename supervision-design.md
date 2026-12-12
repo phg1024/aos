@@ -459,7 +459,7 @@ Everything else stays **Proposed**:
 ## Tests That Would Prove It
 
 All of these run with `FakeBackend` or a scripted backend, with no model,
-so eval can probe recovery without phg-gpu.
+so eval can probe recovery without gpu-node.
 
 - **Step 1:**
   - `TestRecoverIsExclusive`: a second Recover of the same PID, one after

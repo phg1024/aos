@@ -64,12 +64,12 @@ func TestModelsComeFromTheEnvironmentAndTheFile(t *testing.T) {
 	t.Setenv("TEST_KEY_REMOTE", "secret-remote")
 	t.Setenv("AOS_LLM_API_KEY", "secret-env")
 	path := writeModels(t,
-		inference.Profile{Name: "strata-phg", BaseURL: "http://elsewhere:1", Model: "stale"},
-		inference.Profile{Name: "remote", BaseURL: "http://remote.local:8080/v1", Model: "m", APIKeyEnv: "TEST_KEY_REMOTE", ContextWindow: 131072},
-		inference.Profile{Name: "nokey", BaseURL: "http://nokey.local:8080", Model: "m", APIKeyEnv: "TEST_KEY_UNSET"},
+		inference.Profile{Name: "strata-gpu", BaseURL: "http://elsewhere:1", Model: "stale"},
+		inference.Profile{Name: "remote", BaseURL: "http://remote.example:8080/v1", Model: "m", APIKeyEnv: "TEST_KEY_REMOTE", ContextWindow: 131072},
+		inference.Profile{Name: "nokey", BaseURL: "http://nokey.example:8080", Model: "m", APIKeyEnv: "TEST_KEY_UNSET"},
 	)
-	env := inference.BackendConfig{Kind: inference.BackendOpenAICompatible, BaseURL: "http://phg-gpu.local:8080", Model: "phg", APIKey: "secret-env", Timeout: time.Hour}
-	models, err := loadModels("strata-phg", env, path)
+	env := inference.BackendConfig{Kind: inference.BackendOpenAICompatible, BaseURL: "http://gpu-node:8080", Model: "env-model", APIKey: "secret-env", Timeout: time.Hour}
+	models, err := loadModels("strata-gpu", env, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,10 +77,10 @@ func TestModelsComeFromTheEnvironmentAndTheFile(t *testing.T) {
 	for _, profile := range models.profiles {
 		names = append(names, profile.Name)
 	}
-	if strings.Join(names, ",") != "strata-phg,remote,nokey" || models.current != "strata-phg" || models.profiles[0].Model != "phg" {
+	if strings.Join(names, ",") != "strata-gpu,remote,nokey" || models.current != "strata-gpu" || models.profiles[0].Model != "env-model" {
 		t.Fatalf("profiles %v, current %s, first %+v", names, models.current, models.profiles[0])
 	}
-	if hosts := strings.Join(models.modelHosts(), ","); hosts != "phg-gpu.local,remote.local,nokey.local" {
+	if hosts := strings.Join(models.modelHosts(), ","); hosts != "gpu-node,remote.example,nokey.example" {
 		t.Fatalf("web_fetch should refuse every profile's host: %s", hosts)
 	}
 
@@ -90,7 +90,7 @@ func TestModelsComeFromTheEnvironmentAndTheFile(t *testing.T) {
 	}
 	remote, _ := models.find("remote")
 	planned, err := models.planSwitch(remote, runtime.Session{})
-	if err != nil || planned.config.APIKey != "secret-remote" || planned.config.BaseURL != "http://remote.local:8080" {
+	if err != nil || planned.config.APIKey != "secret-remote" || planned.config.BaseURL != "http://remote.example:8080" {
 		t.Fatalf("switch to remote = %+v, %v", planned.config.BaseURL, err)
 	}
 	if byNumber, ok := models.find("3"); !ok || byNumber.Name != "nokey" {
@@ -101,13 +101,13 @@ func TestModelsComeFromTheEnvironmentAndTheFile(t *testing.T) {
 		t.Fatalf("a profile without its key should be refused, naming the variable: %v", err)
 	}
 
-	data := switchedData("strata-phg", planned)
+	data := switchedData("strata-gpu", planned)
 	for _, value := range data {
 		if strings.Contains(value, "secret") {
 			t.Fatalf("the event holds a key: %v", data)
 		}
 	}
-	want := map[string]string{"from": "strata-phg", "to": "remote", "base_url": "http://remote.local:8080", "model": "m", "api_key_env": "TEST_KEY_REMOTE",
+	want := map[string]string{"from": "strata-gpu", "to": "remote", "base_url": "http://remote.example:8080", "model": "m", "api_key_env": "TEST_KEY_REMOTE",
 		"context_window": "131072", "compact_at_chars": "314571", "compact_to_chars": "157285", "backend": "vllm"}
 	for name, value := range want {
 		if data[name] != value {

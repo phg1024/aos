@@ -1,7 +1,7 @@
-"""Host-side HTTP relay from the task containers to the Strata on phg-gpu.
+"""Host-side HTTP relay from the task containers to the Strata on gpu-node.
 
 Docker Desktop's containers on this Mac cannot open connections to the LAN
-(10.0.0.197 refuses them from inside a container, while the host reaches it),
+(192.0.2.10 refuses them from inside a container, while the host reaches it),
 but they do reach services on the host's loopback through
 host.docker.internal. This relay listens on 127.0.0.1 only and forwards each
 request to the upstream server. It does three things to each request:
@@ -10,12 +10,12 @@ request to the upstream server. It does three things to each request:
   DNS-rebinding check sees the same Host as in the memory runs;
 - adds the API key itself, so the key never enters a task container;
 - counts the requests it forwards (relay.log), so that requests from any
-  other client to phg-gpu can be detected by comparing counts.
+  other client to gpu-node can be detected by comparing counts.
 
 Response bodies are streamed back as they arrive.
 
 Usage: STRATA_KEY=... python3 -I relay.py --listen 18080 \
-           --upstream 10.0.0.197:8080 --host-header phg-gpu.local:8080
+           --upstream 192.0.2.10:8080 --host-header gpu-node:8080
 """
 
 import argparse

@@ -28,7 +28,7 @@ Here is your task context.
 }
 
 Archive: your messages 1-72 are in 2 segments, out of the live history below. When you need something from them, such as an exact number, an error message, or what you already tried, call search_memory with words the message would contain (a message matches when it holds all of them; | separates alternatives; re: for a regexp), then read_memory from=N to=M for the messages around a hit, rather than redoing the work. A later message supersedes an earlier one.
-Index (recorded by the runtime, not a summary: tools called, and paths passed to read_file, write_file and edit_file; files that run commands touched are not listed; paths are under /Users/peihongguo/Code/aos/reports/pathtracer-bunny-phase3/pathtracer/):
+Index (recorded by the runtime, not a summary: tools called, and paths passed to read_file, write_file and edit_file; files that run commands touched are not listed; paths are under ~/Code/aos/reports/pathtracer-bunny-phase3/pathtracer/):
 Indented lines under a segment are your own index of it, written when it was archived. The runtime checked only that their message numbers are in the segment; they are a map, not the record: read the messages they cite before relying on details.
 - messages 1-17 (art-003062, archived 2026-10-30 09:53:37): run x7, list_dir x1
   1: round-8 goal (stop-rule round; ranked experiments 1 work-item reordering, 2 tile re-sweep, 3 quantized normals, 4 occupancy; bit-identity gate on 3 scenes; snapshot pt_round_08; frozen r7 = 30.984ms/30.706gpu, 3.539x)

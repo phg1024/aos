@@ -394,7 +394,7 @@ From the existing interface in [worker.py](/Users/claw/Code/real-estate-map/work
 
 There is also an existing local wrapper in [claude_27b.sh](/Users/claw/Code/real-estate-map/claude_27b.sh:1) that points a Claude-compatible client at a local endpoint via:
 
-- `ANTHROPIC_BASE_URL=http://lenovo-px.local:8001`
+- `ANTHROPIC_BASE_URL=http://vllm-host:8001`
 - dummy API credentials
 - a local model name such as `Qwen/Qwen3.5-27B`
 

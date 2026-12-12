@@ -74,7 +74,7 @@ it. The probes are Go tests in `bench/ipc/audit_test.go` behind the
 `ipcaudit` build tag. B11 was added in the revision; production code is
 unchanged since `180d076`, so it measures the same code, so `go test ./...` does not run them. They use
 scripted agents and helper OS processes (test-binary re-exec), and need
-no model and no phg-gpu:
+no model and no gpu-node:
 
 ```
 go test -tags ipcaudit -count=1 -v ./bench/ipc/
@@ -1242,7 +1242,7 @@ Everything else stays **Proposed**:
 ## Tests That Would Prove It
 
 All of these use scripted agents and the `bench/ipc` harness, with no
-model, so eval can re-run them without phg-gpu. Each step turns its
+model, so eval can re-run them without gpu-node. Each step turns its
 audit probe from logging the finding into asserting the fixed behavior,
 and keeps the `180d076` result in a comment as the "before".
 

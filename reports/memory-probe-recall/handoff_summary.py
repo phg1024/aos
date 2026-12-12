@@ -4,7 +4,7 @@ and writes handoff_summary.json.
 
 Run from the directory the live run started in, since artifact paths in
 the work copy are relative to it:
-    cd /Users/peihongguo/Code/aos
+    cd ~/Code/aos
     python3 -I <worktree>/reports/memory-probe-recall/handoff_summary.py
 """
 
