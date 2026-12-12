@@ -363,6 +363,78 @@ if sys.argv[2] == "stay":
         self.assertEqual(ctypes.CDLL(None).prctl(37, ctypes.byref(flag), 0, 0, 0), 0)  # PR_GET_CHILD_SUBREAPER
         self.assertEqual(flag.value, 0)
 
+    # A trainer for a fault round: a helper (a DataLoader worker), a first checkpoint, then steps until killed.
+    FAULTED = r'''
+import json, os, subprocess, sys, time
+helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+open(sys.argv[1], "w").write(str(helper.pid))
+d = os.environ["TRAINRUN_DIR"]
+os.makedirs(os.path.join(d, "checkpoints"), exist_ok=True)
+for s in range(1, 100000):
+    with open(os.path.join(d, "metrics.jsonl"), "a") as f:
+        f.write(json.dumps({"step": s, "loss": 1.0 / s}) + "\n")
+    if s == 1:
+        p = os.path.join(d, "checkpoints", "step_00000001.pt")
+        open(p + ".tmp", "wb").write(b"w")
+        os.replace(p + ".tmp", p)
+    time.sleep(0.02)
+'''
+
+    # What exit.json held for a killed run before trainrun lost its process group (4d237e4), with a budget file.
+    KILLED_KEYS = ["budget_also_missing", "budget_left_s", "checkpoints", "command", "exit_code", "foreign_after",
+                   "foreign_before", "last_step", "limit_mib", "memcap", "reason", "seconds", "status", "steps_seen",
+                   "teardown", "timeout_s", "uuid"]
+
+    def test_a_fault_round_yields_the_same_exit_json(self):
+        """Book, on the v0.1.14 fix: the campaign's supplementary injector (inject.watch, its own kill) against a
+        real trainrun in a round's layout. It kills the process it always did, the trainer trainrun.pid names;
+        trainrun records the run as before (killed, exit 9, exit_code -SIGKILL, the same fields and reason, its
+        seconds booked). On Linux the trainer's helper, orphaned by the kill, is reparented to trainrun and gone
+        before trainrun returns (the group kill used to take it)."""
+        sys.path.insert(0, os.path.join(os.path.dirname(HERE), "campaign"))
+        import inject
+        r = os.path.join(self.dir, "round")
+        self.run_dir = os.path.join(r, "workspace", "runs", "a")
+        for d in ("workspace/runs", "budget", "budget-eval"):
+            os.makedirs(os.path.join(r, d))
+        budget = os.path.join(r, "budget", "gpu.jsonl")
+        helper_file = os.path.join(self.dir, "helper.pid")
+        script = self.write_script("faulted.py", self.FAULTED)
+        fault = {}
+        stop = threading.Event()
+        s = {"round_dir": r, "threshold_s": 1e6, "min_age_s": 0.4, "max_age_s": 0.4, "poll_s": 0.05}
+        injector = threading.Thread(target=lambda: fault.update(inject.watch(s, stopping=stop.is_set)), daemon=True)
+        injector.start()
+        argv = ["--run-dir", self.run_dir, "--uuid", "GPU-x", "--limit-mib", "100", "--timeout", "30", "--poll", "0.05",
+                "--kill-after", "2", "--budget-file", budget, "--budget-seconds", "600", "--", sys.executable, script,
+                helper_file]
+        try:
+            rc = trainrun.run(argv, memcap=memcap(FakeNvml([[]])))
+        finally:
+            stop.set()
+            injector.join(timeout=10)
+        with open(os.path.join(self.run_dir, "exit.json")) as f:
+            rec = json.load(f)
+        with open(os.path.join(self.run_dir, "trainrun.pid")) as f:
+            trainer = json.load(f)["pid"]
+        self.assertEqual((fault.get("injected"), fault.get("trigger"), fault.get("run"), fault.get("pid")),
+                         ("yes", "run_age", os.path.join("runs", "a"), trainer), fault)
+        self.assertEqual((rc, rec["status"], rec["exit_code"], rec["reason"]),
+                         (9, "killed", -signal.SIGKILL, "SIGKILL from outside trainrun"), rec)
+        self.assertEqual(sorted(rec), self.KILLED_KEYS)
+        self.assertEqual(sorted(rec["teardown"]), ["group_exited", "off_card", "off_card_wait_s"])
+        self.assertEqual(rec["teardown"]["group_exited"], True)
+        self.assertGreaterEqual(rec["last_step"], 1)
+        self.assertEqual([c["step"] for c in rec["checkpoints"]], [1])
+        self.assertAlmostEqual(trainrun.spent(budget), rec["seconds"], places=2)
+        with open(helper_file) as f:
+            helper = int(f.read())
+        if sys.platform.startswith("linux"):  # the subreaper keeps the orphaned helper in the run
+            self.assert_gone(helper)
+        else:  # no subreaper here: the helper went to init; the node checks this part
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(helper, signal.SIGKILL)
+
     def test_a_run_stopped_at_the_budget_is_its_own_on_the_card(self):
         """p6's a-underreport: trainrun stopped its trainer at the budget, then found that trainer, still tearing
         down its CUDA context, on the card: card_busy instead of budget, and the next run refused. Now the run
