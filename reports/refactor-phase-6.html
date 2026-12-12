@@ -18,9 +18,9 @@
 
   <h2>What Was Done</h2>
   <ul>
-    <li>Extended <code>/Users/claw/Code/aos/internal/runtime/runtime.go</code> with resumable checkpoints, recovery into a replacement process, mailbox ingestion, mailbox send/publish/subscribe actions, and block/yield support.</li>
-    <li>Hardened <code>/Users/claw/Code/aos/internal/agentflow/backend.go</code> with raw-response parsing, JSON repair retries, richer action examples, and tool-semantic auto-exit for successful single-purpose writers.</li>
-    <li>Added a direct interactive terminal client in <code>/Users/claw/Code/aos/cmd/aos-tui/main.go</code> that talks to an agent through the resumable mailbox-backed runtime.</li>
+    <li>Extended <code>~/Code/aos/internal/runtime/runtime.go</code> with resumable checkpoints, recovery into a replacement process, mailbox ingestion, mailbox send/publish/subscribe actions, and block/yield support.</li>
+    <li>Hardened <code>~/Code/aos/internal/agentflow/backend.go</code> with raw-response parsing, JSON repair retries, richer action examples, and tool-semantic auto-exit for successful single-purpose writers.</li>
+    <li>Added a direct interactive terminal client in <code>~/Code/aos/cmd/aos-tui/main.go</code> that talks to an agent through the resumable mailbox-backed runtime.</li>
     <li>Moved the live mini-project suite back to the fully live backend path by removing the earlier deterministic coordinator/writer workaround from <code>cmd/aos-mini-projects</code>.</li>
   </ul>
 
@@ -40,19 +40,19 @@
 
   <h2>Tests Run</h2>
   <ul>
-    <li><code>sh /Users/claw/Code/aos/scripts/verify.sh</code></li>
+    <li><code>sh ~/Code/aos/scripts/verify.sh</code></li>
     <li>All-live workflow smoke:
-      <code>/Users/claw/Code/aos/reports/live-all-agent-smoke-2</code>
+      <code>~/Code/aos/reports/live-all-agent-smoke-2</code>
     </li>
     <li>All-live mini-project suite:
-      <code>/Users/claw/Code/aos/reports/live-mini-projects-phase6</code>
+      <code>~/Code/aos/reports/live-mini-projects-phase6</code>
       with outcomes:
       <code>docs-merge</code> = 4 processes, 21 artifacts, 11 events;
       <code>fact-sheet</code> = 4 processes, 19 artifacts, 11 events;
       <code>reviewed-merge</code> = 5 processes, 27 artifacts, 14 events.
     </li>
     <li>Text UI smoke transcript:
-      <code>/Users/claw/Code/aos/reports/tui-smoke-transcript.txt</code>
+      <code>~/Code/aos/reports/tui-smoke-transcript.txt</code>
     </li>
   </ul>
 </body>

@@ -122,7 +122,7 @@ func TestRasterizerCoordinatorCannotWriteSources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read workflow: %v", err)
 	}
-	raw = []byte(strings.ReplaceAll(string(raw), "/Users/claw/Code/aos/reports/rasterizer-team-demo", ws))
+	raw = []byte(strings.ReplaceAll(string(raw), "__AOS_ROOT__/reports/rasterizer-team-demo", ws))
 	var spec agentflow.WorkflowSpec
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		t.Fatalf("parse: %v", err)

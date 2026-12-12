@@ -42,8 +42,13 @@ echo "model: $AOS_LLM_MODEL"
 
 cd "$ROOT_DIR"
 
+# The workflow names this checkout as __AOS_ROOT__; run a copy with it filled in.
+workflow="$ROOT_DIR/.cache/workflows/rasterizer-optimized-tail.json"
+mkdir -p "$(dirname "$workflow")"
+sed "s#__AOS_ROOT__#$ROOT_DIR#g" ./workflows/rasterizer-optimized-tail.json > "$workflow"
+
 exec go run ./cmd/aos run \
   --trace \
-  --workflow ./workflows/rasterizer-optimized-tail.json \
+  --workflow "$workflow" \
   --output ./reports/rasterizer-team-demo/final-summary.txt \
   "$@"

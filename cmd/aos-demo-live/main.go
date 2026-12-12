@@ -84,7 +84,7 @@ func (v liveVerifier) Verify(ctx context.Context, contract workflow.TaskContract
 }
 
 func main() {
-	outputPath := getenv("AOS_DEMO_OUT", "/Users/claw/Code/aos/reports/demo-live-docs-assembly.html")
+	outputPath := getenv("AOS_DEMO_OUT", filepath.Join(repoRoot(), "reports", "demo-live-docs-assembly.html"))
 	llmConfig, err := inference.LoadBackendConfigWithKeyFile(120*time.Second, "")
 	if err != nil {
 		fail(err)
@@ -305,4 +305,25 @@ func getenvDuration(key string, fallback time.Duration) time.Duration {
 func fail(err error) {
 	fmt.Fprintln(os.Stderr, err)
 	os.Exit(1)
+}
+
+// repoRoot is the AOS checkout the default paths sit under: $AOS_ROOT, else
+// the nearest directory from the working directory up that holds go.mod, else
+// the working directory.
+func repoRoot() string {
+	if root := os.Getenv("AOS_ROOT"); root != "" {
+		return root
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	for dir := wd; ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		if filepath.Dir(dir) == dir {
+			return wd
+		}
+	}
 }

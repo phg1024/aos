@@ -131,9 +131,8 @@ func TestTheIPCMetalWorkflowWidensNothing(t *testing.T) {
 	}
 	mapped := func(path string) string {
 		for _, pair := range [][2]string{
-			{"/Users/claw/Code/aos/reports/rasterizer-bunny-metal-verification", "__RUN_DIR__/metal-verification"},
-			{"/Users/claw/Code/aos/reports/rasterizer-bunny-metal", "__RUN_DIR__/metal-workspace"},
-			{"/Users/claw/Code/aos", "__AOS_ROOT__"},
+			{"__AOS_ROOT__/reports/rasterizer-bunny-metal-verification", "__RUN_DIR__/metal-verification"},
+			{"__AOS_ROOT__/reports/rasterizer-bunny-metal", "__RUN_DIR__/metal-workspace"},
 		} {
 			if rest, ok := strings.CutPrefix(path, pair[0]); ok {
 				return pair[1] + rest
@@ -258,5 +257,25 @@ func TestTheIPCCudaWorkflowGrantsOnlyWhatItNeeds(t *testing.T) {
 	}
 	if strings.Contains(raw, "nvcc -O2 -std=c++17 -I") {
 		t.Error("a build line leaves out the card's architecture")
+	}
+}
+
+// A checked-in workflow names no one's home directory: this checkout is
+// __AOS_ROOT__, which the run scripts fill in.
+func TestCheckedInWorkflowsNameNoHomeDirectory(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join("..", "..", "workflows", "*.json"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("workflows: %v", err)
+	}
+	for _, path := range paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, home := range []string{"/Users/", "/home/"} {
+			if strings.Contains(string(raw), home) {
+				t.Errorf("%s names a path under %s", filepath.Base(path), home)
+			}
+		}
 	}
 }

@@ -81,7 +81,7 @@ func main() {
 	filteredEvents := sortEvents(filterEvents(events, report))
 
 	if outputPath == "" {
-		outputPath = filepath.Join("/Users/claw/Code/aos/reports", fmt.Sprintf("demo-%s.html", report.Name))
+		outputPath = filepath.Join(repoRoot(), "reports", fmt.Sprintf("demo-%s.html", report.Name))
 	}
 
 	data := demoData{
@@ -249,4 +249,25 @@ func formatMap(data map[string]string) string {
 func fail(err error) {
 	fmt.Fprintln(os.Stderr, err)
 	os.Exit(1)
+}
+
+// repoRoot is the AOS checkout the default paths sit under: $AOS_ROOT, else
+// the nearest directory from the working directory up that holds go.mod, else
+// the working directory.
+func repoRoot() string {
+	if root := os.Getenv("AOS_ROOT"); root != "" {
+		return root
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	for dir := wd; ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		if filepath.Dir(dir) == dir {
+			return wd
+		}
+	}
 }

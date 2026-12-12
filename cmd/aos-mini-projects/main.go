@@ -27,7 +27,8 @@ type projectSpec struct {
 }
 
 func main() {
-	reportRoot := getenv("AOS_REPORT_ROOT", "/Users/claw/Code/aos/reports/live-mini-projects")
+	root := repoRoot()
+	reportRoot := getenv("AOS_REPORT_ROOT", filepath.Join(root, "reports", "live-mini-projects"))
 	llmConfig, err := inference.LoadBackendConfigWithKeyFile(180*time.Second, "")
 	if err != nil {
 		fail(err)
@@ -42,7 +43,7 @@ func main() {
 	projects := []projectSpec{
 		{
 			Name:     "docs-merge",
-			Workflow: "/Users/claw/Code/aos/workflows/live-docs-merge.json",
+			Workflow: filepath.Join(root, "workflows", "live-docs-merge.json"),
 			Goal:     "Assemble the provided notes into one compact coherent HTML report. Preserve the most important ideas and remove repetition.",
 			Output:   "combined-report.html",
 			Inputs: map[string]string{
@@ -61,7 +62,7 @@ func main() {
 		},
 		{
 			Name:     "fact-sheet",
-			Workflow: "/Users/claw/Code/aos/workflows/live-fact-sheet.json",
+			Workflow: filepath.Join(root, "workflows", "live-fact-sheet.json"),
 			Goal:     "Read the source notes and produce one markdown fact sheet with only the concrete project facts that matter.",
 			Output:   "fact-sheet.md",
 			Inputs: map[string]string{
@@ -80,7 +81,7 @@ func main() {
 		},
 		{
 			Name:     "reviewed-merge",
-			Workflow: "/Users/claw/Code/aos/workflows/live-reviewed-merge.json",
+			Workflow: filepath.Join(root, "workflows", "live-reviewed-merge.json"),
 			Goal:     "Combine the source fragments into a final HTML note, then get a review note from another agent before finishing.",
 			Output:   "reviewed-report.html",
 			Inputs: map[string]string{
@@ -236,4 +237,25 @@ func getenvDuration(key string, fallback time.Duration) time.Duration {
 func fail(err error) {
 	fmt.Fprintln(os.Stderr, err)
 	os.Exit(1)
+}
+
+// repoRoot is the AOS checkout the default paths sit under: $AOS_ROOT, else
+// the nearest directory from the working directory up that holds go.mod, else
+// the working directory.
+func repoRoot() string {
+	if root := os.Getenv("AOS_ROOT"); root != "" {
+		return root
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	for dir := wd; ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		if filepath.Dir(dir) == dir {
+			return wd
+		}
+	}
 }

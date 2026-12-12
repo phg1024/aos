@@ -23,29 +23,29 @@
     <li>Extended the runtime loop with delegation, resumable checkpoints, recovery support, mailbox-backed session flow, and delegate-result artifacts.</li>
     <li>Extended the CLI with workflow execution, persistent state directories, and HTML run reports.</li>
     <li>Added a direct text UI in <code>cmd/aos-tui</code> for interacting with a running AOS agent session.</li>
-    <li>Completed three fully live local-<code>vllm</code> mini-project scenarios with inspectable outputs and state under <code>/Users/claw/Code/aos/reports/live-mini-projects-phase6</code>.</li>
+    <li>Completed three fully live local-<code>vllm</code> mini-project scenarios with inspectable outputs and state under <code>~/Code/aos/reports/live-mini-projects-phase6</code>.</li>
   </ul>
 
   <h2>Live Mini Projects</h2>
   <ul>
     <li><code>docs-merge</code>:
-      output <code>/Users/claw/Code/aos/reports/live-mini-projects-phase6/docs-merge/combined-report.html</code>,
-      report <code>/Users/claw/Code/aos/reports/live-mini-projects-phase6/docs-merge/completion-report.html</code>.
+      output <code>~/Code/aos/reports/live-mini-projects-phase6/docs-merge/combined-report.html</code>,
+      report <code>~/Code/aos/reports/live-mini-projects-phase6/docs-merge/completion-report.html</code>.
     </li>
     <li><code>fact-sheet</code>:
-      output <code>/Users/claw/Code/aos/reports/live-mini-projects-phase6/fact-sheet/fact-sheet.md</code>,
-      report <code>/Users/claw/Code/aos/reports/live-mini-projects-phase6/fact-sheet/completion-report.html</code>.
+      output <code>~/Code/aos/reports/live-mini-projects-phase6/fact-sheet/fact-sheet.md</code>,
+      report <code>~/Code/aos/reports/live-mini-projects-phase6/fact-sheet/completion-report.html</code>.
     </li>
     <li><code>reviewed-merge</code>:
-      output <code>/Users/claw/Code/aos/reports/live-mini-projects-phase6/reviewed-merge/reviewed-report.html</code>,
-      report <code>/Users/claw/Code/aos/reports/live-mini-projects-phase6/reviewed-merge/completion-report.html</code>.
+      output <code>~/Code/aos/reports/live-mini-projects-phase6/reviewed-merge/reviewed-report.html</code>,
+      report <code>~/Code/aos/reports/live-mini-projects-phase6/reviewed-merge/completion-report.html</code>.
     </li>
   </ul>
 
   <h2>Interactive Agent UI</h2>
   <ul>
-    <li>Command: <code>go run ./cmd/aos-tui --workdir /Users/claw/Code/aos</code></li>
-    <li>Saved smoke transcript: <code>/Users/claw/Code/aos/reports/tui-smoke-transcript.txt</code></li>
+    <li>Command: <code>go run ./cmd/aos-tui --workdir ~/Code/aos</code></li>
+    <li>Saved smoke transcript: <code>~/Code/aos/reports/tui-smoke-transcript.txt</code></li>
   </ul>
 
   <h2>Key Decisions</h2>
@@ -72,7 +72,7 @@
 
   <h2>Verification</h2>
   <ul>
-    <li>Deterministic verification remained green with <code>sh /Users/claw/Code/aos/scripts/verify.sh</code>.</li>
+    <li>Deterministic verification remained green with <code>sh ~/Code/aos/scripts/verify.sh</code>.</li>
     <li>The Phase 6 all-live suite completed cleanly with 3 mini projects, 13 total processes across the projects, and preserved state directories for every run.</li>
     <li>Phase 6 live metrics:
       <code>docs-merge</code> = 4 processes, 21 artifacts, 11 events;

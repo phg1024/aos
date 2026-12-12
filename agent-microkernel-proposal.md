@@ -385,14 +385,14 @@ This is already enough for:
 
 For prototyping, the first backend can target your local `vllm` setup while keeping the architecture provider-neutral.
 
-From the existing interface in [worker.py](/Users/claw/Code/real-estate-map/worker.py:1), the important lesson is not the exact command shape, but the integration pattern:
+From the existing interface in [worker.py](~/Code/real-estate-map/worker.py:1), the important lesson is not the exact command shape, but the integration pattern:
 
 - the application already treats model execution as an external service boundary
 - prompts are assembled in app code
 - the runtime expects structured JSON outputs for downstream automation
 - the system can tolerate a local endpoint and dummy auth values
 
-There is also an existing local wrapper in [claude_27b.sh](/Users/claw/Code/real-estate-map/claude_27b.sh:1) that points a Claude-compatible client at a local endpoint via:
+There is also an existing local wrapper in [claude_27b.sh](~/Code/real-estate-map/claude_27b.sh:1) that points a Claude-compatible client at a local endpoint via:
 
 - `ANTHROPIC_BASE_URL=http://vllm-host:8001`
 - dummy API credentials

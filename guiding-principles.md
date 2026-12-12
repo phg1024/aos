@@ -540,9 +540,9 @@ If I had to reduce this document to a few non-negotiable rules, they would be:
 
 ## Related Documents
 
-- [agent-microkernel-proposal.md](/Users/claw/Code/aos/agent-microkernel-proposal.md)
-- [testing-plan.md](/Users/claw/Code/aos/testing-plan.md)
-- [multi-agent-mini-projects.md](/Users/claw/Code/aos/multi-agent-mini-projects.md)
+- [agent-microkernel-proposal.md](~/Code/aos/agent-microkernel-proposal.md)
+- [testing-plan.md](~/Code/aos/testing-plan.md)
+- [multi-agent-mini-projects.md](~/Code/aos/multi-agent-mini-projects.md)
 
 ---
 

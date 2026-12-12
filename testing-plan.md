@@ -172,19 +172,19 @@ The report is part of the acceptance evidence, not an optional extra.
 Deterministic verification:
 
 ```bash
-cd /Users/claw/Code/aos
+cd ~/Code/aos
 sh ./scripts/verify.sh
 ```
 
 Single workflow run:
 
 ```bash
-cd /Users/claw/Code/aos
+cd ~/Code/aos
 AOS_VLLM_BASE_URL=http://vllm-host:8001 \
 AOS_VLLM_MODEL=Qwen/Qwen3.5-27B \
 AOS_VLLM_API_KEY=dummy \
 go run ./cmd/aos run \
-  --workflow /Users/claw/Code/aos/workflows/live-docs-merge.json \
+  --workflow ~/Code/aos/workflows/live-docs-merge.json \
   --input /abs/path/source-a.html \
   --input /abs/path/source-b.html \
   --output /abs/path/combined.html \
@@ -196,7 +196,7 @@ go run ./cmd/aos run \
 Full live mini-project suite:
 
 ```bash
-cd /Users/claw/Code/aos
+cd ~/Code/aos
 AOS_VLLM_BASE_URL=http://vllm-host:8001 \
 AOS_VLLM_MODEL=Qwen/Qwen3.5-27B \
 AOS_VLLM_API_KEY=dummy \

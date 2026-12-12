@@ -129,9 +129,10 @@ echo "base_url: $AOS_LLM_BASE_URL"
 echo "model: $AOS_LLM_MODEL"
 echo "model profiles: $AOS_MODELS_FILE"
 
-# Checked-in workflows use absolute paths from the machine they were written
-# on; run a copy rebased onto this checkout when they differ.
-WORKFLOW_ORIGIN_ROOT="${AOS_WORKFLOW_ORIGIN_ROOT:-/Users/claw/Code/aos}"
+# Checked-in workflows name this checkout as __AOS_ROOT__; run a copy with
+# it filled in. AOS_WORKFLOW_ORIGIN_ROOT also rebases a workflow written
+# with another machine's absolute root.
+WORKFLOW_ORIGIN_ROOT="${AOS_WORKFLOW_ORIGIN_ROOT:-}"
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   case "${args[$i]}" in
@@ -147,10 +148,16 @@ for ((i = 0; i < ${#args[@]}; i++)); do
       continue
       ;;
   esac
-  if [[ "$WORKFLOW_ORIGIN_ROOT" != "$ROOT_DIR" && -f "$workflow" ]] && grep -q "$WORKFLOW_ORIGIN_ROOT" "$workflow"; then
+  origin=false
+  [[ -n "$WORKFLOW_ORIGIN_ROOT" && "$WORKFLOW_ORIGIN_ROOT" != "$ROOT_DIR" ]] && grep -qF "$WORKFLOW_ORIGIN_ROOT" "$workflow" 2>/dev/null && origin=true
+  if [[ -f "$workflow" ]] && { grep -qF "__AOS_ROOT__" "$workflow" || $origin; }; then
     rebased="$ROOT_DIR/.cache/workflows/$(basename "$workflow")"
     mkdir -p "$(dirname "$rebased")"
-    sed "s#$WORKFLOW_ORIGIN_ROOT#$ROOT_DIR#g" "$workflow" > "$rebased"
+    if $origin; then
+      sed -e "s#__AOS_ROOT__#$ROOT_DIR#g" -e "s#$WORKFLOW_ORIGIN_ROOT#$ROOT_DIR#g" "$workflow" > "$rebased"
+    else
+      sed "s#__AOS_ROOT__#$ROOT_DIR#g" "$workflow" > "$rebased"
+    fi
     echo "workflow: $workflow (paths rebased to $ROOT_DIR)"
     if [[ "${args[$i]}" == *=* ]]; then
       args[$i]="--workflow=$rebased"

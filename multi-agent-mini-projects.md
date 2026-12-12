@@ -141,7 +141,7 @@ Each mini project is considered complete only when:
 ## Run Command
 
 ```bash
-cd /Users/claw/Code/aos
+cd ~/Code/aos
 AOS_VLLM_BASE_URL=http://vllm-host:8001 \
 AOS_VLLM_MODEL=Qwen/Qwen3.5-27B \
 AOS_VLLM_API_KEY=dummy \
@@ -150,4 +150,4 @@ go run ./cmd/aos-mini-projects
 
 By default the reports are written under:
 
-`/Users/claw/Code/aos/reports/live-mini-projects`
+`~/Code/aos/reports/live-mini-projects`
