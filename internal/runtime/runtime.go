@@ -1144,9 +1144,12 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 		}
 		// A failed call is retried within the step, after a growing wait:
 		// an endpoint outage is not the agent's doing and must not spend
-		// its steps. A failure its driver says will not change (a 404, a
-		// bad key, a refusal) is not retried (BackendError), except once,
-		// after a forced compaction, a prompt over the context window.
+		// its steps. That includes a call that got no reply (closed,
+		// refused, reset, the client's timeout). A failure its driver says
+		// will not change (a 404, a bad key, a refusal) is not retried
+		// (BackendError), except once, after a forced compaction, a prompt
+		// over the context window. A call the run's own context ended is
+		// never retried: the step stops.
 		retry := r.BackendRetry.withDefaults()
 		var result GenerateResult
 		var meter *TokenMeter
@@ -1177,7 +1180,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			var retryAfter time.Duration
 			var failure ModelCallFailure
 			if err != nil {
-				retryable, retryAfter = retryBackendError(err)
+				retryable, retryAfter = retryBackendError(ctx, err)
 				failure = newModelCallFailure(attempts, err, latency, retryAfter)
 			}
 			reportFailure := func(retrying bool, backoff time.Duration) {

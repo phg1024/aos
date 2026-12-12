@@ -89,8 +89,8 @@ func TestEveryFailedModelCallIsReported(t *testing.T) {
 			t.Fatalf("failures: %+v", failures)
 		}
 	})
-	// A refused connection: its errno says it will not pass, so the step
-	// gives up on it at once (as before), and reports it as a connection failure.
+	// A refused connection got no reply: it is retried to the policy's
+	// bound (the default, 12), and the last attempt gives up.
 	t.Run("connection refused", func(t *testing.T) {
 		k, store, process := newMemoryFixture(t)
 		backend := &funcBackend{fn: func(int, context.Context, runtime.GenerateRequest) (runtime.GenerateResult, error) {
@@ -102,7 +102,7 @@ func TestEveryFailedModelCallIsReported(t *testing.T) {
 			ContinueOnToolError: true,
 			OnModelCallFailed:   func(f runtime.ModelCallFailure) { failures = append(failures, f) },
 		})
-		if len(failures) != 1 || failures[0].Kind != runtime.CallFailConnection || failures[0].Status != 0 || failures[0].Retrying {
+		if len(failures) != 12 || failures[0].Kind != runtime.CallFailConnection || failures[0].Status != 0 || !failures[0].Retrying || failures[11].Retrying {
 			t.Fatalf("failures: %+v", failures)
 		}
 	})

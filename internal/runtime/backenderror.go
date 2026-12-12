@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/url"
 	"syscall"
 	"time"
 )
@@ -12,8 +13,12 @@ import (
 // BackendError is a failed model call whose driver says whether the same
 // request may succeed if sent again. The step retries a temporary one, as
 // BackendRetryPolicy says, and ends at once on any other: a 404 or a bad
-// key answers the same way twelve times. An error that is not a
-// BackendError, such as a dropped connection or a timeout, is retried, as
+// key answers the same way twelve times. A call that got no HTTP status
+// because the connection closed with no reply, was refused or reset, or
+// hit the client's timeout is retried whatever the driver's Temporary says
+// (noReply): the HTTP client's *url.Error is a BackendError, and says
+// false for these. A call ended by the caller's own context (callerEnded)
+// is never retried. An error that is not a BackendError is retried, as
 // every error was before drivers told them apart; so is a recorded error
 // from before then, which a replay rebuilds as a plain error.
 type BackendError interface {
@@ -35,7 +40,13 @@ var ErrNoReplyTokens = errors.New("token budget exceeded: no tokens left for a r
 
 // retryBackendError reports whether a failed call may be retried, and the
 // wait its server asked for, if any.
-func retryBackendError(err error) (bool, time.Duration) {
+func retryBackendError(ctx context.Context, err error) (bool, time.Duration) {
+	if callerEnded(ctx, err) {
+		return false, 0
+	}
+	if noReply(err) {
+		return true, 0
+	}
 	var failure BackendError
 	if !errors.As(err, &failure) {
 		return true, 0
@@ -48,6 +59,35 @@ func retryBackendError(err error) (bool, time.Duration) {
 		return true, after.RetryWait()
 	}
 	return true, 0
+}
+
+// callerEnded reports whether a call ended because its caller's context
+// did: the run was cancelled or stopped, or the step's or run's deadline
+// (a budget, the run limit) passed. Such a call is never retried. A
+// context.DeadlineExceeded while ctx is still live is the HTTP client's
+// own timeout, which noReply retries; context.Canceled never is.
+func callerEnded(ctx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) || ctx.Err() != nil
+}
+
+// noReply reports whether err is a transport failure with no HTTP status:
+// a *url.Error or net.Error for a connection closed with no reply (EOF,
+// unexpected EOF), refused or reset, or for the client's timeout. Any
+// other transport error (no such host, a bad URL) keeps its driver's
+// Temporary.
+func noReply(err error) bool {
+	var status BackendStatus
+	if errors.As(err, &status) && status.HTTPStatus() > 0 {
+		return false
+	}
+	var urlErr *url.Error
+	var netErr net.Error
+	if !errors.As(err, &urlErr) && !errors.As(err, &netErr) {
+		return false
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
 }
 
 // BackendStatus is a failed model call that carries the HTTP status its
