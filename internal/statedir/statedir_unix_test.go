@@ -4,6 +4,7 @@ package statedir_test
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -43,9 +44,14 @@ func TestReapRefusesWhileARunHoldsTheLock(t *testing.T) {
 	if inUse, _ := statedir.InUse(dir); inUse {
 		t.Fatal("released dir still in use")
 	}
+	note, _ := os.ReadFile(statedir.LockPath(dir))
 	reaped, err := statedir.Reap(dir)
 	if err != nil || len(reaped) != 1 || reaped[0] != live.PID {
 		t.Fatalf("reap after release = %v, %v", reaped, err)
+	}
+	// The lock file still names the run that held the directory, not reap.
+	if after, _ := os.ReadFile(statedir.LockPath(dir)); len(note) == 0 || string(after) != string(note) {
+		t.Fatalf("lock note %q, was %q", after, note)
 	}
 }
 

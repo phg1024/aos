@@ -627,6 +627,10 @@ type RunOptions struct {
 	// exit names, such as an earlier one to undo work. The rollback is
 	// recorded on the process.superseded event.
 	Rollback bool
+	// RecoverParent, when set, is the parent of the process Recover spawns,
+	// in place of its predecessor's: a run's entry agent goes under the run
+	// root's own successor when the whole run is recovered (aos recover).
+	RecoverParent string
 	// OnRecovered, when set, receives the process Recover spawned, before
 	// it runs a step.
 	OnRecovered         func(kernel.Process)
@@ -719,12 +723,17 @@ func (r *AgentRuntime) Recover(ctx context.Context, pid, checkpointID string, ap
 	if rollback {
 		superseded["rollback_from"] = named
 	}
+	parent := process.ParentPID
+	if options.RecoverParent != "" {
+		parent = options.RecoverParent
+	}
 	recovered, err := r.Kernel.Supersede(pid, kernel.ProcessSpec{
-		ParentPID:     process.ParentPID,
+		ParentPID:     parent,
 		Role:          process.Role,
 		Metadata:      recoveredMetadata(process.Metadata, pid),
 		Mounts:        append([]capability.Mount(nil), process.Mounts...),
 		CapabilitySet: process.CapabilitySet,
+		Delegable:     process.Delegable,
 	}, superseded)
 	if errors.Is(err, kernel.ErrSuperseded) || errors.Is(err, kernel.ErrChainClosed) {
 		return RunResult{}, fmt.Errorf("%w: %w", ErrNotRecoverable, err)

@@ -56,6 +56,8 @@ func main() {
 		inspectRun(os.Args[2:])
 	case "reap":
 		reapRun(os.Args[2:])
+	case "recover":
+		recoverRun(os.Args[2:])
 	case "replay":
 		replayRun(os.Args[2:])
 	case "probe-memory":
@@ -264,23 +266,10 @@ func runWorkflow(ctx context.Context, backend agentflow.JSONCompleter, compactio
 	if err := compaction.Validate(tools.MaxToolResultBytes); err != nil {
 		return err
 	}
-	specBytes, err := os.ReadFile(workflowPath)
+	spec, err := loadWorkflow(workflowPath)
 	if err != nil {
 		return err
 	}
-	spec, err := agentflow.DecodeWorkflowSpec(specBytes)
-	if err != nil {
-		return fmt.Errorf("%s: %w", workflowPath, err)
-	}
-	if err := spec.Validate(); err != nil {
-		return fmt.Errorf("%s: %w", workflowPath, err)
-	}
-	ownSkillRoots := resolveSkillRoots(spec.SkillRoots, filepath.Dir(workflowPath))
-	if err := agentflow.PreflightHostPaths(spec, ownSkillRoots); err != nil {
-		return err
-	}
-	spec.SkillRoots = dedupeStrings(append(defaultSkillRoots(filepath.Dir(workflowPath)), ownSkillRoots...))
-	createWritableMounts(spec)
 
 	if stateDir == "" {
 		stateDir, err = os.MkdirTemp("", "aos-workflow-*")
@@ -297,26 +286,81 @@ func runWorkflow(ctx context.Context, backend agentflow.JSONCompleter, compactio
 	}
 	defer releaseLock()
 
-	k, err := kernel.New(filepath.Join(stateDir, "kernel"))
+	w, err := openWorkflowEngine(stateDir, spec, backend, trace)
 	if err != nil {
 		return err
+	}
+	w.engine.Compaction = compaction
+	w.engine.Budget = budget
+	w.engine.RunRecord = runRecord
+
+	summary, runErr := w.engine.Run(ctx, spec, agentflow.RunRequest{
+		Goal:       goal,
+		InputPaths: inputs,
+		OutputPath: outputPath,
+	})
+	return w.report(spec, summary, runErr, outputPath, reportPath, stateDir, nil)
+}
+
+// loadWorkflow reads, decodes and checks a workflow spec as aos run takes
+// it: skill roots resolved beside the file, host paths checked, writable
+// mounts made.
+func loadWorkflow(workflowPath string) (agentflow.WorkflowSpec, error) {
+	specBytes, err := os.ReadFile(workflowPath)
+	if err != nil {
+		return agentflow.WorkflowSpec{}, err
+	}
+	spec, err := agentflow.DecodeWorkflowSpec(specBytes)
+	if err != nil {
+		return spec, fmt.Errorf("%s: %w", workflowPath, err)
+	}
+	if err := spec.Validate(); err != nil {
+		return spec, fmt.Errorf("%s: %w", workflowPath, err)
+	}
+	ownSkillRoots := resolveSkillRoots(spec.SkillRoots, filepath.Dir(workflowPath))
+	if err := agentflow.PreflightHostPaths(spec, ownSkillRoots); err != nil {
+		return spec, err
+	}
+	spec.SkillRoots = dedupeStrings(append(defaultSkillRoots(filepath.Dir(workflowPath)), ownSkillRoots...))
+	createWritableMounts(spec)
+	return spec, nil
+}
+
+// workflowEngine is an engine on a state directory, with the stores it
+// runs on and the run's trace and call ledger.
+type workflowEngine struct {
+	engine   *agentflow.Engine
+	kernel   *kernel.Kernel
+	store    *artifact.Store
+	traceLog *runlog.Log
+	callLog  *runlog.Log
+	backend  agentflow.JSONCompleter
+}
+
+// openWorkflowEngine opens the stores of stateDir, whose lock the caller
+// holds, and the engine on them that runs spec with backend. The caller
+// sets the budget, compaction and run record.
+func openWorkflowEngine(stateDir string, spec agentflow.WorkflowSpec, backend agentflow.JSONCompleter, trace bool) (*workflowEngine, error) {
+	k, err := kernel.New(filepath.Join(stateDir, "kernel"))
+	if err != nil {
+		return nil, err
 	}
 	store, err := artifact.New(filepath.Join(stateDir, "artifacts"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	leaseManager, err := lease.New(filepath.Join(stateDir, "leases"), k)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// The same mailbox bus aos-tui uses, so agents can send, publish and
 	// subscribe in batch runs too.
 	bus, err := ipc.New(filepath.Join(stateDir, "bus"), k)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	engine := agentflow.Engine{
+	engine := &agentflow.Engine{
 		Kernel:    k,
 		Artifacts: store,
 		Leases:    leaseManager,
@@ -326,24 +370,21 @@ func runWorkflow(ctx context.Context, backend agentflow.JSONCompleter, compactio
 			Completer: backend,
 			Skills:    skills.NewRegistry(spec.SkillRoots),
 		},
-		Compaction:   compaction,
 		BackendRetry: backendRetry,
-		Budget:       budget,
-		RunRecord:    runRecord,
 	}
 	// An injected fault (Ch 16 G9), refused unless the workflow allows it.
 	if engine.Fault, err = agentflow.ParseFault(os.Getenv(agentflow.FaultEnv)); err != nil {
-		return err
+		return nil, err
 	}
 	// The trace and the model-call ledger go to disk as the run happens, so
 	// a killed run can still be inspected (aos inspect).
 	traceLog, err := runlog.Open(runlog.Path(stateDir, runlog.TraceFile))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	callLog, err := runlog.Open(runlog.Path(stateDir, runlog.CallsFile))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if recorder, ok := backend.(interface{ SetCallLog(*runlog.Log) }); ok {
 		recorder.SetCallLog(callLog)
@@ -353,19 +394,20 @@ func runWorkflow(ctx context.Context, backend agentflow.JSONCompleter, compactio
 		stdoutTrace = agentflow.NewStdoutTracer()
 	}
 	engine.Trace = agentflow.Tracers(agentflow.TraceToLog(traceLog), stdoutTrace)
+	return &workflowEngine{engine: engine, kernel: k, store: store, traceLog: traceLog, callLog: callLog, backend: backend}, nil
+}
 
-	summary, runErr := engine.Run(ctx, spec, agentflow.RunRequest{
-		Goal:       goal,
-		InputPaths: inputs,
-		OutputPath: outputPath,
-	})
+// report writes the run's HTML report when asked, prints its result and
+// returns what aos run exits with: runErr, a workflowFailed for a root
+// that exited non-zero, or nil. extra goes into the printed result.
+func (w *workflowEngine) report(spec agentflow.WorkflowSpec, summary agentflow.RunSummary, runErr error, outputPath, reportPath, stateDir string, extra map[string]any) error {
 	if runErr != nil && summary.RootPID == "" {
 		// Nothing ran: the spec was invalid or the root could not start.
 		return runErr
 	}
 
 	if reportPath != "" {
-		report, err := agentflow.CollectRunReport(k, store, "AOS Workflow Run", summary)
+		report, err := agentflow.CollectRunReport(w.kernel, w.store, "AOS Workflow Run", summary)
 		if err != nil {
 			return errors.Join(runErr, err)
 		}
@@ -397,9 +439,10 @@ func runWorkflow(ctx context.Context, backend agentflow.JSONCompleter, compactio
 		"report_path":   reportPath,
 		"agent_run_cnt": countAgentRuns(summary.AgentRuns),
 		"exit_status":   summary.ExitStatus,
-		"trace_path":    traceLog.Path(),
-		"calls_path":    callLog.Path(),
+		"trace_path":    w.traceLog.Path(),
+		"calls_path":    w.callLog.Path(),
 	}
+	maps.Copy(result, extra)
 	if runErr != nil {
 		result["error"] = runErr.Error()
 	}
@@ -407,7 +450,7 @@ func runWorkflow(ctx context.Context, backend agentflow.JSONCompleter, compactio
 		result["verification"] = summary.Verification
 		result["verification_id"] = summary.VerificationID
 	}
-	if metered, ok := backend.(interface{ Usage() inference.TokenUsage }); ok {
+	if metered, ok := w.backend.(interface{ Usage() inference.TokenUsage }); ok {
 		result["usage"] = metered.Usage()
 	}
 	bytes, err := json.MarshalIndent(result, "", "  ")
@@ -524,6 +567,7 @@ func printUsage() {
 	fmt.Println("  aos run --workflow workflow.json --input A --output B --report run.html \"complete the task\"")
 	fmt.Println("  aos inspect [--json] [--tail N] <state-dir>")
 	fmt.Println("  aos reap <state-dir>   exit processes left running by a run that is gone, so they can be recovered")
+	fmt.Println("  aos recover --workflow workflow.json [--report run.html] <state-dir>   continue a reaped run from its entry agent's checkpoint")
 	fmt.Println("  aos replay [--json] [--keep DIR] <state-dir>   re-run a recorded single-agent run against its record and report the first divergence")
 	fmt.Println("  aos probe-memory --workflow W --probes P [--samples N] [--out F] <state-dir>   ask agents what they remember, on a copy")
 }

@@ -293,11 +293,19 @@ func (r *Round) buildFromRecords(rec *Records) error {
 	}
 	states := map[string][]state{}
 	latest := time.Time{}
+	// run.recovered: aos recover put a new root in place of a reaped one.
+	type recovery struct {
+		id, root, predecessor string
+		at                    time.Time
+	}
+	var recoveries []recovery
 	for _, event := range rec.Events {
 		if event.Timestamp.After(latest) {
 			latest = event.Timestamp
 		}
 		switch event.Type {
+		case "run.recovered":
+			recoveries = append(recoveries, recovery{event.ID, event.ProcessID, event.Data["predecessor"], event.Timestamp})
 		case "process.spawned":
 			var spawned struct {
 				PID       string            `json:"pid"`
@@ -330,11 +338,26 @@ func (r *Round) buildFromRecords(rec *Records) error {
 			latest = c.Time
 		}
 	}
+	// A recovered run's roots are one chain: each new root goes under the
+	// one it replaced, and the round ends with the last.
+	last := ""
+	for _, rc := range recoveries {
+		if p, ok := r.Processes[rc.root]; ok && rc.predecessor != "" {
+			p.Parent = rc.predecessor
+			last = rc.root
+		}
+		r.Notes = append(r.Notes, fmt.Sprintf("continued by aos recover (%s): root %s after %s at %s; the run did nothing between its runner's death and then", rc.id, rc.root, rc.predecessor, rc.at.Format(time.RFC3339)))
+	}
 	r.pickRoot()
 	root := r.Processes[r.Root]
 	r.Start = root.Start
 	r.End = root.End
-	if !root.Exited {
+	ending := root
+	if last != "" {
+		ending = r.Processes[last]
+		r.End = ending.End
+	}
+	if !ending.Exited {
 		r.End = latest
 		r.Notes = append(r.Notes, "the root process has no exit record: the round ends at its last record")
 	}

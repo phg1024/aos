@@ -111,16 +111,21 @@ func idNumber(id string) int {
 // Reap exits every process in dir that has no exit record, provided no run
 // holds dir: each gets a retryable runtime-origin exit naming its latest
 // checkpoint, so Recover can pick it up. It returns the PIDs it exited,
-// children before parents.
+// children before parents. Reap is no runner: the lock file goes on naming
+// the run that held dir last, which aos recover records.
 func Reap(dir string) ([]string, error) {
 	if !filelock.Supported {
 		return nil, ErrLockUnsupported
 	}
+	note, noteErr := os.ReadFile(LockPath(dir))
 	release, err := Lock(dir)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
+	if noteErr == nil {
+		defer os.WriteFile(LockPath(dir), note, 0o644)
+	}
 	kernelDir := filepath.Join(dir, "kernel")
 	if _, err := os.Stat(filepath.Join(kernelDir, "processes.json")); err != nil {
 		return nil, fmt.Errorf("%s is not an aos state directory: %w", dir, err)

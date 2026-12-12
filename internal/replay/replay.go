@@ -291,6 +291,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	}
 	report.Workflow = runSpec.Spec.Name
 	for _, event := range rec.events {
+		if event.Type == agentflow.RunRecoveredEvent {
+			return report, fmt.Errorf("%w: it was continued by aos recover (%s: root %s after %s), so more than one runner recorded it; replay handles runs one runner recorded", ErrNotReplayable, event.ID, event.ProcessID, event.Data["predecessor"])
+		}
 		if event.Type == agentflow.RestartEvent {
 			return report, fmt.Errorf("%w: it restarted an agent (%s of %s as %s at %s), and a restarted run has more than one agent process; replay handles single-agent runs", ErrNotReplayable, event.Type, event.Data["predecessor"], event.ProcessID, event.ID)
 		}

@@ -43,7 +43,10 @@ type Report struct {
 	Mail []Mailbox `json:"mail,omitempty"`
 	// DeadLetters is the mail no model is known to have read when its
 	// recipient's chain ended.
-	DeadLetters  []DeadLetter            `json:"dead_letters,omitempty"`
+	DeadLetters []DeadLetter `json:"dead_letters,omitempty"`
+	// Recoveries are the times aos recover continued the run after its
+	// runner died (run.recovered), oldest first.
+	Recoveries   []Recovery              `json:"recoveries,omitempty"`
 	Verification *agentflow.Verdict      `json:"verification,omitempty"`
 	VerdictID    string                  `json:"verification_id,omitempty"`
 	Usage        []Usage                 `json:"usage"`
@@ -94,6 +97,19 @@ func DeadLetterBody(stateDir, id string) (ipc.Message, error) {
 		return ipc.Message{}, err
 	}
 	return bus.DeadLetterBody(id)
+}
+
+// Recovery is one run.recovered event: the root that took over from a
+// reaped one, the run.started it continued, the entry agent recovered from
+// its checkpoint, and the runner (its OS pid) that held the directory last.
+type Recovery struct {
+	Event          string `json:"event"`
+	Root           string `json:"root"`
+	Predecessor    string `json:"predecessor"`
+	RunStarted     string `json:"run_started"`
+	Entry          string `json:"entry_pid"`
+	Checkpoint     string `json:"entry_checkpoint"`
+	PreviousRunner string `json:"previous_runner_pid,omitempty"`
 }
 
 // DeadLetter is one ipc.dead_letter event.
@@ -232,6 +248,10 @@ func Load(stateDir string, tail int) (Report, error) {
 		for _, event := range events {
 			if event.Type == ipc.DeadLetterEvent {
 				report.DeadLetters = append(report.DeadLetters, DeadLetter{ID: event.Data["id"], From: event.Data["from"], To: event.Data["to"], Reason: event.Data["reason"], Detail: event.Data["detail"]})
+			}
+			if event.Type == agentflow.RunRecoveredEvent {
+				report.Recoveries = append(report.Recoveries, Recovery{Event: event.ID, Root: event.ProcessID, Predecessor: event.Data["predecessor"], RunStarted: event.Data["run_started"],
+					Entry: event.Data["entry_pid"], Checkpoint: event.Data["entry_checkpoint"], PreviousRunner: event.Data["previous_runner_pid"]})
 			}
 		}
 	}
@@ -409,8 +429,15 @@ func (r Report) WriteText(w io.Writer) {
 		if r.RunActive {
 			fmt.Fprintln(w, "a run holds this state directory; these may still be running")
 		} else {
-			fmt.Fprintf(w, "no run holds this state directory: %d orphaned (run aos reap to close them so they can be recovered)\n", len(r.NotExited))
+			fmt.Fprintf(w, "no run holds this state directory: %d orphaned (run aos reap to close them so they can be recovered, then aos recover to continue the run)\n", len(r.NotExited))
 		}
+	}
+	for _, recovery := range r.Recoveries {
+		runner := ""
+		if recovery.PreviousRunner != "" {
+			runner = ", whose runner (pid " + recovery.PreviousRunner + ") was gone"
+		}
+		fmt.Fprintf(w, "\ncontinued by aos recover (%s): root %s after %s%s; entry agent %s from checkpoint %s\n", recovery.Event, recovery.Root, recovery.Predecessor, runner, recovery.Entry, recovery.Checkpoint)
 	}
 	if len(r.CutOff) > 0 {
 		fmt.Fprintf(w, "\ntool calls started and not finished (%d); each may have taken effect:\n", len(r.CutOff))

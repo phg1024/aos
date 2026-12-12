@@ -55,12 +55,16 @@ func TestNetworkAndUnconfinedRunDenialsAreLogged(t *testing.T) {
 	}
 }
 
-// A successor holds what its process held: Recover keeps the GPU grant, as it keeps the network.
+// A successor holds what its process held: Recover keeps the GPU grant, as it
+// keeps the network, and what the process may grant: a recovered delegator
+// still delegates (found by aos recover's fan-out test, where a recovered
+// supervisor could not grant its worker the tree).
 func TestRecoverKeepsAllowGPU(t *testing.T) {
 	root := t.TempDir()
 	k, _ := kernel.New(filepath.Join(root, "kernel"))
 	store, _ := artifact.New(filepath.Join(root, "artifacts"))
-	process, err := k.Spawn(kernel.ProcessSpec{Role: "worker", CapabilitySet: capability.Set{Tools: []string{"run"}, AllowGPU: []string{"GPU-a"}}})
+	delegable := capability.Set{Tools: []string{"write_file"}, WritePaths: []string{"/tree/a"}}
+	process, err := k.Spawn(kernel.ProcessSpec{Role: "worker", CapabilitySet: capability.Set{Tools: []string{"run"}, AllowGPU: []string{"GPU-a"}}, Delegable: delegable})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +83,8 @@ func TestRecoverKeepsAllowGPU(t *testing.T) {
 		t.Fatal(err)
 	}
 	successor, err := k.Get(result.PID)
-	if err != nil || successor.PID == process.PID || !slices.Equal(successor.CapabilitySet.AllowGPU, []string{"GPU-a"}) {
+	if err != nil || successor.PID == process.PID || !slices.Equal(successor.CapabilitySet.AllowGPU, []string{"GPU-a"}) ||
+		!slices.Equal(successor.Delegable.WritePaths, delegable.WritePaths) || !slices.Equal(successor.Delegable.Tools, delegable.Tools) {
 		t.Fatalf("the successor = %+v, %v", successor, err)
 	}
 }

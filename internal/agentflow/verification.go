@@ -344,7 +344,8 @@ type exitedRun struct {
 }
 
 // descendantExits lists every exited process under root with the sequence
-// number of its exit event.
+// number of its exit event. A root that aos recover put in place of a dead
+// one (resumed_from) heads the same run: what ran under the dead one counts.
 func (e *Engine) descendantExits(rootPID string) ([]exitedRun, error) {
 	processes, err := e.Kernel.Processes()
 	if err != nil {
@@ -371,6 +372,14 @@ func (e *Engine) descendantExits(rootPID string) ([]exitedRun, error) {
 	}
 	var runs []exitedRun
 	queue := []string{rootPID}
+	byPID := map[string]kernel.Process{}
+	for _, process := range processes {
+		byPID[process.PID] = process
+	}
+	for current, hops := byPID[rootPID].Metadata["resumed_from"], 0; current != "" && hops < 64; hops++ {
+		queue = append(queue, current)
+		current = byPID[current].Metadata["resumed_from"]
+	}
 	for len(queue) > 0 {
 		parent := queue[0]
 		queue = queue[1:]

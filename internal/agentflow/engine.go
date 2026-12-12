@@ -445,42 +445,7 @@ func formatTraceDetail(detail string) string {
 }
 
 func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (RunSummary, error) {
-	if e.NoSpecContract {
-		if err := spec.ValidateWithoutContract(); err != nil {
-			return RunSummary{}, err
-		}
-	} else {
-		validate := spec.Validate
-		if e.SpecContractV1 {
-			validate = spec.ValidateContractV1
-		}
-		if err := validate(); err != nil {
-			return RunSummary{}, err
-		}
-		if !e.SpecContractV1 {
-			// What the run request derives is known only now.
-			if err := spec.checkTrustedAt(req); err != nil {
-				return RunSummary{}, err
-			}
-		}
-		// Budgets come from the run, not the spec, so this is checked here,
-		// before anything is spawned, and not in Validate.
-		if err := spec.CheckCycleBudget(e.Budget, "give the run a token budget (aos run --token-budget N) or a strict time budget (--time-budget D --strict-time-budget), or the entry agent a budget of its own"); err != nil {
-			return RunSummary{}, err
-		}
-	}
-	policy, err := spec.VerificationPolicy()
-	if err != nil {
-		return RunSummary{}, err
-	}
-	e.faults = nil
-	if e.Fault != nil {
-		if !spec.AllowFaults {
-			return RunSummary{}, fmt.Errorf("%w: %s is set (%s) and workflow %s does not allow faults (allow_faults)", ErrFaultSpec, FaultEnv, e.Fault, spec.Name)
-		}
-		e.faults = &faultState{fault: *e.Fault, target: faultTarget(spec)}
-	}
-	unconfinable, err := e.checkRunConfinement(ctx, spec, req)
+	policy, unconfinable, err := e.prepare(ctx, spec, req)
 	if err != nil {
 		return RunSummary{}, err
 	}
@@ -532,16 +497,23 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 	if spec.Workers != nil || spec.Integration != nil {
 		e.workers = &workerState{attempts: map[string]int{}}
 	}
+	run, err := e.runAgent(ctx, spec, req, spec.EntryAgent, root.PID, nil, nil, nil)
+	return e.finish(ctx, spec, req, policy, root.PID, run, err)
+}
+
+// finish ends a run whose entry agent has returned, with run and err: it
+// closes an entry agent left waiting, judges the work under the policy,
+// writes the workflow summary and exits the root.
+func (e *Engine) finish(ctx context.Context, spec WorkflowSpec, req RunRequest, policy workflow.VerificationPolicy, rootPID string, run AgentRun, err error) (RunSummary, error) {
 	summary := RunSummary{
 		Workflow:   spec.Name,
-		RootPID:    root.PID,
+		RootPID:    rootPID,
 		OutputPath: req.OutputPath,
 	}
-	run, err := e.runAgent(ctx, spec, req, spec.EntryAgent, root.PID, nil, nil, nil)
 	if err != nil {
 		// Return what exists so callers can still report on the failed run.
 		summary.ExitStatus = e.engineOrigin(kernel.ExitStatus{Code: 1, Reason: err.Error(), Retryable: false})
-		_, _ = e.exitProcess(root.PID, summary.ExitStatus)
+		_, _ = e.exitProcess(rootPID, summary.ExitStatus)
 		return summary, err
 	}
 	if run.Status == runtime.DelegateWaiting {
@@ -555,7 +527,7 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 	summary.AgentRuns = append(summary.AgentRuns, run)
 	summary.ExitStatus = rootExitStatus(run)
 	if policy != workflow.VerificationNone {
-		verdict, err := e.judge(ctx, spec, req, policy, root.PID, run.PID)
+		verdict, err := e.judge(ctx, spec, req, policy, rootPID, run.PID)
 		if err != nil {
 			return RunSummary{}, err
 		}
@@ -563,7 +535,7 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 		if verifierRun, ok := findRun(run, verdict.VerifierPID); ok && verifierRun.CheckpointID != "" {
 			verifierCheckpoint = []string{verifierRun.CheckpointID}
 		}
-		record, err := e.Artifacts.CreateJSON("verification", root.PID, verdict, verifierCheckpoint, map[string]string{
+		record, err := e.Artifacts.CreateJSON("verification", rootPID, verdict, verifierCheckpoint, map[string]string{
 			"policy":       string(policy),
 			"verifier":     verdict.Verifier,
 			"verifier_pid": verdict.VerifierPID,
@@ -583,20 +555,67 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 	if summary.VerificationID != "" {
 		summaryParents = append(summaryParents, summary.VerificationID)
 	}
-	allRuns, err := e.Artifacts.CreateJSON("workflow_summary", root.PID, summary, summaryParents, map[string]string{
+	allRuns, err := e.Artifacts.CreateJSON("workflow_summary", rootPID, summary, summaryParents, map[string]string{
 		"workflow": spec.Name,
 	})
 	if err != nil {
 		return RunSummary{}, err
 	}
 	summary.ResultID = allRuns.ID
-	if _, err := e.exitProcess(root.PID, summary.ExitStatus); err != nil {
+	if _, err := e.exitProcess(rootPID, summary.ExitStatus); err != nil {
 		return RunSummary{}, err
 	}
 	if e.Bus != nil && !e.NoSenderOutcomes {
 		_ = e.Bus.Sweep()
 	}
 	return summary, nil
+}
+
+// prepare checks spec and req as a run starts, before anything is
+// spawned: the spec contract, the budget a cycle needs, the verification
+// policy, the fault armed and the confinement of run. It returns the
+// policy, and the lines that say which agents cannot run confined.
+func (e *Engine) prepare(ctx context.Context, spec WorkflowSpec, req RunRequest) (workflow.VerificationPolicy, []string, error) {
+	if e.NoSpecContract {
+		if err := spec.ValidateWithoutContract(); err != nil {
+			return "", nil, err
+		}
+	} else {
+		validate := spec.Validate
+		if e.SpecContractV1 {
+			validate = spec.ValidateContractV1
+		}
+		if err := validate(); err != nil {
+			return "", nil, err
+		}
+		if !e.SpecContractV1 {
+			// What the run request derives is known only now.
+			if err := spec.checkTrustedAt(req); err != nil {
+				return "", nil, err
+			}
+		}
+		// Budgets come from the run, not the spec, so this is checked here,
+		// before anything is spawned, and not in Validate.
+		if err := spec.CheckCycleBudget(e.Budget, "give the run a token budget (aos run --token-budget N) or a strict time budget (--time-budget D --strict-time-budget), or the entry agent a budget of its own"); err != nil {
+			return "", nil, err
+		}
+	}
+	policy, err := spec.VerificationPolicy()
+	if err != nil {
+		return "", nil, err
+	}
+	e.faults = nil
+	if e.Fault != nil {
+		if !spec.AllowFaults {
+			return "", nil, fmt.Errorf("%w: %s is set (%s) and workflow %s does not allow faults (allow_faults)", ErrFaultSpec, FaultEnv, e.Fault, spec.Name)
+		}
+		e.faults = &faultState{fault: *e.Fault, target: faultTarget(spec)}
+	}
+	unconfinable, err := e.checkRunConfinement(ctx, spec, req)
+	if err != nil {
+		return "", nil, err
+	}
+	return policy, unconfinable, nil
 }
 
 // runAgent spawns and runs one agent. grantor is the delegating parent's
