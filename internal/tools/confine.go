@@ -222,16 +222,45 @@ func gpuLeaseMissing(req Request, timeout time.Duration) string {
 	return ""
 }
 
+// CheckRun says whether a run by req's process could start here, without
+// running one: nil if it could be confined (or the process has unconfined_run),
+// else ErrRunUnconfined wrapping why, as the run itself would be refused. The
+// sandbox's checks are made with the command built and never started; no
+// scratch directory is made.
+func (r *Runtime) CheckRun(ctx context.Context, req Request) error {
+	if req.CapabilitySet.UnconfinedRun {
+		return nil
+	}
+	policy, err := r.policyFor(req, filepath.Join(os.TempDir(), "aos-run-check"))
+	if err == nil {
+		confine := r.Confine
+		if confine == nil {
+			confine = sandbox.Command
+		}
+		_, err = confine(ctx, policy, mountRoot(req.Mounts), "true")
+	}
+	if errors.Is(err, sandbox.ErrUnavailable) {
+		return fmt.Errorf("%w: %v", ErrRunUnconfined, err)
+	}
+	return err
+}
+
 // runPolicy is what a confined run of req's process may touch: its read
 // and write scopes within its mounts, its own scratch directory, network
 // only with allow_network, the GPU only with allow_gpu, and never the
 // protected paths.
 func (r *Runtime) runPolicy(req Request) (sandbox.Policy, error) {
-	read, write, readOnly := capability.RunScopes(req.CapabilitySet, req.Mounts)
 	temp, err := r.scratchDir(req.PID)
 	if err != nil {
 		return sandbox.Policy{}, err
 	}
+	return r.policyFor(req, temp)
+}
+
+// policyFor is runPolicy with temp as the scratch directory.
+func (r *Runtime) policyFor(req Request, temp string) (sandbox.Policy, error) {
+	read, write, readOnly := capability.RunScopes(req.CapabilitySet, req.Mounts)
+	var err error
 	var devices []string
 	if len(req.CapabilitySet.AllowGPU) > 0 {
 		resolve := r.ResolveGPUs

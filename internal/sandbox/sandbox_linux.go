@@ -19,8 +19,10 @@ import (
 // binary re-executes itself with helperArg, restricts itself, then execs
 // the shell, which inherits the restriction.
 //
-// Landlock cannot deny a subtree inside a granted one, so a policy whose
-// read-only or hidden root lies inside a read or write root is refused. Before
+// Landlock cannot deny a subtree inside a granted one. A read-only root inside
+// a granted root is kept read-only by narrowing that grant to the root's
+// siblings (narrowReadOnly); a hidden root inside one, and a read-only root
+// that is itself a write root, are refused. Before
 // ABI 4 it cannot confine network, so a policy without network is refused there.
 // It does not stop a connection to a Unix socket by path, nor UDP: the helper
 // also installs a seccomp filter, described in filter.go. A filter it cannot
@@ -49,23 +51,6 @@ const (
 	sysCloseRange            = 436
 	closeRangeCloexec        = 1 << 2
 	oPath                    = 0x200000 // O_PATH, missing from syscall on some arches
-
-	accessExecute    = 1 << 0
-	accessWriteFile  = 1 << 1
-	accessReadFile   = 1 << 2
-	accessReadDir    = 1 << 3
-	accessRemoveDir  = 1 << 4
-	accessRemoveFile = 1 << 5
-	accessMakeChar   = 1 << 6
-	accessMakeDir    = 1 << 7
-	accessMakeReg    = 1 << 8
-	accessMakeSock   = 1 << 9
-	accessMakeFifo   = 1 << 10
-	accessMakeBlock  = 1 << 11
-	accessMakeSym    = 1 << 12
-	accessRefer      = 1 << 13
-	accessTruncate   = 1 << 14
-	accessIoctlDev   = 1 << 15
 
 	accessNetBindTCP    = 1 << 0
 	accessNetConnectTCP = 1 << 1
@@ -193,22 +178,26 @@ func checkABI(version int, p Policy) error {
 		return fmt.Errorf("%w: no scratch directory", ErrUnavailable)
 	}
 	granted := append(append(append([]string{}, p.Read...), p.Write...), systemReadPaths...)
-	granted = append(granted, ToolchainReadPaths()...)
-	for _, denied := range append(append([]string{}, p.ReadOnly...), p.Hidden...) {
+	toolchain := ToolchainReadPaths()
+	granted = append(granted, toolchain...)
+	for _, denied := range p.Hidden {
 		for _, root := range granted {
 			if within(root, denied) && root != denied {
-				return fmt.Errorf("%w: %s lies inside granted %s, which Landlock cannot carve out", ErrUnavailable, denied, root)
+				return fmt.Errorf("%w: hidden %s lies inside granted %s, which Landlock cannot carve out", ErrUnavailable, denied, root)
 			}
 		}
 	}
 	for _, readOnly := range p.ReadOnly {
-		for _, root := range p.Write {
-			if within(root, readOnly) {
-				return fmt.Errorf("%w: read-only %s lies inside writable %s", ErrUnavailable, readOnly, root)
+		for _, root := range append([]string{p.Temp}, p.Write...) {
+			if root == readOnly {
+				return fmt.Errorf("%w: read-only %s is also writable", ErrUnavailable, readOnly)
 			}
 		}
 	}
-	return nil
+	// The narrowing restrict will do, done now, so a directory it cannot list
+	// refuses here and not in the helper.
+	_, err := narrowReadOnly(landlockRules(p, systemReadPaths, toolchain, devices), p.ReadOnly, os.ReadDir)
+	return err
 }
 
 // confineAndExec runs in the helper: restrict this thread, then exec the
@@ -285,7 +274,10 @@ func restrict(p Policy) error {
 	if version >= 5 {
 		handled |= accessIoctlDev
 	}
-	readRights := uint64(accessExecute | accessReadFile | accessReadDir)
+	rules, err := narrowReadOnly(landlockRules(p, systemReadPaths, ToolchainReadPaths(), devices), p.ReadOnly, os.ReadDir)
+	if err != nil {
+		return err
+	}
 	attr := make([]byte, 24)
 	binary.LittleEndian.PutUint64(attr[0:], handled)
 	size := 8
@@ -304,8 +296,13 @@ func restrict(p Policy) error {
 		return fmt.Errorf("landlock_create_ruleset: %w", errno)
 	}
 	defer syscall.Close(int(fd))
-	add := func(path string, rights uint64) error {
-		file, err := syscall.Open(path, oPath|syscall.O_CLOEXEC, 0)
+	add := func(r rule) error {
+		path, rights := r.Path, r.Rights
+		flags := oPath | syscall.O_CLOEXEC
+		if r.NoFollow {
+			flags |= syscall.O_NOFOLLOW
+		}
+		file, err := syscall.Open(path, flags, 0)
 		if err != nil {
 			return nil // a missing path grants nothing
 		}
@@ -322,34 +319,15 @@ func restrict(p Policy) error {
 		}
 		return nil
 	}
-	for _, path := range append(append(append([]string{}, systemReadPaths...), ToolchainReadPaths()...), p.Read...) {
-		if err := add(path, readRights); err != nil {
-			return err
-		}
-	}
-	for _, path := range append(append([]string{}, devices...), p.Devices...) {
-		if err := add(path, readRights|accessWriteFile|accessTruncate|accessIoctlDev); err != nil {
-			return err
-		}
-	}
-	if len(p.Devices) > 0 {
-		// CUDA names its threads through /proc/self/task/<tid>/comm and will not start
-		// if it cannot. Landlock grants by path, and a new thread's path is not known
-		// here, so this is all of /proc. What the user's file permissions allow there
-		// comes with it: oom_score_adj and coredump_filter of this user's processes
-		// were writable when measured. A process's mem and environ stayed refused.
-		if err := add("/proc", readRights|accessWriteFile|accessTruncate); err != nil {
-			return err
-		}
-	}
-	if p.SharedMemory {
-		// sem_open and shm_open create, map and unlink files here.
-		if err := add(SharedMemoryDir, handled); err != nil {
-			return err
-		}
-	}
-	for _, path := range append([]string{p.Temp}, p.Write...) {
-		if err := add(path, handled); err != nil {
+	// landlockRules: the device grant's write on /proc is there because CUDA names
+	// its threads through /proc/self/task/<tid>/comm and will not start if it
+	// cannot. Landlock grants by path, and a new thread's path is not known here,
+	// so this is all of /proc. What the user's file permissions allow there comes
+	// with it: oom_score_adj and coredump_filter of this user's processes were
+	// writable when measured. A process's mem and environ stayed refused.
+	// SharedMemory: sem_open and shm_open create, map and unlink files in /dev/shm.
+	for _, r := range rules {
+		if err := add(r); err != nil {
 			return err
 		}
 	}

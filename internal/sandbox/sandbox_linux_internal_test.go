@@ -29,3 +29,29 @@ func TestOlderKernelsAndTheScopes(t *testing.T) {
 		t.Errorf("ABI 6 warning: %q", warning)
 	}
 }
+
+// eval5 S5: a read-only mount under /opt, which every command may read, was
+// refused as a carve-out Landlock cannot make, so no run could start. It needs
+// none. A hidden root inside a granted one, and a read-only root that is also
+// writable, are still refused.
+func TestCheckABIOnMountsInsideGrants(t *testing.T) {
+	scratch := t.TempDir()
+	mount := Policy{Read: []string{"/opt/review"}, ReadOnly: []string{"/opt/review"}, Temp: scratch}
+	if err := checkABI(6, mount); err != nil {
+		t.Errorf("a read-only mount under /opt: %v", err)
+	}
+	ws := t.TempDir()
+	inside := Policy{Read: []string{ws}, Write: []string{ws}, ReadOnly: []string{ws + "/ro"}, Temp: scratch}
+	if err := checkABI(6, inside); err != nil {
+		t.Errorf("a read-only mount inside a write root: %v", err)
+	}
+	for name, p := range map[string]Policy{
+		"hidden inside a grant":    {Read: []string{ws}, Hidden: []string{ws + "/state"}, Temp: scratch},
+		"read-only and writable":   {Write: []string{ws}, ReadOnly: []string{ws}, Temp: scratch},
+		"read-only as the scratch": {ReadOnly: []string{scratch}, Temp: scratch},
+	} {
+		if err := checkABI(6, p); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s: %v, want ErrUnavailable", name, err)
+		}
+	}
+}

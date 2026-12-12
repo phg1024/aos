@@ -364,3 +364,46 @@ func TestSocketFilterHelper(t *testing.T) {
 		}
 	}
 }
+
+// A read-only mount inside a write root, kept read-only by narrowing the write
+// grant: the mount reads and refuses writes, its siblings take writes, and the
+// workspace's own directory, on the way down, refuses a new file.
+func TestAReadOnlyMountInsideAWriteRoot(t *testing.T) {
+	if err := sandbox.Available(); err != nil {
+		t.Skip(err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, scratch := filepath.Join(root, "ws"), filepath.Join(root, "scratch")
+	mount, sibling := filepath.Join(ws, "review"), filepath.Join(ws, "work")
+	for _, dir := range []string{mount, sibling, scratch} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(mount, "tool"), []byte("tool\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	policy := sandbox.Policy{Read: []string{ws}, Write: []string{ws}, ReadOnly: []string{mount}, Temp: scratch}
+	run := func(command string) (string, error) {
+		cmd, err := sandbox.Command(context.Background(), policy, sibling, command)
+		if err != nil {
+			t.Fatalf("check refused the policy: %v", err)
+		}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	if out, err := run("cat " + filepath.Join(mount, "tool") + " && echo ok > " + filepath.Join(sibling, "out") + " && cat " + filepath.Join(sibling, "out")); err != nil || !strings.Contains(out, "tool") || !strings.Contains(out, "ok") {
+		t.Fatalf("what it is granted: %q %v", out, err)
+	}
+	for _, command := range []string{"echo x > " + filepath.Join(mount, "planted"), "echo x >> " + filepath.Join(mount, "tool"), "echo x > " + filepath.Join(ws, "new")} {
+		if out, err := run(command); err == nil {
+			t.Errorf("%q was allowed: %q", command, out)
+		}
+	}
+	if raw, _ := os.ReadFile(filepath.Join(mount, "tool")); string(raw) != "tool\n" {
+		t.Errorf("the mount's file changed: %q", raw)
+	}
+}

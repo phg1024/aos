@@ -477,6 +477,10 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 		}
 		e.faults = &faultState{fault: *e.Fault, target: faultTarget(spec)}
 	}
+	unconfinable, err := e.checkRunConfinement(ctx, spec, req)
+	if err != nil {
+		return RunSummary{}, err
+	}
 	// Artifacts may only name processes the kernel knows.
 	k := e.Kernel
 	e.Artifacts.BindProducers(func(pid string) error {
@@ -505,6 +509,9 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 		return RunSummary{}, err
 	}
 	ctx = runtime.WithRunID(ctx, started.ID)
+	for _, line := range unconfinable {
+		e.emitTrace("", root.PID, RunUnconfinableTrace, line)
+	}
 	// The run's own account heads the chain every agent's account joins.
 	runAccount := runtime.NewAccount("run", e.Budget, runtime.Usage{}, runtime.AccountFrom(ctx))
 	runAccount.SetClock(e.Clock)
@@ -648,6 +655,7 @@ func (e *Engine) spawnAgent(spec WorkflowSpec, req RunRequest, agentID, parentPI
 	}
 	startEvent := process.LastEventID
 	e.emitKernelTrace(agent.ID, process.PID, "start", req.Goal, startEvent)
+	e.traceSpawnConfinement(agent.ID, process.Mounts, process.CapabilitySet, process.PID)
 	e.faults.spawn(agent.ID, process.PID)
 	attached, err := e.grantHandles(process.PID, grantor, handles)
 	if err != nil {
