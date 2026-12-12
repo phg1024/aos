@@ -82,6 +82,12 @@ All are Ray jobs submitted with `node/submit.sh <name> <mode>`, after `node/sync
    `campaign/inject.py` in its fault round instead of the campaign's injector: it kills a training trainrun
    that has a checkpoint, either at the campaign's trigger or once the run has run half its own timeout,
    clamped to [A, B]. It is for the supplementary arm-B fault round (Book, after ch14-b2).
+   A round whose job was stopped from outside (by hand, or by the disk guard) stays open in the ledger, and the
+   driver will not go on past it. With no driver running, the operator closes it with
+   `campaign/ledger.py close NAME-DIR --round R --attempt K --as void|refused --reason TEXT`: void runs the round
+   again as attempt K+1 and counts toward no stop rule but the campaign's GPU seconds; refused is a failed round.
+   The reason is shown in ledger.md as written. The closed round's directory is kept; the next attempt gets a new
+   one.
 
 ## Sizing (what Eval runs)
 

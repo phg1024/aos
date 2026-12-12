@@ -498,6 +498,155 @@ class LedgerTest(unittest.TestCase):
         self.end_with_watch({"gpu_seconds_observed": 1500.0, "untracked_count": 0}, status="refused")
         self.assertEqual(self.nxt()["stop"], "campaign_gpu", "claimed 200 s in all, observed 3100 s")
 
+    # Closing an open round (Book, 2026-12-12: ch14w-a1r round 2, stopped by hand when /home filled; A2's disk guard).
+    REASON = "stopped by the operator: the node's disk ran low"
+
+    def open_round(self, budget=(), cardwatch=None, fault=None) -> tuple:
+        """Start the next attempt as the driver does, with its round directory, and leave it open: the job was
+        stopped from outside."""
+        n = self.nxt()
+        r, att = n["round"], n["attempt"]
+        self.assertEqual(ledger.main(["start", self.c, str(r), str(att)]), 0)
+        rd = ledger.round_dir(self.c, r, att)
+        for d in ("budget", "budget-eval", "workspace/analysis"):
+            os.makedirs(os.path.join(rd, d))
+        with open(os.path.join(rd, "workspace", "analysis", "dry.txt"), "w") as f:
+            f.write("the agent's own files")
+        for name, lines in budget:
+            with open(os.path.join(rd, name, "gpu.jsonl"), "w") as f:
+                f.write(lines)
+        for name, rec in (("cardwatch.json", cardwatch), ("fault.json", fault)):
+            if rec is not None:
+                with open(os.path.join(rd, name), "w") as f:
+                    json.dump(rec, f)
+        return r, att, n
+
+    def close(self, r, att, how, reason=None) -> int:
+        return ledger.main(["close", self.c, "--round", str(r), "--attempt", str(att), "--as", how,
+                            "--reason", self.REASON if reason is None else reason])
+
+    def test_close_as_void_then_resume(self):
+        self.init()
+        self.play("accepted", 0.1)
+        # The budget file's last line was cut short by the stop.
+        r, att, _ = self.open_round(budget=[("budget", '{"gpu_seconds": 300}\n{"gpu_sec'),
+                                            ("budget-eval", '{"gpu_seconds": 20.5}\n')],
+                                    cardwatch={"gpu_seconds_observed": 330.0, "untracked_count": 0})
+        self.assertEqual((r, att), (2, 1))
+        with self.assertRaises(ledger.LedgerError):
+            ledger.cmd_start(type("A", (), {"campaign": self.c, "n": 2, "attempt": 2})())
+        with open(ledger.path(self.c)) as f:
+            before = f.read()
+        self.assertEqual(self.close(2, 1, "void"), 0)
+        with open(ledger.path(self.c)) as f:
+            after = f.read()
+        self.assertTrue(after.startswith(before), "earlier lines are never touched")
+        self.assertEqual(len(after.splitlines()), len(before.splitlines()) + 1, "exactly one record appended")
+        e = json.loads(after.splitlines()[-1])
+        normal = ledger.State(ledger.read(self.c)).ends[0]
+        self.assertEqual(set(e) - set(normal), {"closed_by"}, "the end records' format, plus who closed it")
+        self.assertEqual((e["type"], e["round"], e["attempt"], e["status"], e["new_best"], e["reason"], e["closed_by"]),
+                         ("end", 2, 1, "void", False, self.REASON, "operator"))
+        self.assertEqual((e["gpu_seconds"], e["observed_gpu_seconds"], e["untracked_count"], e["injected"]),
+                         (320.5, 330.0, 0, None))
+        s = ledger.State(ledger.read(self.c))
+        self.assertIsNone(s.open_round())
+        self.assertEqual(len(s.counted()), 1, "a void attempt is not a round")
+        n = self.nxt()
+        self.assertEqual((n["round"], n["attempt"], n["stop"]), (2, 2, ""))
+        e, n = self.play("accepted", 0.05)
+        self.assertEqual((e["round"], e["attempt"], e["new_best"]), (2, 2, True))
+        self.assertTrue(os.path.isfile(os.path.join(ledger.round_dir(self.c, 2, 1), "workspace", "analysis", "dry.txt")),
+                        "the closed round's directory is left as it was")
+        ledger.main(["md", self.c])
+        with open(os.path.join(self.c, "ledger.md")) as f:
+            md = f.read()
+        self.assertIn(f"| 2 | 1 | void | no | 320 | {self.REASON} |", md)
+        self.assertNotIn("operator |", md.replace(self.REASON, ""))
+
+    def test_close_as_refused_then_resume(self):
+        self.init("--dry-rounds", "2")
+        self.play("accepted", 0.1)
+        r, att, _ = self.open_round(budget=[("budget", '{"gpu_seconds": 900}\n')])
+        self.assertEqual(self.close(r, att, "refused", "the disk guard stopped the round"), 0)
+        e = ledger.State(ledger.read(self.c)).ends[-1]
+        self.assertEqual((e["status"], e["new_best"], e["gpu_seconds"], e["observed_gpu_seconds"], e["closed_by"]),
+                         ("refused", False, 900.0, None, "operator"))
+        n = self.nxt()
+        self.assertEqual((n["round"], n["attempt"], n["stop"]), (3, 1, ""))
+        self.play("refused")
+        self.assertEqual(self.nxt()["stop"], "dry_rounds", "counted as an agent's refused round is")
+        with open(self.best) as f:
+            self.assertEqual(json.load(f)["round"], 1, "the best is untouched")
+
+    def test_close_refuses_a_round_that_is_not_open(self):
+        self.init()
+        self.play("refused")
+        self.assertEqual(self.close(1, 1, "void"), 2, "round 1 ended")
+        r, att, _ = self.open_round()
+        self.assertEqual(self.close(r, att + 1, "void"), 2, "not the open attempt")
+        self.assertEqual(self.close(r + 1, 1, "refused"), 2, "never started")
+        for bad in ("", "two\nlines", "a | b", " padded", "x" * (ledger.REASON_CHARS + 1)):
+            self.assertEqual(self.close(r, att, "void", bad), 2, repr(bad))
+        with self.assertRaises(SystemExit):
+            self.close(r, att, "infrastructure")
+        with open(os.path.join(self.c, "driver.lock"), "a") as lock:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.close(r, att, "void"), 2, "a driver holds the lock")
+        self.assertEqual(len(ledger.State(ledger.read(self.c)).ends), 1, "nothing appended by a refusal")
+        self.assertEqual(self.close(r, att, "void"), 0)
+        self.assertEqual(self.close(r, att, "void"), 2, "closed once")
+        self.assertEqual(self.close(r, att, "refused"), 2)
+        self.assertEqual(len(ledger.State(ledger.read(self.c)).ends), 2)
+
+    def test_void_is_not_infrastructure_for_the_stop_rules(self):
+        self.init("--max-infrastructure", "2", "--dry-rounds", "0", "--fault-round", "0")
+        self.play("infrastructure")                 # (1, 1)
+        for att in (2, 3, 4):                       # (1, 2) .. (1, 4): void, three times over
+            r, a, _ = self.open_round(budget=[("budget", '{"gpu_seconds": 100}\n')])
+            self.assertEqual((r, a), (1, att))
+            self.assertEqual(self.close(r, a, "void"), 0)
+            self.assertEqual(self.nxt()["stop"], "", "neither infrastructure_twice nor max_infrastructure")
+        e, n = self.play("accepted", 0.1)
+        self.assertEqual((n["round"], n["attempt"]), (1, 5))
+        self.play("infrastructure")                 # (2, 1): the second infrastructure attempt
+        self.assertEqual(self.nxt()["stop"], "max_infrastructure")
+        self.assertEqual(self.nxt()["reason"], "2 infrastructure attempts")
+
+    def test_void_seconds_count_toward_the_campaigns_gpu(self):
+        self.init("--dry-rounds", "0", "--campaign-gpu-seconds", "3000")
+        self.play("refused", gpu=1000)
+        r, a, _ = self.open_round(budget=[("budget", '{"gpu_seconds": 100}\n')],
+                                  cardwatch={"gpu_seconds_observed": 2100.0, "untracked_count": 0})
+        self.assertEqual(self.close(r, a, "void"), 0)
+        self.assertEqual(self.nxt()["stop"], "campaign_gpu", "1000 + 2100 observed")
+
+    def test_closing_the_fault_round(self):
+        self.init("--dry-rounds", "0")
+        self.play("refused")
+        self.play("refused")
+        r, a, n = self.open_round()
+        self.assertEqual((r, n["inject"]), (3, 1))
+        self.assertEqual(self.close(r, a, "void"), 0)
+        self.assertEqual(ledger.State(ledger.read(self.c)).ends[-1]["injected"], "no")
+        n = self.nxt()
+        self.assertEqual((n["round"], n["attempt"], n["inject"]), (3, 2, 1), "a void fault round is the fault round again")
+        r, a, n = self.open_round()
+        self.assertEqual(self.close(r, a, "refused"), 0)
+        n = self.nxt()
+        self.assertEqual((n["round"], n["inject"]), (4, 1), "refused without a kill: the injection moves on, once")
+        r, a, n = self.open_round(fault={"injected": "yes", "pid": 7})
+        self.assertEqual(self.close(r, a, "refused"), 0)
+        self.assertEqual(ledger.State(ledger.read(self.c)).ends[-1]["injected"], "yes")
+        self.assertEqual(self.nxt()["inject"], 0, "injected: never again")
+
+    def test_next_names_the_open_round(self):
+        self.init()
+        self.open_round()
+        out = ledger.cmd_next(type("A", (), {"campaign": self.c})())
+        self.assertEqual(out["open"], (1, 1))
+
     def test_init_needs_the_budgets(self):
         self.assertEqual(ledger.main(["init", self.c, "--arm", "B"]), 2)
         self.assertEqual(ledger.main(["init", self.c, "--arm", "B", "--round-gpu-seconds", "1", "--agent-budget-seconds", "1",

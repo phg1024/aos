@@ -6,6 +6,7 @@
     python3 -I -B ledger.py start CAMPAIGN N ATTEMPT
     python3 -I -B ledger.py end CAMPAIGN N ATTEMPT --verdict FILE --scores FILE --best FILE --gpu-seconds S
         [--injected yes|no] [--aos-exit N --round-dir R] [--cardwatch R/cardwatch.json]
+    python3 -I -B ledger.py close CAMPAIGN --round R --attempt K --as void|refused --reason TEXT
     python3 -I -B ledger.py md CAMPAIGN
 
 CAMPAIGN/ledger.jsonl holds no quality number: rounds, accepted or refused, new best or not, the reason in
@@ -20,6 +21,23 @@ gate's numbers stay in the gate's scores file and in --best, the hidden record o
   its pass binds the candidate (decision 4). A round whose aos run did not pass is refused, whatever the gate
   found, with why in words (below). The gate still runs, and its hidden scores are kept for the validity measure;
 - infrastructure: not the candidate's fault. The same round runs again as a new attempt; it does not count.
+- void: an attempt the operator closed as void (close, below). Like infrastructure it does not count and the
+  same round runs again as attempt K+1, but it is not counted by max_infrastructure or infrastructure_twice.
+
+**Closing an open round** (Book, 2026-12-12, after ch14w-a1r round 2 and the disk guard of amendment A2). A
+round whose job was stopped from outside (by hand, or by the disk guard) has a start record and no end, and the
+driver will not resume past it. close appends its one end record, in the end records' format, with
+"closed_by": "operator", and never edits or removes a line. It refuses unless (R, K) is the open attempt, and
+while a driver holds CAMPAIGN/driver.lock. --as says what the attempt was:
+- void: not counted (above). The next attempt is (R, K+1), with the round's budget afresh, as after
+  infrastructure; the attempt's GPU seconds still count toward campaign_gpu;
+- refused: an ordinary failed round, counted as an agent's refused round is (max_rounds, dry_rounds), never a
+  new best. The next attempt is (R+1, 1).
+The reason is the operator's words, shown in ledger.md as they are, so it must be one line of at most
+REASON_CHARS characters with no "|". The GPU seconds come from the round's directory, CAMPAIGN/rounds/RR-K, as the
+driver's do: the budget files' total (claimed), and the card sampler's observed seconds and untracked count when
+its record is there; they are recorded, and decide nothing. In the fault round "injected" is what its fault.json
+says ("no" without one). The round's directory is left as it is; the next attempt gets a new one.
 
 **aos's own record** (Book, before smoke-b2), with --aos-exit and --round-dir, in both arms: the run's
 workflow_summary artifact under R/state/artifacts, which aos writes when the run ends (its root's exit and, in
@@ -91,6 +109,7 @@ If it ended "not injected" (no trainrun ran), the injection moves to the next co
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -100,6 +119,8 @@ import time
 DEFAULTS = {"max_rounds": 10, "dry_rounds": 3, "max_infrastructure": 3, "fault_round": 3, "fault_fraction": 0.5,
             "accept_ratio": 0.99, "keep_checkpoints": 3}
 REQUIRED = ("round_gpu_seconds", "agent_budget_seconds", "campaign_gpu_seconds")
+# Outcomes that do not count as a round: the same round runs again as a new attempt.
+NOT_COUNTED = ("infrastructure", "void")
 
 
 class LedgerError(RuntimeError):
@@ -136,7 +157,7 @@ class State:
         self.stopped = next((r for r in records if r["type"] == "stop"), None)
 
     def counted(self) -> list:
-        return [e for e in self.ends if e["status"] != "infrastructure"]
+        return [e for e in self.ends if e["status"] not in NOT_COUNTED]
 
     def open_round(self):
         ended = {(e["round"], e["attempt"]) for e in self.ends}
@@ -150,7 +171,7 @@ class State:
         if not self.ends:
             return 1, 1
         last = self.ends[-1]
-        if last["status"] == "infrastructure":
+        if last["status"] in NOT_COUNTED:
             return last["round"], last["attempt"] + 1
         return last["round"] + 1, 1
 
@@ -495,6 +516,73 @@ def cmd_end(a) -> dict:
     return {"status": status, "new_best": new_best}
 
 
+def round_dir(campaign: str, n: int, attempt: int) -> str:
+    """The driver's directory for round n, attempt a (campaign.sh)."""
+    return os.path.join(campaign, "rounds", f"{n:02d}-{attempt}")
+
+
+def budget_seconds(r: str) -> float:
+    """The GPU seconds the round's budget files claim, as the driver adds them up. A line the stop cut short is
+    skipped."""
+    total = 0.0
+    for f in (os.path.join(r, "budget", "gpu.jsonl"), os.path.join(r, "budget-eval", "gpu.jsonl")):
+        if not os.path.exists(f):
+            continue
+        with open(f) as fh:
+            for line in fh:
+                try:
+                    total += float(json.loads(line).get("gpu_seconds", 0)) if line.strip() else 0.0
+                except (ValueError, TypeError, AttributeError):
+                    pass
+    return total
+
+
+CLOSE_AS = ("void", "refused")
+
+
+def cmd_close(a) -> dict:
+    """Close the open attempt (a.n, a.attempt) as void or refused (the module's docstring)."""
+    if a.as_ not in CLOSE_AS:
+        raise LedgerError(f"--as is one of {CLOSE_AS}")
+    if not a.reason.strip() or words(a.reason) != a.reason:
+        raise LedgerError(f"the reason must be one line of at most {REASON_CHARS} characters, with no '|' and no "
+                          "leading, trailing or repeated spaces: ledger.md shows it as it is")
+    State(read(a.campaign))  # a ledger, before the lock file is made
+    with open(os.path.join(a.campaign, "driver.lock"), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise LedgerError("a driver holds driver.lock: a round is closed only when no driver runs") from None
+        s = State(read(a.campaign))
+        if s.open_round() != (a.n, a.attempt):
+            raise LedgerError(f"round {a.n} attempt {a.attempt} is not open (open: {s.open_round()})")
+        r = round_dir(a.campaign, a.n, a.attempt)
+        injected = None
+        if s.inject(a.n):
+            try:
+                with open(os.path.join(r, "fault.json")) as f:
+                    injected = "yes" if json.load(f).get("injected") == "yes" else "no"
+            except (OSError, ValueError, AttributeError):
+                injected = "no"
+        observed = untracked = None
+        try:
+            with open(os.path.join(r, "cardwatch.json")) as f:
+                watch = json.load(f)
+            observed, untracked = watch.get("gpu_seconds_observed"), int(watch.get("untracked_count") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        claimed = budget_seconds(r)
+        gap = None if observed is None else round(float(observed) - claimed, 1)
+        rec = {"type": "end", "round": a.n, "attempt": a.attempt, "status": a.as_, "new_best": False,
+               "reason": a.reason, "closed_by": "operator", "gpu_seconds": round(claimed, 1), "injected": injected,
+               "aos_exit": None, "aos_verdict": None, "evaluator_passed": None, "candidate_verified": None,
+               "verified_checkpoints": None, "observed_gpu_seconds": observed, "untracked_count": untracked,
+               "claim_gap_s": gap, "claim_gap_flag": None if gap is None else gap > max(60.0, 0.2 * claimed),
+               "verifier_evidence": None, "unbacked_pass": None, "predictor_sha256": None, "checkpoint_sha256": None}
+        append(a.campaign, rec)
+    return {"status": a.as_, "new_best": False, "next": list(State(read(a.campaign)).next_round())}
+
+
 def markdown(campaign: str) -> str:
     s = State(read(campaign))
     r = s.rules
@@ -539,6 +627,12 @@ def main(argv=None) -> int:
             p.add_argument("--aos-exit", type=int, default=None)
             p.add_argument("--round-dir", default=None, help="arm B: the round, for the verifier's evidence")
             p.add_argument("--cardwatch", default=None)
+    p = sub.add_parser("close")
+    p.add_argument("campaign")
+    p.add_argument("--round", dest="n", type=int, required=True)
+    p.add_argument("--attempt", type=int, required=True)
+    p.add_argument("--as", dest="as_", choices=CLOSE_AS, required=True)
+    p.add_argument("--reason", required=True)
     p = sub.add_parser("md")
     p.add_argument("campaign")
     a = ap.parse_args(argv)
@@ -549,12 +643,14 @@ def main(argv=None) -> int:
                 f.write(text)
             print(text, end="")
             return 0
-        out = {"init": cmd_init, "next": cmd_next, "start": cmd_start, "end": cmd_end}[a.cmd](a)
+        out = {"init": cmd_init, "next": cmd_next, "start": cmd_start, "end": cmd_end, "close": cmd_close}[a.cmd](a)
     except LedgerError as e:
         print(f"ledger: {e}", file=sys.stderr)
         return 2
     if a.cmd == "next" and a.shell:
-        print(f"n={out['round']} attempt={out['attempt']} inject={out['inject']} stop={out['stop']}")
+        o = out["open"]
+        print(f"n={out['round']} attempt={out['attempt']} inject={out['inject']} stop={out['stop']} "
+              f"open={'%d-%d' % tuple(o) if o else ''}")
     else:
         print(json.dumps(out))
     return 0

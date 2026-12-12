@@ -18,6 +18,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 CH14 = os.path.dirname(HERE)
 DRIVER = os.path.join(CH14, "campaign", "campaign.sh")
+LEDGER = os.path.join(CH14, "campaign", "ledger.py")
 
 # The fake aos: finds its round from --workflow, plays the script for the round (from AOS_FAKE_SCRIPT, by round
 # directory name), writes CANDIDATE.json, and exits as told.
@@ -293,6 +294,59 @@ class DriverTest(unittest.TestCase):
                           rules["max_rounds"]), (3600, 5400, 36000, 10))
         with open(os.path.join(self.s, "campaigns", "d1", "workflow-template.json")) as f:
             self.assertIn("3600 seconds of training", f.read())
+
+    def stop_from_outside(self, name, n, attempt):
+        """What a job stopped from outside leaves (ch14w-a1r round 2): the ledger's start record with no end, and
+        the round's directory with the agents' files in it."""
+        camp = os.path.join(self.s, "campaigns", name)
+        subprocess.run([sys.executable, "-I", "-B", LEDGER, "start", camp, str(n), str(attempt)], check=True,
+                       capture_output=True)
+        rd = os.path.join(camp, "rounds", f"{n:02d}-{attempt}")
+        os.makedirs(os.path.join(rd, "workspace", "analysis", "dry3"))
+        os.makedirs(os.path.join(rd, "budget"))
+        with open(os.path.join(rd, "workspace", "analysis", "dry3", "step_3.pt"), "wb") as f:
+            f.write(b"w" * 64)
+        with open(os.path.join(rd, "budget", "gpu.jsonl"), "w") as f:
+            f.write('{"gpu_seconds": 40}\n')
+        return camp, rd
+
+    def close(self, camp, n, attempt, how, reason):
+        return subprocess.run([sys.executable, "-I", "-B", LEDGER, "close", camp, "--round", str(n), "--attempt",
+                               str(attempt), "--as", how, "--reason", reason], capture_output=True, text=True)
+
+    def test_a_round_stopped_from_outside_is_closed_then_resumed(self):
+        """Book, 2026-12-12 (ch14w-a1r round 2; amendment A2's disk guard): the driver refuses to go on past an open
+        round, the operator closes it as void or refused, and the driver resumes in a new directory, leaving the
+        closed round's as it was."""
+        for how, nxt in (("void", "02-2"), ("refused", "03-1")):
+            name = "s" + how[0]
+            self.write({}, {"01-1": {"status": "accepted", "gate": 0.1}, nxt: {"status": "accepted", "gate": 0.05}})
+            r = self.drive(name=name)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            camp, rd = self.stop_from_outside(name, 2, 1)
+            r = self.drive(name=name)
+            self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+            self.assertIn("round 2 attempt 1 is open (its job was stopped)", r.stdout)
+            self.assertEqual(sorted(os.listdir(os.path.join(camp, "rounds"))), ["01-1", "02-1"], "nothing started")
+            reason = "stopped by the operator: the node's disk ran low"
+            c = self.close(camp, 2, 1, how, reason)
+            self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+            r = self.drive(name=name)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            n, att = int(nxt[:2]), int(nxt[3:])
+            self.assertIn(f"round {n} attempt {att} (arm A) from best", r.stdout)
+            ends = self.ends(name)
+            self.assertEqual([(e["round"], e["attempt"], e["status"], e.get("closed_by")) for e in ends],
+                             [(1, 1, "accepted", None), (2, 1, how, "operator"), (n, att, "accepted", None)], how)
+            self.assertEqual(ends[1]["gpu_seconds"], 40.0)
+            self.assertEqual(sorted(os.listdir(os.path.join(camp, "rounds"))), ["01-1", "02-1", nxt])
+            with open(os.path.join(rd, "workspace", "analysis", "dry3", "step_3.pt"), "rb") as f:
+                self.assertEqual(f.read(), b"w" * 64, "the closed round's directory is kept as it was")
+            self.assertFalse(os.path.exists(os.path.join(rd, "gate")), "nothing of the new attempt in it")
+            with open(os.path.join(camp, "public", "ledger.md")) as f:
+                self.assertIn(f"| 2 | 1 | {how} | no | 40 | {reason} |", f.read())
+            c = self.close(camp, 2, 1, how, reason)
+            self.assertEqual(c.returncode, 2, "a closed round is not closed again")
 
     def test_refusals(self):
         r = self.drive(AOS_CH14_NOW="2026-12-05T05:30:00-08:00")

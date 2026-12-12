@@ -33,6 +33,9 @@
 #      round), the injection, aos's exit (arm B's evaluator's pass);
 #      a new best is copied, from the gate's read-only archive, to NAME/best/ (predictor/ and checkpoint);
 #   6. NAME/public/ledger.md rewritten. Agents read NAME/public and NAME/best, never the hidden directory.
+# A round whose job was stopped from outside (by hand, or by the disk guard) stays open in the ledger, and the
+# driver refuses to go on until the operator closes it: ledger.py close, as void (the same round again as attempt
+# K+1) or refused (a failed round). Its directory stays as it was; the next attempt gets a new one.
 # Exit status: 0 the job's rounds ran or the campaign stopped; 5 setup refused; 8 a quiet window is in the way.
 set -u
 name=${1:?campaign name}; rounds=${2:?rounds for this job}
@@ -143,7 +146,13 @@ PY
 
 for (( job_round = 1; job_round <= rounds; job_round++ )); do
   state=$(ledger next "$camp" --shell) || exit 5
-  eval "$state"   # n attempt inject stop
+  eval "$state"   # n attempt inject stop open
+  if [[ -n $open ]]; then
+    # A round whose job was stopped from outside: a start record and no end. The operator closes it first.
+    say "round ${open%-*} attempt ${open#*-} is open (its job was stopped): close it with" \
+      "ledger.py close $camp --round ${open%-*} --attempt ${open#*-} --as void|refused --reason TEXT"
+    exit 5
+  fi
   if [[ -n $stop ]]; then
     ledger md "$camp" > /dev/null && cp "$camp/ledger.md" "$camp/public/ledger.md"
     say "the campaign stopped ($stop)"; exit 0
