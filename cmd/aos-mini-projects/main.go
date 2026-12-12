@@ -28,7 +28,10 @@ type projectSpec struct {
 
 func main() {
 	reportRoot := getenv("AOS_REPORT_ROOT", "/Users/claw/Code/aos/reports/live-mini-projects")
-	llmConfig := inference.LoadBackendConfig(180 * time.Second)
+	llmConfig, err := inference.LoadBackendConfigWithKeyFile(180*time.Second, "")
+	if err != nil {
+		fail(err)
+	}
 
 	backend := inference.NewBackendFromConfig(llmConfig, inference.BackendOptions{})
 

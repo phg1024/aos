@@ -52,7 +52,11 @@ func probeMemory(args []string) {
 			"       aos probe-memory --probes P --rescore samples.jsonl [--out F]")
 		os.Exit(2)
 	}
-	llmConfig := inference.LoadBackendConfig(120 * time.Second)
+	llmConfig, err := inference.LoadBackendConfigWithKeyFile(120*time.Second, "")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	backend := inference.NewBackendFromConfig(llmConfig, inference.BackendOptions{})
 	conditions := memprobe.Config{NoWorkingMemory: *noMemory, NoCheckRule: *noCheckRule, Recall: splitList(*recall), HeaderIndexBytes: *headerIndexBytes}
 	if *retry != -1 {
@@ -68,7 +72,6 @@ func probeMemory(args []string) {
 			os.Exit(1)
 		}
 	}
-	var err error
 	if *handoff != "" {
 		err = runHandoffs(context.Background(), backend, llmConfig.CompactionPolicy(), positional[0], *workflowPath, splitList(*handoff), *workDir, *outPath, *samples, *maxSteps, conditions, os.Stdout)
 	} else {

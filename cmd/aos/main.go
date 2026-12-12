@@ -154,6 +154,7 @@ func run(args []string) {
 	var strictTime bool
 	var tokenBudget int
 	var requireWindow bool
+	var apiKeyFile string
 	fs.Var(&inputs, "input", "input file path (repeatable)")
 	fs.StringVar(&outputPath, "output", "", "output file path")
 	fs.StringVar(&workflowPath, "workflow", "", "workflow JSON spec path")
@@ -165,6 +166,7 @@ func run(args []string) {
 	fs.BoolVar(&strictTime, "strict-time-budget", false, "enforce --time-budget: stop the run, cancelling the model call or command in flight, when it runs out")
 	fs.IntVar(&tokenBudget, "token-budget", 0, "model tokens (prompt+completion, cached included) the whole --workflow run may use; enforced")
 	fs.BoolVar(&requireWindow, "require-context-window", getenvBool(inference.RequireContextWindowEnv, false), "refuse to start a --workflow run when no context window is known (AOS_LLM_CONTEXT_WINDOW unset and the server reports none)")
+	fs.StringVar(&apiKeyFile, "api-key-file", "", "read the model API key from this file (mode 600 or stricter; one line, whitespace trimmed) instead of "+inference.LLMKeyFileEnv+" or, for the anthropic backend, "+inference.AnthropicKeyFileEnv)
 	_ = fs.Parse(args)
 
 	goal := ""
@@ -172,7 +174,11 @@ func run(args []string) {
 		goal = fs.Arg(0)
 	}
 
-	llmConfig := inference.LoadBackendConfig(120 * time.Second)
+	llmConfig, err := inference.LoadBackendConfigWithKeyFile(120*time.Second, apiKeyFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	var windowRecord map[string]string
 	if workflowPath != "" {
 		var err error

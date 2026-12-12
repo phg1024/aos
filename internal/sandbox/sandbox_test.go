@@ -68,9 +68,10 @@ func TestEnvironmentNamesVisibleGPUsOnlyWhenGranted(t *testing.T) {
 func TestEnvironmentRemovesModelKeys(t *testing.T) {
 	got := Policy{Temp: "/t", VisibleGPUs: []string{"GPU-a"}}.Environment([]string{
 		"AOS_LLM_API_KEY=a", "AOS_VLLM_API_KEY=b", "AOS_KEY_ANYTHING=c", "PATH=/bin", "AOS_LLM_MODEL=m",
+		"ANTHROPIC_API_KEY=d", "AOS_LLM_API_KEY_FILE=/k/llm", "ANTHROPIC_API_KEY_FILE=/k/anthropic",
 	})
 	joined := strings.Join(got, "\n")
-	for _, name := range []string{"AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", "AOS_KEY_ANYTHING"} {
+	for _, name := range []string{"AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", "AOS_KEY_ANYTHING", "ANTHROPIC_API_KEY", "/k/"} {
 		if strings.Contains(joined, name) {
 			t.Errorf("%s stayed:\n%s", name, joined)
 		}

@@ -85,7 +85,10 @@ func (v liveVerifier) Verify(ctx context.Context, contract workflow.TaskContract
 
 func main() {
 	outputPath := getenv("AOS_DEMO_OUT", "/Users/claw/Code/aos/reports/demo-live-docs-assembly.html")
-	llmConfig := inference.LoadBackendConfig(120 * time.Second)
+	llmConfig, err := inference.LoadBackendConfigWithKeyFile(120*time.Second, "")
+	if err != nil {
+		fail(err)
+	}
 
 	root, err := os.MkdirTemp("", "aos-demo-live-*")
 	if err != nil {

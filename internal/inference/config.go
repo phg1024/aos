@@ -51,6 +51,10 @@ type BackendConfig struct {
 	// Slots is how many calls may be in flight at once (SlotsEnv); 0 means
 	// no limiter.
 	Slots int
+	// KeySource is where APIKey was read from when it was a key file
+	// ("file <path>", ApplyKeyFile); empty for an environment value. It
+	// never holds the key.
+	KeySource string
 }
 
 type BackendOptions struct {

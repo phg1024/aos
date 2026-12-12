@@ -58,6 +58,10 @@ func buildRecord() map[string]string {
 // unknown.
 func backendRecord(config inference.BackendConfig) map[string]string {
 	record := backendSettings(config)
+	if config.KeySource != "" {
+		// Where the key came from, by path: never the key.
+		record["api_key_source"] = config.KeySource
+	}
 	if config.Slots > 0 {
 		// The slot limiter (inference.SlotsEnv): recorded only where set,
 		// so a record without it ran with none.

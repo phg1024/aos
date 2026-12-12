@@ -28,6 +28,12 @@ func TestBackendRecordShowsEffectiveSampling(t *testing.T) {
 			t.Fatalf("the key is recorded as %s", name)
 		}
 	}
+	if _, ok := record["api_key_source"]; ok {
+		t.Errorf("an environment key has a source: %v", record)
+	}
+	if source := backendRecord(inference.BackendConfig{APIKey: "secret", KeySource: "file /k/model.key"})["api_key_source"]; source != "file /k/model.key" {
+		t.Errorf("api_key_source = %q", source)
+	}
 	if set := backendRecord(inference.BackendConfig{ContextWindow: 262144, Sampling: inference.Sampling{TopP: 0.95, ThinkingBudget: 2048}}); set["top_p"] != "0.95" || set["thinking_budget"] != "2048" || set["context_window"] != "262144" {
 		t.Errorf("set values = %v", set)
 	}

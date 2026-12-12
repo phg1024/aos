@@ -54,6 +54,7 @@ func runTUI() []string {
 	var skillDirs sliceFlags
 	var skillRefs sliceFlags
 	var modelsPath string
+	var apiKeyFile string
 
 	flag.StringVar(&workflowPath, "workflow", "", "optional workflow JSON path")
 	flag.StringVar(&agentID, "agent", "", "agent ID when using a workflow")
@@ -65,7 +66,15 @@ func runTUI() []string {
 	flag.Var(&skillDirs, "skill-dir", "directory containing Claude-Code-style skills (repeatable)")
 	flag.Var(&skillRefs, "skill", "skill name or skill path to load (repeatable)")
 	flag.StringVar(&modelsPath, "models", getenv(inference.ProfilesFileEnv, inference.DefaultProfilesFile()), "model profiles file for /model")
+	flag.StringVar(&apiKeyFile, "api-key-file", "", "read the environment profile's model API key from this file (mode 600 or stricter; one line, whitespace trimmed) instead of "+inference.LLMKeyFileEnv+" or, for the anthropic backend, "+inference.AnthropicKeyFileEnv)
 	flag.Parse()
+
+	// The environment's backend, read before anything is started so a
+	// key file that cannot be used stops the TUI with nothing made.
+	envConfig, err := inference.LoadBackendConfigWithKeyFile(defaultModelTimeout, apiKeyFile)
+	if err != nil {
+		fail(err)
+	}
 
 	ui := render.NewPalette(os.Stdout)
 
@@ -141,7 +150,6 @@ func runTUI() []string {
 
 	// The environment's backend is one profile among those /model offers;
 	// a session that switched before goes back to the model it chose.
-	envConfig := inference.LoadBackendConfig(defaultModelTimeout)
 	models, err := loadModels(getenv("AOS_MODEL_PROFILE", "env"), envConfig, modelsPath)
 	if err != nil {
 		fail(err)

@@ -159,13 +159,19 @@ func resolveGPUs(root string, uuids []string) ([]string, error) {
 	return devices, nil
 }
 
-// isModelKey reports whether an environment variable holds a model API key: the
-// names the inference code reads, and AOS_KEY_* for keys kept beside them. A model's
-// own commands must not have the key that pays for it. Nothing in a policy can name
-// these back in. A profile's api_key_env can be any name, so aos-tui removes those
-// from its own environment once it has read them.
+// isModelKey reports whether an environment variable holds a model API key or
+// names the file that holds one: the names the inference code reads, and AOS_KEY_*
+// for keys kept beside them. A model's own commands must not have the key that pays
+// for it, nor be pointed at its file. Nothing in a policy can name these back in. A
+// profile's api_key_env can be any name, so aos-tui removes those from its own
+// environment once it has read them.
 func isModelKey(name string) bool {
-	return name == "AOS_LLM_API_KEY" || name == "AOS_VLLM_API_KEY" || strings.HasPrefix(name, "AOS_KEY_")
+	switch name {
+	case "AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", "ANTHROPIC_API_KEY",
+		"AOS_LLM_API_KEY_FILE", "ANTHROPIC_API_KEY_FILE":
+		return true
+	}
+	return strings.HasPrefix(name, "AOS_KEY_")
 }
 
 // Environment is the command's environment: the caller's, without model API keys,

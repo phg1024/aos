@@ -16,7 +16,10 @@ import (
 )
 
 func main() {
-	llmConfig := inference.LoadBackendConfig(30 * time.Second)
+	llmConfig, err := inference.LoadBackendConfigWithKeyFile(30*time.Second, "")
+	if err != nil {
+		fail(err)
+	}
 
 	root, err := os.MkdirTemp("", "aos-live-smoke-*")
 	if err != nil {
