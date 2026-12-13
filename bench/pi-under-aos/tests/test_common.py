@@ -1,4 +1,7 @@
 import ast
+import os
+import shutil
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -79,6 +82,31 @@ class ModelsTest(unittest.TestCase):
             self.assertIn("not the pinned", str(e.exception))
             with self.assertRaises(SystemExit):
                 common.pinned_tarball("linux-x64", Path(d) / "missing.tar.gz")
+
+
+class HiddenDirTest(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="private-"))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        old = os.environ.get(common.PRIVATE_ENV)
+        os.environ[common.PRIVATE_ENV] = str(self.d)
+        self.addCleanup(lambda: os.environ.pop(common.PRIVATE_ENV) if old is None
+                        else os.environ.__setitem__(common.PRIVATE_ENV, old))
+        self.scenario = Path(__file__).resolve().parent.parent / "scenarios" / "ledgerlite"
+
+    def test_missing_or_altered_checks_are_refused(self):
+        with self.assertRaises(SystemExit):
+            common.hidden_dir(self.scenario)
+        check = self.d / "scenarios" / "ledgerlite" / "hidden" / "check.py"
+        check.parent.mkdir(parents=True)
+        check.write_text("print('ok')\n")
+        with self.assertRaisesRegex(SystemExit, "not the pinned"):
+            common.hidden_dir(self.scenario)
+
+    def test_only_the_smoke_check_is_in_the_tree(self):
+        smoke = self.scenario.parent / "smoke"
+        self.assertEqual(common.hidden_dir(smoke), smoke / "hidden")
+        self.assertEqual(sorted(p.name for p in self.scenario.parent.glob("*/hidden")), ["hidden"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,15 @@
+date,account,amount,memo
+2026-01-03,checking,2500.00,Salary ACME
+2026-01-05,checking,-1200.00,Rent
+2026-01-09,card,-45.20,Groceries Fresh Market
+2026-01-15,card,-12.99,StreamFlix subscription
+2026-02-03,checking,2500.00,Salary ACME
+2026-02-05,checking,-1200.00,Rent
+2026-02-11,card,-61.05,Groceries Fresh Market
+2026-02-15,card,-12.99,StreamFlix subscription
+2026-02-20,savings,300,Transfer in
+2026-03-03,checking,2500.00,Salary ACME
+2026-03-05,checking,-1200.00,rent
+2026-03-15,card,-12.99,StreamFlix Subscription
+2026-03-22,card,-8.5,"Coffee, Bean & Co"
+2026-04-15,card,-14.99,StreamFlix subscription

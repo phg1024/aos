@@ -119,6 +119,38 @@ def extract_bundle(tarball: Path, into: Path) -> Path:
     return bundle
 
 
+# Hidden checks and reference solutions are never in this repository (it is public, and pi has the network). They
+# live in a private directory, mode 700, outside it: PI_AOS_PRIVATE, by default ~/.local/share/aos-private/
+# pi-under-aos on the Mac. On the node it is the 700 path the eval stages them to. Laid out as
+#     scenarios/<name>/hidden/check.py      a scenario's hidden check
+#     fixtures/ledgerlite_solution/          the reference solution, Mac only: it validates the hidden check
+# Only the checks' sha256 values are kept here (and in PLAN.md); a check that differs is refused.
+PRIVATE_ENV = "PI_AOS_PRIVATE"
+HIDDEN_SHA256 = {"ledgerlite": "01e94403fe03824dda8dd850c0d65547dc0929f503e0ed8dac6b366e0e112a60"}
+
+
+def private_dir() -> Path:
+    return Path(os.environ.get(PRIVATE_ENV) or Path.home() / ".local" / "share" / "aos-private" / "pi-under-aos")
+
+
+def hidden_dir(scenario: Path) -> Path:
+    """The hidden check's directory for SCENARIO: the private one, its check's sha256 matching HIDDEN_SHA256. Only
+    the smoke scenario, whose check runs against a scripted stub and never a live model, keeps it in the tree."""
+    name = Path(scenario).name
+    if name not in HIDDEN_SHA256:
+        inside = Path(scenario) / "hidden"
+        if not (inside / "check.py").is_file():
+            raise SystemExit(f"scenario {name} has no hidden check")
+        return inside
+    hidden = private_dir() / "scenarios" / name / "hidden"
+    if not (hidden / "check.py").is_file():
+        raise SystemExit(f"no hidden check for {name} under ${PRIVATE_ENV} ({private_dir()})")
+    got = sha256_file(hidden / "check.py")
+    if got != HIDDEN_SHA256[name]:
+        raise SystemExit(f"hidden check for {name} has sha256 {got}, not the pinned {HIDDEN_SHA256[name]}")
+    return hidden
+
+
 def write_private(path: Path, text: str) -> None:
     """Write TEXT to PATH, readable by its owner only."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

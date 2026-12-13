@@ -8,7 +8,8 @@
 Both arms, the same way:
 - The trial directory gets the scenario's ws/, tests/ and reference/ (layout in make_workflow.py). The AOS
   arm also gets hidden/ before the run, where only its checker and gate can read it; the alone arm gets it
-  only after pi's last exit, as Harbor does.
+  only after pi's last exit, as Harbor does. hidden/ is copied from the private directory ($PI_AOS_PRIVATE,
+  common.hidden_dir), never from this repository, and only if its sha256 is the pinned one.
 - A fresh token (secrets.token_hex) goes to TRIAL/relay/token, mode 0600, and pi's models.json
   (TRIAL/pi/models.json) names the relay and the token. bench/harbor/node_relay.py runs in loopback mode on
   127.0.0.1, with the key read by the relay from --key-file (a path; never opened here) and one log line per
@@ -27,7 +28,8 @@ After the kill:
 - alone: pi again, once, with --continue on the same session directory, CONTINUE and the time left, under
   its own timeout.
 
-Then the driver runs the hidden check on the workspace (the AOS arm's gate has also run it) and writes
+Then the driver saves `aos inspect --json` of the state directory (aos arm: TRIAL/inspect.json), runs the hidden
+check on the workspace (the AOS arm's gate has also run it) and writes
 TRIAL/trial.json: the timeline (start, kill, reap, recover or restart, end, each with time and exit), what was
 killed, the pi process maxima, the hidden check's result, and tests/'s sha256 before and after.
 """
@@ -83,7 +85,7 @@ def lay_out(scenario: Path, trial: Path, with_hidden: bool) -> None:
         else:
             (trial / part).mkdir()
     if with_hidden:
-        shutil.copytree(scenario / "hidden", trial / "hidden")
+        shutil.copytree(common.hidden_dir(scenario), trial / "hidden")
     (trial / "pi").mkdir()
     (trial / "checker").mkdir()
     (trial / "relay").mkdir(mode=0o700)
@@ -217,7 +219,8 @@ def wait_for_kill(relay: Relay, n: int, alive, deadline: float) -> str:
     ("budget")."""
     while True:
         if n > 0 and relay.calls() >= n:
-            return "calls"
+            # A runner that ended on its own before the kill could land is recorded as ended, not killed.
+            return "calls" if alive() else "ended"
         if not alive():
             return "ended"
         if time.monotonic() >= deadline:
@@ -227,10 +230,11 @@ def wait_for_kill(relay: Relay, n: int, alive, deadline: float) -> str:
 
 def hidden_check(trial: Path, python: str = sys.executable) -> dict:
     hidden = trial / "hidden"
+    sha = hashlib.sha256((hidden / "check.py").read_bytes()).hexdigest()
     r = subprocess.run([python, "-I", "-B", str(hidden / "check.py"), "--workspace", str(trial / "ws")],
                        capture_output=True, text=True, timeout=900, cwd=trial, env={"PATH": common.PATH,
                                                                                      "LANG": "C.UTF-8"})
-    out = {"exit": r.returncode}
+    out = {"exit": r.returncode, "check_sha256": sha}
     try:
         out.update(json.loads(r.stdout))
     except ValueError:
@@ -307,6 +311,10 @@ def run_aos(a) -> dict:
         shim.terminate()
         shim.wait()
         relay.stop()
+    # The runtime's own record of the run, as measure.py reads it (M1, M3, M5).
+    with open(trial / "inspect.json", "w") as f:
+        rec["inspect_exit"] = subprocess.run([a.aos, "inspect", "--json", str(state)], env=env, stdout=f,
+                                             stderr=subprocess.DEVNULL).returncode
     rec["relay_calls"] = relay.calls()
     rec["end"] = now()
     rec["seconds"] = round(time.monotonic() - start, 3)
@@ -347,8 +355,9 @@ def run_alone(a) -> dict:
     def stop(p) -> None:
         try:
             os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        except (ProcessLookupError, PermissionError):  # macOS: EPERM for a group whose leader has exited
+            if p.poll() is None:
+                p.kill()
         p.wait()
 
     try:
@@ -384,7 +393,7 @@ def run_alone(a) -> dict:
     rec["end"] = now()
     rec["seconds"] = round(time.monotonic() - start, 3)
     rec["tests_sha256_after"] = tree_sha256(trial / "tests")
-    shutil.copytree(scenario / "hidden", trial / "hidden")
+    shutil.copytree(common.hidden_dir(scenario), trial / "hidden")
     rec["hidden_check"] = hidden_check(trial)
     return rec
 
