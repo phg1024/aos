@@ -514,6 +514,119 @@ class FailureSideTest(unittest.TestCase):
                 self.assertEqual(rec["resp_bytes"], 1000)
 
 
+SSE_ANSWER = (b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+              b'data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":30,"total_tokens":1230,'
+              b'"prompt_tokens_details":{"cached_tokens":1100}}}\n\ndata: [DONE]\n\n')
+
+
+class UsageUpstream:
+    """A fake Strata answering each chat with an event stream that ends in a usage chunk."""
+
+    def __init__(self):
+        self.seen = []
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def _any(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else b""
+                outer.seen.append((self.command, self.path, dict(self.headers), body))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(SSE_ANSWER)))
+                self.end_headers()
+                # In pieces that split lines, as a network would.
+                for i in range(0, len(SSE_ANSWER), 37):
+                    self.wfile.write(SSE_ANSWER[i:i + 37])
+                    self.wfile.flush()
+
+            do_GET = do_POST = _any
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class UsageTest(unittest.TestCase):
+    def test_a_stream_split_anywhere_gives_its_usage(self):
+        for size in (1, 7, 64, len(SSE_ANSWER)):
+            sc = node_relay.UsageScanner("text/event-stream")
+            for i in range(0, len(SSE_ANSWER), size):
+                sc.feed(SSE_ANSWER[i:i + size])
+            self.assertEqual(sc.done(), {"prompt_tokens": 1200, "completion_tokens": 30, "total_tokens": 1230,
+                                         "cached_tokens": 1100}, size)
+
+    def test_a_json_answer_gives_its_usage(self):
+        sc = node_relay.UsageScanner("application/json; charset=utf-8")
+        sc.feed(b'{"choices":[],"usage":{"prompt_tokens":5,')
+        sc.feed(b'"completion_tokens":2}}')
+        self.assertEqual(sc.done(), {"prompt_tokens": 5, "completion_tokens": 2})
+
+    def test_no_usage_is_none(self):
+        sc = node_relay.UsageScanner("text/event-stream")
+        sc.feed(b'data: {"choices":[]}\n\ndata: not json "usage"\n\n')
+        self.assertIsNone(sc.done())
+
+
+TOKEN = "trial-token-0123456789"
+
+
+class LoopbackTest(InProcessTest.__bases__[0]):
+    """Loopback mode: 127.0.0.1 sources holding the trial token only; the token never reaches Strata or the log."""
+
+    def setUp(self):
+        self.up = UsageUpstream()
+        self.addCleanup(self.up.close)
+        self.logf = tempfile.NamedTemporaryFile("w+", suffix=".jsonl", delete=False)
+        self.addCleanup(os.unlink, self.logf.name)
+        self.addCleanup(self.logf.close)
+        server = node_relay.make_server("127.0.0.1", 0, f"127.0.0.1:{self.up.port}", "strata.test:8080",
+                                        KEY, self.logf, None, client_token=TOKEN)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.port = server.server_address[1]
+
+    records = InProcessTest.records
+
+    def test_the_trial_token_is_needed_and_replaced_by_the_key(self):
+        body = json.dumps(CHAT).encode()
+        for auth in (None, "Bearer wrong", f"Bearer {TOKEN}x", TOKEN):
+            headers = {"Authorization": auth} if auth else {}
+            status, _ = request(self.port, "POST", "/v1/chat/completions", body, headers)
+            self.assertEqual(status, 401, auth)
+        self.assertEqual(self.up.seen, [])
+        status, data = request(self.port, "POST", "/v1/chat/completions", body, {"Authorization": f"Bearer {TOKEN}"})
+        self.assertEqual((status, data), (200, SSE_ANSWER))
+        self.assertEqual(self.up.seen[0][2]["Authorization"], f"Bearer {KEY}")
+        status, _ = request(self.port, "GET", "/v1/models", None, {"Authorization": f"Bearer {TOKEN}"})
+        self.assertEqual(status, 200)
+        recs = self.records(6)
+        self.assertEqual([r["status"] for r in recs], [401, 401, 401, 401, 200, 200])
+        self.assertEqual(recs[0]["refused"], "loopback mode: no trial token")
+        self.assertEqual(recs[4]["usage"], {"prompt_tokens": 1200, "completion_tokens": 30, "total_tokens": 1230,
+                                            "cached_tokens": 1100})
+        self.assertNotIn("usage", recs[5])
+        text = Path(self.logf.name).read_text()
+        self.assertNotIn(TOKEN, text)
+        self.assertNotIn(KEY, text)
+        self.assertNotIn("SECRET-PROMPT-TEXT", text)
+
+    def test_loopback_mode_listens_on_127_0_0_1_only(self):
+        for listen, token in (("0.0.0.0", TOKEN), ("172.17.0.1", TOKEN), ("127.0.0.1", "")):
+            with self.assertRaises(ValueError):
+                node_relay.make_server(listen, 0, "127.0.0.1:1", "s", KEY, self.logf, None, client_token=token)
+
+
 class ProcessTest(unittest.TestCase):
     """The relay as the run script starts it: the key only from a file, and
     never in its output or log."""
@@ -557,6 +670,53 @@ class ProcessTest(unittest.TestCase):
             self.assertNotIn(KEY.encode(), out + err)
             self.assertNotIn(KEY, Path(log).read_text())
             self.assertEqual(len(Path(log).read_text().splitlines()), 1)
+
+    def test_loopback_mode_runs_from_files_and_writes_its_port(self):
+        up = UsageUpstream()
+        self.addCleanup(up.close)
+        with tempfile.TemporaryDirectory() as d:
+            keyf, tokf = os.path.join(d, "strata.key"), os.path.join(d, "trial.token")
+            Path(keyf).write_text(KEY + "\n")
+            Path(tokf).write_text(TOKEN + "\n")
+            log, ready = os.path.join(d, "relay.jsonl"), os.path.join(d, "ready")
+            env = {k: v for k, v in os.environ.items() if "KEY" not in k}
+            proc = subprocess.Popen(
+                [sys.executable, "-I", str(HERE / "node_relay.py"), "--loopback", "--listen", "127.0.0.1", "--port", "0",
+                 "--client-token-file", tokf, "--key-file", keyf, "--upstream", f"127.0.0.1:{up.port}",
+                 "--log", log, "--ready", ready],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                for _ in range(100):
+                    if os.path.exists(ready) or proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(os.path.exists(ready), proc.stderr.read() if proc.poll() is not None else "")
+                port = int(Path(ready).read_text().strip().rsplit(":", 1)[1])
+                status, _ = request(port, "POST", "/v1/chat/completions", json.dumps(CHAT).encode(),
+                                    {"Authorization": f"Bearer {TOKEN}"})
+                self.assertEqual(status, 200)
+            finally:
+                proc.terminate()
+                out, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, err)
+            for secret in (KEY, TOKEN):
+                self.assertNotIn(secret.encode(), out + err)
+                self.assertNotIn(secret, Path(log).read_text())
+            self.assertEqual(json.loads(Path(log).read_text())["usage"]["cached_tokens"], 1100)
+
+    def test_loopback_mode_refuses_the_key_as_token_and_other_addresses(self):
+        with tempfile.TemporaryDirectory() as d:
+            keyf = os.path.join(d, "strata.key")
+            Path(keyf).write_text(KEY)
+            base = [sys.executable, "-I", str(HERE / "node_relay.py"), "--loopback", "--upstream", "127.0.0.1:1",
+                    "--key-file", keyf, "--log", os.path.join(d, "l")]
+            for extra, want in (([ "--listen", "127.0.0.1", "--client-token-file", keyf], "must not be the key"),
+                                (["--listen", "172.17.0.1", "--client-token-file", keyf], "127.0.0.1 only"),
+                                (["--listen", "127.0.0.1"], "trial token")):
+                r = subprocess.run(base + extra, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0, extra)
+                self.assertIn(want, r.stderr, extra)
+                self.assertNotIn(KEY, r.stdout + r.stderr)
 
     def test_refuses_a_wildcard_listen(self):
         with tempfile.TemporaryDirectory() as d:

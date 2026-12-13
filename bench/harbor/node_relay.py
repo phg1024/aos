@@ -53,14 +53,32 @@ Response bodies are streamed back as they arrive. The relay runs only for
 the life of the run script that starts it (run-tb-node.sh); it is not a
 service.
 
+Each chat completion's record also carries "usage": the token counts
+Strata's answer reported (prompt, completion, cached, total), read from
+the streamed answer's usage chunk or a JSON answer's usage field as it
+passes; absent if the answer had none. Nothing else of the answer is kept.
+
+Loopback mode (--loopback, for the pi-under-AOS study): the relay listens
+on 127.0.0.1 only and serves only 127.0.0.1 sources, for an agent run on
+the node itself rather than in a container. Since any local process can
+reach 127.0.0.1, every request must also carry the trial's token
+(Authorization: Bearer <token>, the token read from --client-token-file,
+made fresh for each trial); one without it gets 401. The token is replaced
+by the key like any client Authorization, and is never logged. The route
+table and host addresses are not used in this mode.
+
 Usage: python3 -I node_relay.py --listen 172.17.0.1 --port 18080 \
            --upstream HOST:PORT [--host-header NAME:PORT] \
            --key-file PATH --log relay.jsonl [--ready FILE]
+       python3 -I node_relay.py --loopback --listen 127.0.0.1 --port 0 \
+           --client-token-file TOKEN --upstream HOST:PORT \
+           --key-file PATH --log relay.jsonl --ready FILE
 """
 
 import argparse
 import datetime
 import hashlib
+import hmac
 import http.client
 import http.server
 import ipaddress
@@ -91,6 +109,10 @@ HOST_ALLOWED = ("GET", "/v1/models")
 # Interfaces whose subnets are docker bridges.
 BRIDGE_PREFIXES = ("docker", "br-")
 UPSTREAM_TIMEOUT = 3700
+# The usage fields kept from an answer.
+USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+# A JSON answer larger than this is not parsed for its usage.
+MAX_JSON_USAGE = 8 << 20
 KEY_SUFFIXES_REFUSED = (".yaml", ".yml", ".json", ".toml")
 
 
@@ -109,6 +131,69 @@ def read_upstream(resp):
     if not chunk and resp.length:
         raise UpstreamError() from http.client.IncompleteRead(b"", resp.length)
     return chunk
+
+
+def usage_of(obj):
+    """The token counts of an answer object (or None): its usage's prompt,
+    completion and total tokens, and the cached prompt tokens."""
+    usage = obj.get("usage") if isinstance(obj, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    out = {k: usage[k] for k in USAGE_FIELDS if isinstance(usage.get(k), int)}
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+        out["cached_tokens"] = details["cached_tokens"]
+    return out or None
+
+
+class UsageScanner:
+    """Reads the usage out of an answer as it streams past: the last data
+    line of an event stream that has one, or the whole body if it is JSON."""
+
+    def __init__(self, content_type):
+        self.json = (content_type or "").split(";")[0].strip().lower() == "application/json"
+        self.buf = b""
+        self.usage = None
+
+    def feed(self, chunk):
+        if self.json:
+            if len(self.buf) <= MAX_JSON_USAGE:
+                self.buf += chunk
+            return
+        self.buf += chunk
+        *lines, self.buf = self.buf.split(b"\n")
+        for line in lines:
+            self._line(line)
+        if len(self.buf) > MAX_JSON_USAGE:  # a line without an end; not an event stream
+            self.buf = b""
+
+    def _line(self, line):
+        line = line.strip()
+        if not line.startswith(b"data:") or b'"usage"' not in line:
+            return
+        try:
+            found = usage_of(json.loads(line[5:]))
+        except ValueError:
+            return
+        if found:
+            self.usage = found
+
+    def done(self):
+        if self.json:
+            if len(self.buf) <= MAX_JSON_USAGE:
+                try:
+                    self.usage = usage_of(json.loads(self.buf)) or self.usage
+                except ValueError:
+                    pass
+        elif self.buf:
+            self._line(self.buf)
+        self.buf = b""
+        return self.usage
+
+
+def is_loopback(addr):
+    ip = _ip(addr)
+    return ip is not None and ip.is_loopback
 
 
 class KeyFileError(Exception):
@@ -252,8 +337,11 @@ def check_listen(addr, nets):
         raise SystemExit(f"relay: {addr} is not on a docker bridge (bridge subnets: {shown})")
 
 
-def make_handler(upstream, host_header, key, log, lock, subnets, hosts):
+def make_handler(upstream, host_header, key, log, lock, subnets, hosts, client_token=None):
+    """CLIENT_TOKEN set is loopback mode: 127.0.0.1 sources only, each with
+    the token; SUBNETS and HOSTS are then unused."""
     host, port = upstream.rsplit(":", 1)
+    want_auth = f"Bearer {client_token}".encode() if client_token else None
 
     class Relay(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -282,7 +370,18 @@ def make_handler(upstream, host_header, key, log, lock, subnets, hosts):
             rec = {"t": datetime.datetime.now(datetime.timezone.utc).isoformat(), "src": self.client_address[0],
                    "method": self.command, "path": path}
             src = self.client_address[0]
-            if is_host(src, hosts()):
+            if want_auth is not None:
+                if not is_loopback(src):
+                    rec.update(status=403, refused="loopback mode: source is not loopback")
+                    self._reply(403, "relay: source not allowed")
+                    self._record(rec)
+                    return
+                if not hmac.compare_digest((self.headers.get("Authorization") or "").encode(), want_auth):
+                    rec.update(status=401, refused="loopback mode: no trial token")
+                    self._reply(401, "relay: trial token required")
+                    self._record(rec)
+                    return
+            elif is_host(src, hosts()):
                 rec["host"] = True
                 if (self.command, path) != HOST_ALLOWED:
                     rec.update(status=403, refused="host source: only GET /v1/models")
@@ -341,6 +440,7 @@ def make_handler(upstream, host_header, key, log, lock, subnets, hosts):
                 # From here an OSError is the client's (writes to it); reads
                 # from Strata raise UpstreamError.
                 started_reply = True
+                scanner = UsageScanner(resp.getheader("Content-Type")) if self.command == "POST" else None
                 self.send_response(resp.status, resp.reason)
                 for k, v in resp.getheaders():
                     if k.lower() not in HOP:
@@ -354,6 +454,8 @@ def make_handler(upstream, host_header, key, log, lock, subnets, hosts):
                         eof = True
                         break
                     sent_bytes += len(chunk)
+                    if scanner:
+                        scanner.feed(chunk)
                     self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                     self.wfile.flush()
                 self.wfile.write(b"0\r\n\r\n")
@@ -376,6 +478,10 @@ def make_handler(upstream, host_header, key, log, lock, subnets, hosts):
             finally:
                 conn.close()
                 self.close_connection = True
+            if started_reply and scanner:
+                usage = scanner.done()
+                if usage:
+                    rec["usage"] = usage
             rec["resp_bytes"] = sent_bytes
             rec["seconds"] = round(time.monotonic() - started, 3)
             self._record(rec)
@@ -385,10 +491,13 @@ def make_handler(upstream, host_header, key, log, lock, subnets, hosts):
     return Relay
 
 
-def make_server(listen, port, upstream, host_header, key, log, subnets, hosts=frozenset):
+def make_server(listen, port, upstream, host_header, key, log, subnets, hosts=frozenset, client_token=None):
     """SUBNETS and HOSTS are functions giving the current source subnets and
-    host addresses; HOSTS defaults to none."""
-    handler = make_handler(upstream, host_header, key, log, threading.Lock(), subnets, hosts)
+    host addresses; HOSTS defaults to none. CLIENT_TOKEN set is loopback
+    mode (see the module's doc)."""
+    if client_token is not None and (not client_token or listen != "127.0.0.1"):
+        raise ValueError("loopback mode needs a token and listens on 127.0.0.1 only")
+    handler = make_handler(upstream, host_header, key, log, threading.Lock(), subnets, hosts, client_token)
     server_cls = http.server.ThreadingHTTPServer
     if ":" in listen:
         class V6(server_cls):
@@ -407,7 +516,10 @@ def main(argv=None):
     ap.add_argument("--host-header", help="Host header for the upstream (default: --upstream)")
     ap.add_argument("--key-file", default=os.environ.get("AOS_LLM_KEY_FILE", ""))
     ap.add_argument("--log", required=True, help="JSON-lines record, appended")
-    ap.add_argument("--ready", help="file written once the relay is listening")
+    ap.add_argument("--ready", help="file written once the relay is listening (its address and port)")
+    ap.add_argument("--loopback", action="store_true",
+                    help="listen on 127.0.0.1, serve 127.0.0.1 sources holding the trial token only")
+    ap.add_argument("--client-token-file", help="loopback mode: the file holding the trial's token")
     ap.add_argument("--route-table", default=ROUTE_TABLE, help=argparse.SUPPRESS)
     ap.add_argument("--fib-trie", default=FIB_TRIE, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
@@ -415,6 +527,10 @@ def main(argv=None):
         key = read_key(a.key_file)
     except KeyFileError as exc:
         raise SystemExit(f"relay: {exc}")
+    if a.loopback:
+        return main_loopback(a, key)
+    if a.client_token_file:
+        raise SystemExit("relay: --client-token-file is for --loopback")
     check_listen(a.listen, [net for _, net in read_routes(a.route_table)])
     subnets, before = source_subnets(a.route_table)
     log = open(a.log, "a")
@@ -428,6 +544,36 @@ def main(argv=None):
     if a.ready:
         with open(a.ready, "w") as f:
             f.write(f"{a.listen}:{a.port}\n")
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        log.close()
+
+
+def main_loopback(a, key):
+    if a.listen != "127.0.0.1":
+        raise SystemExit("relay: --loopback listens on 127.0.0.1 only")
+    if not a.client_token_file:
+        raise SystemExit("relay: --loopback needs --client-token-file (the trial token)")
+    try:
+        token = read_key(a.client_token_file)
+    except KeyFileError as exc:
+        raise SystemExit(f"relay: trial token: {exc}")
+    if hmac.compare_digest(token.encode(), key.encode()):
+        raise SystemExit("relay: the trial token must not be the key")
+    log = open(a.log, "a")
+    server = make_server(a.listen, a.port, a.upstream, a.host_header or a.upstream, key, log, None,
+                         client_token=token)
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+    port = server.server_address[1]
+    print(f"relay 127.0.0.1:{port} -> {a.upstream}; loopback sources with the trial token only",
+          file=sys.stderr, flush=True)
+    if a.ready:
+        tmp = a.ready + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(f"127.0.0.1:{port}\n")
+        os.replace(tmp, a.ready)
     try:
         server.serve_forever()
     finally:
