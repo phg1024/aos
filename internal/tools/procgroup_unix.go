@@ -9,9 +9,11 @@ import (
 
 // isolateProcessGroup runs the command in its own process group and makes
 // context cancellation kill the whole group, so grandchildren spawned by
-// `sh -c` cannot outlive the timeout and hold the output pipes open.
+// `sh -c` cannot outlive the timeout and hold the output pipes open. On
+// Linux the first process also dies with its runner (setParentDeathSignal).
 func isolateProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setParentDeathSignal(cmd.SysProcAttr)
 	cmd.Cancel = func() error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}

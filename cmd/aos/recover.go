@@ -62,10 +62,15 @@ func recoverRun(args []string) {
 	}
 }
 
+// ErrCommandsRunning refuses recover while a run command the dead runner
+// started is still running.
+var ErrCommandsRunning = errors.New("a run command of the dead runner is still running")
+
 // recoverWorkflow continues the latest run in stateDir: the one aos run
 // started with workflowPath and that aos reap closed after its runner
 // died. It refuses, with the state directory as it was, while a runner
-// holds the directory, before the run is reaped, after it ended, when the
+// holds the directory, while a command the dead runner started still runs
+// (cmdgroup), before the run is reaped, after it ended, when the
 // workflow or this build's record of a run differs from the run's, and
 // when the run cannot go on. Otherwise it is runWorkflow's from the entry
 // agent's checkpoint on: the same summary, report and error.
@@ -103,6 +108,20 @@ func recoverWorkflow(ctx context.Context, backend agentflow.JSONCompleter, workf
 	}
 	defer release()
 	locked = true
+	// A command the dead runner left running would run beside the recovered
+	// run's: aos reap stops it first.
+	live, err := statedir.LiveCommands(stateDir)
+	if err != nil {
+		return refuse(fmt.Errorf("cannot tell whether the run's commands still run: %w", err))
+	}
+	if len(live) > 0 {
+		more := ""
+		if len(live) > 1 {
+			more = fmt.Sprintf(" and %d more", len(live)-1)
+		}
+		return refuse(fmt.Errorf("%w: process group %d of %s (%q)%s (aos reap %s)", ErrCommandsRunning,
+			live[0].PGID, live[0].Owner, live[0].Command, more, stateDir))
+	}
 
 	w, err := openWorkflowEngine(stateDir, spec, backend, trace)
 	if err != nil {

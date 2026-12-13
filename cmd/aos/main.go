@@ -19,6 +19,7 @@ import (
 	"aos/internal/app"
 	"aos/internal/artifact"
 	"aos/internal/capability"
+	"aos/internal/cmdgroup"
 	"aos/internal/inference"
 	"aos/internal/inspect"
 	"aos/internal/ipc"
@@ -90,11 +91,15 @@ func reapRun(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: aos reap <state-dir>")
 		os.Exit(2)
 	}
-	reaped, err := statedir.Reap(positional[0])
+	result, err := statedir.ReapAll(positional[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	for _, stopped := range result.Stopped {
+		fmt.Println(statedir.DescribeStopped(stopped) + " (" + stopped.Record.Owner + ")")
+	}
+	reaped := result.Processes
 	if len(reaped) == 0 {
 		fmt.Println("nothing to reap: every process has an exit record")
 		return
@@ -505,11 +510,13 @@ func createWritableMounts(spec agentflow.WorkflowSpec) {
 }
 
 // toolRuntime is the tools runtime for a run on stateDir: no tool reaches
-// the state directory or its lock, and web_fetch refuses the model
-// endpoint unless a capability set allowlists it.
+// the state directory or its lock, web_fetch refuses the model endpoint
+// unless a capability set allowlists it, and each running command's process
+// group is on record in the state directory for aos reap (cmdgroup).
 func toolRuntime(stateDir string) *tools.Runtime {
 	runtime := tools.NewRuntime()
 	runtime.Protected = []string{stateDir, statedir.LockPath(stateDir)}
+	runtime.CommandGroups = cmdgroup.Dir(stateDir)
 	if parsed, err := url.Parse(inference.LoadBackendConfig(0).BaseURL); err == nil && parsed.Hostname() != "" {
 		runtime.ModelHosts = []string{parsed.Hostname()}
 	}

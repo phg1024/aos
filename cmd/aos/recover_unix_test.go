@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,14 +13,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"aos/internal/agentflow"
 	"aos/internal/artifact"
+	"aos/internal/cmdgroup"
 	"aos/internal/kernel"
 	"aos/internal/profile"
 	"aos/internal/runlog"
@@ -283,9 +287,9 @@ func TestKillReapRecoverEndToEnd(t *testing.T) {
 	if code != 1 || !strings.Contains(stderr, "refused, nothing changed") || !strings.Contains(stderr, "in use by another aos run") {
 		t.Fatalf("under a live runner: %d %s", code, stderr)
 	}
-	// Not reaped: refused, naming aos reap.
+	// Not reaped, and its command still running: refused, naming aos reap.
 	code, _, stderr = runAOS(t, server, "recover", "--workflow", workflow, stateDir)
-	if code != 1 || !strings.Contains(stderr, "run is not reaped") || !strings.Contains(stderr, "aos reap "+stateDir) {
+	if code != 1 || !strings.Contains(stderr, "a run command of the dead runner is still running") || !strings.Contains(stderr, "aos reap "+stateDir) {
 		t.Fatalf("before reap: %d %s", code, stderr)
 	}
 	if stateSnapshot(t, stateDir) != before {
@@ -450,5 +454,180 @@ func TestKillReapRecoverReattemptsAWorkersAssignment(t *testing.T) {
 	}
 	if len(patches) != 1 || patches["2"] != second.PID {
 		t.Fatalf("patches %v: only the finished attempt has one", patches)
+	}
+}
+
+// commandRecords reads the run command groups on record in stateDir.
+func commandRecords(t *testing.T, stateDir string) []cmdgroup.Record {
+	t.Helper()
+	records, err := cmdgroup.List(cmdgroup.Dir(stateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return records
+}
+
+func groupMembers(t *testing.T, rec cmdgroup.Record) []int {
+	t.Helper()
+	table, err := cmdgroup.Table()
+	if err != nil {
+		t.Fatal(err)
+	}
+	members, _ := cmdgroup.Members(rec, table)
+	return members
+}
+
+// aos run is SIGKILLed while its agent's command runs, a command that
+// started a child of its own. What the runner left running is the
+// runtime's to stop: on Linux the command's first process dies with its
+// runner (Pdeathsig), and the child goes on in the group; recover refuses
+// while it runs, changing nothing; aos reap kills the group, after checking
+// it is the one on record, and says so in the agent's reaped exit; and
+// recover then continues the run with nothing of the old command left, so
+// two runners never share the workspace. A record whose pid was reused by
+// another process is dropped without a signal.
+func TestKillLeavesNoCommandRunningBesideTheRecoveredRun(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, stateDir, workflow := filepath.Join(root, "work"), filepath.Join(root, "state"), filepath.Join(root, "workflow.json")
+	os.MkdirAll(work, 0o755)
+	spec := `{"name":"long","entry_agent":"solo","agents":[
+		{"id":"solo","system_prompt":"ROLE-solo. Run.","max_steps":8,"mounts":[{"name":"workspace","host_path":"` + work + `"}],
+		 "capabilities":{"tools":["write_file","run"],"read_paths":["` + work + `"],"write_paths":["` + work + `"]}}]}`
+	if err := os.WriteFile(workflow, []byte(spec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server := newRoleServer(t, map[string]func(int, string) map[string]any{
+		"solo": func(call int, _ string) map[string]any {
+			switch call {
+			case 1:
+				return map[string]any{"type": "tool", "tool_call": map[string]any{"name": "write_file", "args": map[string]any{"path": filepath.Join(work, "one.txt"), "content": "1\n"}}}
+			case 2:
+				return map[string]any{"type": "tool", "tool_call": map[string]any{"name": "run", "args": map[string]any{"command": "sleep 300 & sleep 301; wait", "timeout": "600"}}}
+			}
+			return map[string]any{"type": "exit", "exit_status": map[string]any{"code": 0, "reason": "done"}}
+		},
+	})
+	cmd := aos(server, "run", "--workflow", workflow, "--state-dir", stateDir, "go")
+	var runErr bytes.Buffer
+	cmd.Stderr = &runErr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	var rec cmdgroup.Record
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		if _, err := os.Stat(cmdgroup.Dir(stateDir)); err == nil {
+			if records := commandRecords(t, stateDir); len(records) == 1 && len(groupMembers(t, records[0])) >= 3 {
+				rec = records[0]
+				break
+			}
+		}
+		select {
+		case err := <-exited:
+			t.Fatalf("aos run ended before its command: %v\n%s", err, runErr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			cmd.Process.Kill()
+			t.Fatal("the command never started")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Cleanup(func() { syscall.Kill(-rec.PGID, syscall.SIGKILL) })
+	if rec.Owner != "pid-000002" || rec.Runner != cmd.Process.Pid || !strings.Contains(rec.Command, "sleep 301") {
+		t.Fatalf("record %+v (runner %d)", rec, cmd.Process.Pid)
+	}
+	cmd.Process.Kill()
+	<-exited
+	if goruntime.GOOS == "linux" {
+		// Pdeathsig: the group's first process went with its runner.
+		deadline := time.Now().Add(5 * time.Second)
+		for syscall.Kill(rec.PGID, 0) == nil {
+			if time.Now().After(deadline) {
+				t.Fatal("the command's first process outlived its runner")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	left := groupMembers(t, rec)
+	if len(left) == 0 {
+		t.Fatal("nothing of the command was left running: the test shows nothing")
+	}
+
+	// recover refuses while the group runs, and changes nothing.
+	before := stateSnapshot(t, stateDir)
+	code, _, stderr := runAOS(t, server, "recover", "--workflow", workflow, stateDir)
+	if code != 1 || !strings.Contains(stderr, "a run command of the dead runner is still running") ||
+		!strings.Contains(stderr, "process group "+strconv.Itoa(rec.PGID)) || !strings.Contains(stderr, "aos reap "+stateDir) {
+		t.Fatalf("recover with the command running: %d %s", code, stderr)
+	}
+	if stateSnapshot(t, stateDir) != before {
+		t.Fatal("the refusal changed the state directory")
+	}
+
+	// A record whose pid now belongs to another process (a reused pid):
+	// reap drops it and signals nothing.
+	other := exec.Command("sleep", "60")
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { other.Process.Kill(); other.Wait() })
+	stale, err := cmdgroup.Identify(other.Process.Pid, "pid-000002", "an older command")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.StartTime -= 10
+	if _, err := cmdgroup.Write(cmdgroup.Dir(stateDir), stale); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr := runAOS(t, server, "reap", stateDir)
+	want := fmt.Sprintf("killed run command group %d (%d processes): ", rec.PGID, len(left))
+	if code != 0 || !strings.Contains(stdout, want) || !strings.Contains(stdout, "reaped 2 orphaned processes") || strings.Contains(stdout, "an older command") {
+		t.Fatalf("reap: %d %s %s (want %q)", code, stdout, stderr, want)
+	}
+	if m := groupMembers(t, rec); len(m) != 0 {
+		t.Fatalf("reap left %v running", m)
+	}
+	for _, pid := range left {
+		if syscall.Kill(pid, 0) == nil {
+			t.Fatalf("process %d of the group still runs", pid)
+		}
+	}
+	if syscall.Kill(other.Process.Pid, 0) != nil {
+		t.Fatal("reap signalled a process whose pid only matched an old record")
+	}
+	if records := commandRecords(t, stateDir); len(records) != 0 {
+		t.Fatalf("records left after reap: %+v", records)
+	}
+	k, _ := kernel.New(filepath.Join(stateDir, "kernel"))
+	agent, _ := k.Get("pid-000002")
+	if agent.ExitStatus == nil || agent.ExitStatus.Reason != statedir.OrphanReason || !strings.Contains(agent.ExitStatus.Stopped, want) {
+		t.Fatalf("the agent's reaped exit %+v", agent.ExitStatus)
+	}
+	stoppedEvent := false
+	for _, event := range eventsOf(t, k, "process.exited") {
+		if event.ProcessID == "pid-000002" && strings.Contains(event.Data["stopped"], want) {
+			stoppedEvent = true
+		}
+	}
+	if !stoppedEvent {
+		t.Fatal("no process.exited event says what reap stopped")
+	}
+
+	code, stdout, stderr = runAOS(t, server, "recover", "--workflow", workflow, stateDir)
+	if code != 0 {
+		t.Fatalf("recover: %d\n%s\n%s", code, stdout, stderr)
+	}
+	if status, _ := result(t, stdout)["exit_status"].(map[string]any); status["code"] != 0.0 {
+		t.Fatalf("recovered run: %s", stdout)
+	}
+	if records := commandRecords(t, stateDir); len(records) != 0 {
+		t.Fatalf("records left after the run: %+v", records)
 	}
 }

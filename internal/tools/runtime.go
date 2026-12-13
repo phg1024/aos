@@ -152,7 +152,12 @@ type Runtime struct {
 	// RecordedSource, when set, answers ReadSource instead of reading the
 	// file: aos replay's recorded publication.
 	RecordedSource func(ctx context.Context, req Request) ([]byte, error)
-	scratchMu      sync.Mutex
+	// CommandGroups, when set, is where run keeps a record of each running
+	// command's process group (cmdgroup), from its start until the call has
+	// stopped the group: the state directory's, so that aos reap can stop
+	// what a dead runner left running.
+	CommandGroups string
+	scratchMu     sync.Mutex
 }
 
 // ErrRunUnconfined means run was refused: it cannot be confined here and
@@ -534,11 +539,28 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		var stdoutBuf, stderrBuf bytes.Buffer
 		cmd.Stdout = &stdoutBuf
 		cmd.Stderr = &stderrBuf
-		// Run, in its two halves, timed.
+		// Run, in its two halves, timed. On Linux the command dies with the
+		// thread that starts it (Pdeathsig), so that thread is held until the
+		// command has been waited for (lockStartingThread).
+		unlockThread := lockStartingThread()
 		err = cmd.Start()
 		started := time.Now()
+		var recordErr error
 		if err == nil {
+			// The group is on record in the state directory until the call has
+			// stopped it, for aos reap should this runner die first.
+			var forget func()
+			forget, recordErr = r.recordGroup(cmd, req, command)
+			if forget != nil {
+				defer forget()
+			}
+		}
+		if err == nil && recordErr == nil {
 			err = cmd.Wait()
+		}
+		unlockThread()
+		if recordErr != nil {
+			return Result{}, recordErr
 		}
 		waited := time.Now()
 		timing := func() *RunTiming {

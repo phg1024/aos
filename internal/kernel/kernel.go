@@ -266,6 +266,9 @@ func (k *Kernel) Exit(pid string, status ExitStatus) (Process, error) {
 		if status.Class != "" {
 			data["class"] = status.Class
 		}
+		if status.Stopped != "" {
+			data["stopped"] = status.Stopped
+		}
 		event := t.appendEvent(pid, "process.exited", data, now)
 		process.State = StateExited
 		process.ExitStatus = &status

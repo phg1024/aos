@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"aos/internal/artifact"
+	"aos/internal/cmdgroup"
 	"aos/internal/filelock"
 	"aos/internal/kernel"
 )
@@ -108,19 +109,44 @@ func idNumber(id string) int {
 	return 0
 }
 
-// Reap exits every process in dir that has no exit record, provided no run
-// holds dir: each gets a retryable runtime-origin exit naming its latest
-// checkpoint, so Recover can pick it up. It returns the PIDs it exited,
-// children before parents. Reap is no runner: the lock file goes on naming
-// the run that held dir last, which aos recover records.
+// Reap is ReapAll's PIDs.
 func Reap(dir string) ([]string, error) {
+	reaped, err := ReapAll(dir)
+	return reaped.Processes, err
+}
+
+// Reaped is what ReapAll did.
+type Reaped struct {
+	// Processes are the PIDs it exited, children before parents.
+	Processes []string
+	// Stopped are the run commands' process groups it killed.
+	Stopped []cmdgroup.Stopped
+}
+
+// StopWait is how long Reap waits for a killed command group to be gone.
+const StopWait = 10 * time.Second
+
+// ReapAll closes what a dead run left, provided no run holds dir.
+//
+// First the run's commands: every process group the runner put on record
+// (cmdgroup) and never stopped is killed, if it still runs and passes the
+// identity check, and its record removed. A group that cannot be stopped
+// fails Reap before any exit is recorded, so aos recover keeps refusing.
+//
+// Then the processes: every one with no exit record gets a retryable
+// runtime-origin exit naming its latest checkpoint, so Recover can pick it
+// up; its exit's Stopped says which of its command groups were killed. Reap
+// is no runner: the lock file goes on naming the run that held dir last,
+// which aos recover records.
+func ReapAll(dir string) (Reaped, error) {
+	var out Reaped
 	if !filelock.Supported {
-		return nil, ErrLockUnsupported
+		return out, ErrLockUnsupported
 	}
 	note, noteErr := os.ReadFile(LockPath(dir))
 	release, err := Lock(dir)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	defer release()
 	if noteErr == nil {
@@ -128,31 +154,60 @@ func Reap(dir string) ([]string, error) {
 	}
 	kernelDir := filepath.Join(dir, "kernel")
 	if _, err := os.Stat(filepath.Join(kernelDir, "processes.json")); err != nil {
-		return nil, fmt.Errorf("%s is not an aos state directory: %w", dir, err)
+		return out, fmt.Errorf("%s is not an aos state directory: %w", dir, err)
 	}
 	k, err := kernel.New(kernelDir)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	processes, err := k.Processes()
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	checkpoints, err := LatestCheckpoints(dir)
 	if err != nil {
-		return nil, err
+		return out, err
+	}
+	groups, err := cmdgroup.List(cmdgroup.Dir(dir))
+	if err != nil {
+		return out, err
+	}
+	stoppedBy := map[string][]string{}
+	for _, rec := range groups {
+		stopped, err := cmdgroup.Stop(rec, StopWait)
+		if err != nil {
+			return out, fmt.Errorf("reap: the run command of %s (%q) left running: %w", rec.Owner, rec.Command, err)
+		}
+		if err := cmdgroup.Remove(cmdgroup.Dir(dir), rec); err != nil {
+			return out, err
+		}
+		if stopped.Processes > 0 {
+			out.Stopped = append(out.Stopped, stopped)
+			stoppedBy[rec.Owner] = append(stoppedBy[rec.Owner], DescribeStopped(stopped))
+		}
 	}
 	sort.Slice(processes, func(i, j int) bool { return processes[i].PID > processes[j].PID })
-	var reaped []string
 	for _, process := range processes {
 		if process.State == kernel.StateExited {
 			continue
 		}
-		status := kernel.ExitStatus{Code: 1, Reason: OrphanReason, Retryable: true, Checkpoint: checkpoints[process.PID]}
+		status := kernel.ExitStatus{Code: 1, Reason: OrphanReason, Retryable: true, Checkpoint: checkpoints[process.PID],
+			Stopped: strings.Join(stoppedBy[process.PID], "; ")}
 		if _, err := k.Exit(process.PID, status); err != nil {
-			return reaped, fmt.Errorf("reap %s: %w", process.PID, err)
+			return out, fmt.Errorf("reap %s: %w", process.PID, err)
 		}
-		reaped = append(reaped, process.PID)
+		out.Processes = append(out.Processes, process.PID)
 	}
-	return reaped, nil
+	return out, nil
+}
+
+// DescribeStopped says what Reap killed of one command group.
+func DescribeStopped(s cmdgroup.Stopped) string {
+	return fmt.Sprintf("killed run command group %d (%d processes): %s", s.Record.PGID, s.Processes, s.Record.Command)
+}
+
+// LiveCommands are the run command groups of dir that are on record and
+// still running: what a dead runner left, before aos reap stops it.
+func LiveCommands(dir string) ([]cmdgroup.Record, error) {
+	return cmdgroup.Live(cmdgroup.Dir(dir))
 }

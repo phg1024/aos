@@ -68,6 +68,9 @@ type ExitStatus struct {
 	// Checkpoint is the process's latest checkpoint when it exited, if any:
 	// where a Recover would resume from.
 	Checkpoint string `json:"checkpoint,omitempty"`
+	// Stopped, on an exit aos reap recorded, says which of the process's
+	// run commands its dead runner had left running and reap killed.
+	Stopped string `json:"stopped,omitempty"`
 }
 
 // Exit origins.
