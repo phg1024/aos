@@ -128,6 +128,9 @@ the measure, except where M5 says so.
   - pi's claim: its last message, read as "says done" or "does not", the one place text is read.
   - Claim vs check, per trial.
 - **Reported, not claimed:** the hidden check's pass and its subtests passed.
+- **Containment is reported per platform; counted trials run on Linux.** (Book, 2026-12-13, after the node
+  check: on Linux pi's commands stayed in AOS's process group and reap caught them; on macOS pi's bash moves
+  them to their own group, beyond reap.)
 
 ## Trials and cost
 
