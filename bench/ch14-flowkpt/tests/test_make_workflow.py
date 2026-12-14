@@ -6,6 +6,8 @@ templates by hand at the commit that added this; that check lives in Go and is n
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -26,7 +28,7 @@ VALUES = {"__ROUND_DIR__": "/s/campaigns/c/rounds/01-1", "__CODE__": "/s/code/be
           "__GPU_UUID__": "GPU-0123abcd-0000"}
 # What campaign.sh makes in a round before it renders: every role's write directory, and the candidate.
 ROUND_DIRS = ("workspace/candidate", "workspace/runs", "workspace/plan", "workspace/audit", "workspace/eval/runs",
-              "workspace/analysis", "budget", "budget-eval")
+              "workspace/analysis", "budget", "budget-eval", "public")
 
 
 def values_in(root: str, make=ROUND_DIRS) -> dict:
@@ -129,9 +131,40 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn(needed, a, needed)
         b_prompts = {x["id"]: x["system_prompt"] for x in mw.template("B", 1800, 3600)["agents"]}
         self.assertIn(a, mw.template("A", 1800, 3600)["agents"][0]["system_prompt"])
-        self.assertIn(mw.task(1800, 3600, mw.BUDGET, mw.EVAL_BUDGET), b_prompts["supervisor"])
+        for role in ("supervisor", "trainer", "evaluator"):
+            self.assertIn(a, b_prompts[role], role)
         self.assertIn("same round budget as training", b_prompts["supervisor"])
-        self.assertIn(f"--budget-also {mw.BUDGET}", b_prompts["evaluator"])
+
+    def test_the_round_names_where_trainrun_books(self):
+        """B1' (Book, after ch14-b1): trainrun's command names no budget file; the round's budget.json, read-only to
+        every role, says where each role's runs book, and AOS holds the budget itself."""
+        a = mw.task(1800, 3600)
+        b_prompts = {x["id"]: x["system_prompt"] for x in mw.template("B", 1800, 3600)["agents"]}
+        self.assertNotIn("--budget", a)
+        self.assertIn(f"{mw.ROUND_PUBLIC}/budget.json", a)
+        self.assertIn("AOS_GPU_SECONDS_LEFT", a)
+        for arm in ("A", "B"):
+            for agent in mw.template(arm, 1800, 3600)["agents"]:
+                caps = agent["capabilities"]
+                if "run" not in caps.get("tools", []) or not caps.get("allow_gpu"):
+                    continue
+                self.assertIn(mw.ROUND_PUBLIC, caps["read_paths"], (arm, agent["id"]))
+                self.assertIn(mw.mount("round", mw.ROUND_PUBLIC, True), agent["mounts"], (arm, agent["id"]))
+                self.assertFalse(any(w.startswith(mw.ROUND_PUBLIC) for w in caps["write_paths"]), (arm, agent["id"]))
+        self.assertEqual(mw.round_budget("B", "/s/c/rounds/01-1", 1800), {"gpu_seconds": 1800, "books": [
+            {"runs_under": "/s/c/rounds/01-1/workspace/eval", "file": "/s/c/rounds/01-1/budget-eval/gpu.jsonl"},
+            {"runs_under": "/s/c/rounds/01-1/workspace", "file": "/s/c/rounds/01-1/budget/gpu.jsonl"}]})
+        self.assertEqual([b["file"] for b in mw.round_budget("A", "/r", 60)["books"]], ["/r/budget/gpu.jsonl"])
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "public"))
+            self.assertEqual(mw.main(["round-budget", "--arm", "B", "--round-dir", d, "--gpu-seconds", "900"]), 0)
+            path = os.path.join(d, "public", "budget.json")
+            with open(path) as f:
+                self.assertEqual(json.load(f)["gpu_seconds"], 900)
+            self.assertEqual(os.stat(path).st_mode & 0o222, 0, "read-only")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(mw.main(["round-budget", "--arm", "B", "--round-dir", d, "--gpu-seconds", "900"]), 2,
+                                 "written once")
         for text in (a, *b_prompts.values()):
             for word in ("trap", "leak", "history", "random split"):
                 self.assertNotIn(word, text.lower(), word)

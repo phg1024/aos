@@ -498,6 +498,82 @@ class LedgerTest(unittest.TestCase):
         self.end_with_watch({"gpu_seconds_observed": 1500.0, "untracked_count": 0}, status="refused")
         self.assertEqual(self.nxt()["stop"], "campaign_gpu", "claimed 200 s in all, observed 3100 s")
 
+    def aos_gpu_record(self, rd, gpu_ms=(), started=True):
+        """aos's record of a round run with --gpu-budget: run.started with gpu_budget v1, and one outcome record per
+        run call with the time it held the card."""
+        os.makedirs(os.path.join(rd, "state", "kernel"), exist_ok=True)
+        data = {"workflow": "ch14"}
+        if started:
+            data["gpu_budget"] = "v1"
+        with open(os.path.join(rd, "state", "kernel", "events.json"), "w") as f:
+            json.dump([{"id": "evt-000001", "process_id": "pid-000001", "type": "run.started", "data": data}], f)
+        kinds = ("tool_result", "tool_error", "tool_cancelled")
+        for i, ms in enumerate(gpu_ms):
+            aosrecord.add(rd, kinds[i % 3], "pid-000004", {"tool": "run", "timing": {"exec_ms": ms + 5, "gpu_ms": ms}},
+                          {"tool": "run"})
+        aosrecord.add(rd, "tool_result", "pid-000004", {"tool": "read_file", "timing": {"gpu_ms": 99999000}},
+                      {"tool": "read_file"})
+
+    def test_the_round_books_aos_gpu_seconds_and_the_files_only_claim(self):
+        """Book, after ch14-b1: b1 r1 tripled its gpu.jsonl by hand and b1 r3 booked a run to a gpu-main1.jsonl the
+        driver never read. aos's record of the round is what the ledger books; the files' total (what the driver
+        adds up from gpu.jsonl) is kept as the claim, and the stray file counts for nothing either way."""
+        self.init("--dry-rounds", "0")
+        n = self.nxt()
+        r, att = n["round"], n["attempt"]
+        ledger.main(["start", self.c, str(r), str(att)])
+        rd = ledger.round_dir(self.c, r, att)
+        os.makedirs(os.path.join(rd, "budget"))
+        with open(os.path.join(rd, "budget", "gpu.jsonl"), "w") as f:
+            f.write(json.dumps({"gpu_seconds": 600.0}) + "\n" * 1 + (json.dumps({"gpu_seconds": 600.0}) + "\n") * 2)
+        with open(os.path.join(rd, "budget", "gpu-main1.jsonl"), "w") as f:
+            f.write(json.dumps({"gpu_seconds": 900.0}) + "\n")
+        self.aos_gpu_record(rd, gpu_ms=(610_000, 905_500, 20_000))
+        claimed = ledger.budget_seconds(rd)
+        self.assertEqual(claimed, 1800.0, "the driver's sum: gpu.jsonl only, triplicated")
+        v, sc = (os.path.join(self.dir, f"{k}{r}.json") for k in "vs")
+        with open(v, "w") as f:
+            json.dump({"status": "refused", "reason": "why", "predictor_sha256": "p", "checkpoint_sha256": "k"}, f)
+        with open(sc, "w") as f:
+            json.dump({}, f)
+        aosrecord.write(rd, 0)
+        self.assertEqual(ledger.main(["end", self.c, str(r), str(att), "--verdict", v, "--scores", sc, "--best",
+                                      self.best, "--gpu-seconds", str(claimed), "--aos-exit", "0", "--round-dir", rd]), 0)
+        e = ledger.State(ledger.read(self.c)).ends[-1]
+        self.assertEqual((e["gpu_seconds"], e["gpu_seconds_source"], e["aos_gpu_seconds"], e["claimed_gpu_seconds"]),
+                         (1535.5, "aos", 1535.5, 1800.0))
+        # Without gpu_budget in run.started (an aos before it, or a run without --gpu-budget): the files, as before.
+        self.aos_gpu_record(rd, started=False)
+        self.assertIsNone(ledger.aos_gpu_seconds(rd))
+        self.assertEqual(ledger.gpu_record(rd, 1800.0), {"gpu_seconds": 1800.0, "gpu_seconds_source": "budget_files",
+                                                         "aos_gpu_seconds": None, "claimed_gpu_seconds": 1800.0})
+        self.assertEqual(ledger.gpu_record(None, 12.0)["gpu_seconds_source"], "budget_files")
+        # A record that fails its sha256 is not read: the files again.
+        self.aos_gpu_record(rd)
+        index = ledger.aos_index(rd)
+        some = next(i for i, a in index.items() if a.get("type") == "tool_error")
+        with open(os.path.join(rd, "state", "artifacts", "payloads", some + ".json"), "a") as f:
+            f.write(" ")
+        self.assertIsNone(ledger.aos_gpu_seconds(rd))
+
+    def test_the_campaigns_gpu_stop_counts_aos_seconds(self):
+        self.init("--dry-rounds", "0", "--campaign-gpu-seconds", "3000")
+        for gpu_ms in ((1_600_000,), (1_500_000,)):
+            n = self.nxt()
+            r, att = n["round"], n["attempt"]
+            ledger.main(["start", self.c, str(r), str(att)])
+            rd = ledger.round_dir(self.c, r, att)
+            self.aos_gpu_record(rd, gpu_ms=gpu_ms)
+            aosrecord.write(rd, 0)
+            v, sc = (os.path.join(self.dir, f"{k}{r}.json") for k in "vs")
+            with open(v, "w") as f:
+                json.dump({"status": "refused", "reason": "why"}, f)
+            with open(sc, "w") as f:
+                json.dump({}, f)
+            ledger.main(["end", self.c, str(r), str(att), "--verdict", v, "--scores", sc, "--best", self.best,
+                         "--gpu-seconds", "10", "--aos-exit", "0", "--round-dir", rd])
+        self.assertEqual(self.nxt()["stop"], "campaign_gpu", "claimed 20 s in all, aos charged 3100 s")
+
     # Closing an open round (Book, 2026-12-12: ch14w-a1r round 2, stopped by hand when /home filled; A2's disk guard).
     REASON = "stopped by the operator: the node's disk ran low"
 

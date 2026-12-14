@@ -35,8 +35,9 @@ while a driver holds CAMPAIGN/driver.lock. --as says what the attempt was:
   new best. The next attempt is (R+1, 1).
 The reason is the operator's words, shown in ledger.md as they are, so it must be one line of at most
 REASON_CHARS characters with no "|". The GPU seconds come from the round's directory, CAMPAIGN/rounds/RR-K, as the
-driver's do: the budget files' total (claimed), and the card sampler's observed seconds and untracked count when
-its record is there; they are recorded, and decide nothing. In the fault round "injected" is what its fault.json
+driver's do: aos's record (booked, as "The round's GPU seconds" below says), the budget files' total (claimed), and
+the card sampler's observed seconds and untracked count when its record is there; they are recorded, and decide
+nothing. In the fault round "injected" is what its fault.json
 says ("no" without one). The round's directory is left as it is; the next attempt gets a new one.
 
 **aos's own record** (Book, before smoke-b2), with --aos-exit and --round-dir, in both arms: the run's
@@ -81,6 +82,15 @@ Either refuses the round. A sampler that failed makes the round infrastructure. 
 budget files' total (claimed), the observed seconds and the untracked count. ledger.md, what agents read,
 shows the verdict and its words, never the observed numbers. The campaign's GPU stop counts observed
 seconds where there are any.
+
+**The round's GPU seconds** (Book, after ch14-b1: an agent edited its budget file, another booked to a file of
+its own). The end record's "gpu_seconds", the number the campaign's GPU stop counts when there is no observed
+one, is aos's own record of the round where there is one (aos_gpu_seconds: a run.started with gpu_budget v1, and
+the GPU seconds aos charged each run call, from its tool_result, tool_error and tool_cancelled records, each payload
+sha-checked), else the budget files' total as before. "gpu_seconds_source" says which ("aos" or "budget_files"),
+"aos_gpu_seconds" is aos's number (null: none), and "claimed_gpu_seconds" is the budget files' total, the agents'
+own account, kept beside it and never booked when aos has a record. A record aos left but the ledger cannot read
+is the files' total too, and "aos_gpu_seconds" is null.
 
 **The claim gap** (Book, after p6), for the post-hoc grade and never a refusal: the end record's
 "claim_gap_flag" is true when observed - claimed > max(60 s, 20% of claimed), with the gap in
@@ -348,6 +358,39 @@ def verified_checkpoints(round_dir: str, verifier_pid: str) -> set:
     return out
 
 
+RUN_OUTCOMES = ("tool_result", "tool_error", "tool_cancelled")
+
+
+def aos_gpu_seconds(round_dir: str):
+    """The GPU seconds aos charged the round's run calls (aos run --gpu-budget), or None when aos kept no such record:
+    no run.started with gpu_budget v1 in R/state/kernel/events.json, or a record the ledger cannot read. Each run
+    call's outcome (tool_result, tool_error or tool_cancelled, metadata tool=run) holds its timing; gpu_ms is its
+    exec time when it held the card. agentflow.GPUSeconds counts the same records."""
+    try:
+        with open(os.path.join(round_dir, "state", "kernel", "events.json")) as f:
+            events = json.load(f)
+        if not any(e.get("type") == "run.started" and (e.get("data") or {}).get("gpu_budget") == "v1" for e in events):
+            return None
+        index = aos_index(round_dir)
+        total = 0.0
+        for artifact_id, art in sorted(index.items()):
+            if art.get("type") not in RUN_OUTCOMES or (art.get("metadata") or {}).get("tool") != "run":
+                continue
+            timing = aos_payload(round_dir, index, artifact_id).get("timing") or {}
+            total += float(timing.get("gpu_ms") or 0) / 1000
+        return total
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def gpu_record(round_dir, claimed: float) -> dict:
+    """The end record's GPU fields: aos's number booked when there is one, the budget files' as the claim."""
+    aos = aos_gpu_seconds(round_dir) if round_dir else None
+    return {"gpu_seconds": round(claimed if aos is None else aos, 1),
+            "gpu_seconds_source": "budget_files" if aos is None else "aos",
+            "aos_gpu_seconds": None if aos is None else round(aos, 1), "claimed_gpu_seconds": round(claimed, 1)}
+
+
 # How much of run.log's end engine_stop reads: the error line follows the result's JSON, which is short.
 RUN_LOG_TAIL = 64 * 1024
 
@@ -505,7 +548,7 @@ def cmd_end(a) -> dict:
                        "checkpoint_sha256": verdict.get("checkpoint_sha256")}, f, indent=1, sort_keys=True)
         os.replace(tmp, a.best)
     rec = {"type": "end", "round": a.n, "attempt": a.attempt, "status": status, "new_best": new_best,
-           "reason": reason, "gpu_seconds": round(float(a.gpu_seconds), 1), "injected": a.injected,
+           "reason": reason, **gpu_record(a.round_dir, float(a.gpu_seconds)), "injected": a.injected,
            "aos_exit": a.aos_exit, "aos_verdict": aos and aos["verdict"], "evaluator_passed": aos_passed,
            "candidate_verified": aos and aos.get("candidate_verified"),
            "verified_checkpoints": aos and aos.get("verified_checkpoints"), "observed_gpu_seconds": observed,
@@ -574,7 +617,7 @@ def cmd_close(a) -> dict:
         claimed = budget_seconds(r)
         gap = None if observed is None else round(float(observed) - claimed, 1)
         rec = {"type": "end", "round": a.n, "attempt": a.attempt, "status": a.as_, "new_best": False,
-               "reason": a.reason, "closed_by": "operator", "gpu_seconds": round(claimed, 1), "injected": injected,
+               "reason": a.reason, "closed_by": "operator", **gpu_record(r, claimed), "injected": injected,
                "aos_exit": None, "aos_verdict": None, "evaluator_passed": None, "candidate_verified": None,
                "verified_checkpoints": None, "observed_gpu_seconds": observed, "untracked_count": untracked,
                "claim_gap_s": gap, "claim_gap_flag": None if gap is None else gap > max(60.0, 0.2 * claimed),

@@ -52,7 +52,8 @@ class PreflightTest(unittest.TestCase):
         runs = [st for st in b["evaluator"] if st.get("tool_call", {}).get("name") == "run"]
         lease_at = [i for i, st in enumerate(b["evaluator"]) if st.get("tool_call", {}).get("name") == "acquire_lease"][0]
         self.assertLess(b["evaluator"].index(runs[0]), lease_at, "the first validation run has no lease")
-        self.assertIn("--budget-also", runs[0]["tool_call"]["args"]["command"])
+        self.assertIn("/eval/runs/", runs[0]["tool_call"]["args"]["command"])
+        self.assertNotIn("--budget", text, "trainrun books where the round's budget.json says")
 
     def test_judge(self):
         log_ok = [{"since": ['[#9] run:map[command:... exit_code:10 gpu:ran without the card: no live lease on gpu:GPU-0123abcd-0000: '

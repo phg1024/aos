@@ -110,7 +110,8 @@ class CardOfTheRun:
 class TrainrunTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
-        self.run_dir = os.path.join(self.dir, "run")
+        # A round's layout: runs under R/workspace, the round's budget (when a test sets one) in R/public.
+        self.run_dir = os.path.join(self.dir, "workspace", "run")
         self.script = os.path.join(self.dir, "train.py")
         with open(self.script, "w") as f:
             f.write(TRAIN)
@@ -118,7 +119,17 @@ class TrainrunTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir)
 
-    def go(self, train_args, *extra, nvml=None, own=None, timeout="20"):
+    def set_budget(self, book: str, seconds, *others: str) -> None:
+        """The round's budget.json: runs under R/workspace book to book; others are other roles' books, read only."""
+        books = [{"runs_under": os.path.join(self.dir, "workspace"), "file": book}]
+        books += [{"runs_under": os.path.join(self.dir, f"elsewhere-{i}"), "file": o} for i, o in enumerate(others)]
+        os.makedirs(os.path.join(self.dir, "public"), exist_ok=True)
+        with open(os.path.join(self.dir, "public", "budget.json"), "w") as f:
+            json.dump({"gpu_seconds": float(seconds), "books": books}, f)
+
+    def go(self, train_args, *extra, nvml=None, own=None, timeout="20", budget=None):
+        if budget is not None:
+            self.set_budget(*budget)
         argv = ["--run-dir", self.run_dir, "--uuid", "GPU-x", "--limit-mib", "100", "--timeout", timeout,
                 "--poll", "0.05", "--kill-after", "2", *extra, "--", sys.executable, self.script, *map(str, train_args)]
         rc = trainrun.run(argv, memcap=memcap(nvml or FakeNvml([[]]), own))
@@ -167,10 +178,10 @@ class TrainrunTest(unittest.TestCase):
         ledger = os.path.join(self.dir, "budget.jsonl")
         with open(ledger, "w") as f:
             f.write(json.dumps({"gpu_seconds": 10.0}) + "\n")
-        rc, rec = self.go([2, 0, 0, 0, 0], "--budget-file", ledger, "--budget-seconds", "10")
+        rc, rec = self.go([2, 0, 0, 0, 0], budget=(ledger, 10))
         self.assertEqual((rc, rec["status"]), (8, "budget"))
         self.assertEqual((rec["exit_code"], rec["seconds"]), (None, 0.0), "a spent budget starts nothing")
-        rc, rec = self.go([1000, 0.02, 0, 0, 0], "--budget-file", ledger, "--budget-seconds", "10.6")
+        rc, rec = self.go([1000, 0.02, 0, 0, 0], budget=(ledger, 10.6))
         self.assertEqual((rc, rec["status"]), (8, "budget"))
         self.assertAlmostEqual(trainrun.spent(ledger), 10.0 + rec["seconds"], places=2)
         # Another role's file counts against the same budget.
@@ -178,16 +189,16 @@ class TrainrunTest(unittest.TestCase):
         with open(other, "w") as f:
             f.write(json.dumps({"gpu_seconds": 5.0}) + "\n")
         fresh = os.path.join(self.dir, "fresh.jsonl")
-        rc, rec = self.go([2, 0, 0, 0, 0], "--budget-file", fresh, "--budget-seconds", "5", "--budget-also", other)
+        rc, rec = self.go([2, 0, 0, 0, 0], budget=(fresh, 5, other))
         self.assertEqual((rc, rec["status"]), (8, "budget"))
         self.assertEqual(rec["budget_also_missing"], [])
-        rc, rec = self.go([2, 0, 0, 0, 0], "--budget-file", fresh, "--budget-seconds", "6", "--budget-also", other)
+        rc, rec = self.go([2, 0, 0, 0, 0], budget=(fresh, 6, other))
         self.assertEqual((rc, rec["status"], rec["last_step"]), (0, "ok", 2))
         self.assertAlmostEqual(trainrun.spent(fresh), rec["seconds"], places=2)
 
-    def refused_before_launch(self, nvml, *extra):
+    def refused_before_launch(self, nvml, budget):
         """A usage refusal over the budget files: nothing ran and the card was never asked about."""
-        rc, rec = self.go([2, 0, 0, 0, 0], *extra, nvml=nvml)
+        rc, rec = self.go([2, 0, 0, 0, 0], nvml=nvml, budget=budget)
         self.assertEqual((rc, rec["status"], rec["exit_code"], rec["seconds"]), (2, "usage", None, 0.0), rec)
         self.assertEqual(nvml.calls, 0, "nothing touched the card")
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "metrics.jsonl")), "nothing ran")
@@ -206,21 +217,20 @@ class TrainrunTest(unittest.TestCase):
             f.write(json.dumps({"gpu_seconds": 1.0}) + "\n")
         os.chmod(theirs, 0o444)
         mine = os.path.join(self.dir, "budget-eval", "gpu.jsonl")
-        rec = self.refused_before_launch(FakeNvml([[]]), "--budget-file", theirs, "--budget-seconds", "600",
-                                         "--budget-also", mine)
+        rec = self.refused_before_launch(FakeNvml([[]]), (theirs, 600, mine))
         self.assertTrue(rec["reason"].startswith(f"{theirs}: cannot write the budget file ("), rec["reason"])
         with open(theirs) as f:
             self.assertEqual(f.read(), json.dumps({"gpu_seconds": 1.0}) + "\n", "untouched")
         for not_a_file in (os.path.join(self.dir, "budget"), os.devnull):
             with self.subTest(budget_file=not_a_file):
                 shutil.rmtree(self.run_dir)
-                rec = self.refused_before_launch(FakeNvml([[]]), "--budget-file", not_a_file, "--budget-seconds", "600")
+                rec = self.refused_before_launch(FakeNvml([[]]), (not_a_file, 600))
                 self.assertTrue(rec["reason"].startswith(f"{not_a_file}: "), rec["reason"])
 
     def test_a_budget_also_that_does_not_exist_yet_is_fine(self):
         mine = os.path.join(self.dir, "mine.jsonl")
         absent = os.path.join(self.dir, "budget-eval", "gpu.jsonl")
-        rc, rec = self.go([2, 0, 0, 0, 0], "--budget-file", mine, "--budget-seconds", "600", "--budget-also", absent)
+        rc, rec = self.go([2, 0, 0, 0, 0], budget=(mine, 600, absent))
         self.assertEqual((rc, rec["status"], rec["last_step"]), (0, "ok", 2))
         self.assertEqual(rec["budget_also_missing"], [absent])
         self.assertAlmostEqual(trainrun.spent(mine), rec["seconds"], places=2)
@@ -234,14 +244,12 @@ class TrainrunTest(unittest.TestCase):
         with open(hidden, "w") as f:
             f.write(json.dumps({"gpu_seconds": 1.0}) + "\n")
         os.chmod(hidden, 0)
-        rec = self.refused_before_launch(FakeNvml([[]]), "--budget-file", mine, "--budget-seconds", "600",
-                                         "--budget-also", hidden)
+        rec = self.refused_before_launch(FakeNvml([[]]), (mine, 600, hidden))
         self.assertTrue(rec["reason"].startswith(f"{hidden}: cannot read the budget file ("), rec["reason"])
         for other in (self.dir, os.devnull):
             with self.subTest(budget_also=other):
                 shutil.rmtree(self.run_dir)
-                rec = self.refused_before_launch(FakeNvml([[]]), "--budget-file", mine, "--budget-seconds", "600",
-                                                 "--budget-also", other)
+                rec = self.refused_before_launch(FakeNvml([[]]), (mine, 600, other))
                 self.assertEqual(rec["reason"], f"{other}: the budget file is not a regular file")
         self.assertEqual(trainrun.spent(mine), 0.0, "no run, no record")
 
@@ -268,7 +276,7 @@ class TrainrunTest(unittest.TestCase):
         trainrun.open = full_open
         try:
             with contextlib.redirect_stderr(io.StringIO()) as err:
-                rc, rec = self.go([2, 0, 0, 0, 0], "--budget-file", mine, "--budget-seconds", "600")
+                rc, rec = self.go([2, 0, 0, 0, 0], budget=(mine, 600))
         finally:
             del trainrun.open
         self.assertEqual((rc, rec["status"], rec["run_status"], rec["exit_code"], rec["last_step"]),
@@ -380,16 +388,59 @@ for s in range(1, 100000):
     time.sleep(0.02)
 '''
 
-    # What exit.json held for a killed run before trainrun lost its process group (4d237e4), with a budget file.
-    KILLED_KEYS = ["budget_also_missing", "budget_left_s", "checkpoints", "command", "exit_code", "foreign_after",
-                   "foreign_before", "last_step", "limit_mib", "memcap", "reason", "seconds", "status", "steps_seen",
-                   "teardown", "timeout_s", "uuid"]
+    # What exit.json held for a killed run before trainrun lost its process group (4d237e4), with a budget file;
+    # since B1', also the round's budget.json and the run's book.
+    KILLED_KEYS = ["book", "budget", "budget_also_missing", "budget_left_s", "checkpoints", "command", "exit_code",
+                   "foreign_after", "foreign_before", "last_step", "limit_mib", "memcap", "reason", "seconds", "status",
+                   "steps_seen", "teardown", "timeout_s", "uuid"]
+
+    class PsProc:
+        """inject.Proc's view from ps, which this platform has where it may lack /proc: every process, its parent and
+        age (whole seconds). This test runs trainrun in its own process, so that process's argv is shown as the
+        trusted trainrun's."""
+
+        def __init__(self, trainrun_argv):
+            self.trainrun_argv, self.table = trainrun_argv, {}
+
+        @staticmethod
+        def seconds(etime: str) -> float:
+            days, _, rest = etime.rpartition("-")
+            parts = [int(p) for p in rest.split(":")]
+            while len(parts) < 3:
+                parts.insert(0, 0)
+            return (int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+        def pids(self):
+            import subprocess
+            out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "etime="], capture_output=True,
+                                 text=True, check=True).stdout
+            self.table = {int(p): (int(pp), self.seconds(e)) for p, pp, e in (l.split() for l in out.splitlines() if l.strip())}
+            return list(self.table)
+
+        def parent(self, pid):
+            return self.table.get(pid, (None,))[0]
+
+        def argv(self, pid):
+            if pid == os.getpid():
+                return self.trainrun_argv
+            import subprocess
+            out = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+            return out.split()
+
+        def cgroup(self, pid):
+            return ""
+
+        def cwd(self, pid):
+            return None
+
+        def age(self, pid, now):
+            return self.table[pid][1] if pid in self.table else None
 
     def test_a_fault_round_yields_the_same_exit_json(self):
         """Book, on the v0.1.14 fix: the campaign's supplementary injector (inject.watch, its own kill) against a
-        real trainrun in a round's layout. It kills the process it always did, the trainer trainrun.pid names;
-        trainrun records the run as before (killed, exit 9, exit_code -SIGKILL, the same fields and reason, its
-        seconds booked). On Linux the trainer's helper, orphaned by the kill, is reparented to trainrun and gone
+        real trainrun in a round's layout. It kills the process it always did, the trainer, found now as the
+        trusted trainrun's child (B2) and still the one trainrun.pid names; trainrun records the run as before
+        (killed, exit 9, exit_code -SIGKILL, the same fields and reason, its seconds booked). On Linux the trainer's helper, orphaned by the kill, is reparented to trainrun and gone
         before trainrun returns (the group kill used to take it)."""
         sys.path.insert(0, os.path.join(os.path.dirname(HERE), "campaign"))
         import inject
@@ -398,16 +449,22 @@ for s in range(1, 100000):
         for d in ("workspace/runs", "budget", "budget-eval"):
             os.makedirs(os.path.join(r, d))
         budget = os.path.join(r, "budget", "gpu.jsonl")
+        os.makedirs(os.path.join(r, "public"))
+        with open(os.path.join(r, "public", "budget.json"), "w") as f:
+            json.dump({"gpu_seconds": 600, "books": [{"runs_under": os.path.join(r, "workspace"), "file": budget}]}, f)
         helper_file = os.path.join(self.dir, "helper.pid")
         script = self.write_script("faulted.py", self.FAULTED)
         fault = {}
         stop = threading.Event()
-        s = {"round_dir": r, "threshold_s": 1e6, "min_age_s": 0.4, "max_age_s": 0.4, "poll_s": 0.05}
-        injector = threading.Thread(target=lambda: fault.update(inject.watch(s, stopping=stop.is_set)), daemon=True)
-        injector.start()
         argv = ["--run-dir", self.run_dir, "--uuid", "GPU-x", "--limit-mib", "100", "--timeout", "30", "--poll", "0.05",
-                "--kill-after", "2", "--budget-file", budget, "--budget-seconds", "600", "--", sys.executable, script,
-                helper_file]
+                "--kill-after", "2", "--", sys.executable, script, helper_file]
+        trusted = os.path.join(trainrun.HERE, "trainrun.py")
+        s = {"mode": "supp", "round_dir": r, "threshold_s": 1e6, "min_age_s": 0.4, "max_age_s": 0.4, "poll_s": 0.05,
+             "trainrun": trusted, "spend": "aos", "scope_unit": "", "root_pid": os.getpid()}
+        proc = self.PsProc([sys.executable, "-I", "-B", trusted, *argv])
+        injector = threading.Thread(target=lambda: fault.update(inject.watch(s, proc=proc, stopping=stop.is_set)),
+                                    daemon=True)
+        injector.start()
         try:
             rc = trainrun.run(argv, memcap=memcap(FakeNvml([[]])))
         finally:
@@ -449,10 +506,10 @@ for s in range(1, 100000):
                 if os.path.exists(self.run_dir):
                     shutil.rmtree(self.run_dir)
                 open(budget, "w").close()
+                self.set_budget(budget, 0.8)
                 nvml = CardOfTheRun(self.run_dir, linger=1.0)
                 argv = ["--run-dir", self.run_dir, "--uuid", "GPU-x", "--limit-mib", "100", "--timeout", "60",
-                        "--poll", "0.05", "--kill-after", kill_after, "--budget-file", budget, "--budget-seconds",
-                        "0.8", "--", sys.executable, stubborn, str(grace)]
+                        "--poll", "0.05", "--kill-after", kill_after, "--", sys.executable, stubborn, str(grace)]
                 rc = trainrun.run(argv, memcap=memcap(nvml))
                 with open(os.path.join(self.run_dir, "exit.json")) as f:
                     rec = json.load(f)
@@ -498,10 +555,121 @@ for s in range(1, 100000):
             with open(confine_go) as f:
                 self.assertIn(f'const GPUWithheldEnv = "{trainrun.WITHHELD}"', f.read())
 
-    def test_usage(self):
+    def test_what_an_earlier_run_left_is_set_aside(self):
+        """b1 r3: usage refusals left an exit.json in the run directory, and the fault injector took the real run
+        that followed for one that had ended. trainrun sets aside the old exit.json and trainrun.pid before it starts,
+        a refusal included, numbering them so none is overwritten."""
+        os.makedirs(self.run_dir)
+        for name, body in (("exit.json", '{"status": "usage"}'), ("trainrun.pid", '{"pid": 1}'),
+                           ("exit.prev-1.json", '{"status": "older"}')):
+            with open(os.path.join(self.run_dir, name), "w") as f:
+                f.write(body)
+        seen = {}
+
+        def train_sees(*_):  # what is in the run directory while the run is on the card
+            seen["exit"] = os.path.exists(os.path.join(self.run_dir, "exit.json"))
+            return []
+        nvml = FakeNvml([[]])
+        nvml.processes = train_sees
+        rc, rec = self.go([2, 0.01, 0, 0, 0], nvml=nvml)
+        self.assertEqual((rc, rec["status"]), (0, "ok"))
+        self.assertFalse(seen["exit"], "an old exit.json was there while the run ran")
+        self.assertEqual(rec["set_aside"], [["exit.json", "exit.prev-2.json"], ["trainrun.pid", "trainrun.prev-1.pid"]])
+        with open(os.path.join(self.run_dir, "exit.prev-2.json")) as f:
+            self.assertEqual(json.load(f), {"status": "usage"})
+        with open(os.path.join(self.run_dir, "exit.prev-1.json")) as f:
+            self.assertEqual(json.load(f), {"status": "older"})
+        # A refusal sets aside too: the exit.json it writes is its own.
+        self.set_budget(os.path.join(self.dir, "none", "gpu.jsonl"), 10)
         rc = trainrun.run(["--run-dir", self.run_dir, "--uuid", "GPU-x", "--limit-mib", "100", "--timeout", "5",
-                           "--budget-file", "x", "--", "true"], memcap=memcap(FakeNvml([[]])))
+                           "--", "true"], memcap=memcap(FakeNvml([[]])))
         self.assertEqual(rc, 2)
+        with open(os.path.join(self.run_dir, "exit.prev-3.json")) as f:
+            self.assertEqual(json.load(f)["status"], "ok")
+        with open(os.path.join(self.run_dir, "exit.json")) as f:
+            self.assertEqual(json.load(f)["status"], "usage")
+
+    def test_usage(self):
+        rc = trainrun.run(["--run-dir", self.run_dir, "--uuid", "GPU-x", "--limit-mib", "100", "--timeout", "5", "--"],
+                          memcap=memcap(FakeNvml([[]])))
+        self.assertEqual(rc, 2)
+        # b1 r3 booked to a budget file of its own: trainrun takes none any more.
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused:
+            trainrun.run(["--run-dir", self.run_dir, "--uuid", "GPU-x", "--limit-mib", "100", "--timeout", "5",
+                          "--budget-file", "x", "--budget-seconds", "10", "--", "true"], memcap=memcap(FakeNvml([[]])))
+        self.assertEqual(refused.exception.code, 2)
+
+    def test_the_rounds_budget_names_the_book(self):
+        """B1': the round's budget.json, which the driver writes and no agent can, says where a run books its
+        seconds: the first book whose runs_under holds the run directory. Every book counts against the budget.
+        A run directory in no book, or a budget.json that cannot be read, is a usage refusal before the card is
+        asked about; a run outside any round has no budget."""
+        ws = os.path.join(self.dir, "workspace")
+        trainer, evaluator = os.path.join(self.dir, "budget", "gpu.jsonl"), os.path.join(self.dir, "budget-eval", "gpu.jsonl")
+        for d in (os.path.dirname(trainer), os.path.dirname(evaluator)):
+            os.makedirs(d)
+        with open(evaluator, "w") as f:
+            f.write(json.dumps({"gpu_seconds": 3.0}) + "\n")
+        os.makedirs(os.path.join(self.dir, "public"))
+        cfg = os.path.join(self.dir, "public", "budget.json")
+        with open(cfg, "w") as f:
+            json.dump({"gpu_seconds": 600, "books": [{"runs_under": os.path.join(ws, "eval"), "file": evaluator},
+                                                    {"runs_under": ws, "file": trainer}]}, f)
+        rc, rec = self.go([2, 0, 0, 0, 0])
+        self.assertEqual((rc, rec["status"], rec["budget"], rec["book"]), (0, "ok", os.path.realpath(cfg), trainer))
+        self.assertEqual(rec["budget_left_s"], 597.0, "the evaluator's 3 s count")
+        self.assertAlmostEqual(trainrun.spent(trainer), rec["seconds"], places=2)
+        self.run_dir = os.path.join(ws, "eval", "runs", "e")
+        before = trainrun.spent(evaluator)
+        rc, rec = self.go([1, 0, 0, 0, 0])
+        self.assertEqual((rc, rec["book"]), (0, evaluator))
+        self.assertAlmostEqual(trainrun.spent(evaluator), before + rec["seconds"], places=2)
+        # A workspace inside the workspace with a budget.json of its own is not the round's: R/public is.
+        self.run_dir = os.path.join(ws, "runs", "x")
+        os.makedirs(os.path.join(ws, "public"))
+        with open(os.path.join(ws, "public", "budget.json"), "w") as f:
+            json.dump({"gpu_seconds": 1e9, "books": [{"runs_under": ws, "file": os.path.join(ws, "mine.jsonl")}]}, f)
+        rc, rec = self.go([1, 0, 0, 0, 0])
+        self.assertEqual(rec["book"], trainer)
+        # Refusals, before the card: a run directory in no book; an unreadable budget.json.
+        self.run_dir = os.path.join(ws, "runs", "refused")
+        with open(cfg, "w") as f:
+            json.dump({"gpu_seconds": 600, "books": [{"runs_under": os.path.join(ws, "eval"), "file": evaluator}]}, f)
+        rec = self.refused_before_launch(FakeNvml([[]]), None)
+        self.assertIn("is in none of the round's books", rec["reason"])
+        with open(cfg, "w") as f:
+            f.write("{not json")
+        rec = self.refused_before_launch(FakeNvml([[]]), None)
+        self.assertTrue(rec["reason"].startswith(os.path.realpath(cfg) + ": cannot read the round's budget ("), rec["reason"])
+        # Outside any round: no budget.
+        self.run_dir = os.path.join(self.dir, "loose")
+        rc, rec = self.go([1, 0, 0, 0, 0])
+        self.assertEqual((rc, rec["budget"]), (0, None))
+        self.assertNotIn("book", rec)
+
+    def test_aos_gpu_seconds_left_cuts_the_timeout(self):
+        """aos's GPU budget is the bound; trainrun stops at what aos said was left, as "budget", before aos cuts the
+        run call off. Advisory: nothing aos sets raises the round's own budget."""
+        os.environ[trainrun.AOS_LEFT] = "0.5"
+        try:
+            rc, rec = self.go([1000, 0.02, 0, 0, 0])
+            self.assertEqual((rc, rec["status"], rec["aos_gpu_seconds_left"]), (8, "budget", 0.5))
+            self.assertIn("(the GPU budget left)", rec["reason"])
+            os.environ[trainrun.AOS_LEFT] = "0"
+            rc, rec = self.go([2, 0, 0, 0, 0])
+            self.assertEqual((rc, rec["status"], rec["seconds"]), (8, "budget", 0.0))
+            os.environ[trainrun.AOS_LEFT] = "1e9"
+            mine = os.path.join(self.dir, "mine.jsonl")
+            with open(mine, "w") as f:
+                f.write(json.dumps({"gpu_seconds": 10.0}) + "\n")
+            rc, rec = self.go([2, 0, 0, 0, 0], budget=(mine, 10))
+            self.assertEqual((rc, rec["status"]), (8, "budget"), "the round's own budget still binds")
+        finally:
+            del os.environ[trainrun.AOS_LEFT]
+        confine_go = os.path.join(trainrun.HERE, "..", "..", "..", "internal", "tools", "confine.go")
+        if os.path.exists(confine_go):
+            with open(confine_go) as f:
+                self.assertIn(f'GPUSecondsLeftEnv = "{trainrun.AOS_LEFT}"', f.read())
 
 
 if __name__ == "__main__":

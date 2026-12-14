@@ -1,8 +1,7 @@
 """Runs one training process on the card and says, in a structured way, how it ended. Standard library.
 
     python3 -I trainrun.py --run-dir DIR --uuid GPU-... --limit-mib N --timeout S
-        [--stall-seconds 600] [--budget-file F --budget-seconds B [--budget-also G ...]] [--keep-last 3] [--poll 1]
-        [--kill-after 30] -- COMMAND...
+        [--stall-seconds 600] [--keep-last 3] [--poll 1] [--kill-after 30] -- COMMAND...
 
 An agent calls this through `run` instead of running its training command bare. COMMAND must write:
 - DIR/metrics.jsonl, one record per step with "step" and "loss" (or "finite"), as start/'s training does
@@ -21,20 +20,34 @@ While COMMAND runs, trainrun:
   the older ones as new ones appear. The node's disk is tight: a full checkpoint is about 240 MB. It never
   deletes a file named in DIR/KEEP (one path per line, absolute or relative to DIR). Its record in exit.json
   then says "pruned": true;
-- **spends GPU time from a budget.** With --budget-file, every run's wall seconds on the card are
-  appended there. A run is refused once the total reaches --budget-seconds, and its timeout is cut to what
-  is left. Running out mid-run stops it as "budget".
-  - The total also counts every --budget-also file, read only: other roles' spending from the same
-    budget. In arm B the trainer and the evaluator each append to a file of their own (AOS lets no
-    verifier write where a worker writes) and count both;
-  - **the files are checked before anything touches the card.** --budget-file is opened for append then and
-    held until the run's record is written; a file that cannot be opened, or is not a regular file, is a
-    usage refusal and nothing starts. Each --budget-also must be a readable regular file or not exist yet
-    (that role has not spent); one that does not exist is listed in exit.json's "budget_also_missing", any
-    other problem is the same refusal. (smoke-b2: an evaluator passed the trainer's budget file, read-only
-    in its sandbox; the run had the card for 2.5 min, then the append failed and left no record at all.)
-    Should the record still fail to be written after the run (a full disk), the run ends "failed", its
-    reason says the record was lost and how the run itself ended ("run_status"), and a line goes to stderr;
+- **spends GPU time from the round's budget.** The budget and where a run books it are not trainrun's
+  arguments but the round's: R/public/budget.json, which the campaign's driver writes and no agent can
+  write, where R is the round, the parent of the nearest directory named "workspace" above DIR that has one
+  (b1 r3: an agent named a budget file of its own, and the driver never counted it):
+
+      {"gpu_seconds": B, "books": [{"runs_under": DIR0, "file": F0}, {"runs_under": DIR1, "file": F1}, ...]}
+
+  The run's book is the first whose runs_under holds DIR; every run's wall seconds on the card are appended
+  to its file. A run is refused once the total of all the books' files reaches B, and its timeout is cut to
+  what is left. Running out mid-run stops it as "budget". In arm B the trainer's runs and the evaluator's
+  each book to a file of their own (AOS lets no verifier write where a worker writes), and both count.
+  aos's own GPU-seconds budget, when the run has one, is the real bound: aos cuts the run call to what is
+  left and runs it without the card once none is. trainrun also cuts its timeout to aos's
+  AOS_GPU_SECONDS_LEFT, so it stops as "budget" before aos cuts it off. A DIR under no workspace with a
+  budget.json runs with no budget: exit.json's "budget" is null.
+  - **the files are checked before anything touches the card.** The book is opened for append then and
+    held until the run's record is written; a book that cannot be opened, or is not a regular file, a
+    budget.json that cannot be read, or a DIR in none of its books is a usage refusal and nothing starts.
+    Each other book must be a readable regular file or not exist yet (that role has not spent); one that does
+    not exist is listed in exit.json's "budget_also_missing", any other problem is the same refusal.
+    (smoke-b2: an evaluator booked to the trainer's file, read-only in its sandbox; the run had the card for
+    2.5 min, then the append failed and left no record at all.) Should the record still fail to be written
+    after the run (a full disk), the run ends "failed", its reason says the record was lost and how the run
+    itself ended ("run_status"), and a line goes to stderr;
+- **sets aside what an earlier trainrun left in DIR**: exit.json and trainrun.pid become exit.prev-N.json and
+  trainrun.prev-N.pid (N the first number free) before anything else, so no reader takes an old ending or an old pid
+  for this run's. exit.json then says "set_aside". (b1 r3: three usage refusals left an exit.json in runs/main1, and
+  the fault injector took the real run that followed for one that had ended.);
 - **writes DIR/trainrun.pid** ({"pid", "trainrun_pid"}) so a driver can inject a fault: a SIGKILL to "pid",
   the trainer, from outside ends the run as "killed", and trainrun then stops the rest of the run;
 - **returns only once the run is off the card.** The run is every process trainrun started and all their
@@ -64,9 +77,10 @@ At the end, DIR/exit.json holds {"status", "exit_code", "seconds", "last_step", 
 starts nothing and puts that in the reason.
 
 **What this does not enforce.** trainrun runs as the agent's child, inside the agent's confinement, so
-the agent could edit the budget file or skip trainrun altogether. The round's strict time budget and the
-driver's own records (systemd scope, NVML) bound what that buys. exit.json and the budget file are
-evidence to check against those records, not a lock.
+the agent could edit the budget files or skip trainrun altogether. aos's GPU-seconds budget (aos run
+--gpu-budget, charged with each run call's time on the card), the round's strict time budget and the driver's
+own records (systemd scope, NVML) bound what that buys. exit.json and the budget files are evidence to check
+against those records, not a lock.
 """
 
 from __future__ import annotations
@@ -88,6 +102,8 @@ MEMCAP_DIR = os.path.normpath(os.path.join(HERE, "..", "..", "tet-campaign", "re
 EXIT = {"ok": 0, "failed": 1, "usage": 2, "card_busy": 3, "memcap": 4, "timeout": 5, "nan": 6, "stalled": 7,
         "budget": 8, "killed": 9, "no_lease": 10}
 WITHHELD = "AOS_GPU_WITHHELD"  # aos's tools.GPUWithheldEnv
+AOS_LEFT = "AOS_GPU_SECONDS_LEFT"  # aos's tools.GPUSecondsLeftEnv
+ROUND_BUDGET = os.path.join("public", "budget.json")  # under the round, beside its workspace
 STEP = re.compile(r"step_(\d+)")
 
 
@@ -136,6 +152,53 @@ def budget_also_problem(path: str):
     except OSError as e:
         return f"cannot read the budget file ({e.strerror or e})"
     return ""
+
+
+def within(base: str, path: str) -> bool:
+    base = base.rstrip(os.sep)
+    return path == base or path.startswith(base + os.sep)
+
+
+def round_budget(run_dir: str):
+    """The round's budget.json for a run in run_dir: R/public/budget.json, R the parent of the nearest directory
+    named "workspace" above run_dir that has one; None when there is none."""
+    d = os.path.realpath(run_dir)
+    while True:
+        parent = os.path.dirname(d)
+        if os.path.basename(d) == "workspace":
+            path = os.path.join(parent, ROUND_BUDGET)
+            if os.path.isfile(path):
+                return path
+        if parent == d:
+            return None
+        d = parent
+
+
+def read_round_budget(path: str, run_dir: str) -> tuple:
+    """(seconds, the run's book, the other books) from budget.json at path. Raises ValueError with the reason."""
+    try:
+        with open(path) as f:
+            cfg = json.load(f)
+        seconds = float(cfg["gpu_seconds"])
+        books = [(os.path.realpath(str(b["runs_under"])), str(b["file"])) for b in cfg["books"]]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise ValueError(f"{path}: cannot read the round's budget ({type(e).__name__}: {e})") from None
+    if not seconds > 0 or not books:
+        raise ValueError(f"{path}: the round's budget needs positive gpu_seconds and a book")
+    here = os.path.realpath(run_dir)
+    mine = next((f for under, f in books if within(under, here)), None)
+    if mine is None:
+        raise ValueError(f"{path}: the run directory {run_dir} is in none of the round's books")
+    return seconds, mine, [f for _, f in books if f != mine]
+
+
+def aos_left():
+    """aos's AOS_GPU_SECONDS_LEFT, or None when aos set none (or nothing readable)."""
+    try:
+        left = float(os.environ[AOS_LEFT])
+    except (KeyError, ValueError):
+        return None
+    return left if math.isfinite(left) else None
 
 
 def write_json(path: str, obj) -> None:
@@ -342,6 +405,25 @@ def wait_until(done, seconds: float, step: float, clock=time.monotonic) -> bool:
     return True
 
 
+LEFT_BEHIND = (("exit.json", "exit.prev-{}.json"), ("trainrun.pid", "trainrun.prev-{}.pid"))
+
+
+def set_aside(run_dir: str) -> list:
+    """Renames each file an earlier trainrun left in run_dir (LEFT_BEHIND) to its first free prev-N name. Returns
+    [[old, new], ...] for those it moved."""
+    moved = []
+    for name, pattern in LEFT_BEHIND:
+        path = os.path.join(run_dir, name)
+        if not os.path.lexists(path):
+            continue
+        n = 1
+        while os.path.lexists(os.path.join(run_dir, pattern.format(n))):
+            n += 1
+        os.rename(path, os.path.join(run_dir, pattern.format(n)))
+        moved.append([name, pattern.format(n)])
+    return moved
+
+
 def run(argv=None, memcap=None, clock=time.monotonic) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--run-dir", required=True)
@@ -349,22 +431,21 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
     ap.add_argument("--limit-mib", type=float, required=True)
     ap.add_argument("--timeout", type=float, required=True)
     ap.add_argument("--stall-seconds", type=float, default=600)
-    ap.add_argument("--budget-file", default="")
-    ap.add_argument("--budget-seconds", type=float, default=0)
-    ap.add_argument("--budget-also", action="append", default=[])
     ap.add_argument("--keep-last", type=int, default=3)
     ap.add_argument("--poll", type=float, default=1.0)
     ap.add_argument("--kill-after", type=float, default=30)
     ap.add_argument("command", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
     cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
-    if not cmd or a.limit_mib <= 0 or a.timeout <= 0 or bool(a.budget_file) != (a.budget_seconds > 0):
-        print("trainrun: needs a command, positive --limit-mib and --timeout, and --budget-file with --budget-seconds",
-              file=sys.stderr)
+    if not cmd or a.limit_mib <= 0 or a.timeout <= 0:
+        print("trainrun: needs a command, and positive --limit-mib and --timeout", file=sys.stderr)
         return EXIT["usage"]
     os.makedirs(a.run_dir, exist_ok=True)
+    moved = set_aside(a.run_dir)
     rec = {"command": cmd, "uuid": a.uuid, "limit_mib": a.limit_mib, "timeout_s": a.timeout, "last_step": None,
            "steps_seen": 0, "checkpoints": [], "exit_code": None, "seconds": 0.0}
+    if moved:
+        rec["set_aside"] = moved
     ckpts = Checkpoints(a.run_dir, a.keep_last)
     budget = None  # the budget file, open for append from before the run until its record is written
     reaping = []  # set once trainrun is the run's subreaper; cleared on the way out (a test calls run in-process)
@@ -388,25 +469,36 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
         return finish("usage", reason)
 
     left = math.inf
-    if a.budget_file:
+    book = ""
+    rec["budget"] = round_budget(a.run_dir)
+    if rec["budget"]:
         # Checked before anything touches the card: a run whose seconds cannot be booked does not start.
         try:
-            budget = open(a.budget_file, "a")
+            budget_seconds, book, others = read_round_budget(rec["budget"], a.run_dir)
+        except ValueError as e:
+            return refuse(str(e))
+        rec["book"] = book
+        try:
+            budget = open(book, "a")
         except OSError as e:
-            return refuse(f"{a.budget_file}: cannot write the budget file ({e.strerror or e})")
+            return refuse(f"{book}: cannot write the budget file ({e.strerror or e})")
         if not stat.S_ISREG(os.fstat(budget.fileno()).st_mode):
-            return refuse(f"{a.budget_file}: the budget file is not a regular file")
+            return refuse(f"{book}: the budget file is not a regular file")
         rec["budget_also_missing"] = []
-        for also in a.budget_also:
+        for also in others:
             why = budget_also_problem(also)
             if why is None:
                 rec["budget_also_missing"].append(also)
             elif why:
                 return refuse(f"{also}: {why}")
-        left = a.budget_seconds - spent(a.budget_file, *a.budget_also)
+        left = budget_seconds - spent(book, *others)
         rec["budget_left_s"] = left
-        if left <= 0:
-            return finish("budget", "the GPU budget is spent")
+    aos = aos_left()
+    if aos is not None:
+        rec["aos_gpu_seconds_left"] = aos
+        left = min(left, aos)
+    if left <= 0:
+        return finish("budget", "the GPU budget is spent")
     timeout = min(a.timeout, left)
     withheld = os.environ.get(WITHHELD, "")
     if withheld:
@@ -488,7 +580,7 @@ def run(argv=None, memcap=None, clock=time.monotonic) -> int:
             budget.flush()
             budget.close()
         except OSError as e:
-            lost = f"the budget record of {round(seconds, 3):g} GPU seconds was lost: {a.budget_file}: {e.strerror or e}"
+            lost = f"the budget record of {round(seconds, 3):g} GPU seconds was lost: {book}: {e.strerror or e}"
             print(f"trainrun: {lost}", file=sys.stderr)
     if rec["memcap"]["foreign"] or rec["foreign_after"]:
         status, reason = "card_busy", "another process was on the card during the run"

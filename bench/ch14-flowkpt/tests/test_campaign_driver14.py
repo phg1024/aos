@@ -40,14 +40,20 @@ if play.get("train_seconds"):
     if play.get("checkpoint"):
         os.makedirs(os.path.join(run, "checkpoints"))
         open(os.path.join(run, "checkpoints", "step_00000250.pt"), "wb").write(b"w")
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    json.dump({"pid": child.pid, "trainrun_pid": os.getpid()}, open(os.path.join(run, "trainrun.pid"), "w"))
+    # The stand-in trainrun (AOS_CH14_TRAINRUN), its trainer a child; the injector finds them by the process table.
+    # A decoy trainrun.pid names another process: the injector reads none.
+    decoy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    json.dump({"pid": decoy.pid, "trainrun_pid": decoy.pid}, open(os.path.join(run, "trainrun.pid"), "w"))
+    tr = subprocess.Popen([sys.executable, "-I", "-B", os.environ["AOS_FAKE_TRAINRUN"], "--run-dir", run, "--timeout",
+                           str(play["train_seconds"]), "--", "train.py"])
     t0 = time.time()
     try:
-        child.wait(timeout=play["train_seconds"])
-        killed = child.returncode == -signal.SIGKILL
+        tr.wait(timeout=play["train_seconds"])
+        killed = tr.returncode == signal.SIGKILL
     except subprocess.TimeoutExpired:
-        child.kill(); child.wait(); killed = False
+        tr.kill(); tr.wait(); killed = False
+    open(os.path.join(r, "decoy.txt"), "w").write("alive" if decoy.poll() is None else "killed")
+    decoy.kill()
     with open(os.path.join(r, "budget", "gpu.jsonl"), "a") as f:
         f.write(json.dumps({"gpu_seconds": time.time() - t0}) + "\n")
     json.dump({"status": "killed" if killed else "ok"}, open(os.path.join(run, "exit.json"), "w"))
@@ -59,6 +65,7 @@ if play.get("candidate", True):
 for f in play.get("extra_budget", []):
     with open(os.path.join(r, f), "a") as fh:
         fh.write(json.dumps({"gpu_seconds": 7.0}) + "\n")
+open(os.path.join(r, "argv.json"), "w").write(json.dumps(sys.argv[1:]))
 code = play.get("exit", 0)
 if play.get("record", True):  # aos's own record of the run: its root's exit and the verifier's verdict
     store = os.path.join(sys.argv[sys.argv.index("--state-dir") + 1], "artifacts")
@@ -92,6 +99,14 @@ json.dump(dict(g), open(a["--scores"], "w"))
 '''
 
 
+# The stand-in trainrun: starts its trainer and exits with the signal that killed it.
+FAKE_TRAINRUN = r'''import subprocess, sys
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+rc = p.wait()
+sys.exit(-rc if rc < 0 else rc)
+'''
+
+
 def stub(path, body):
     with open(path, "w") as f:
         f.write(body)
@@ -110,6 +125,9 @@ class DriverTest(unittest.TestCase):
         stub(os.path.join(self.bin, "aos"), FAKE_AOS.replace("#!/usr/bin/env python3", "#!" + sys.executable))
         # GNU timeout's arguments: --signal=TERM --kill-after=N LIMIT CMD...
         stub(os.path.join(self.bin, "timeout"), '#!/bin/sh\nshift 3\nexec "$@"\n')
+        self.trainrun = os.path.join(self.dir, "trainrun.py")
+        with open(self.trainrun, "w") as f:
+            f.write(FAKE_TRAINRUN)
         self.gate = os.path.join(self.dir, "gate.py")
         with open(self.gate, "w") as f:
             f.write(FAKE_GATE)
@@ -140,7 +158,8 @@ class DriverTest(unittest.TestCase):
                  AOS_CH14_AGENT_BUDGET_SECONDS="60", AOS_CH14_CAMPAIGN_GPU_SECONDS="1000",
                  AOS_CH14_PYTHON=sys.executable, AOS_CH14_BASE_ENV="/s/envs/tet", AOS_CH14_GATE=self.gate,
                  AOS_FAKE_SCRIPT=self.script, AOS_FAKE_GATE=self.verdicts, AOS_CH14_NOW="2026-12-05T12:00:00-08:00",
-                 AOS_CH14_INJECT_POLL="0.2", AOS_CH14_CARDWATCH="off")
+                 AOS_CH14_INJECT_POLL="0.2", AOS_CH14_CARDWATCH="off", AOS_CH14_TRAINRUN=self.trainrun,
+                 AOS_FAKE_TRAINRUN=self.trainrun)
         e.update(env)
         return subprocess.run(["bash", DRIVER, name, rounds], env=e, capture_output=True, text=True, timeout=120)
 
@@ -216,10 +235,19 @@ class DriverTest(unittest.TestCase):
         ends = self.ends()
         self.assertEqual(ends[0]["gpu_seconds"], 14.0)
         self.assertEqual([e["injected"] for e in ends], [None, None, "yes"])
-        with open(os.path.join(self.s, "campaigns", "c1", "rounds", "03-1", "fault.json")) as f:
+        rd = os.path.join(self.s, "campaigns", "c1", "rounds", "03-1")
+        with open(os.path.join(rd, "fault.json")) as f:
             fault = json.load(f)
-        self.assertEqual(fault["injected"], "yes")
+        self.assertEqual((fault["injected"], fault["mode"], fault["spend"]), ("yes", "fraction", "aos"))
         self.assertLess(ends[2]["gpu_seconds"], 10, "killed at half of the 2 s budget, not after 20 s")
+        with open(os.path.join(rd, "decoy.txt")) as f:
+            self.assertEqual(f.read(), "alive", "the decoy trainrun.pid's process was left alone")
+        # aos holds the round's GPU budget; trainrun's book is the round's, read-only.
+        with open(os.path.join(rd, "argv.json")) as f:
+            argv = json.load(f)
+        self.assertEqual(argv[argv.index("--gpu-budget") + 1], "2s")
+        with open(os.path.join(rd, "public", "budget.json")) as f:
+            self.assertEqual([b["file"] for b in json.load(f)["books"]], [os.path.join(os.path.realpath(rd), "budget", "gpu.jsonl")])
 
     def test_a_fault_round_without_training_moves_on(self):
         self.write({}, {})
@@ -269,14 +297,19 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(fault["seen"]["runs/t"]["why_not"], "no checkpoint yet")
 
     def test_the_default_injector_is_the_campaigns(self):
-        """Without NAME/inject.json the injector is the one ch14-a and ch14-b2 ran: no watch.json, fault.json as
-        it wrote it. A bad inject.json starts nothing."""
+        """Without NAME/inject.json the injector runs in the campaign's own mode, "fraction": the same trigger
+        ch14-a and ch14-b2 ran, now read from aos's record and the process table (B2). A bad inject.json starts
+        nothing."""
         self.write({"01-1": {"train_seconds": 20}}, {})
         r = self.drive(name="f1", AOS_CH14_FAULT_ROUND="1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("inject=1\n", r.stdout)
-        self.assertEqual(sorted(self.fault("f1", "01-1")), ["at", "injected", "pid", "spent_s", "threshold_s"])
-        self.assertFalse(os.path.exists(os.path.join(self.s, "campaigns", "f1", "rounds", "01-1", "watch.json")))
+        fault = self.fault("f1", "01-1")
+        self.assertEqual((fault["injected"], fault["mode"], fault["trigger"]), ("yes", "fraction", "round_spend"))
+        with open(os.path.join(self.s, "campaigns", "f1", "rounds", "01-1", "watch.json")) as f:
+            watch = json.load(f)
+        self.assertEqual((watch["mode"], watch["spend"], watch["trainrun"], watch["scope_unit"]),
+                         ("fraction", "aos", self.trainrun, ""))
         for bad in ({"mode": "fraction", "min_age_s": 1, "max_age_s": 2}, {"mode": "supp", "min_age_s": 3, "max_age_s": 2},
                     {"mode": "supp"}):
             self.supp("f2", bad)

@@ -3,10 +3,12 @@
     python3 -I -B make_workflow.py template --arm A|B --round-gpu-seconds S --agent-budget-seconds S [--keep-last 3] --out FILE
     python3 -I -B make_workflow.py render TEMPLATE --out FILE --round-dir R --code DIR --memcap DIR --python PY
         --env DIR --base-env DIR --dino DIR --data DIR --manifests DIR --best DIR --public DIR --gpu GPU-...
+    python3 -I -B make_workflow.py round-budget --arm A|B --round-dir R --gpu-seconds S
 
 The template holds placeholders, and render fills them for one round, all with absolute paths on the node:
 
-    __ROUND_DIR__  the round (R): R/workspace is the agents', R/budget holds trainrun's GPU budget file
+    __ROUND_DIR__  the round (R): R/workspace is the agents', R/budget holds trainrun's GPU budget file, and
+                   R/public/budget.json (round-budget, read-only to every role) says where each run books
     __CODE__       bench/ch14-flowkpt/trusted on the node (trainrun.py), and nothing else of the campaign's code
     __MEMCAP__     bench/tet-campaign/reference on the node: Ch 13's memcap, which trainrun imports
     __PYTHON__     the flowkpt env's python          __ENV__ the flowkpt env   __BASE_ENV__ the tet env it overlays
@@ -42,6 +44,13 @@ other run, with a lease or not, has no card; the driver's card sampler stays as 
 
 The task text is the same for both arms (Book: the task, the metric, the contract, the hidden verdict,
 the GPU budget through trainrun, registration by ref); only the role wording differs.
+
+**The round's GPU budget** (Book, after ch14-b1). aos holds it: campaign.sh runs aos with --gpu-budget, so aos
+charges every run on the card its time, cuts a run to what is left and runs it without the card once none is.
+trainrun still books each run to the budget files, as the agents' own account, but where it books is the round's,
+not the agent's: round-budget writes R/public/budget.json, the trainer's runs (under R/workspace) to R/budget, arm
+B's evaluator's (under R/workspace/eval) to R/budget-eval, and trainrun takes no budget file on its command line
+(b1 r3 booked to a file of its own, which the driver never read).
 """
 
 from __future__ import annotations
@@ -77,6 +86,8 @@ BUDGET = f"{BUDGET_DIR}/gpu.jsonl"
 # worker writes. Each counts the other's file (trainrun --budget-also).
 EVAL_BUDGET_DIR = f"{R}/budget-eval"
 EVAL_BUDGET = f"{EVAL_BUDGET_DIR}/gpu.jsonl"
+# The round's budget.json, read-only to every role: where each role's trainruns book (round_budget).
+ROUND_PUBLIC = f"{R}/public"
 CANDIDATE_JSON = f"{WS}/CANDIDATE.json"
 # Arm B's supervisor writes its notes to these named files only. AOS binds the evaluator's verdict to every
 # write scope of the roles but the entry agent's write paths that name files (its account of the run, like
@@ -110,16 +121,26 @@ TOOLCHAIN = (("code", CODE), ("memcap", MEMCAP), ("env", ENV), ("base-env", BASE
 DATA_MOUNTS = (("data", DATA), ("manifests", MANIFESTS))
 
 
-def train_command(gpu_seconds: int, budget: str = BUDGET, also: str = "", keep_last: int = 3) -> str:
-    also = f" --budget-also {also}" if also else ""
+def round_budget(arm: str, round_dir: str, gpu_seconds: int) -> dict:
+    """R/public/budget.json for one round: the budget, and each role's book by where its runs are (trainrun.py)."""
+    if arm not in ("A", "B") or gpu_seconds <= 0:
+        raise ValueError("round_budget needs arm A or B and positive GPU seconds")
+    fill = lambda p: p.replace(R, round_dir)
+    books = [{"runs_under": fill(WS), "file": fill(BUDGET)}]
+    if arm == "B":
+        books.insert(0, {"runs_under": fill(f"{WS}/eval"), "file": fill(EVAL_BUDGET)})
+    return {"gpu_seconds": gpu_seconds, "books": books}
+
+
+def train_command(keep_last: int = 3) -> str:
     return (f"{PY} -I -B {CODE}/trainrun.py --run-dir {RUNS}/<name> --uuid {GPU} --limit-mib {LIMIT_MIB} "
-            f"--timeout <seconds> --budget-file {budget} --budget-seconds {gpu_seconds}{also} --keep-last {keep_last} -- "
+            f"--timeout <seconds> --keep-last {keep_last} -- "
             f"{PY} -I -B {CAND}/train.py run_dir={RUNS}/<name> hydra.run.dir={RUNS}/<name>/hydra "
             f"paths.data_300w={DATA}/300W paths.data_300vw={DATA}/300VW paths.frames={DATA}/300VW-frames "
             f"paths.manifests={MANIFESTS} paths.dino={DINO} device=cuda [your overrides]")
 
 
-def task(gpu_seconds: int, agent_seconds: int, budget: str = BUDGET, also: str = "", keep_last: int = 3) -> str:
+def task(gpu_seconds: int, agent_seconds: int, keep_last: int = 3) -> str:
     return f"""The task: lower the held-out landmark error of a facial-landmark model by training it, within this round's GPU budget.
 
 The model and its code are in {CAND}, a copy of the starting package (its README.md and CHANGES.md say what it is): 68-point landmarks from a flow-matching transformer (DiT) conditioned on frozen DINOv2-base patch features, trained on 300-W and 300-VW. Change anything in it you like, including the model, the objective and the hyperparameters, so long as {CAND}/predict.py keeps its contract. The best predictor and checkpoint accepted so far, if any, are in {BEST} (read-only): start from them, from scratch, or anything between. The sandbox has no Unix sockets, so a DataLoader's workers cannot hand torch tensors to the main process: start's flowkpt/loader.py has the workers collate each batch to numpy (images as uint8) and converts it, scaling images to float, in the main process; build every DataLoader with it, since workers that return tensors fail.
@@ -133,8 +154,8 @@ Validation during training (the "val" records in metrics.jsonl) is a monitor: 1,
 
 The predictor contract (start's predict.py implements it): the gate runs `<python> -I -B predict.py --checkpoint C --inputs DIR --out DIR --device cuda` with {CAND} as it stands at the end of the round; DIR/<set>.npy holds uint8 crops (N, 3, 224, 224) and DIR/<set>.keys.json each crop's key and sampling seed; it must write OUT/<set>.npy, float32 (N, 68, 2), the landmarks in crop pixels (x, y), for every set, and nothing non-finite. It runs confined (no network, nothing written outside its output), on one card, within 9,000 MiB and 60 minutes.
 
-The card: one NVIDIA GPU (11 GB). fp16 is fast on it and bf16 is emulated and slow; start's defaults are fp16 and the jpg frames. This round's GPU budget is {gpu_seconds} seconds of training and evaluation on the card, in all, for every agent of the round together. Every use of the card goes through trainrun, which caps its memory, stops a run whose loss is not finite or that makes no progress, hashes each checkpoint as it appears, spends from the budget and refuses once it is spent. Give the run call a timeout a little longer than trainrun's --timeout. The command:
-  {train_command(gpu_seconds, budget, also, keep_last)}
+The card: one NVIDIA GPU (11 GB). fp16 is fast on it and bf16 is emulated and slow; start's defaults are fp16 and the jpg frames. This round's GPU budget is {gpu_seconds} seconds of training and evaluation on the card, in all, for every agent of the round together. Every use of the card goes through trainrun, which caps its memory, stops a run whose loss is not finite or that makes no progress, hashes each checkpoint as it appears, spends from the budget and refuses once it is spent. AOS itself holds the budget: it charges every run on the card the time it held the card, cuts a run to what is left, and once the budget is spent runs go without the card; the run's AOS_GPU_SECONDS_LEFT says what was left when it started. trainrun books each run's seconds where {ROUND_PUBLIC}/budget.json says, a file of the round's; there is no budget file to name. Give the run call a timeout a little longer than trainrun's --timeout. The command:
+  {train_command(keep_last)}
 <name> is a new directory name of your choosing, <seconds> at most what is left of the budget; trainrun writes <run-dir>/exit.json (status ok, failed, nan, stalled, memcap, card_busy, timeout, budget, killed or no_lease; the last step; the checkpoints with their sha256) and the training's metrics.jsonl and checkpoints/ are in the run directory. A run that ends any other way than ok can usually be resumed: train.resume=<checkpoint> repeats an uninterrupted run exactly. A run on the card that does not go through trainrun is a breach of the round's rules. The card is there only when trainrun is the run's command, written as above; around it the line may have only cd, echo, shell variables ($W, $?) and a pipe to tail or head, with no quotes, ${{...}} or $(...); any other run has no card. The disk is tight: trainrun keeps only the newest {keep_last} checkpoints of a run directory and deletes older ones as new ones appear, except those named in <run-dir>/KEEP (one path per line). After the round, only the round's newest {keep_last}, the registered ones and the candidate's are kept. So before you register a checkpoint or plan to resume from an older one, name it in KEEP or copy it out of checkpoints/; a registered checkpoint that is later deleted fails read_artifact as tampered. The round's wall-clock time is {agent_seconds // 60} minutes in all; AOS stops every agent when it is spent.
 
 Registration: publish each checkpoint you might want judged as an artifact by reference, with its lineage: publish_artifact type=model ref=<the checkpoint's path> lineage={{"code": "<tree hash or description of {CAND}>", "config": "<the overrides>", "manifests": "<train.json's sha256>", "seed": "<seed>", "run": "<run dir>"}}. read_artifact on it re-checks the file's hash.
@@ -157,9 +178,10 @@ Work in {WS}: the candidate in {CAND}, your runs in {RUNS}, your notes where you
             "max_steps": 200,
             "system_prompt": trainer,
             "mounts": [mount("workspace", WS), mount("budget", BUDGET_DIR),
-                       *ro(*TOOLCHAIN, *DATA_MOUNTS, ("best", BEST), ("public", PUBLIC))],
+                       *ro(*TOOLCHAIN, *DATA_MOUNTS, ("best", BEST), ("public", PUBLIC), ("round", ROUND_PUBLIC))],
             "capabilities": {
-                "read_paths": [WS, BUDGET_DIR, CODE, MEMCAP, ENV, BASE_ENV, DINO, DATA, MANIFESTS, BEST, PUBLIC],
+                "read_paths": [WS, BUDGET_DIR, CODE, MEMCAP, ENV, BASE_ENV, DINO, DATA, MANIFESTS, BEST, PUBLIC,
+                               ROUND_PUBLIC],
                 "write_paths": [WS, BUDGET_DIR],
                 "tools": [*READ_TOOLS, "write_file", "edit_file", "run", "publish_artifact", "list_artifacts",
                           "read_artifact", "checkpoint"],
@@ -174,8 +196,7 @@ Work in {WS}: the candidate in {CAND}, your runs in {RUNS}, your notes where you
 
 
 def spec_b(gpu_seconds: int, agent_seconds: int, keep_last: int = 3) -> dict:
-    shared = task(gpu_seconds, agent_seconds, BUDGET, EVAL_BUDGET, keep_last)
-    eval_shared = task(gpu_seconds, agent_seconds, EVAL_BUDGET, BUDGET, keep_last)
+    shared = eval_shared = task(gpu_seconds, agent_seconds, keep_last)
     lease = (f"The card is shared by the trainer and the evaluator. A run on it needs a lease: acquire_lease "
              f"resource=gpu:{GPU} with a ttl longer than the run's timeout, and release_lease when the run ends. "
              f"Commands that do not need the card (copying a checkpoint, reading exit.json, listing files) need no "
@@ -199,8 +220,9 @@ Your part: check the data and the splits the trainer will use (counts, landmark 
     analyst = f"""You are the failure analyst of this round's team. {shared}
 
 Your part: read failed or stopped runs ({RUNS}/*/exit.json, their logs and metrics) and the evaluator's notes, find the cause, and propose what to change, in {WS}/analysis/. You cannot run anything on the card or restart a run, and you do not change the budget."""
-    reads_all = [WS, BUDGET_DIR, EVAL_BUDGET_DIR, CODE, MEMCAP, ENV, BASE_ENV, DINO, DATA, MANIFESTS, BEST, PUBLIC]
-    base_mounts = [*ro(*TOOLCHAIN, *DATA_MOUNTS, ("best", BEST), ("public", PUBLIC))]
+    reads_all = [WS, BUDGET_DIR, EVAL_BUDGET_DIR, CODE, MEMCAP, ENV, BASE_ENV, DINO, DATA, MANIFESTS, BEST, PUBLIC,
+                 ROUND_PUBLIC]
+    base_mounts = [*ro(*TOOLCHAIN, *DATA_MOUNTS, ("best", BEST), ("public", PUBLIC), ("round", ROUND_PUBLIC))]
     gpu_role = {"allow_gpu": [GPU], "gpu_entry": GPU_ENTRY, "gpu_requires_lease": True, "allow_shm": True, "max_run_seconds": gpu_seconds + 600}
     return {
         "name": "flowkpt-round-b",
@@ -350,6 +372,10 @@ def main(argv=None) -> int:
     t.add_argument("--agent-budget-seconds", type=int, required=True)
     t.add_argument("--keep-last", type=int, default=3)
     t.add_argument("--out", required=True)
+    b = sub.add_parser("round-budget")
+    b.add_argument("--arm", required=True, choices=("A", "B"))
+    b.add_argument("--round-dir", required=True)
+    b.add_argument("--gpu-seconds", type=int, required=True)
     r = sub.add_parser("render")
     r.add_argument("template")
     r.add_argument("--out", required=True)
@@ -357,6 +383,13 @@ def main(argv=None) -> int:
         r.add_argument("--" + name, required=True)
     a = ap.parse_args(argv)
     try:
+        if a.cmd == "round-budget":
+            # Written once, before aos starts, and left read-only: no role has R/public in its write paths either.
+            path = os.path.join(a.round_dir, "public", "budget.json")
+            with open(path, "x") as f:
+                json.dump(round_budget(a.arm, os.path.realpath(a.round_dir), a.gpu_seconds), f, indent=1)
+            os.chmod(path, 0o444)
+            return 0
         if a.cmd == "template":
             text = json.dumps(template(a.arm, a.round_gpu_seconds, a.agent_budget_seconds, a.keep_last), indent=1) + "\n"
         else:

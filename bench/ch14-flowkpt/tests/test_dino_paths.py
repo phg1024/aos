@@ -128,7 +128,7 @@ class AgentSandboxTest(unittest.TestCase):
         for p in places.values():
             os.makedirs(p)
         r = os.path.join(base, "rounds", "01-1")
-        for d in ("workspace/candidate", "workspace/runs", "budget", "budget-eval"):
+        for d in ("workspace/candidate", "workspace/runs", "budget", "budget-eval", "public"):
             os.makedirs(os.path.join(r, d))
         template, wf = os.path.join(base, "t.json"), os.path.join(r, "workflow.json")
         assert make_workflow.main(["template", "--arm", "A", "--round-gpu-seconds", "60", "--agent-budget-seconds", "120",

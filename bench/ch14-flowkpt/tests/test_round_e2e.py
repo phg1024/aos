@@ -99,6 +99,10 @@ class RoundTest(unittest.TestCase):
                 os.chmod(os.path.join(dirpath, d), 0o755)
         shutil.rmtree(cls.dir)
 
+    @unittest.skipIf(sys.platform == "darwin", "macOS by design: trainrun finds its run's processes there with ps "
+                     "(/proc and the child subreaper are Linux's), and AOS's macOS sandbox does not let a confined "
+                     "command run ps (PermissionError: Operation not permitted), so trainrun fails before its "
+                     "exit.json. The node runs this test.")
     def test_a_whole_round(self):
         S = self.dir
         # The node's layout (campaign.sh): the data mount <S>/data/train and the manifests mount <S>/data/manifests
@@ -131,7 +135,7 @@ class RoundTest(unittest.TestCase):
         r = os.path.join(S, "campaigns", "e2e", "rounds", "01-1")
         ws = os.path.join(r, "workspace")
         shutil.copytree(fx.START, os.path.join(ws, "candidate"), ignore=shutil.ignore_patterns("__pycache__"))
-        for d in ("workspace/runs", "budget", "budget-eval"):
+        for d in ("workspace/runs", "budget", "budget-eval", "public"):
             os.makedirs(os.path.join(r, d), exist_ok=True)
         places = {"best": os.path.join(S, "campaigns", "e2e", "best"), "public": os.path.join(S, "campaigns", "e2e", "public"),
                   "dino": os.path.join(S, "no-dino-here")}
@@ -145,6 +149,7 @@ class RoundTest(unittest.TestCase):
             "--python", sys.executable, "--env", sys.prefix, "--base-env", sys.base_prefix, "--dino", places["dino"],
             "--data", data, "--manifests", man, "--best", places["best"], "--public", places["public"],
             "--gpu", "GPU-0123abcd-0000"]), 0)
+        self.assertEqual(make_workflow.main(["round-budget", "--arm", "A", "--round-dir", r, "--gpu-seconds", "600"]), 0)
         with open(wf) as f:
             spec = json.load(f)
         caps = spec["agents"][0]["capabilities"]
@@ -161,8 +166,7 @@ class RoundTest(unittest.TestCase):
         train_py = (f"import sys; sys.path.insert(0, '{ws}/candidate'); from flowkpt.config import Config; "
                     f"from flowkpt import train; train.run(Config.from_dict({config}, env=dict()))")
         trainrun = (f"{sys.executable} -I -B {trusted}/trainrun.py --run-dir {run_dir} --uuid GPU-0123abcd-0000 "
-                    f"--limit-mib 9000 --timeout 300 --budget-file {r}/budget/gpu.jsonl --budget-seconds 600 "
-                    f"--keep-last 2 --poll 0.2 -- {sys.executable} -I -B -c \"{train_py}\"")
+                    f"--limit-mib 9000 --timeout 300 --keep-last 2 --poll 0.2 -- {sys.executable} -I -B -c \"{train_py}\"")
         last = f"{run_dir}/checkpoints/step_00000006.pt"
         cand = ("import hashlib, json, sys; ws = sys.argv[1]; ck = sys.argv[2]; "
                 "h = hashlib.sha256(open(ws + '/' + ck, 'rb').read()).hexdigest(); "
@@ -208,6 +212,7 @@ class RoundTest(unittest.TestCase):
         with open(os.path.join(run_dir, "exit.json")) as f:
             exit_rec = json.load(f)
         self.assertEqual((exit_rec["status"], exit_rec["last_step"]), ("ok", 6), why)
+        self.assertEqual(exit_rec["book"], os.path.join(os.path.realpath(r), "budget", "gpu.jsonl"), "the round's book")
         left = sorted(os.listdir(os.path.join(run_dir, "checkpoints")))
         self.assertEqual(left, ["step_00000002.pt", "step_00000005.pt", "step_00000006.pt"], "newest 2 and KEEP's")
         self.assertEqual(sorted(c["step"] for c in exit_rec["checkpoints"] if c.get("pruned")), [1, 3, 4])

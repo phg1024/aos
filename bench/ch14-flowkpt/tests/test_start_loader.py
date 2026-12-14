@@ -211,7 +211,7 @@ class SandboxBoundaryTest(unittest.TestCase):
             os.makedirs(p)
         r = os.path.join(d, "r")
         ws = os.path.join(r, "workspace")
-        for sub in ("workspace/runs", "budget", "budget-eval"):
+        for sub in ("workspace/runs", "budget", "budget-eval", "public"):
             os.makedirs(os.path.join(r, sub))
         shutil.copytree(fx.START, os.path.join(ws, "candidate"), ignore=shutil.ignore_patterns("__pycache__"))
         probe = os.path.join(ws, "probe.py")

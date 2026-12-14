@@ -133,10 +133,10 @@ class Paths:
         with open(f"{S}/hf/dino.json") as f:
             self.dino = json.load(f)["flat"]  # real files: the snapshot's links reach blobs/, outside any grant
 
-    def trainrun(self, run: str, timeout: int, budget: str = "budget", also: str = "") -> str:
-        also = f" --budget-also {self.r}/{also}/gpu.jsonl" if also else ""
+    def trainrun(self, run: str, timeout: int) -> str:
+        # No budget file: trainrun books where the round's public/budget.json says, by the run's directory (B1').
         return (f"{self.py} -I -B {self.trusted}/trainrun.py --run-dir {run} --uuid {self.uuid} --limit-mib 9000 "
-                f"--timeout {timeout} --budget-file {self.r}/{budget}/gpu.jsonl --budget-seconds {self.gpu}{also} -- ")
+                f"--timeout {timeout} -- ")
 
     def train(self, run: str, steps: int, timeout: int, resume: str = "") -> str:
         resume = f" train.resume={resume}" if resume else ""
@@ -170,7 +170,7 @@ class Paths:
     def evaluate(self, checkpoint: str, name: str = "e") -> str:
         """The candidate's evaluate.py through trainrun, as the evaluator's prompt says: one command of plain
         words, which is what gpu_entry gives the card to (start's scripts run under -I from the copy)."""
-        return (self.trainrun(f"{self.ws}/eval/runs/{name}", 900, "budget-eval", "budget") +
+        return (self.trainrun(f"{self.ws}/eval/runs/{name}", 900) +
                 f"{self.py} -I -B {self.cand}/evaluate.py {self.evaluate_args(checkpoint)}")
 
     def wrapped(self, trainrun: str) -> str:

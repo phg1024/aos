@@ -75,7 +75,7 @@ class ScriptedAosTest(unittest.TestCase):
         paths.update(places or {})
         r = os.path.join(base, "rounds", "01-1")
         for d in ("workspace/candidate", "workspace/runs", "workspace/plan", "workspace/eval", "workspace/audit",
-                  "workspace/analysis", "budget", "budget-eval"):
+                  "workspace/analysis", "budget", "budget-eval", "public"):
             os.makedirs(os.path.join(r, d))
         template = os.path.join(base, "template.json")
         self.assertEqual(make_workflow.main(["template", "--arm", arm, "--round-gpu-seconds", "60",
