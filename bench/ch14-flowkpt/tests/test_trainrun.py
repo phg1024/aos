@@ -81,10 +81,13 @@ sys.exit(143)
 
 class CardOfTheRun:
     """NVML as p6 saw it: the run's trainer is on the card while it lives and for `linger` seconds after it exits
-    (its CUDA context tearing down). The trainer's pid is read from trainrun.pid."""
+    (its CUDA context tearing down). The trainer's pid is read from trainrun.pid. lingered counts the calls that
+    still showed the trainer after it had gone; the linger runs from the first call that saw it gone, which may be
+    the memcap watch's, before trainrun's own teardown starts."""
 
     def __init__(self, run_dir, linger):
         self.pid_file, self.linger, self.gone_at, self.pid = os.path.join(run_dir, "trainrun.pid"), linger, None, None
+        self.lingered = 0
 
     def card(self, uuid):
         return uuid
@@ -103,6 +106,7 @@ class CardOfTheRun:
         if not alive and self.gone_at is None:
             self.gone_at = time.monotonic()
         if alive or time.monotonic() - self.gone_at < self.linger:
+            self.lingered += not alive
             return [(self.pid, 50 << 20)]
         return []
 
@@ -517,7 +521,11 @@ for s in range(1, 100000):
                 self.assertEqual((rec["foreign_after"], rec["memcap"]["foreign"]), ([], []))
                 self.assertEqual(rec["teardown"]["group_exited"], True)
                 self.assertEqual(rec["teardown"]["off_card"], True)
-                self.assertGreaterEqual(rec["teardown"]["off_card_wait_s"], 0.8, "it waited for the card")
+                # It waited for the card: the card still showed the run after its trainer had gone, and teardown
+                # ended only once it did not (off_card). Not a fixed wait: the linger starts when any poll first
+                # sees the trainer gone, which on a loaded machine is some 0.1-0.3 s before teardown starts.
+                self.assertGreater(nvml.lingered, 0, "the card still showed the run after its trainer had gone")
+                self.assertGreater(rec["teardown"]["off_card_wait_s"], 0, "it waited for the card")
                 held = 1.0 if grace > 0 else float(kill_after)
                 self.assertGreater(rec["seconds"], 0.8 + held + 0.8, "the run's wall on the card, teardown included")
                 self.assertAlmostEqual(trainrun.spent(budget), rec["seconds"], places=2)
