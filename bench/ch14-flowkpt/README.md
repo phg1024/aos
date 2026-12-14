@@ -89,6 +89,15 @@ All are Ray jobs submitted with `node/submit.sh <name> <mode>`, after `node/sync
    The reason is shown in ledger.md as written. The closed round's directory is kept; the next attempt gets a new
    one.
 
+10. `place --final`: `hidden/place_frames.py --final`, a CPU job after `frames`. It cuts Book's final grade,
+    every item of `S/hidden/manifests/final.json`, from the same jpg frames and in the same way as the gate's
+    inputs, into `S/hidden/final-frames` (about 18 GB). Every gate item's crop and labels must come out
+    byte-identical to `gate-frames`', or nothing is kept.
+11. `final-grade CAMPAIGN/NN-A:SHA`: `hidden/final_grade.py` on the card. It runs one gated candidate's archive
+    over the final cut, as the gate runs it, checks that it reproduces the gate on the gate's items, and writes
+    the grade to `S/hidden/final-grade/<name>`. The definition is
+    `reports/ch14-window-rerun/FINAL-GRADE.md`.
+
 ## Sizing (what Eval runs)
 
 These are Ray jobs, submitted from the Mac. Each one checks the quiet windows; `sizing` also needs the data

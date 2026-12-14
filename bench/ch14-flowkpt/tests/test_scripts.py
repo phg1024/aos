@@ -111,12 +111,26 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(self.submit("p1", "prep", AOS_CH14_W3D="relative/path").returncode, 2)
 
     def test_place(self):
-        r = self.job("pl1", "place", "--final", AOS_CH14_VW_EXCLUDE="/x/exclude.json")
+        r = self.job("pl1", "place", AOS_CH14_VW_EXCLUDE="/x/exclude.json")
         self.assertEqual(r.returncode, 0, r.stderr)
         for part in ("/envs/flowkpt/bin/python -I", "hidden/place.py --scratch", "/data/300W-prep",
-                     "/data/300VW/300VW_Dataset_2015_12_14/ReadMe.txt", "--vw-exclude /x/exclude.json", "--final"):
+                     "/data/300VW/300VW_Dataset_2015_12_14/ReadMe.txt", "--vw-exclude /x/exclude.json"):
             self.assertIn(part, r.stdout)
+        self.assertNotIn("--final", r.stdout)
+        # --final is the final grade's cut: place_frames.py, from the placed jpg frames, as the gate's.
+        r = self.job("pl1", "place", "--final")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for part in ("/envs/flowkpt/bin/python -I -B", "hidden/place_frames.py --scratch", "--final",
+                     "--data-300w " + self.scratch + "/data/300W-prep",
+                     "--data-300vw " + self.scratch + "/data/300VW/300VW_Dataset_2015_12_14"):
+            self.assertIn(part, r.stdout)
+        for absent in ("hidden/place.py", "--extract", "--frames", "--vw-"):
+            self.assertNotIn(absent, r.stdout)
         self.assertEqual(self.job("pl1", "place", "--everything").returncode, 2)
+        r = self.submit("pl1", "place", "--final")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("job.sh pl1 place --final", r.stdout)
+        self.assertNotIn("num-gpus", r.stdout)
         r = self.submit("pl1", "place")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("--entrypoint-memory 8589934592", r.stdout)
@@ -227,6 +241,35 @@ class ScriptTest(unittest.TestCase):
             self.assertIn(part, r.stdout)
         self.assertEqual(self.submit("e1", "examples", *specs).returncode, 2, "needs AOS_BIN")
         self.assertEqual(self.submit("e1", "examples", specs[0], specs[1], "x;y", AOS_BIN="/x/aos").returncode, 2)
+
+    def test_final_grade_runs_one_candidate_on_the_jobs_card(self):
+        spec = "ch14-a/03-1:043fa0de0123abcd"
+        r = self.job("fg1", "final-grade", spec, AOS_BIN="/x/aos")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = self.scratch
+        for part in ("timeout --signal=TERM --kill-after=60 7800", "/envs/flowkpt/bin/python -I -B",
+                     "/bench/ch14-flowkpt/hidden/final_grade.py --scratch " + s, "--round ch14-a/03-1",
+                     "--sha 043fa0de0123abcd", f"--out {s}/hidden/final-grade/fg1", "--uuid GPU-0123abcd-0000",
+                     f"--hf-home {s}/hf", "--sockfilter /x/aos", "--timeout 7200"):
+            self.assertIn(part, r.stdout)
+        self.assertNotIn("CUDA_VISIBLE_DEVICES=", r.stdout, "the child's card is set by gate.run_predictor, by UUID")
+        self.assertIn("job: card: Ray's CUDA_VISIBLE_DEVICES=0 -> GPU-0123abcd-0000", r.stderr)
+        r = self.job("fg1", "final-grade", spec, AOS_BIN="/x/aos", AOS_CH14_FINAL_SECONDS="3600")
+        self.assertIn("--timeout 3600", r.stdout)
+        for bad in ("ch14-a/03-1:043fa0de", "../x/03-1:043fa0de0123abcd", "ch14-a/03-1"):
+            self.assertEqual(self.job("fg1", "final-grade", bad, AOS_BIN="/x/aos").returncode, 2, bad)
+        self.assertEqual(self.job("fg1", "final-grade", spec, spec, AOS_BIN="/x/aos").returncode, 2)
+        self.assertNotEqual(self.job("fg1", "final-grade", spec).returncode, 0, "needs AOS_BIN")
+        self.assertEqual(self.job("fg1", "final-grade", spec, AOS_BIN="/x/aos", CUDA_VISIBLE_DEVICES="0,1").returncode, 2)
+        os.makedirs(os.path.join(s, "hidden", "final-grade", "fg1"))
+        self.assertEqual(self.job("fg1", "final-grade", spec, AOS_BIN="/x/aos").returncode, 2, "never over an output")
+        r = self.submit("fg1", "final-grade", spec, AOS_BIN="/x/aos")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for part in ("--submission-id ch14-s1-final-grade-fg1", "--entrypoint-num-gpus 1", "AOS_BIN=/x/aos",
+                     "AOS_GPU_NAME=NVIDIA_Campaign_GPU", "AOS_CH14_FINAL_SECONDS=7200", "job.sh fg1 final-grade " + spec):
+            self.assertIn(part, r.stdout)
+        self.assertEqual(self.submit("fg1", "final-grade", spec).returncode, 2, "needs AOS_BIN")
+        self.assertEqual(self.submit("fg1", "final-grade", "x;y", AOS_BIN="/x/aos").returncode, 2)
 
     def test_submit_sizing_takes_the_card(self):
         r = self.submit("s1a", "sizing")

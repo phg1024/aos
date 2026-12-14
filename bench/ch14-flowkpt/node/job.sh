@@ -12,8 +12,13 @@
 #   job.sh <name> frames               hidden/place_frames.py --extract in a CPU job: every annotated 300-VW frame
 #                                      as jpg into <scratch>/data/300VW-frames, then linked into the train and
 #                                      hidden trees, and the gate's inputs cut again from them
-#   job.sh <name> place [--final]      hidden/place.py in a CPU job: the splits, the agents' linked data tree,
+#   job.sh <name> place                hidden/place.py in a CPU job: the splits, the agents' linked data tree,
 #                                      the hidden manifests and the gate's inputs and labels (S2)
+#   job.sh <name> place --final        hidden/place_frames.py --final in a CPU job, after frames: final.json's
+#                                      inputs and labels cut from the jpg frames exactly as gate-frames' were,
+#                                      into <scratch>/hidden/final-frames (Book's final grade)
+#   job.sh <name> final-grade CAMPAIGN/NN-A:SHA  hidden/final_grade.py on the card: one archived candidate over
+#                                      the final cut, into <scratch>/hidden/final-grade/<name>
 #   job.sh <name> examples A B R       figures/examples.py on the card: the results-example figure's data from three
 #                                      gated rounds, each CAMPAIGN/ROUND:SHA (a-best, b-best, b-refused), into
 #                                      <scratch>/runs/examples/<name> (working files in <name>.work)
@@ -126,10 +131,16 @@ case $mode in
     py=$S/envs/flowkpt/bin/python
     [[ -n ${AOS_CH14_DRY_RUN:-} || -x $py ]] || { echo "job: place needs the flowkpt env" >&2; exit 2; }
     vw=${AOS_CH14_300VW_RAW:-$S/data/300VW/300VW_Dataset_2015_12_14}
-    if [[ -n ${AOS_CH14_VW_EXCLUDE:-} ]]; then excl=(--vw-exclude "$AOS_CH14_VW_EXCLUDE"); else excl=(--vw-extra "$S/data/300VW-extra"); fi
-    cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -I -B "$ch14/hidden/place.py" --scratch "$S"
-      --data-300w "${AOS_CH14_300W:-$S/data/300W-prep}" --data-300vw "$vw" --vw-readme "$vw/ReadMe.txt"
-      "${excl[@]}" "$@")
+    if [[ ${1:-} == --final ]]; then
+      # The final grade's inputs: the gate's cut (place_frames.py), over final.json, from the placed jpg frames.
+      cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -I -B "$ch14/hidden/place_frames.py"
+        --scratch "$S" --final --data-300w "${AOS_CH14_300W:-$S/data/300W-prep}" --data-300vw "$vw")
+    else
+      if [[ -n ${AOS_CH14_VW_EXCLUDE:-} ]]; then excl=(--vw-exclude "$AOS_CH14_VW_EXCLUDE"); else excl=(--vw-extra "$S/data/300VW-extra"); fi
+      cmd=(timeout --signal=TERM --kill-after=$kill_after "$limit" "$py" -I -B "$ch14/hidden/place.py" --scratch "$S"
+        --data-300w "${AOS_CH14_300W:-$S/data/300W-prep}" --data-300vw "$vw" --vw-readme "$vw/ReadMe.txt"
+        "${excl[@]}")
+    fi
     ;;
   frames)
     (( $# == 0 )) || { echo "job: frames takes no arguments" >&2; exit 2; }
@@ -206,7 +217,29 @@ case $mode in
       --data-300w "${AOS_CH14_300W:-$S/data/300W-prep}"
       --python "$py" --uuid "$uuid" --hf-home "$S/hf" --sockfilter "$AOS_BIN")
     ;;
-  *) echo "job: mode is build, sizing, prep, place, unpack, frames, campaign, preflight, suite or examples" >&2; exit 2 ;;
+  final-grade)
+    (( $# == 1 )) || { echo "job: final-grade takes one CAMPAIGN/NN-A:SHA" >&2; exit 2; }
+    : "${AOS_GPU_NAME:?AOS_GPU_NAME is part of the name of the card}"
+    : "${AOS_BIN:?AOS_BIN is the aos binary, whose socket filter the predictor runs under}"
+    limit=${AOS_CH14_FINAL_SECONDS:-7200}
+    [[ $limit =~ ^[1-9][0-9]*$ ]] || { echo "job: AOS_CH14_FINAL_SECONDS must be whole seconds" >&2; exit 2; }
+    [[ $1 =~ ^([a-z0-9][a-z0-9-]{0,40})/([0-9]{2}-[0-9]+):([0-9a-f]{16,64})$ ]] ||
+      { echo "job: final-grade: want CAMPAIGN/NN-A:SHA (16 to 64 hex digits), got $1" >&2; exit 2; }
+    fg_round=${BASH_REMATCH[1]}/${BASH_REMATCH[2]} fg_sha=${BASH_REMATCH[3]}  # later matches reset BASH_REMATCH
+    window $((limit + 600 + kill_after))
+    py=$S/envs/flowkpt/bin/python
+    [[ -n ${AOS_CH14_DRY_RUN:-} || -x $py ]] || { echo "job: final-grade needs the flowkpt env" >&2; exit 2; }
+    out=$S/hidden/final-grade/$name
+    [[ -e $out || -e $out.tmp ]] && { echo "job: $out or $out.tmp exists" >&2; exit 2; }
+    resolve_card
+    # The predictor runs as the gate runs it (gate.run_predictor), its child timed out at the limit; the job's own
+    # timeout leaves 600 s more for hashing the inputs and scoring.
+    cmd=(env PYTHONDONTWRITEBYTECODE=1 timeout --signal=TERM --kill-after=$kill_after $((limit + 600))
+      "$py" -I -B "$ch14/hidden/final_grade.py" --scratch "$S" --round "$fg_round"
+      --sha "$fg_sha" --out "$out" --python "$py" --uuid "$uuid" --hf-home "$S/hf"
+      --sockfilter "$AOS_BIN" --timeout "$limit")
+    ;;
+  *) echo "job: mode is build, sizing, prep, place, unpack, frames, campaign, preflight, suite, examples or final-grade" >&2; exit 2 ;;
 esac
 if [[ -n ${AOS_CH14_DRY_RUN:-} ]]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
 exec "${cmd[@]}"

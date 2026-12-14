@@ -1,7 +1,7 @@
 """S2 placement on the node: what agents may read, and what only the evaluator may. Trusted, one-time.
 
     python3 -I place.py --scratch S --data-300w PREP --data-300vw RAW300VW --vw-readme README
-        [--vw-extra DIR | --vw-exclude EXCLUDE.json] [--val-fraction 0.1] [--val-videos 5] [--seed 0] [--final]
+        [--vw-extra DIR | --vw-exclude EXCLUDE.json] [--val-fraction 0.1] [--val-videos 5] [--seed 0]
 
 --vw-extra is extra.zip unpacked (vw_exclude.py reads and checks it); --vw-exclude is its JSON.
 
@@ -13,8 +13,7 @@ It splits by identity (flowkpt.splits, with the ReadMe check and the exclusions)
     S/data/MANIFEST.json                 every linked file and its sha256
     S/hidden/manifests/test.json, gate.json, final.json
     S/hidden/gate/inputs, S/hidden/gate/labels     testsets.py inputs for gate.json
-    S/hidden/final/inputs, .../labels    the same for final.json, only with --final (every 300-VW test frame:
-                                         large; Book's final grade)
+    (final.json's inputs are cut later, from the jpg frames, as the gate's are: place_frames.py --final)
     S/hidden/scores/                     where score.py writes
     S/hidden/PLACE.json                  what was placed, with the manifests' sha256
 
@@ -73,7 +72,7 @@ def read_only(root: str) -> None:
 
 
 def place(scratch: str, data_300w: str, data_300vw: str, vw_readme: str = "", vw_exclude: dict | None = None,
-          val_fraction: float = 0.1, val_videos: int = 5, seed: int = 0, final: bool = False, copy: bool = False,
+          val_fraction: float = 0.1, val_videos: int = 5, seed: int = 0, copy: bool = False,
           allow_missing_videos: bool = False, image_size: int = 224) -> dict:
     train_root, hidden = os.path.join(scratch, "data", "train"), os.path.join(scratch, "hidden")
     for p in (train_root, hidden, os.path.join(scratch, "data", "manifests")):
@@ -114,13 +113,9 @@ def place(scratch: str, data_300w: str, data_300vw: str, vw_readme: str = "", vw
     gate, fin = testsets.select(splits.load(os.path.join(hm, "test.json")))
     shas["gate"] = splits.write_json(os.path.join(hm, "gate.json"), gate)
     shas["final"] = splits.write_json(os.path.join(hm, "final.json"), fin)
-    counts = {}
-    for name, enabled in (("gate", True), ("final", final)):
-        if not enabled:
-            continue
-        m = splits.load(os.path.join(hm, name + ".json"))
-        counts[name] = testsets.build_inputs(m, data_300w, data_300vw, os.path.join(hidden, name, "inputs"),
-                                             os.path.join(hidden, name, "labels"), image_size=image_size)
+    m = splits.load(os.path.join(hm, "gate.json"))
+    counts = {"gate": testsets.build_inputs(m, data_300w, data_300vw, os.path.join(hidden, "gate", "inputs"),
+                                            os.path.join(hidden, "gate", "labels"), image_size=image_size)}
     os.makedirs(os.path.join(hidden, "scores"))
     rec = {"sha256": shas, "items": {"train": len(tr["items"]), "val": len(va["items"]), "test": len(te["items"]),
                                       "gate": len(gate["items"]), "final": len(fin["items"])},
@@ -144,7 +139,6 @@ def main(argv=None) -> int:
     ap.add_argument("--val-fraction", type=float, default=0.1)
     ap.add_argument("--val-videos", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--final", action="store_true")
     ap.add_argument("--copy", action="store_true")
     a = ap.parse_args(argv)
     if a.vw_exclude and a.vw_extra:
@@ -158,7 +152,7 @@ def main(argv=None) -> int:
                 exclude = json.load(f)
             exclude = exclude.get("videos", exclude)
         rec = place(a.scratch, a.data_300w, a.data_300vw, a.vw_readme, exclude, a.val_fraction, a.val_videos, a.seed,
-                    a.final, a.copy)
+                    a.copy)
     except (splits.SplitError, FileExistsError, OSError, ValueError) as e:
         print(f"place: {e}", file=sys.stderr)
         return 1

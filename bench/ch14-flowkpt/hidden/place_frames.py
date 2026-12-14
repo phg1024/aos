@@ -1,6 +1,7 @@
 """Places the pre-extracted 300-VW frames beside place.py's trees, and the gate's inputs cut from them. Trusted, one-time.
 
     python3 -I -B place_frames.py --scratch S --frames FRAMES --data-300w PREP --data-300vw RAW300VW [--extract]
+    python3 -I -B place_frames.py --scratch S --final --data-300w PREP --data-300vw RAW300VW
 
 --extract first runs frames.extract (jpg, quality 95) over every annotated frame of the three placed manifests
 into FRAMES, which must not exist yet; the frames job (node/job.sh frames) does this.
@@ -21,14 +22,29 @@ It refuses:
 - an annotated frame that was not extracted;
 - an existing target.
 
-S/hidden/PLACE-FRAMES.json records what was linked and the hashes. Exit status: 0 placed, 1 refused.
+S/hidden/PLACE-FRAMES.json records what was linked and the hashes.
+
+**--final** (after the above; node/job.sh place --final) cuts Book's final grade, every item of
+S/hidden/manifests/final.json, exactly as the gate's inputs were cut: the same function
+(testsets.build_inputs), the same jpg frames (S/hidden/300VW-frames), the same 300-W tree, and the seed, crop
+size and margin that S/hidden/gate-frames/labels/inputs.json records. It writes S/hidden/final-frames/{inputs,labels}
+(through final-frames.tmp, renamed when checked) and S/hidden/PLACE-FINAL.json (counts, the comparison, every
+file's sha256). It refuses, before cutting anything:
+- final.json's per-set counts other than FINAL_COUNTS;
+- a gate.json item that is not in final.json as it is;
+and after cutting, any gate item whose crop, seed, ground truth or box in the final cut is not byte-identical to
+gate-frames' (the final cut is then removed).
+
+Exit status: 0 placed, 1 refused.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
+import shutil
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -36,6 +52,8 @@ START = os.path.normpath(os.path.join(HERE, "..", "start"))
 for p in (HERE, START):
     if p not in sys.path:
         sys.path.insert(0, p)
+
+import numpy as np  # noqa: E402
 
 import place  # noqa: E402
 import testsets  # noqa: E402
@@ -99,15 +117,142 @@ def place_frames(scratch: str, frames_root: str, data_300w: str, data_300vw: str
     return rec
 
 
+# hidden/manifests/final.json's items per set on the node (Book, 2026-12-14): 959 300-W and 121,278 300-VW, 122,237.
+FINAL_COUNTS = {"300vw/category1": 62135, "300vw/category2": 32805, "300vw/category3": 26338,
+                "300w/common": 224, "300w/challenging": 135, "300w/private_indoor": 300, "300w/private_outdoor": 300}
+CHUNK = 256  # rows compared at a time
+
+
+def set_counts(manifest: dict) -> dict:
+    return dict(sorted(collections.Counter(it["set"] for it in manifest["items"]).items()))
+
+
+def check_final_manifest(final: dict, gate: dict, expected: dict) -> None:
+    """Refuses final.json unless its counts are expected's and every gate item is in it unchanged."""
+    counts = set_counts(final)
+    if counts != dict(sorted(expected.items())):
+        raise splits.SplitError(f"final.json's items per set are {counts}, not {dict(sorted(expected.items()))}")
+    by_key = {it["key"]: it for it in final["items"]}
+    if len(by_key) != len(final["items"]):
+        raise splits.SplitError("final.json repeats a key")
+    differ = [it["key"] for it in gate["items"] if by_key.get(it["key"]) != it]
+    if differ:
+        raise splits.SplitError(f"{len(differ)} gate items are not in final.json as they are, e.g. {differ[0]}")
+
+
+def compare_with_gate(final_dir: str, gate_dir: str) -> dict:
+    """{set: gate items checked}. Every gate item's crop (inputs/<set>.npy row), seed (keys.json), ground truth and
+    box (labels/<set>.npz) in final_dir must be byte-identical to gate_dir's; SplitError names the first that is not."""
+    with open(os.path.join(gate_dir, "labels", "inputs.json")) as f:
+        gate_info = json.load(f)
+    with open(os.path.join(final_dir, "labels", "inputs.json")) as f:
+        final_info = json.load(f)
+    for k in ("seed", "image_size", "margin"):
+        if gate_info[k] != final_info[k]:
+            raise splits.SplitError(f"the final cut's {k} is {final_info[k]}, the gate's {gate_info[k]}")
+    checked = {}
+    for name in sorted(gate_info["sets"]):
+        f = testsets.set_file(name)
+        if name not in final_info["sets"]:
+            raise splits.SplitError(f"{name}: in the gate's inputs, not in the final cut")
+        with open(os.path.join(gate_dir, "inputs", f + ".keys.json")) as fh:
+            gkeys = json.load(fh)
+        with open(os.path.join(final_dir, "inputs", f + ".keys.json")) as fh:
+            fkeys = json.load(fh)
+        row = {k["key"]: i for i, k in enumerate(fkeys)}
+        idx = []
+        for g in gkeys:
+            i = row.get(g["key"])
+            if i is None:
+                raise splits.SplitError(f"{name}: gate item {g['key']} is not in the final cut")
+            if fkeys[i] != g:
+                raise splits.SplitError(f"{name}: {g['key']}'s seed differs from the gate's")
+            idx.append(i)
+        idx = np.asarray(idx, dtype=np.int64)
+        gi = np.load(os.path.join(gate_dir, "inputs", f + ".npy"), mmap_mode="r")
+        fi = np.load(os.path.join(final_dir, "inputs", f + ".npy"), mmap_mode="r")
+        if gi.dtype != fi.dtype or gi.shape[1:] != fi.shape[1:]:
+            raise splits.SplitError(f"{name}: crops {fi.dtype} {fi.shape[1:]}, the gate's {gi.dtype} {gi.shape[1:]}")
+        for s in range(0, len(idx), CHUNK):
+            a, b = np.asarray(gi[s:s + CHUNK]), np.asarray(fi[idx[s:s + CHUNK]])
+            if a.tobytes() != b.tobytes():
+                bad = next(j for j in range(len(a)) if a[j].tobytes() != b[j].tobytes())
+                raise splits.SplitError(f"{name}: {gkeys[s + bad]['key']}'s crop differs from the gate's")
+        gl, fl = np.load(os.path.join(gate_dir, "labels", f + ".npz")), np.load(os.path.join(final_dir, "labels", f + ".npz"))
+        if gl["image_size"].tobytes() != fl["image_size"].tobytes():
+            raise splits.SplitError(f"{name}: the crop size differs from the gate's")
+        for k in ("keys", "orig", "box"):
+            if gl[k].dtype != fl[k].dtype or gl[k].tobytes() != fl[k][idx].tobytes():
+                raise splits.SplitError(f"{name}: the labels' {k} differ from the gate's")
+        checked[name] = int(len(idx))
+    return checked
+
+
+def file_hashes(root: str) -> dict:
+    out = {}
+    for dirpath, _, names in os.walk(root):
+        for n in sorted(names):
+            p = os.path.join(dirpath, n)
+            out[os.path.relpath(p, root)] = splits.sha256(p)
+    return dict(sorted(out.items()))
+
+
+def place_final(scratch: str, data_300w: str, data_300vw: str, expected: dict = FINAL_COUNTS) -> dict:
+    hidden = os.path.join(scratch, "hidden")
+    out, tmp = os.path.join(hidden, "final-frames"), os.path.join(hidden, "final-frames.tmp")
+    record = os.path.join(hidden, "PLACE-FINAL.json")
+    for p in (out, tmp, record):
+        if os.path.exists(p):
+            raise FileExistsError(p)
+    frames, gate_dir = os.path.join(hidden, "300VW-frames"), os.path.join(hidden, "gate-frames")
+    if not os.path.isdir(frames) or not os.path.isfile(os.path.join(gate_dir, "labels", "inputs.json")):
+        raise splits.SplitError("no S/hidden/300VW-frames or gate-frames: the frames job comes first")
+    final = splits.load(os.path.join(hidden, "manifests", "final.json"))
+    gate = splits.load(os.path.join(hidden, "manifests", "gate.json"))
+    check_final_manifest(final, gate, expected)
+    with open(os.path.join(gate_dir, "labels", "inputs.json")) as f:
+        gi = json.load(f)
+    params = {"seed": int(gi["seed"]), "image_size": int(gi["image_size"]), "margin": float(gi["margin"])}
+    try:
+        counts = testsets.build_inputs(final, data_300w, data_300vw, os.path.join(tmp, "inputs"),
+                                       os.path.join(tmp, "labels"), frames=frames, **params)
+        if counts != dict(sorted(expected.items())):
+            raise splits.SplitError(f"the final cut holds {counts}, not {expected}")
+        checked = compare_with_gate(tmp, gate_dir)
+        if sum(checked.values()) != len(gate["items"]):
+            raise splits.SplitError(f"{sum(checked.values())} gate items compared, gate.json has {len(gate['items'])}")
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    os.replace(tmp, out)
+    place.read_only(out)
+    rec = {"from": {"final_json_sha256": final["sha256"], "gate_json_sha256": gate["sha256"],
+                    "frames": "hidden/300VW-frames", "data_300w": os.path.abspath(data_300w), "gate_params": params},
+           "sets": counts, "items": sum(counts.values()),
+           "gate_items_identical": checked, "files": file_hashes(out)}
+    splits.write_json(record, rec)
+    return rec
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--scratch", required=True)
-    ap.add_argument("--frames", required=True)
+    ap.add_argument("--frames", default="")
     ap.add_argument("--data-300w", required=True)
     ap.add_argument("--data-300vw", required=True)
     ap.add_argument("--extract", action="store_true")
+    ap.add_argument("--final", action="store_true", help="cut final.json's inputs from the placed frames, as the gate's")
     a = ap.parse_args(argv)
+    if a.final and (a.extract or a.frames):
+        ap.error("--final takes neither --frames nor --extract: it reads the frames already placed")
+    if not a.final and not a.frames:
+        ap.error("--frames is required")
     try:
+        if a.final:
+            rec = place_final(a.scratch, a.data_300w, a.data_300vw)
+            print(json.dumps({"final": rec["items"], "sets": rec["sets"],
+                              "gate_items_identical": sum(rec["gate_items_identical"].values())}))
+            return 0
         if a.extract:
             if os.path.exists(a.frames):
                 raise FileExistsError(a.frames)

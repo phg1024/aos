@@ -13,9 +13,12 @@
 #   submit.sh <name> frames           hidden/place_frames.py --extract, a CPU job: jpg frames, linked into the trees
 #   submit.sh <name> unpack           node/unpack.py, a CPU job: the sha-checked archives into <scratch>/data
 #   submit.sh <name> prep             hidden/prep_300w.py, a CPU job: the IBUG check and the 300-W tree
-#   submit.sh <name> place [--final]  hidden/place.py, a CPU job: splits, the agents' data tree, the hidden tree
+#   submit.sh <name> place [--final]  hidden/place.py, a CPU job: splits, the agents' data tree, the hidden tree;
+#                                     with --final, hidden/place_frames.py --final: the final grade's inputs, cut as the gate's
 #   submit.sh <name> examples A B R   figures/examples.py on the card (AOS_BIN, AOS_GPU_NAME): the results-example
 #                                     figure's data; A, B and R are CAMPAIGN/NN-A:SHA for a-best, b-best and b-refused
+#   submit.sh <name> final-grade C    hidden/final_grade.py on the card (AOS_BIN, AOS_GPU_NAME): Book's final grade of
+#                                     one candidate, C = CAMPAIGN/NN-A:SHA, into <scratch>/hidden/final-grade/<name>
 # Needs AOS_RAY, AOS_RAY_ADDRESS, AOS_RAY_RESOURCES (vram_mib 8500 and one host_* of 0.001, as Chapter 13)
 # and AOS_CH14_SCRATCH; build flowkpt also AOS_CH14_BASE_PYTHON (the tet env's python on the node);
 # sizing also AOS_GPU_NAME. The submission id is ch14-s1-<mode>-<name>. sizing takes the whole card (one GPU,
@@ -161,7 +164,17 @@ case $mode in
     fi
     span=$(( examples_limit + kill_after + margin ))
     resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES) ;;
-  *) echo "submit: mode is build, sizing, prep, place, unpack, frames, campaign, preflight, suite or examples" >&2; exit 2 ;;
+  final-grade)
+    (( $# == 1 )) || { echo "submit: final-grade takes one CAMPAIGN/NN-A:SHA" >&2; exit 2; }
+    [[ $1 =~ '^[a-z0-9][a-z0-9-]{0,40}/[0-9]{2}-[0-9]+:[0-9a-f]{16,64}$' ]] || { echo "submit: bad candidate: $1" >&2; exit 2; }
+    [[ ${AOS_GPU_NAME:-} =~ '^[A-Za-z0-9._-]+$' ]] || { echo "submit: final-grade needs AOS_GPU_NAME" >&2; exit 2; }
+    [[ ${AOS_BIN:-} =~ '^/[A-Za-z0-9._/-]+$' ]] || { echo "submit: final-grade needs AOS_BIN, a plain absolute path" >&2; exit 2; }
+    final_limit=${AOS_CH14_FINAL_SECONDS:-7200}
+    [[ $final_limit =~ '^[1-9][0-9]*$' ]] || { echo "submit: AOS_CH14_FINAL_SECONDS must be whole seconds" >&2; exit 2; }
+    entry+=(AOS_GPU_NAME=$AOS_GPU_NAME AOS_BIN=$AOS_BIN AOS_CH14_FINAL_SECONDS=$final_limit)
+    span=$(( final_limit + 600 + kill_after + margin ))
+    resources=(--entrypoint-num-gpus 1 --entrypoint-num-cpus 8 --entrypoint-resources $AOS_RAY_RESOURCES) ;;
+  *) echo "submit: mode is build, sizing, prep, place, unpack, frames, campaign, preflight, suite, examples or final-grade" >&2; exit 2 ;;
 esac
 planned=$(python3 -I $repo/bench/tet-campaign/node/windows.py --seconds $span ${AOS_CH14_NOW:+--now} ${AOS_CH14_NOW:-} 2>&1) ||
   { echo "submit: a $span s job fits between no two quiet windows" >&2; exit 3; }
