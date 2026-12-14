@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +25,45 @@ import (
 // record, and another process's artifact, so a caller cannot use it to find out
 // which IDs exist. The kernel's log has the true reason.
 var ErrArtifactNotReadable = errors.New("no artifact this process may read has this ID")
+
+// ErrGoalHandles is a delegation refused for a goal that names an artifact ID the
+// delegation does not attach (run.started goal_handles). Text in a goal grants
+// nothing: b1 r1's supervisor wrote "now art-000137 is attached" over a delegation
+// that attached a different record, and its verifier was denied the checkpoint.
+var ErrGoalHandles = errors.New("a delegation's goal names an artifact it does not attach")
+
+// goalHandlesError says which IDs, in the words the model reads.
+type goalHandlesError struct{ ids []string }
+
+func (err goalHandlesError) Error() string {
+	pronoun := "it"
+	if len(err.ids) > 1 {
+		pronoun = "them"
+	}
+	return fmt.Sprintf("your goal names %s, but this delegation does not attach %s. Text grants nothing: put it in \"artifacts\", or take it out of the goal.", strings.Join(err.ids, ", "), pronoun)
+}
+
+func (goalHandlesError) Is(target error) bool { return target == ErrGoalHandles }
+
+// goalHandle is an artifact ID in prose: the store's "art-%06d", and more digits
+// past a million.
+var goalHandle = regexp.MustCompile(`\bart-[0-9]{6,}\b`)
+
+// goalUnattached is each artifact ID goal names that attached does not hold, once,
+// in the order the goal names them.
+func goalUnattached(goal string, attached []string) []string {
+	var out []string
+	for _, id := range goalHandle.FindAllString(goal, -1) {
+		if !slices.Contains(attached, id) && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// readableNote tells a process what it may read and how to get more, the same
+// whatever it asked for (run.started denial_hint).
+const readableNote = "A process may read its own chain's published records, what was attached to it, and its descendants'. Only the agent that delegated to it can attach another, by delegating to it again with the ID in \"artifacts\"; an ID written in a goal grants nothing. If you need one you cannot read, say so in your result."
 
 // mailBatchBytes is the most mail one step takes into its request: two bodies at
 // the cap. It is less than a tool output because of what is left above the
@@ -107,6 +147,23 @@ func (r *AgentRuntime) readRightsOf(pid string, records []artifact.Artifact) (re
 	if err != nil {
 		return readRights{}, err
 	}
+	return rightsFrom(processes, records, pid), nil
+}
+
+// ReadableBy is those of ids that pid may read, in order: the runtime's own check
+// (readRights), for an engine that attaches on a delegator's behalf.
+func ReadableBy(processes []kernel.Process, records []artifact.Artifact, pid string, ids []string) []string {
+	rights := rightsFrom(processes, records, pid)
+	var out []string
+	for _, id := range ids {
+		if at := slices.IndexFunc(records, func(record artifact.Artifact) bool { return record.ID == id }); at >= 0 && rights.why(records[at]) == "" {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func rightsFrom(processes []kernel.Process, records []artifact.Artifact, pid string) readRights {
 	byPID := make(map[string]kernel.Process, len(processes))
 	rights := readRights{parents: make(map[string]string, len(processes)), granted: map[string]bool{}}
 	for _, process := range processes {
@@ -122,7 +179,7 @@ func (r *AgentRuntime) readRightsOf(pid string, records []artifact.Artifact) (re
 			}
 		}
 	}
-	return rights, nil
+	return rights
 }
 
 // Chain is pid and the processes it continues, through recoveries and a new root's
@@ -145,20 +202,35 @@ func Chain(byPID map[string]kernel.Process, pid string) map[string]bool {
 
 // GrantHandles records what a delegator attached, for the process delegated to. The
 // runtime checked the delegator's right to each before the delegation started.
-func GrantHandles(store *artifact.Store, pid, delegator string, ids []string) error {
-	_, err := store.CreateJSON(DelegationHandlesArtifact, pid, map[string]any{"delegator": delegator, "artifacts": ids}, nil, map[string]string{
+//
+// named is those of ids the delegator's reply named itself (DelegateCall.Named),
+// recorded apart so that a verdict can tell a nomination from what the runtime added.
+func GrantHandles(store *artifact.Store, pid, delegator string, ids, named []string) error {
+	metadata := map[string]string{
 		"delegator":     delegator,
 		handlesMetadata: strings.Join(ids, ","),
-	})
+	}
+	if len(named) > 0 {
+		metadata[NamedHandlesMetadata] = strings.Join(named, ",")
+	}
+	_, err := store.CreateJSON(DelegationHandlesArtifact, pid, map[string]any{"delegator": delegator, "artifacts": ids}, nil, metadata)
 	return err
 }
+
+// NamedHandlesMetadata holds, on a delegation_handles record, those of its handles
+// the delegator's reply named itself.
+const NamedHandlesMetadata = "named"
 
 // delegationHandles is what a delegation to agentID attaches, once the delegator's
 // right to each is checked: the same check as mail. Before bounds and handles there
 // is nothing to attach. AttachOnDelegate's handles follow those the reply named,
 // each one only if the delegator may read it: they are the workflow's, not the
 // model's, so one it may not read is left out rather than refusing the delegation.
-func (r *AgentRuntime) delegationHandles(process kernel.Process, tool, agentID, raw string) (string, error) {
+//
+// Under goal_handles a goal that names an artifact ID the delegation does not attach
+// is refused before anything starts, whatever the ID is: text grants nothing, and a
+// delegator that wrote one there meant it attached.
+func (r *AgentRuntime) delegationHandles(process kernel.Process, tool, agentID, raw, goal string) (string, error) {
 	if r.NoBusBounds {
 		return "", nil
 	}
@@ -179,6 +251,12 @@ func (r *AgentRuntime) delegationHandles(process kernel.Process, tool, agentID, 
 			if !slices.Contains(ids, id) {
 				ids = append(ids, id)
 			}
+		}
+	}
+	if !r.NoGoalHandles {
+		if missing := goalUnattached(goal, ids); len(missing) > 0 {
+			r.logDenial(process.PID, tool, "delegate", "", "goal names "+strings.Join(missing, ",")+", not attached")
+			return "", goalHandlesError{ids: missing}
 		}
 	}
 	return strings.Join(ids, ","), nil
@@ -221,6 +299,8 @@ func AttachedNote(store *artifact.Store, ids []string) (string, error) {
 			from := "typed"
 			if PublishedFromFile(records[at]) {
 				from = "from a file"
+			} else if PublishedByRef(records[at]) {
+				from = "a reference to a file"
 			}
 			lines = append(lines, fmt.Sprintf("%s (%s, %s)", id, records[at].Type, from))
 		}
@@ -231,6 +311,12 @@ func AttachedNote(store *artifact.Store, ids []string) (string, error) {
 // PublishedFromFile is whether a published artifact holds a file's bytes.
 func PublishedFromFile(record artifact.Artifact) bool {
 	return record.Metadata[sourceMetadata] == sourceFile
+}
+
+// PublishedByRef is whether a published artifact is a reference to a file: its
+// path, size and sha256, which every read checks against the file.
+func PublishedByRef(record artifact.Artifact) bool {
+	return record.Metadata[sourceMetadata] == sourceRef
 }
 
 // PublishedPath is the file a publication was read from, or "".
@@ -432,7 +518,32 @@ func (r *AgentRuntime) mayRead(pid, tool, id string, records []artifact.Artifact
 		return nil
 	}
 	r.logDenial(pid, tool, "read_artifact", "", id+": "+reason)
+	if tool == "read_artifact" && !r.NoDenialHint {
+		return fmt.Errorf("%w: %q. Attached to this process: %s. %s", ErrArtifactNotReadable, id, attachedList(rights), readableNote)
+	}
 	return fmt.Errorf("%w: %q", ErrArtifactNotReadable, id)
+}
+
+// attachedList names what was attached to a process, oldest first, or "none".
+func attachedList(rights readRights) string {
+	ids := make([]string, 0, len(rights.granted))
+	for id := range rights.granted {
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return "none"
+	}
+	slices.SortFunc(ids, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(a) - len(b)
+		}
+		return strings.Compare(a, b)
+	})
+	const shown = 20
+	if len(ids) > shown {
+		return fmt.Sprintf("%s and %d more", strings.Join(ids[:shown], ", "), len(ids)-shown)
+	}
+	return strings.Join(ids, ", ")
 }
 
 // readArtifact returns one page of a published artifact's body. A page is at most

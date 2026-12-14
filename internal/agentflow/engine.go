@@ -254,6 +254,19 @@ type Engine struct {
 	// the reply named, as before evidence_attach (evidenceAttach). It is for
 	// replaying a record made before it.
 	NoEvidenceAttach bool
+	// EvidenceAttachV1 attaches, at a delegation to the verifier, only the latest
+	// record of each declared evidence, as evidence_attach v1 did, not every
+	// eligible one (v2). It is for replaying a record made under v1.
+	EvidenceAttachV1 bool
+	// NoEvidenceBinding judges declared evidence as before evidence_binding: the
+	// latest record whatever its source, never one the delegator named, and a
+	// from_file declaration met by a file's bytes only. It is for replaying a
+	// record made before it.
+	NoEvidenceBinding bool
+	// NoGoalHandles and NoDenialHint are AgentRuntime's (run.started goal_handles
+	// and denial_hint).
+	NoGoalHandles bool
+	NoDenialHint  bool
 	// NoExitOrigin is AgentRuntime.NoExitOrigin, and leaves the origin of the
 	// exits the engine records empty too (run.started exit_origin).
 	NoExitOrigin bool
@@ -497,7 +510,7 @@ func (e *Engine) Run(ctx context.Context, spec WorkflowSpec, req RunRequest) (Ru
 	if spec.Workers != nil || spec.Integration != nil {
 		e.workers = &workerState{attempts: map[string]int{}}
 	}
-	run, err := e.runAgent(ctx, spec, req, spec.EntryAgent, root.PID, nil, nil, nil)
+	run, err := e.runAgent(ctx, spec, req, spec.EntryAgent, root.PID, nil, nil, attachment{})
 	return e.finish(ctx, spec, req, policy, root.PID, run, err)
 }
 
@@ -622,7 +635,7 @@ func (e *Engine) prepare(ctx context.Context, spec WorkflowSpec, req RunRequest)
 // process record; a child's capabilities, delegable authority and mounts
 // are narrowed to what grantor may grant. The entry agent has no grantor:
 // the workflow spec and run request are the trust root.
-func (e *Engine) runAgent(ctx context.Context, spec WorkflowSpec, req RunRequest, agentID, parentPID string, grantor *kernel.Process, replaces, handles []string) (AgentRun, error) {
+func (e *Engine) runAgent(ctx context.Context, spec WorkflowSpec, req RunRequest, agentID, parentPID string, grantor *kernel.Process, replaces []string, handles attachment) (AgentRun, error) {
 	s, err := e.spawnAgent(spec, req, agentID, parentPID, grantor, handles, "", nil)
 	if err != nil {
 		return AgentRun{}, err
@@ -641,7 +654,7 @@ type spawned struct {
 
 // spawnAgent spawns agentID's process and grants it the handles attached;
 // instance, when set, names it among the async children of one agent spec.
-func (e *Engine) spawnAgent(spec WorkflowSpec, req RunRequest, agentID, parentPID string, grantor *kernel.Process, handles []string, instance string, grant *workerGrant) (spawned, error) {
+func (e *Engine) spawnAgent(spec WorkflowSpec, req RunRequest, agentID, parentPID string, grantor *kernel.Process, handles attachment, instance string, grant *workerGrant) (spawned, error) {
 	agent, ok := spec.Agent(agentID)
 	if !ok {
 		return spawned{}, fmt.Errorf("%w: %s", ErrUnknownAgent, agentID)
@@ -679,7 +692,7 @@ func (e *Engine) spawnAgent(spec WorkflowSpec, req RunRequest, agentID, parentPI
 	e.emitKernelTrace(agent.ID, process.PID, "start", req.Goal, startEvent)
 	e.traceSpawnConfinement(agent.ID, process.Mounts, process.CapabilitySet, process.PID)
 	e.faults.spawn(agent.ID, process.PID)
-	attached, err := e.grantHandles(process.PID, grantor, handles)
+	attached, err := e.grantHandles(spec, agentID, process.PID, grantor, handles)
 	if err != nil {
 		return spawned{}, err
 	}
@@ -725,22 +738,43 @@ func (e *Engine) attachedWord(spec WorkflowSpec, handles []string) string {
 	return strings.Join(handles, ",")
 }
 
+// attachment is what a delegation attaches: every handle, and those of them its
+// delegator's reply named itself (DelegateCall.Named).
+type attachment struct {
+	handles, named []string
+}
+
+// attachmentOf reads a delegation's handles. Named is kept to what is attached.
+func attachmentOf(call runtime.DelegateCall) attachment {
+	handles := runtime.SplitHandles(call.Artifacts)
+	named := slices.DeleteFunc(runtime.SplitHandles(call.Named), func(id string) bool { return !slices.Contains(handles, id) })
+	return attachment{handles: handles, named: named}
+}
+
 // grantHandles records the handles a delegator attached, before the process delegated
 // to takes a step, and returns the note that tells it. A crash between the spawn and
 // this record leaves a process that never ran.
-func (e *Engine) grantHandles(pid string, delegator *kernel.Process, handles []string) (string, error) {
-	if delegator == nil || len(handles) == 0 {
+func (e *Engine) grantHandles(spec WorkflowSpec, agentID, pid string, delegator *kernel.Process, handles attachment) (string, error) {
+	if delegator == nil || len(handles.handles) == 0 {
 		return "", nil
 	}
-	if err := runtime.GrantHandles(e.Artifacts, pid, delegator.PID, handles); err != nil {
+	if err := runtime.GrantHandles(e.Artifacts, pid, delegator.PID, handles.handles, handles.named); err != nil {
 		return "", err
 	}
-	return runtime.AttachedNote(e.Artifacts, handles)
+	note, err := runtime.AttachedNote(e.Artifacts, handles.handles)
+	if err != nil {
+		return "", err
+	}
+	left, err := e.evidenceLeftOut(spec, agentID, delegator.PID, handles.handles)
+	if err != nil {
+		return "", err
+	}
+	return note + left, nil
 }
 
 // resumeAgent continues a child parked in a wait, from its blocked
 // checkpoint, with its delegator's answer.
-func (e *Engine) resumeAgent(ctx context.Context, spec WorkflowSpec, req RunRequest, agent AgentSpec, process kernel.Process, answer string, delegator kernel.Process, handles []string) (AgentRun, error) {
+func (e *Engine) resumeAgent(ctx context.Context, spec WorkflowSpec, req RunRequest, agent AgentSpec, process kernel.Process, answer string, delegator kernel.Process, handles attachment) (AgentRun, error) {
 	checkpoints, err := e.latestCheckpoints()
 	if err != nil {
 		return AgentRun{}, err
@@ -749,7 +783,7 @@ func (e *Engine) resumeAgent(ctx context.Context, spec WorkflowSpec, req RunRequ
 	if checkpointID == "" {
 		return AgentRun{}, fmt.Errorf("parked agent %s (%s) has no checkpoint", agent.ID, process.PID)
 	}
-	attached, err := e.grantHandles(process.PID, &delegator, handles)
+	attached, err := e.grantHandles(spec, agent.ID, process.PID, &delegator, handles)
 	if err != nil {
 		return AgentRun{}, err
 	}
@@ -790,6 +824,8 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		NoPeerFraming:    e.NoPeerFraming,
 		NoBusBounds:      e.NoBusBounds,
 		NoDelegateAttach: e.NoDelegateAttach,
+		NoGoalHandles:    e.NoGoalHandles,
+		NoDenialHint:     e.NoDenialHint,
 		NoPublishSource:  e.NoPublishSource,
 		NoDurationArgs:   e.NoDurationArgs,
 		NoToolArgCheck:   e.NoToolArgCheck,
@@ -1021,7 +1057,7 @@ func (e *Engine) DelegateHandler(spec WorkflowSpec, req RunRequest, agent AgentS
 		if err != nil {
 			return runtime.DelegateResult{}, err
 		}
-		handles := runtime.SplitHandles(call.Artifacts)
+		handles := attachmentOf(call)
 		// The run calls this delegation makes have outcome artifacts from here on.
 		recordRuns := !e.NoDelegateRuns && !spec.Recall.NoPromptFraming
 		var runsFrom string
@@ -1083,7 +1119,7 @@ func (e *Engine) DelegateHandler(spec WorkflowSpec, req RunRequest, agent AgentS
 			CheckpointID: childRun.CheckpointID,
 			Status:       childRun.Status,
 			Question:     childRun.Question,
-			Attached:     e.attachedWord(spec, handles),
+			Attached:     e.attachedWord(spec, handles.handles),
 			Runs:         runs,
 			PatchID:      childRun.PatchID,
 		}, nil

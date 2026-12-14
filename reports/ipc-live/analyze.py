@@ -338,19 +338,65 @@ def root_of(state, pid):
     return pid
 
 
+def run_started(state):
+    """The run.started event's fields: which rules the run was judged under."""
+    for event in state.of_type("run.started"):
+        return event.get("data") or {}
+    return {}
+
+
+def id_number(record):
+    return int(record["id"].split("-")[1])
+
+
+def sourced(state, declared, record):
+    """Whether record has the source the declaration asks for (evidence.go's sourced). Under evidence_binding a
+    reference to a file meets from_file."""
+    started = run_started(state)
+    source = record.get("metadata", {}).get("source")
+    if declared.get("trusted_instrument") and started.get("verdict_rules"):
+        return source == "file"
+    if declared.get("from_file"):
+        return source == "file" or (bool(started.get("evidence_binding")) and source == "ref")
+    return True
+
+
+def nominated(state, verifier, matching):
+    """Under evidence_binding, the record the verifier's delegator named itself in its latest delegation that named any
+    of matching, when it named exactly one (evidence.go's nominatedEvidence); else None."""
+    if not run_started(state).get("evidence_binding"):
+        return None
+    chain = state.chain(verifier)
+    by_id = {r["id"]: r for r in matching}
+    grants = [r for r in state.records("delegation_handles")
+              if state.chain(r["producer_pid"]) == chain and r.get("metadata", {}).get("named")]
+    for grant in sorted(grants, key=id_number, reverse=True):
+        named = {i for i in id_list(grant["metadata"]["named"]) if i in by_id}
+        if len(named) == 1:
+            return by_id[named.pop()]
+        if named:
+            return None
+    return None
+
+
 def evidence_checks(state, verifier):
     """Each declared record as the verifier's chain left it: internal/agentflow/evidence.go computes the same from the
-    same records, and a Go test holds the two together. (type, publisher, artifact or None, status) for each."""
+    same records, and a Go test holds the two together. (type, publisher, artifact or None, status) for each.
+    The record is the one the delegator named (evidence_binding), else the latest eligible one, else the latest."""
     reads = artifact_reads(state).get(state.chain(verifier), {})
     root = root_of(state, verifier)
+    binding = bool(run_started(state).get("evidence_binding"))
     checks = []
     for declared in declared_evidence(state):
         matching = [r for r in state.index.values() if r.get("type") == "published." + declared["type"]
                     and state.agent(r["producer_pid"]) == declared["publisher"] and root_of(state, r["producer_pid"]) == root]
-        latest = max(matching, key=lambda r: int(r["id"].split("-")[1])) if matching else None
+        eligible = [r for r in matching if not binding or sourced(state, declared, r)]
+        latest = nominated(state, verifier, matching)
+        if latest is None:
+            latest = max(eligible or matching, key=id_number) if matching else None
         if latest is None:
             status = "not_published"
-        elif declared.get("from_file") and latest.get("metadata", {}).get("source") != "file":
+        elif not sourced(state, declared, latest):
             status = "not_from_file"
         else:
             rows = reads.get(latest["id"], [])

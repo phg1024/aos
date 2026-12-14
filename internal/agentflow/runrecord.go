@@ -152,6 +152,28 @@ const (
 	// reply named only.
 	EvidenceAttachField = "evidence_attach"
 	EvidenceAttachV1    = "v1"
+	// EvidenceAttachV2 attaches every eligible record of each declared evidence
+	// the delegator may read, the newest MaxEvidenceAttach, and tells the
+	// verifier how many were left out.
+	EvidenceAttachV2 = "v2"
+	// EvidenceBindingField is the run.started field that says declared evidence
+	// was judged under the binding rules (EvidenceBindingV1): the record a
+	// verdict requires read is the one the verifier's delegator named, when its
+	// latest delegation that named any named exactly one, else the latest
+	// eligible record (one with the source the declaration asks for), and a
+	// reference to a file meets from_file. Records without it took the latest
+	// record whatever its source.
+	EvidenceBindingField = "evidence_binding"
+	EvidenceBindingV1    = "v1"
+	// GoalHandlesField is the run.started field that says a delegation whose
+	// goal names an artifact ID it does not attach was refused (GoalHandlesV1).
+	GoalHandlesField = "goal_handles"
+	GoalHandlesV1    = "v1"
+	// DenialHintField is the run.started field that says a refused
+	// read_artifact, and list_artifacts, said what was attached and how to get
+	// another attached (DenialHintV1).
+	DenialHintField = "denial_hint"
+	DenialHintV1    = "v1"
 	// ExitOriginField is the run.started field that says the exits the runtime
 	// and the engine record name their origin (ExitOriginV1). Records without
 	// it left those origins empty.
@@ -315,8 +337,21 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 	if !e.NoVerdictRules {
 		data[VerdictRulesField] = VerdictRulesV1
 	}
-	if !e.NoEvidenceAttach {
+	switch {
+	case e.NoEvidenceAttach:
+	case e.EvidenceAttachV1:
 		data[EvidenceAttachField] = EvidenceAttachV1
+	default:
+		data[EvidenceAttachField] = EvidenceAttachV2
+	}
+	if !e.NoEvidenceBinding {
+		data[EvidenceBindingField] = EvidenceBindingV1
+	}
+	if !e.NoGoalHandles {
+		data[GoalHandlesField] = GoalHandlesV1
+	}
+	if !e.NoDenialHint {
+		data[DenialHintField] = DenialHintV1
 	}
 	if !e.NoExitOrigin {
 		data[ExitOriginField] = ExitOriginV1

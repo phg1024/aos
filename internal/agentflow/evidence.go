@@ -61,6 +61,9 @@ type EvidenceCheck struct {
 	// must match.
 	AtRunEnd  string `json:"at_run_end,omitempty"`
 	Published string `json:"published_sha256,omitempty"`
+	// Named is set when the record is the one the verifier's delegator named
+	// itself (evidence_binding: nominatedEvidence), not the latest.
+	Named bool `json:"named,omitempty"`
 }
 
 // evidenceChecks resolves each declared record to the latest match under the
@@ -86,11 +89,15 @@ func (e *Engine) evidenceChecks(spec WorkflowSpec, verifierPID string) ([]Eviden
 	checks := make([]EvidenceCheck, 0, len(declared))
 	for _, evidence := range declared {
 		check := EvidenceCheck{Publisher: evidence.Publisher, Type: evidence.Type, Status: EvidenceNotPublished}
-		latest := latestEvidence(evidence, byPID, records, root)
+		latest := e.nominatedEvidence(evidence, byPID, records, root, chain)
+		check.Named = latest != nil
+		if latest == nil {
+			latest = e.latestEvidence(evidence, byPID, records, root)
+		}
 		if latest != nil {
 			check.ArtifactID = latest.ID
 			trusted := evidence.TrustedInstrument && !e.NoVerdictRules
-			if (evidence.FromFile || trusted) && !runtime.PublishedFromFile(*latest) {
+			if !e.sourced(evidence, *latest) {
 				check.Status = EvidenceNotFromFile
 			} else if trusted && e.NoInstrumentRules && !spec.instrumentTrusted(*latest, &check) {
 				check.Status = EvidenceUntrusted
@@ -190,19 +197,114 @@ func readWhole(pages []readPage) bool {
 	return false
 }
 
-// latestEvidence is the latest record matching evidence under root, or nil.
-func latestEvidence(evidence EvidenceSpec, byPID map[string]kernel.Process, records []artifact.Artifact, root string) *artifact.Artifact {
-	var latest *artifact.Artifact
+// MaxEvidenceAttach is how many records of one declared evidence a delegation to
+// the verifier attaches under evidence_attach v2, the newest first.
+const MaxEvidenceAttach = 16
+
+// evidenceRecords is every record matching evidence under root, newest first.
+func evidenceRecords(evidence EvidenceSpec, byPID map[string]kernel.Process, records []artifact.Artifact, root string) []*artifact.Artifact {
+	var out []*artifact.Artifact
 	for i := range records {
 		record := &records[i]
 		if record.Type != artifact.PublishedPrefix+evidence.Type || byPID[record.ProducerPID].Metadata["agent_id"] != evidence.Publisher || rootOf(byPID, record.ProducerPID) != root {
 			continue
 		}
-		if latest == nil || statedir.Newer(record.ID, latest.ID) {
-			latest = record
+		out = append(out, record)
+	}
+	slices.SortFunc(out, func(a, b *artifact.Artifact) int {
+		switch {
+		case statedir.Newer(a.ID, b.ID):
+			return -1
+		case statedir.Newer(b.ID, a.ID):
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+// sourced is whether record has the source evidence asks for. trusted_instrument
+// asks for a file's bytes; from_file for a file's bytes or, under evidence_binding,
+// a reference to a file, which every read checks against the file (Ch 14 registers a
+// checkpoint by reference: it is too big to publish).
+func (e *Engine) sourced(evidence EvidenceSpec, record artifact.Artifact) bool {
+	switch {
+	case evidence.TrustedInstrument && !e.NoVerdictRules:
+		return runtime.PublishedFromFile(record)
+	case evidence.FromFile:
+		return runtime.PublishedFromFile(record) || (!e.NoEvidenceBinding && runtime.PublishedByRef(record))
+	}
+	return true
+}
+
+// eligibleEvidence is the records matching evidence under root that could meet it,
+// newest first: under evidence_binding, those with the source it asks for, so that a
+// typed record published after a file does not hide the file (b1 r7). Before it,
+// every matching record.
+func (e *Engine) eligibleEvidence(evidence EvidenceSpec, byPID map[string]kernel.Process, records []artifact.Artifact, root string) []*artifact.Artifact {
+	all := evidenceRecords(evidence, byPID, records, root)
+	if e.NoEvidenceBinding {
+		return all
+	}
+	return slices.DeleteFunc(all, func(record *artifact.Artifact) bool { return !e.sourced(evidence, *record) })
+}
+
+// latestEvidence is the record a verdict names when nobody nominated one: the latest
+// eligible record under root; failing that, the latest record, which then fails as
+// not from a file; or nil.
+func (e *Engine) latestEvidence(evidence EvidenceSpec, byPID map[string]kernel.Process, records []artifact.Artifact, root string) *artifact.Artifact {
+	if eligible := e.eligibleEvidence(evidence, byPID, records, root); len(eligible) > 0 {
+		return eligible[0]
+	}
+	if all := evidenceRecords(evidence, byPID, records, root); len(all) > 0 {
+		return all[0]
+	}
+	return nil
+}
+
+// nominatedEvidence is, under evidence_binding, the record of evidence the verifier's
+// delegator named itself in the latest delegation to the verifier's chain that named
+// any: the one the verdict then requires read, when that delegation named exactly one
+// (b1 r7: the latest record was another checkpoint than the candidate the gate judged).
+// A delegation that named several binds none, and the latest eligible record stands.
+// Only what the reply named counts, not what the runtime attached besides; and it was
+// attached, so the verifier may read it.
+func (e *Engine) nominatedEvidence(evidence EvidenceSpec, byPID map[string]kernel.Process, records []artifact.Artifact, root string, chain map[string]bool) *artifact.Artifact {
+	if e.NoEvidenceBinding {
+		return nil
+	}
+	matching := evidenceRecords(evidence, byPID, records, root)
+	var grants []artifact.Artifact
+	for _, record := range records {
+		if record.Type == runtime.DelegationHandlesArtifact && chain[record.ProducerPID] && record.Metadata[runtime.NamedHandlesMetadata] != "" {
+			grants = append(grants, record)
 		}
 	}
-	return latest
+	slices.SortFunc(grants, func(a, b artifact.Artifact) int {
+		switch {
+		case statedir.Newer(a.ID, b.ID):
+			return -1
+		case statedir.Newer(b.ID, a.ID):
+			return 1
+		}
+		return 0
+	})
+	for _, grant := range grants {
+		var named []*artifact.Artifact
+		for _, id := range runtime.SplitHandles(grant.Metadata[runtime.NamedHandlesMetadata]) {
+			if at := slices.IndexFunc(matching, func(record *artifact.Artifact) bool { return record.ID == id }); at >= 0 {
+				named = append(named, matching[at])
+			}
+		}
+		switch len(named) {
+		case 0:
+			continue
+		case 1:
+			return named[0]
+		}
+		return nil
+	}
+	return nil
 }
 
 // evidenceAttach is the runtime's AttachOnDelegate under evidence_attach: a
@@ -212,6 +314,11 @@ func latestEvidence(evidence EvidenceSpec, byPID map[string]kernel.Process, reco
 // id in the goal, which grants nothing, and a verifier that passed everything
 // could not read it). The runtime attaches only what the delegator may read
 // itself, so no right is new; and the verifier still has to read it.
+//
+// Under v2 it attaches every eligible record of each declared evidence the
+// delegator may read, the newest MaxEvidenceAttach of them (attachedEvidence):
+// in Ch 14 b1 a supervisor named the candidate in its goal only, the latest
+// record was another, and the verifier was denied the candidate four times.
 func (e *Engine) evidenceAttach(spec WorkflowSpec) func(string, string) ([]string, error) {
 	if e.NoEvidenceAttach || spec.Verification == nil || len(spec.Verification.Evidence) == 0 {
 		return nil
@@ -235,12 +342,65 @@ func (e *Engine) evidenceAttach(spec WorkflowSpec) func(string, string) ([]strin
 		root := rootOf(byPID, delegatorPID)
 		var ids []string
 		for _, evidence := range spec.Verification.Evidence {
-			if latest := latestEvidence(evidence, byPID, records, root); latest != nil {
-				ids = append(ids, latest.ID)
+			if e.EvidenceAttachV1 {
+				if latest := e.latestEvidence(evidence, byPID, records, root); latest != nil {
+					ids = append(ids, latest.ID)
+				}
+				continue
 			}
+			readable := e.readableEvidence(evidence, byPID, processes, records, root, delegatorPID)
+			ids = append(ids, readable[:min(len(readable), MaxEvidenceAttach)]...)
 		}
 		return ids, nil
 	}
+}
+
+// readableEvidence is the eligible records of evidence under root that delegatorPID
+// may read, newest first.
+func (e *Engine) readableEvidence(evidence EvidenceSpec, byPID map[string]kernel.Process, processes []kernel.Process, records []artifact.Artifact, root, delegatorPID string) []string {
+	var ids []string
+	for _, record := range e.eligibleEvidence(evidence, byPID, records, root) {
+		ids = append(ids, record.ID)
+	}
+	return runtime.ReadableBy(processes, records, delegatorPID, ids)
+}
+
+// evidenceLeftOut tells a verifier, under evidence_attach v2, how many records of
+// each declared evidence its delegator could have attached and did not: older than
+// the newest MaxEvidenceAttach, and not named.
+func (e *Engine) evidenceLeftOut(spec WorkflowSpec, agentID, delegatorPID string, handles []string) (string, error) {
+	if e.NoEvidenceAttach || e.EvidenceAttachV1 || spec.Verification == nil || agentID != spec.Verification.Verifier || len(spec.Verification.Evidence) == 0 {
+		return "", nil
+	}
+	processes, err := e.Kernel.Processes()
+	if err != nil {
+		return "", err
+	}
+	records, err := e.Artifacts.List()
+	if err != nil {
+		return "", err
+	}
+	byPID := make(map[string]kernel.Process, len(processes))
+	for _, process := range processes {
+		byPID[process.PID] = process
+	}
+	root := rootOf(byPID, delegatorPID)
+	var notes []string
+	for _, evidence := range spec.Verification.Evidence {
+		left := 0
+		for _, id := range e.readableEvidence(evidence, byPID, processes, records, root, delegatorPID) {
+			if !slices.Contains(handles, id) {
+				left++
+			}
+		}
+		if left > 0 {
+			notes = append(notes, fmt.Sprintf("%d older %s%s records from %s were not attached (only the newest %d are)", left, artifact.PublishedPrefix, evidence.Type, evidence.Publisher, MaxEvidenceAttach))
+		}
+	}
+	if len(notes) == 0 {
+		return "", nil
+	}
+	return " " + strings.Join(notes, "; ") + ". If you need one of them, say so in your result: only your delegator can attach it.", nil
 }
 
 // withEvidence applies a declared record to a verdict reached from exits. A pass needs
@@ -274,6 +434,9 @@ func unmetEvidence(checks []EvidenceCheck) string {
 	var unmet []string
 	for _, check := range checks {
 		label := fmt.Sprintf("%s (%s%s, the latest from %s)", check.ArtifactID, artifact.PublishedPrefix, check.Type, check.Publisher)
+		if check.Named {
+			label = fmt.Sprintf("%s (%s%s from %s, the one your delegator named)", check.ArtifactID, artifact.PublishedPrefix, check.Type, check.Publisher)
+		}
 		switch check.Status {
 		case EvidenceUnread:
 			unmet = append(unmet, label+" was not read")

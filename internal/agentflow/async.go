@@ -149,7 +149,7 @@ func (e *Engine) spawnAsync(ctx context.Context, spec WorkflowSpec, req RunReque
 	if goal := call.Goal; goal != "" {
 		childReq.Goal = goal
 	}
-	handles := runtime.SplitHandles(call.Artifacts)
+	handles := attachmentOf(call)
 	var grant *workerGrant
 	if isWorker(spec, call.AgentID) {
 		if grant, err = e.prepareWorker(spec, grantor, call); err != nil {
@@ -175,7 +175,7 @@ func (e *Engine) spawnAsync(ctx context.Context, spec WorkflowSpec, req RunReque
 			}
 		}
 	}()
-	return runtime.DelegateResult{AgentID: call.AgentID, PID: s.process.PID, Status: runtime.DelegateRunning, Attached: e.attachedWord(spec, handles)}, nil
+	return runtime.DelegateResult{AgentID: call.AgentID, PID: s.process.PID, Status: runtime.DelegateRunning, Attached: e.attachedWord(spec, handles.handles)}, nil
 }
 
 // awaitHandler answers await_agents for one agent's process; onChild gets

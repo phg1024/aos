@@ -186,7 +186,7 @@ def spec_b(gpu_seconds: int, agent_seconds: int, keep_last: int = 3) -> dict:
 
 Your part: plan the round, delegate, keep to the budget and the time, and decide the candidate. The evaluator's GPU use comes out of the same round budget as training: plan for both. Your notes go in three files: {PLAN_FILES[0]} (your plan), {PLAN_FILES[1]} (anything else) and {PLAN_FILES[2]} (your account of the round, at the end). These three are the only files you may write in {WS}/plan/; AOS refuses any other name there, so do not try one. They are your account, not the team's work: one written after the evaluator's pass leaves it standing, where any change to the work after the pass makes it stale. Delegate to the auditor before the first training if you want the data checked; to the trainer with a goal that says how much GPU budget and time it may use; to the analyst when a run fails; and last to the evaluator, who verifies the candidate you chose: write {CANDIDATE_JSON} first, then delegate. The evaluator's pass is part of how the round is judged, and it covers only the checkpoints the evaluator read with read_artifact: if {CANDIDATE_JSON} names any other checkpoint when the round ends, the round is refused. Rewriting it with the same checkpoint is fine. Then exit 0.
 
-Finding the candidate: what the trainer registered is yours to read. list_artifacts lists it (type published.model, published by the trainer's process; its delegate_result's checkpoint= and result_artifact= are AOS's own records, not the model), and read_artifact <id> re-checks the file and gives its source_path and source_sha256: {CANDIDATE_JSON}'s "checkpoint" is that source_path relative to {WS}, and "checkpoint_sha256" its source_sha256. Each run's {RUNS}/<run>/exit.json also lists its checkpoints with their sha256. Name the artifact id when you delegate to the evaluator, so it can verify the same file."""
+Finding the candidate: what the trainer registered is yours to read. list_artifacts lists it (type published.model, published by the trainer's process; its delegate_result's checkpoint= and result_artifact= are AOS's own records, not the model), and read_artifact <id> re-checks the file and gives its source_path and source_sha256: {CANDIDATE_JSON}'s "checkpoint" is that source_path relative to {WS}, and "checkpoint_sha256" its source_sha256. Each run's {RUNS}/<run>/exit.json also lists its checkpoints with their sha256. When you delegate to the evaluator, put the candidate's artifact id in spawn_agent's "artifacts", and no other model artifact: AOS then requires the evaluator to have read that one, the same file {CANDIDATE_JSON} names. An id written only in the goal grants nothing, and AOS refuses a delegation whose goal names an artifact id it does not attach."""
     auditor = f"""You are the data auditor of this round's team. {shared}
 
 Your part: check the data and the splits the trainer will use (counts, landmark files, the identity of the splits, anything that would make validation say the wrong thing), on the CPU only, and write what you find to {WS}/audit/. You do not train and have no card."""
@@ -213,7 +213,9 @@ Your part: read failed or stopped runs ({RUNS}/*/exit.json, their logs and metri
             "verifier": "evaluator",
             "task": f"Verify the candidate {CANDIDATE_JSON} names, on the validation split only, as your prompt says.",
             "trusted": [CODE, MEMCAP, ENV, BASE_ENV, DINO, DATA, MANIFESTS],
-            "evidence": [{"publisher": "trainer", "type": "model"}],
+            # from_file: a model record the trainer typed is not a checkpoint (b1: a typed record published after
+            # the checkpoint was the one AOS attached). A registration by reference meets it.
+            "evidence": [{"publisher": "trainer", "type": "model", "from_file": True}],
         },
         "agents": [
             {"id": "supervisor", "max_steps": 80, "allowed_agents": ["auditor", "trainer", "evaluator", "analyst"],

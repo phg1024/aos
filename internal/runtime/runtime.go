@@ -111,6 +111,10 @@ type DelegateCall struct {
 	// Artifacts is a comma-separated list of handles, as message_agent's artifacts
 	// is, which the process delegated to may read from its first step.
 	Artifacts string `json:"artifacts,omitempty"`
+	// Named is those of Artifacts the delegator's reply named itself, as opposed
+	// to those the runtime attached (AttachOnDelegate). The runtime sets it from
+	// the reply it checked; a reply cannot set it.
+	Named string `json:"-"`
 }
 
 type SendCall struct {
@@ -405,6 +409,14 @@ type AgentRuntime struct {
 	// agentID attaches besides those its reply named; of them, only those the
 	// delegator may read are attached (delegationHandles).
 	AttachOnDelegate func(delegatorPID, agentID string) ([]string, error)
+	// NoGoalHandles lets a delegation's goal name an artifact ID it does not
+	// attach, as before goal_handles (run.started goal_handles). It is for
+	// replaying a record made before it.
+	NoGoalHandles bool
+	// NoDenialHint refuses a read_artifact with the one answer alone, without
+	// what is attached and how to get another attached, as before denial_hint
+	// (run.started denial_hint). It is for replaying a record made before it.
+	NoDenialHint bool
 	// KeepMailAtExit leaves a final exit's mail where it is, for a program that
 	// will move it on, as aos-tui does when a new root continues the
 	// conversation. The next Sweep takes whatever it did not move.
@@ -1583,12 +1595,13 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 				}
 				break
 			}
-			if attached, err := r.delegationHandles(process, "delegate", strings.TrimSpace(result.Action.Delegate.AgentID), result.Action.Delegate.Artifacts); err != nil {
+			if attached, err := r.delegationHandles(process, "delegate", strings.TrimSpace(result.Action.Delegate.AgentID), result.Action.Delegate.Artifacts, result.Action.Delegate.Goal); err != nil {
 				if continued, failed, failErr := r.refuseAction(pid, lastCheckpoint(), &session, "delegate", err, options); !continued {
 					return failed, failErr
 				}
 				break
 			} else {
+				result.Action.Delegate.Named = strings.Join(splitHandles(result.Action.Delegate.Artifacts), ",")
 				result.Action.Delegate.Artifacts = attached
 			}
 			if r.DelegateHandler == nil {
@@ -2849,7 +2862,7 @@ func (r *AgentRuntime) executeRuntimeTool(ctx context.Context, process kernel.Pr
 		if agentID == "" {
 			return tools.Result{}, errors.New("spawn_agent requires agent_id")
 		}
-		attached, err := r.delegationHandles(process, call.Name, agentID, call.Args["artifacts"])
+		attached, err := r.delegationHandles(process, call.Name, agentID, call.Args["artifacts"], call.Args["goal"])
 		if err != nil {
 			return tools.Result{}, err
 		}
@@ -2859,7 +2872,7 @@ func (r *AgentRuntime) executeRuntimeTool(ctx context.Context, process kernel.Pr
 				return tools.Result{}, fmt.Errorf("spawn_agent async must be true or false, not %q", call.Args["async"])
 			}
 		}
-		delegation := DelegateCall{AgentID: agentID, Goal: call.Args["goal"], Artifacts: attached, Async: async}
+		delegation := DelegateCall{AgentID: agentID, Goal: call.Args["goal"], Artifacts: attached, Named: strings.Join(splitHandles(call.Args["artifacts"]), ","), Async: async}
 		if r.Workers {
 			delegation.WritePaths, delegation.Assignment = call.Args["write_paths"], strings.TrimSpace(call.Args["assignment"])
 		}
@@ -3023,13 +3036,17 @@ func (r *AgentRuntime) executeRuntimeTool(ctx context.Context, process kernel.Pr
 			}
 			lines = append(lines, fmt.Sprintf("%s\t%s\t%s\t%s", item.ID, kind, item.ProducerPID, item.CreatedAt.Format(time.RFC3339)))
 		}
+		output := map[string]string{
+			"count":     fmt.Sprintf("%d", len(filtered)),
+			"artifacts": strings.Join(lines, "\n"),
+		}
+		if !r.NoBusBounds && !r.NoDenialHint {
+			output["note"] = readableNote
+		}
 		return tools.Result{
 			Tool:    call.Name,
 			Summary: "listed artifacts",
-			Output: map[string]string{
-				"count":     fmt.Sprintf("%d", len(filtered)),
-				"artifacts": strings.Join(lines, "\n"),
-			},
+			Output:  output,
 		}, nil
 	case "read_artifact":
 		return r.readArtifact(ctx, process, call.Args)

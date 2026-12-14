@@ -127,7 +127,7 @@ func TestEvidenceAttachIsRecorded(t *testing.T) {
 			t.Fatal("no run.started")
 		}
 		recorded := events[at].Data[agentflow.EvidenceAttachField]
-		want, status := agentflow.EvidenceAttachV1, agentflow.VerdictPass
+		want, status := agentflow.EvidenceAttachV2, agentflow.VerdictPass
 		if legacy {
 			want, status = "", agentflow.VerdictUnverified
 		}

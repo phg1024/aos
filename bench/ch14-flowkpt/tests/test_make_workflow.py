@@ -70,6 +70,13 @@ class WorkflowTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             mw.template("A", 0, 3600)
 
+    def test_arm_b_evidence_is_a_file_and_the_candidate_is_attached(self):
+        b = mw.template("B", 1800, 3600)
+        self.assertEqual(b["verification"]["evidence"], [{"publisher": "trainer", "type": "model", "from_file": True}])
+        supervisor = {x["id"]: x for x in b["agents"]}["supervisor"]["system_prompt"]
+        self.assertIn('put the candidate\'s artifact id in spawn_agent\'s "artifacts", and no other model artifact', supervisor)
+        self.assertIn("An id written only in the goal grants nothing", supervisor)
+
     def test_the_card_goes_only_to_trainrun(self):
         """Book, after arm B's smoke: every set with allow_gpu, own or delegable, in both arms, names gpu_entry:
         trainrun.py under the trusted code dir, run by the env's python with -I and -B. Rendered, both lie in a

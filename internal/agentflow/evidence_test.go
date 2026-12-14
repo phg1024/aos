@@ -341,9 +341,11 @@ func evidenceScenarios() []evidenceScenario {
 			verifier: func(*evidenceFixture) []step { return []step{exitStep(1, false, "FAIL")} },
 		},
 		{
+			// Its delegator named none, so the latest record stands; one it named
+			// would bind the verdict (TestANamedRecordBindsTheVerdict).
 			name: "a new record after an accepted exit", status: agentflow.VerdictUnverified, evidence: agentflow.EvidenceUnread, artifactIndex: 1,
 			coordinator: func(f *evidenceFixture) []step {
-				return []step{delegateStep("benchmarker"), delegateAttaching("verifier", f.latest), delegateStep("benchmarker"), finished}
+				return []step{delegateStep("benchmarker"), delegateStep("verifier"), delegateStep("benchmarker"), finished}
 			},
 			benchmarker: func(f *evidenceFixture) []step {
 				return []step{publishFile(f), finished, publishNewer(f), finished}

@@ -474,6 +474,13 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	engine.SpecContractV1 = started.Data[agentflow.SpecContractField] == agentflow.SpecContractV1
 	engine.NoVerdictRules = started.Data[agentflow.VerdictRulesField] == ""
 	engine.NoEvidenceAttach = started.Data[agentflow.EvidenceAttachField] == ""
+	engine.EvidenceAttachV1 = started.Data[agentflow.EvidenceAttachField] == agentflow.EvidenceAttachV1
+	engine.NoEvidenceBinding = started.Data[agentflow.EvidenceBindingField] == ""
+	// Replay takes single-agent runs only, which delegate to nobody; the field
+	// is reproduced as recorded.
+	engine.NoGoalHandles = started.Data[agentflow.GoalHandlesField] == ""
+	// A refused read_artifact reads as it did.
+	engine.NoDenialHint = started.Data[agentflow.DenialHintField] == ""
 	report.LegacyVerification = !engine.NoSpecContract && (engine.SpecContractV1 || engine.NoVerdictRules)
 	engine.NoExitOrigin = started.Data[agentflow.ExitOriginField] == ""
 	report.LegacyExitOrigin = engine.NoExitOrigin
