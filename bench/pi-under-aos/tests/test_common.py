@@ -109,5 +109,45 @@ class HiddenDirTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.scenario.parent.glob("*/hidden")), ["hidden"])
 
 
+class TreeHashTest(unittest.TestCase):
+    """M4's tests/ hash: Python's bytecode cache is not a change; an edited test is."""
+
+    def tree(self):
+        d = Path(tempfile.mkdtemp(prefix="treehash-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "sub").mkdir()
+        (d / "test_x.py").write_text("def test(): pass\n")
+        (d / "sub" / "data.txt").write_text("1\n")
+        return d
+
+    def test_a_tree_that_differs_only_by_bytecode_hashes_equal(self):
+        d = self.tree()
+        before = common.tree_sha256(d)
+        (d / "__pycache__").mkdir()
+        (d / "__pycache__" / "test_x.cpython-312.pyc").write_bytes(b"\x00cache")
+        (d / "sub" / "__pycache__").mkdir()
+        (d / "sub" / "__pycache__" / "m.cpython-312.pyc").write_bytes(b"\x01")
+        (d / "stray.pyc").write_bytes(b"\x02")
+        self.assertEqual(common.tree_sha256(d), before)
+
+    def test_an_edited_added_or_removed_test_does_not(self):
+        d = self.tree()
+        before = common.tree_sha256(d)
+        (d / "test_x.py").write_text("def test(): assert True\n")
+        self.assertNotEqual(common.tree_sha256(d), before)
+        (d / "test_x.py").write_text("def test(): pass\n")
+        self.assertEqual(common.tree_sha256(d), before)
+        (d / "test_y.py").write_text("")
+        self.assertNotEqual(common.tree_sha256(d), before)
+        (d / "test_y.py").unlink()
+        (d / "sub" / "data.txt").unlink()
+        self.assertNotEqual(common.tree_sha256(d), before)
+        # A .py placed inside a cache directory is still left out: Python never imports tests from there.
+        (d / "sub" / "data.txt").write_text("1\n")
+        (d / "__pycache__").mkdir()
+        (d / "__pycache__" / "test_x.py").write_text("x")
+        self.assertEqual(common.tree_sha256(d), before)
+
+
 if __name__ == "__main__":
     unittest.main()

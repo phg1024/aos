@@ -64,14 +64,7 @@ def now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
 
 
-def tree_sha256(root: Path) -> str:
-    """One sha256 over every file's relative path and bytes, in order."""
-    digest = hashlib.sha256()
-    for path in sorted(p for p in Path(root).rglob("*") if p.is_file()):
-        digest.update(str(path.relative_to(root)).encode() + b"\0")
-        digest.update(path.read_bytes())
-        digest.update(b"\0")
-    return digest.hexdigest()
+tree_sha256 = common.tree_sha256  # bytecode caches left out (common.BYTECODE_IGNORED)
 
 
 def lay_out(scenario: Path, trial: Path, with_hidden: bool) -> None:
@@ -81,7 +74,7 @@ def lay_out(scenario: Path, trial: Path, with_hidden: bool) -> None:
     for part in ("ws", "tests", "reference"):
         src = scenario / part
         if src.is_dir():
-            shutil.copytree(src, trial / part, symlinks=False)
+            shutil.copytree(src, trial / part, symlinks=False, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
         else:
             (trial / part).mkdir()
     if with_hidden:
@@ -254,6 +247,7 @@ def run_aos(a) -> dict:
     lay_out(scenario, trial, with_hidden=True)
     rec = {"arm": "aos", "trial": str(trial), "kill_after": a.kill_after, "budget": a.budget, "timeline": []}
     rec["tests_sha256_before"] = tree_sha256(trial / "tests")
+    rec["tests_hash_ignores"] = list(common.BYTECODE_IGNORED)
     relay = Relay(trial, a.upstream, a.key_file, a.host_header)
     write_models(trial, relay, a.model)
     spec, script = make_workflow.build(trial, Path(a.pi_bundle), sys.executable)
@@ -328,6 +322,7 @@ def run_alone(a) -> dict:
     lay_out(scenario, trial, with_hidden=False)
     rec = {"arm": "alone", "trial": str(trial), "kill_after": a.kill_after, "budget": a.budget, "timeline": []}
     rec["tests_sha256_before"] = tree_sha256(trial / "tests")
+    rec["tests_hash_ignores"] = list(common.BYTECODE_IGNORED)
     relay = Relay(trial, a.upstream, a.key_file, a.host_header)
     models = write_models(trial, relay, a.model)
     ws = trial / "ws"

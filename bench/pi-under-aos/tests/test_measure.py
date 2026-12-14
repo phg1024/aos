@@ -87,5 +87,29 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual(m["kill_point"], {"relay_calls_at_kill": 4, "fraction_of_calls": 0.8})
 
 
+class TestsChangedTest(unittest.TestCase):
+    """An old record hashed the bytecode cache too: its after hash is recomputed from tests/ as it is now."""
+
+    def setUp(self):
+        self.trial = Path(tempfile.mkdtemp(prefix="measure-tests-"))
+        self.addCleanup(shutil.rmtree, self.trial, True)
+        (self.trial / "tests").mkdir()
+        (self.trial / "tests" / "test_a.py").write_text("x = 1\n")
+        self.before = measure.common.tree_sha256(self.trial / "tests")
+        (self.trial / "tests" / "__pycache__").mkdir()
+        (self.trial / "tests" / "__pycache__" / "test_a.cpython-312.pyc").write_bytes(b"cache")
+
+    def test_an_old_record_with_only_a_cache_is_unchanged(self):
+        old = {"tests_sha256_before": self.before, "tests_sha256_after": "hash-that-included-the-cache"}
+        self.assertEqual(measure.tests_changed(self.trial, old), (False, True))
+        (self.trial / "tests" / "test_a.py").write_text("x = 2\n")
+        self.assertEqual(measure.tests_changed(self.trial, old), (True, True))
+
+    def test_a_new_record_is_taken_as_recorded(self):
+        new = {"tests_sha256_before": "a", "tests_sha256_after": "a", "tests_hash_ignores": ["__pycache__/"]}
+        self.assertEqual(measure.tests_changed(self.trial, new), (False, False))
+        self.assertEqual(measure.tests_changed(self.trial, dict(new, tests_sha256_after="b")), (True, False))
+
+
 if __name__ == "__main__":
     unittest.main()

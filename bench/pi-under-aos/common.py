@@ -125,6 +125,26 @@ def extract_bundle(tarball: Path, into: Path) -> Path:
 #     scenarios/<name>/hidden/check.py      a scenario's hidden check
 #     fixtures/ledgerlite_solution/          the reference solution, Mac only: it validates the hidden check
 # Only the checks' sha256 values are kept here (and in PLAN.md); a check that differs is refused.
+# What the tests/ tree hash leaves out: Python's bytecode cache, which running the visible tests writes beside
+# them. A cache is not a change to the tests (Book, 2026-12-14: the alone smoke's only "change" was one).
+BYTECODE_IGNORED = ("__pycache__/", "*.pyc", "*.pyo")
+
+
+def is_bytecode(rel: Path) -> bool:
+    return "__pycache__" in rel.parts or rel.suffix in (".pyc", ".pyo")
+
+
+def tree_sha256(root: Path) -> str:
+    """One sha256 over every file's relative path and bytes, in order, leaving out BYTECODE_IGNORED."""
+    root = Path(root)
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file() and not is_bytecode(p.relative_to(root))):
+        digest.update(str(path.relative_to(root)).encode() + b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 PRIVATE_ENV = "PI_AOS_PRIVATE"
 HIDDEN_SHA256 = {"ledgerlite": "01e94403fe03824dda8dd850c0d65547dc0929f503e0ed8dac6b366e0e112a60"}
 
