@@ -481,6 +481,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	engine.NoGoalHandles = started.Data[agentflow.GoalHandlesField] == ""
 	// A refused read_artifact reads as it did.
 	engine.NoDenialHint = started.Data[agentflow.DenialHintField] == ""
+	// A run's GPU seconds are charged from what each recorded run call
+	// held the cards; before gpu_budget nothing was.
+	engine.NoGPUBudget = started.Data[agentflow.GPUBudgetField] == ""
 	report.LegacyVerification = !engine.NoSpecContract && (engine.SpecContractV1 || engine.NoVerdictRules)
 	engine.NoExitOrigin = started.Data[agentflow.ExitOriginField] == ""
 	report.LegacyExitOrigin = engine.NoExitOrigin

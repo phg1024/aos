@@ -409,6 +409,10 @@ type AgentRuntime struct {
 	// agentID attaches besides those its reply named; of them, only those the
 	// delegator may read are attached (delegationHandles).
 	AttachOnDelegate func(delegatorPID, agentID string) ([]string, error)
+	// NoGPUBudget neither clamps a run to a GPU-seconds budget nor charges one,
+	// as before gpu_budget (run.started gpu_budget). It is for replaying a
+	// record made before it.
+	NoGPUBudget bool
 	// NoGoalHandles lets a delegation's goal name an artifact ID it does not
 	// attach, as before goal_handles (run.started goal_handles). It is for
 	// replaying a record made before it.
@@ -948,6 +952,7 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 	}
 	syncUsage := func() {
 		session.Usage.Tokens, session.Usage.Seconds = account.Used()
+		session.Usage.GPUSeconds = account.GPUSeconds()
 	}
 	synced := func() Session {
 		syncUsage()
@@ -2757,7 +2762,9 @@ func (r *AgentRuntime) executeToolCall(ctx context.Context, process kernel.Proce
 			LeaseHeld:     r.leaseHeld,
 			NoReadPaging:  r.Recall.NoPromptFraming,
 			NoEntryStatus: r.NoDelegateRuns || r.Recall.NoPromptFraming,
+			GPUBudget:     r.gpuBudget(ctx, call.Name),
 		})
+		r.chargeGPU(ctx, result)
 		return nil
 	}
 	var guardErr error
@@ -2788,8 +2795,31 @@ func (r *AgentRuntime) executeToolCall(ctx context.Context, process kernel.Proce
 		r.logDenial(process.PID, call.Name, "gpu_requires_lease", "", err.Error())
 	case errors.Is(err, tools.ErrGPUEntryRequired):
 		r.logDenial(process.PID, call.Name, "gpu_entry", "", err.Error())
+	case errors.Is(err, tools.ErrGPUBudgetSpent):
+		r.logDenial(process.PID, call.Name, "gpu_seconds", "", err.Error())
 	}
 	return result, intent, err
+}
+
+// gpuBudget is what a run call gets of the GPU-seconds budgets its process
+// answers to (budget gpu_seconds), or nil.
+func (r *AgentRuntime) gpuBudget(ctx context.Context, tool string) *tools.GPUBudget {
+	if r.NoGPUBudget || tool != "run" {
+		return nil
+	}
+	return AccountFrom(ctx).GPUBudget()
+}
+
+// chargeGPU charges the seconds a run call held the cards to its process's
+// account and every account it answers to, whatever the call's outcome: a
+// call cut off at its timeout held them until then.
+func (r *AgentRuntime) chargeGPU(ctx context.Context, result tools.Result) {
+	if r.NoGPUBudget || result.Timing == nil || result.Timing.GPUMS <= 0 {
+		return
+	}
+	if account := AccountFrom(ctx); account != nil {
+		account.AddGPUSeconds(float64(result.Timing.GPUMS) / 1000)
+	}
 }
 
 // authorize is the single capability check shared by tool calls and by the

@@ -81,6 +81,10 @@ type Request struct {
 	// NoEntryStatus has run read no gpu_entry status file (Result.Entry), as
 	// before delegate_runs, and for frozen probe arms.
 	NoEntryStatus bool
+	// GPUBudget, when set, is the tightest GPU-seconds budget the process
+	// answers to. A run that would have the cards is clamped to what is left
+	// of it, and runs without them once less than a second is left.
+	GPUBudget *GPUBudget
 	// gpuWithheld is set by run when gpu_entry or gpu_requires_lease kept the
 	// cards from this run: why (gpuEntryMissing, gpuLeaseMissing).
 	gpuWithheld string
@@ -121,11 +125,16 @@ type Result struct {
 // ExecMS is the command, until it ended and its output pipes closed; and
 // FinishMS is stopping what it left running and listing the files it
 // changed.
+//
+// GPUMS is ExecMS when the command had the cards, and 0 when it had none: what
+// a GPU-seconds budget is charged. A call's processes end when it returns, so
+// nothing it started holds a card past it.
 type RunTiming struct {
 	StartedAt time.Time `json:"started_at"`
 	SetupMS   int64     `json:"setup_ms"`
 	ExecMS    int64     `json:"exec_ms"`
 	FinishMS  int64     `json:"finish_ms"`
+	GPUMS     int64     `json:"gpu_ms,omitempty"`
 }
 
 type Runtime struct {
@@ -516,6 +525,18 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 			req.CapabilitySet.AllowGPU = nil
 			req.gpuWithheld = missing
 		}
+		gpuClamped := false
+		if spent := gpuBudgetSpent(req); spent != "" {
+			if req.CapabilitySet.UnconfinedRun {
+				return Result{}, fmt.Errorf("%w: %s; an unconfined run cannot be kept off the card", ErrGPUBudgetSpent, spent)
+			}
+			req.CapabilitySet.AllowGPU = nil
+			req.gpuWithheld = spent
+		} else if req.GPUBudget != nil && len(req.CapabilitySet.AllowGPU) > 0 {
+			if left := time.Duration(req.GPUBudget.Left) * time.Second; timeout > left {
+				timeout, gpuClamped = left, true
+			}
+		}
 		if missing := gpuLeaseMissing(req, timeout); missing != "" {
 			if req.CapabilitySet.UnconfinedRun {
 				// Nothing keeps an unconfined command off the card.
@@ -564,7 +585,11 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		}
 		waited := time.Now()
 		timing := func() *RunTiming {
-			return &RunTiming{StartedAt: began.UTC(), SetupMS: started.Sub(began).Milliseconds(), ExecMS: waited.Sub(started).Milliseconds(), FinishMS: time.Since(waited).Milliseconds()}
+			t := &RunTiming{StartedAt: began.UTC(), SetupMS: started.Sub(began).Milliseconds(), ExecMS: waited.Sub(started).Milliseconds(), FinishMS: time.Since(waited).Milliseconds()}
+			if len(req.CapabilitySet.AllowGPU) > 0 {
+				t.GPUMS = t.ExecMS
+			}
+			return t
 		}
 		// Nothing a command starts outlives its call: a child it left running
 		// in the background (`cmd &`, nohup) is killed with the group now, so it
@@ -583,6 +608,9 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 			}
 			if cmdCtx.Err() != nil {
 				files := changes()
+				if gpuClamped {
+					return Result{Tool: req.Tool, Changes: files, Timing: timing(), Entry: entry}, fmt.Errorf("command execution timed out after %s, what was left of the GPU budget of %s (asked for %s)", timeout, req.GPUBudget.Owner, asked)
+				}
 				if clamped {
 					return Result{Tool: req.Tool, Changes: files, Timing: timing(), Entry: entry}, fmt.Errorf("command execution timed out after %s, this process's limit (asked for %s)", timeout, asked)
 				}
@@ -609,6 +637,11 @@ func (r *Runtime) ExecuteContext(ctx context.Context, req Request) (Result, erro
 		}
 		if req.gpuWithheld != "" {
 			output["gpu"] = "ran without the card: " + req.gpuWithheld
+		} else if req.GPUBudget != nil && len(req.CapabilitySet.AllowGPU) > 0 {
+			output["gpu_budget"] = fmt.Sprintf("%ds of the GPU budget of %s were left when this run started", int(req.GPUBudget.Left), req.GPUBudget.Owner)
+			if gpuClamped {
+				output["timeout_clamped"] = "true"
+			}
 		}
 		if entry != nil {
 			output["entry_status"] = entry.Status

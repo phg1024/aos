@@ -160,6 +160,7 @@ func run(args []string) {
 	var timeBudget time.Duration
 	var strictTime bool
 	var tokenBudget int
+	var gpuBudget time.Duration
 	var requireWindow bool
 	var apiKeyFile string
 	fs.Var(&inputs, "input", "input file path (repeatable)")
@@ -172,6 +173,7 @@ func run(args []string) {
 	fs.DurationVar(&timeBudget, "time-budget", 0, "wall-clock budget for a --workflow run (e.g. 15m); agents see the time used and left each step and are told to commit near the end")
 	fs.BoolVar(&strictTime, "strict-time-budget", false, "enforce --time-budget: stop the run, cancelling the model call or command in flight, when it runs out")
 	fs.IntVar(&tokenBudget, "token-budget", 0, "model tokens (prompt+completion, cached included) the whole --workflow run may use; enforced")
+	fs.DurationVar(&gpuBudget, "gpu-budget", 0, "seconds on the cards the whole --workflow run's run commands may hold (e.g. 1h), charged at each command's exec time; a run is cut to what is left, and runs without the card once none is")
 	fs.BoolVar(&requireWindow, "require-context-window", getenvBool(inference.RequireContextWindowEnv, false), "refuse to start a --workflow run when no context window is known (AOS_LLM_CONTEXT_WINDOW unset and the server reports none)")
 	fs.StringVar(&apiKeyFile, "api-key-file", "", "read the model API key from this file (mode 600 or stricter; one line, whitespace trimmed) instead of "+inference.LLMKeyFileEnv+" or, for the anthropic backend, "+inference.AnthropicKeyFileEnv)
 	_ = fs.Parse(args)
@@ -197,7 +199,7 @@ func run(args []string) {
 	backend := inference.NewBackendFromConfig(llmConfig, inference.BackendOptions{})
 
 	if workflowPath != "" {
-		budget := capability.Budget{Seconds: int(timeBudget.Round(time.Second).Seconds()), Tokens: tokenBudget}
+		budget := capability.Budget{Seconds: int(timeBudget.Round(time.Second).Seconds()), Tokens: tokenBudget, GPUSeconds: int(gpuBudget.Round(time.Second).Seconds())}
 		budget.StrictTime = strictTime && budget.Seconds > 0
 		runRecord = buildRecord()
 		maps.Copy(runRecord, backendRecord(llmConfig))

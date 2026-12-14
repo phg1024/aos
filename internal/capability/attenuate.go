@@ -31,6 +31,8 @@ func Union(a, b Set) Set {
 	union.Budget = Budget{
 		Tokens:  largerSpecified(a.Budget.Tokens, b.Budget.Tokens),
 		Seconds: largerSpecified(a.Budget.Seconds, b.Budget.Seconds),
+
+		GPUSeconds: largerSpecified(a.Budget.GPUSeconds, b.Budget.GPUSeconds),
 	}
 	switch {
 	case a.Budget.Seconds > 0 && b.Budget.Seconds > 0:
@@ -95,6 +97,9 @@ func Excess(grantable, requested Set) []string {
 	}
 	if grantable.Budget.Seconds > 0 && requested.Budget.Seconds > grantable.Budget.Seconds {
 		excess = append(excess, fmt.Sprintf("budget seconds %d (at most %d)", requested.Budget.Seconds, grantable.Budget.Seconds))
+	}
+	if grantable.Budget.GPUSeconds > 0 && requested.Budget.GPUSeconds > grantable.Budget.GPUSeconds {
+		excess = append(excess, fmt.Sprintf("budget gpu_seconds %d (at most %d)", requested.Budget.GPUSeconds, grantable.Budget.GPUSeconds))
 	}
 	return excess
 }

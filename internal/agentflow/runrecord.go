@@ -174,6 +174,12 @@ const (
 	// another attached (DenialHintV1).
 	DenialHintField = "denial_hint"
 	DenialHintV1    = "v1"
+	// GPUBudgetField is the run.started field that says run calls were clamped
+	// to the GPU-seconds budgets their process answers to and charged to them
+	// at their exec time on the cards (GPUBudgetV1). The run's own limit is
+	// budget_gpu_seconds, recorded when there is one.
+	GPUBudgetField = "gpu_budget"
+	GPUBudgetV1    = "v1"
 	// ExitOriginField is the run.started field that says the exits the runtime
 	// and the engine record name their origin (ExitOriginV1). Records without
 	// it left those origins empty.
@@ -353,6 +359,12 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 	if !e.NoDenialHint {
 		data[DenialHintField] = DenialHintV1
 	}
+	if !e.NoGPUBudget {
+		data[GPUBudgetField] = GPUBudgetV1
+	}
+	if e.Budget.GPUSeconds > 0 {
+		data["budget_gpu_seconds"] = strconv.Itoa(e.Budget.GPUSeconds)
+	}
 	if !e.NoExitOrigin {
 		data[ExitOriginField] = ExitOriginV1
 	}
@@ -448,6 +460,10 @@ func ParseRunStarted(data map[string]string) (RunSettings, error) {
 		return value
 	}
 	settings.Budget = capability.Budget{Tokens: integer("budget_tokens"), Seconds: integer("budget_seconds"), StrictTime: boolean("budget_strict_time")}
+	if _, has := data["budget_gpu_seconds"]; has {
+		// Recorded only when there is one.
+		settings.Budget.GPUSeconds = integer("budget_gpu_seconds")
+	}
 	settings.Compaction = runtime.CompactionPolicy{
 		MaxMessages:  integer("compact_max_messages"),
 		MaxChars:     integer("compact_max_chars"),

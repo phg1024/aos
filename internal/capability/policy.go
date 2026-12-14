@@ -77,6 +77,11 @@ type Budget struct {
 	Tokens     int  `json:"tokens,omitempty"`
 	Seconds    int  `json:"seconds,omitempty"`
 	StrictTime bool `json:"strict_time,omitempty"`
+	// GPUSeconds bounds the seconds run commands may hold the cards, charged
+	// at each command's exec time to the process and everyone it answers to,
+	// as tokens are. A run is clamped to what is left, and once none is left
+	// it runs without the cards. It is always strict.
+	GPUSeconds int `json:"gpu_seconds,omitempty"`
 }
 
 // tighter is the stricter of two limits, 0 meaning unlimited.
@@ -184,6 +189,8 @@ func DeriveChildSet(parent, requested Set) Set {
 	derived.Budget = Budget{
 		Tokens:  tighter(parent.Budget.Tokens, requested.Budget.Tokens),
 		Seconds: tighter(parent.Budget.Seconds, requested.Budget.Seconds),
+
+		GPUSeconds: tighter(parent.Budget.GPUSeconds, requested.Budget.GPUSeconds),
 	}
 	derived.Budget.StrictTime = derived.Budget.Seconds > 0 && (parent.Budget.StrictTime || requested.Budget.StrictTime)
 	return derived

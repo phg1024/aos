@@ -31,6 +31,7 @@ var (
 	BudgetSteps       = Opener{"budget steps="}
 	BudgetTime        = Opener{"budget time="}
 	BudgetTokens      = Opener{"budget tokens="}
+	BudgetGPU         = Opener{"budget gpu_seconds="}
 	BudgetRunSteps    = Opener{"budget run_steps="}
 	BudgetWarning     = Opener{"budget warning:"}
 	RuntimeNotice     = Opener{"runtime notice:"}
@@ -51,7 +52,7 @@ var (
 )
 
 var openers = []Opener{
-	PeerHeader, BudgetSteps, BudgetRunSteps, BudgetTime, BudgetTokens, BudgetWarning, RuntimeNotice, ToolError, ToolNotice, ToolCancelled,
+	PeerHeader, BudgetSteps, BudgetRunSteps, BudgetTime, BudgetTokens, BudgetGPU, BudgetWarning, RuntimeNotice, ToolError, ToolNotice, ToolCancelled,
 	ToolInterrupted, MessageRecorded, DelegateResult, DelegateCancelled, MailSent,
 	MailPublished, MailSubscribed, ResultTruncated, Undelivered, ArchivedUnread, SubscribedTo,
 }

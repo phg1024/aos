@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -141,6 +143,10 @@ type Usage struct {
 	CachedTokens     int   `json:"cached_tokens"`
 	CompletionTokens int   `json:"completion_tokens"`
 	LatencyMS        int64 `json:"latency_ms"`
+	// GPUSeconds is the exec time of the run calls that had the cards, from
+	// the runtime's records of each call's outcome (tools.RunTiming.GPUMS),
+	// cut-off calls included: what a GPU-seconds budget was charged.
+	GPUSeconds float64 `json:"gpu_seconds"`
 }
 
 func (u *Usage) add(call inference.CallRecord) {
@@ -284,6 +290,27 @@ func Load(stateDir string, tail int) (Report, error) {
 	for _, open := range inference.InFlight(calls) {
 		perPID[open.PID].InFlight++
 		report.TotalUsage.InFlight++
+	}
+	if store, err := openArtifacts(filepath.Join(stateDir, "artifacts")); err == nil && store != nil {
+		gpu, err := agentflow.GPUSeconds(store)
+		if err != nil {
+			return report, err
+		}
+		for _, pid := range slices.Sorted(maps.Keys(gpu)) {
+			usage, ok := perPID[pid]
+			if !ok {
+				usage = &Usage{PID: pid}
+				for _, process := range processes {
+					if process.PID == pid {
+						usage.AgentID = process.Metadata["agent_id"]
+					}
+				}
+				perPID[pid] = usage
+				order = append(order, pid)
+			}
+			usage.GPUSeconds += gpu[pid]
+			report.TotalUsage.GPUSeconds += gpu[pid]
+		}
 	}
 	for _, pid := range order {
 		report.Usage = append(report.Usage, *perPID[pid])
@@ -482,9 +509,13 @@ func (r Report) WriteText(w io.Writer) {
 		fmt.Fprintf(w, "  %d call(s) started and never finished: in flight when the run died\n", r.TotalUsage.InFlight)
 	}
 	for _, usage := range append(append([]Usage(nil), r.Usage...), withLabel(r.TotalUsage, "total")) {
-		fmt.Fprintf(w, "  %-14s %-11s calls=%-4d prompt=%-8d cached=%-8d completion=%-7d latency=%-8s repairs=%d errors=%d\n",
+		line := fmt.Sprintf("  %-14s %-11s calls=%-4d prompt=%-8d cached=%-8d completion=%-7d latency=%-8s repairs=%d errors=%d",
 			usage.AgentID, usage.PID, usage.Calls, usage.PromptTokens, usage.CachedTokens, usage.CompletionTokens,
 			(time.Duration(usage.LatencyMS) * time.Millisecond).Round(100*time.Millisecond), usage.Repairs, usage.Errors)
+		if usage.GPUSeconds > 0 {
+			line += fmt.Sprintf(" gpu=%.1fs", usage.GPUSeconds)
+		}
+		fmt.Fprintln(w, line)
 	}
 	fmt.Fprintf(w, "\ntrace (last %d of %d):\n", len(r.TraceTail), r.TraceCount)
 	for _, event := range r.TraceTail {

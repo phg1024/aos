@@ -128,6 +128,21 @@ func TestBudgetsAttenuate(t *testing.T) {
 	if excess := capability.Excess(grantable, capability.Set{}); len(excess) != 0 {
 		t.Fatalf("asking for no budget is inheriting, not excess: %v", excess)
 	}
+	// GPU seconds the same way.
+	gpu := capability.Set{Budget: capability.Budget{GPUSeconds: 3600}}
+	if derived := capability.DeriveChildSet(gpu, capability.Set{Budget: capability.Budget{GPUSeconds: 9000}}); derived.Budget.GPUSeconds != 3600 {
+		t.Fatalf("gpu derived = %+v", derived.Budget)
+	}
+	if derived := capability.DeriveChildSet(gpu, capability.Set{Budget: capability.Budget{GPUSeconds: 600}}); derived.Budget.GPUSeconds != 600 {
+		t.Fatalf("gpu derived = %+v", derived.Budget)
+	}
+	if inherited := capability.DeriveChildSet(gpu, capability.Set{}); inherited.Budget.GPUSeconds != 3600 {
+		t.Fatalf("gpu inherited = %+v", inherited.Budget)
+	}
+	grantable = capability.Union(gpu, capability.Set{Tools: []string{"run"}})
+	if excess := capability.Excess(grantable, capability.Set{Budget: capability.Budget{GPUSeconds: 9000}}); strings.Join(excess, "; ") != "budget gpu_seconds 9000 (at most 3600)" {
+		t.Fatalf("gpu excess = %v", excess)
+	}
 }
 
 // allow_gpu is granted like the network, card by card: a child holds a card only if its

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,6 +57,33 @@ var ErrGPULeaseRequired = errors.New("run refused: gpu_requires_lease needs a le
 // and unconfined_run, and the command is not the entry's. A confined run is
 // never refused for that: it runs without the card (gpuEntryMissing).
 var ErrGPUEntryRequired = errors.New("run refused: gpu_entry")
+
+// ErrGPUBudgetSpent means run was refused: its process answers to a GPU-seconds
+// budget with nothing left, and it has unconfined_run. A confined run is never
+// refused for that: it runs without the card (gpuBudgetSpent).
+var ErrGPUBudgetSpent = errors.New("run refused: the GPU budget is spent")
+
+// GPUBudget is the tightest GPU-seconds budget a run's process answers to: how
+// many seconds are left of it, its limit and whose it is.
+type GPUBudget struct {
+	Left  float64
+	Limit int
+	Owner string
+}
+
+// GPUSecondsLeftEnv names, in the environment of a run that has the card under
+// a GPU budget, the whole seconds left of it when the run started. It is
+// advice: aos clamps the run to it whatever the command does with it.
+const GPUSecondsLeftEnv = "AOS_GPU_SECONDS_LEFT"
+
+// gpuBudgetSpent is why a run may not have its GPUs because its GPU budget is
+// spent, or "": less than a second is left.
+func gpuBudgetSpent(req Request) string {
+	if req.GPUBudget == nil || len(req.CapabilitySet.AllowGPU) == 0 || req.GPUBudget.Left >= 1 {
+		return ""
+	}
+	return fmt.Sprintf("the GPU budget of %s is spent: %d of %ds used", req.GPUBudget.Owner, req.GPUBudget.Limit-int(max(req.GPUBudget.Left, 0)), req.GPUBudget.Limit)
+}
 
 // gpuEntryMissing is why command may not have the cards under its process's
 // gpu_entry, or "" (no entry, no card, or a line that runs the entry). The
@@ -175,7 +203,7 @@ func gpuRunEnvironment() map[string]bool {
 		name, _, _ := strings.Cut(entry, "=")
 		names[name] = true
 	}
-	for _, name := range []string{"TMPDIR", "TMP", "TEMP", "GOCACHE", "GOTMPDIR", "xcrun_db", "CUDA_VISIBLE_DEVICES", GPUWithheldEnv,
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP", "GOCACHE", "GOTMPDIR", "xcrun_db", "CUDA_VISIBLE_DEVICES", GPUWithheldEnv, GPUSecondsLeftEnv,
 		"PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "HOME", "ENV", "CDPATH"} {
 		names[name] = true
 	}
@@ -285,7 +313,13 @@ func (r *Runtime) policyFor(req Request, temp string) (sandbox.Policy, error) {
 		Devices:      devices,
 		VisibleGPUs:  req.CapabilitySet.AllowGPU,
 		GPUWithheld:  req.gpuWithheld,
-		Temp:         temp,
+		GPUSecondsLeft: func() string {
+			if req.GPUBudget == nil || len(req.CapabilitySet.AllowGPU) == 0 {
+				return ""
+			}
+			return strconv.Itoa(int(req.GPUBudget.Left))
+		}(),
+		Temp: temp,
 	}, nil
 }
 

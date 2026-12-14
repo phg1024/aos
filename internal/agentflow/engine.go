@@ -267,6 +267,9 @@ type Engine struct {
 	// and denial_hint).
 	NoGoalHandles bool
 	NoDenialHint  bool
+	// NoGPUBudget is AgentRuntime's (run.started gpu_budget): no run is
+	// clamped to a GPU-seconds budget or charged to one.
+	NoGPUBudget bool
 	// NoExitOrigin is AgentRuntime.NoExitOrigin, and leaves the origin of the
 	// exits the engine records empty too (run.started exit_origin).
 	NoExitOrigin bool
@@ -826,6 +829,7 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		NoDelegateAttach: e.NoDelegateAttach,
 		NoGoalHandles:    e.NoGoalHandles,
 		NoDenialHint:     e.NoDenialHint,
+		NoGPUBudget:      e.NoGPUBudget,
 		NoPublishSource:  e.NoPublishSource,
 		NoDurationArgs:   e.NoDurationArgs,
 		NoToolArgCheck:   e.NoToolArgCheck,

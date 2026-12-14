@@ -10,6 +10,7 @@ import (
 
 	"aos/internal/capability"
 	"aos/internal/framing"
+	"aos/internal/tools"
 )
 
 // ErrTimeBudgetExceeded is the cause of a run stopped by a strict time
@@ -28,10 +29,14 @@ const budgetWarningFraction = 0.1
 // Usage is what a process has consumed, kept in its checkpoints so a
 // resumed or recovered process goes on against the same budget. Tokens and
 // Seconds include what its delegates consumed; Steps are its own.
+//
+// GPUSeconds is the exec time of its run calls that had the cards, its
+// delegates' included, as tokens are (tools.RunTiming.GPUMS).
 type Usage struct {
-	Steps   int     `json:"steps,omitempty"`
-	Tokens  int     `json:"tokens,omitempty"`
-	Seconds float64 `json:"seconds,omitempty"`
+	Steps      int     `json:"steps,omitempty"`
+	Tokens     int     `json:"tokens,omitempty"`
+	Seconds    float64 `json:"seconds,omitempty"`
+	GPUSeconds float64 `json:"gpu_seconds,omitempty"`
 }
 
 // Extension is extra budget an operator grants explicitly, for instance
@@ -58,13 +63,58 @@ type Account struct {
 	mu      sync.Mutex
 	tokens  int
 	seconds float64
+	gpu     float64
 	since   time.Time
 	now     func() time.Time
 }
 
 // NewAccount starts an account that has already used used.
 func NewAccount(owner string, limit capability.Budget, used Usage, parent *Account) *Account {
-	return &Account{Owner: owner, Limit: limit, parent: parent, tokens: used.Tokens, seconds: used.Seconds, now: time.Now}
+	return &Account{Owner: owner, Limit: limit, parent: parent, tokens: used.Tokens, seconds: used.Seconds, gpu: used.GPUSeconds, now: time.Now}
+}
+
+// AddGPUSeconds charges s seconds on the cards here and to every ancestor.
+func (a *Account) AddGPUSeconds(s float64) {
+	for account := a; account != nil; account = account.parent {
+		account.mu.Lock()
+		account.gpu += s
+		account.mu.Unlock()
+	}
+}
+
+// GPUSeconds is the seconds on the cards consumed so far.
+func (a *Account) GPUSeconds() float64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.gpu
+}
+
+// gpuLeft is the tightest GPU-seconds budget over the chain.
+func (a *Account) gpuLeft() Limited {
+	var tightest Limited
+	for account := a; account != nil; account = account.parent {
+		if account.Limit.GPUSeconds <= 0 {
+			continue
+		}
+		left := float64(account.Limit.GPUSeconds) - account.GPUSeconds()
+		if !tightest.ok || left < tightest.Left {
+			tightest = Limited{Left: left, Limit: account.Limit.GPUSeconds, Owner: account.Owner, ok: true}
+		}
+	}
+	return tightest
+}
+
+// GPUBudget is the tightest GPU-seconds budget over the chain, for a run's
+// request, or nil when none limits it.
+func (a *Account) GPUBudget() *tools.GPUBudget {
+	if a == nil {
+		return nil
+	}
+	left := a.gpuLeft()
+	if !left.ok {
+		return nil
+	}
+	return &tools.GPUBudget{Left: max(left.Left, 0), Limit: left.Limit, Owner: left.Owner}
 }
 
 // SetClock makes the account read time from now instead of the wall
@@ -268,6 +318,14 @@ func budgetNotes(account *Account, session *Session, maxSteps int, pool poolRead
 		if left <= float64(time.Limit)*budgetWarningFraction && !session.warned("time") {
 			session.BudgetWarned = append(session.BudgetWarned, "time")
 			notes = append(notes, runtimeNote("tool", framing.BudgetWarning, "budget warning: less than 10% of the time is left. "+then()))
+		}
+	}
+	if gpu := account.gpuLeft(); gpu.ok {
+		left := max(gpu.Left, 0)
+		notes = append(notes, runtimeNote("tool", framing.BudgetGPU, fmt.Sprintf("budget gpu_seconds=%d used=%d left=%d (strict: a run on the card is cut to what is left, and runs without the card once none is)", gpu.Limit, gpu.Limit-int(left), int(left))))
+		if left <= float64(gpu.Limit)*budgetWarningFraction && !session.warned("gpu_seconds") {
+			session.BudgetWarned = append(session.BudgetWarned, "gpu_seconds")
+			notes = append(notes, runtimeNote("tool", framing.BudgetWarning, "budget warning: less than 10% of the GPU budget is left. "+then()))
 		}
 	}
 	tokens := account.tokensLeft()

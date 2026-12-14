@@ -15,6 +15,7 @@ import (
 	"aos/internal/lease"
 	"aos/internal/runlog"
 	"aos/internal/runtime"
+	"aos/internal/tools"
 	"aos/internal/workflow"
 )
 
@@ -105,6 +106,43 @@ func TestLoad(t *testing.T) {
 	}
 	if report.TraceCount != 3 || len(report.TraceTail) != 2 || report.TraceTail[0].Seq != 2 {
 		t.Fatalf("trace tail = %+v of %d", report.TraceTail, report.TraceCount)
+	}
+}
+
+// usage.gpu_seconds is the runtime's record of how long each process's run calls
+// held the cards: results, errors and cancellations alike, and nothing else.
+func TestLoadShowsGPUSeconds(t *testing.T) {
+	stateDir := buildState(t)
+	store, err := artifact.New(filepath.Join(stateDir, "artifacts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range []struct {
+		kind, pid, tool string
+		gpuMS           int64
+	}{
+		{"tool_result", "pid-000002", "run", 1500},
+		{"tool_error", "pid-000002", "run", 500},
+		{runtime.ToolCancelledType, "pid-000003", "run", 250},
+		{"tool_result", "pid-000003", "run", 0},          // had no card
+		{"tool_result", "pid-000003", "read_file", 9000}, // not a run
+		{"published.gpu", "pid-000003", "run", 9000},     // a model's words
+	} {
+		payload := map[string]any{"tool": record.tool, "timing": tools.RunTiming{ExecMS: 9000, GPUMS: record.gpuMS}}
+		if _, err := store.CreateJSON(record.kind, record.pid, payload, nil, map[string]string{"tool": record.tool}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report, err := Load(stateDir, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.TotalUsage.GPUSeconds != 2.25 || len(report.Usage) != 2 || report.Usage[0].GPUSeconds != 2 || report.Usage[1].GPUSeconds != 0.25 {
+		t.Fatalf("total %+v, per process %+v", report.TotalUsage, report.Usage)
+	}
+	var out bytes.Buffer
+	if err := json.NewEncoder(&out).Encode(report); err != nil || !strings.Contains(out.String(), `"total_usage":{`) || !strings.Contains(out.String(), `"gpu_seconds":2.25`) {
+		t.Fatalf("json: %v %s", err, out.String())
 	}
 }
 

@@ -49,6 +49,9 @@ type Policy struct {
 	// none (no lease on them): it gets CUDA_VISIBLE_DEVICES empty, so CUDA sees no
 	// card, and the reason as AOS_GPU_WITHHELD.
 	GPUWithheld string
+	// GPUSecondsLeft, when set, is what is left of the command's GPU budget,
+	// in whole seconds, given it as AOS_GPU_SECONDS_LEFT.
+	GPUSecondsLeft string
 	// Temp is a writable scratch directory for this process only; the
 	// command gets it as TMPDIR, and toolchain caches are pointed there.
 	Temp string
@@ -194,6 +197,8 @@ func (p Policy) Environment(base []string) []string {
 	if p.GPUWithheld != "" {
 		overrides["CUDA_VISIBLE_DEVICES"] = ""
 		overrides["AOS_GPU_WITHHELD"] = p.GPUWithheld
+	} else if p.GPUSecondsLeft != "" && len(p.VisibleGPUs) > 0 {
+		overrides["AOS_GPU_SECONDS_LEFT"] = p.GPUSecondsLeft
 	}
 	var env []string
 	for _, entry := range base {

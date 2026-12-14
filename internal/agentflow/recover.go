@@ -225,7 +225,7 @@ func (e *Engine) Recover(ctx context.Context, spec WorkflowSpec, plan RecoveryPl
 	agent, _ := spec.Agent(spec.EntryAgent)
 
 	// The run's account and step pool, with what it used.
-	runAccount := runtime.NewAccount("run", e.Budget, runtime.Usage{Tokens: plan.Used.Tokens, Seconds: plan.Used.Seconds}, runtime.AccountFrom(ctx))
+	runAccount := runtime.NewAccount("run", e.Budget, runtime.Usage{Tokens: plan.Used.Tokens, Seconds: plan.Used.Seconds, GPUSeconds: plan.Used.GPUSeconds}, runtime.AccountFrom(ctx))
 	runAccount.SetClock(e.Clock)
 	ctx = runtime.WithAccount(ctx, runAccount)
 	var pool *runtime.StepPool
@@ -479,6 +479,20 @@ func runUsage(store *artifact.Store, events []kernel.Event, processes []kernel.P
 	// Checkpoints are written after a step's events; the entry's own
 	// account may know of more.
 	used.Seconds = max(used.Seconds, entry.Seconds)
+	// GPU seconds: the entry's checkpoint counts its delegates', and the
+	// outcome records of the run's calls count a call after the last
+	// checkpoint too. The larger wins; a budget never comes back.
+	gpu, err := GPUSeconds(store)
+	if err != nil {
+		return used, err
+	}
+	var recorded float64
+	for pid, seconds := range gpu {
+		if inRun[pid] {
+			recorded += seconds
+		}
+	}
+	used.GPUSeconds = max(entry.GPUSeconds, recorded)
 	return used, nil
 }
 
