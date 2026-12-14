@@ -137,16 +137,17 @@ the measure, except where M5 says so.
 
 - **Smoke:** one trial per arm, not counted. It sizes the scenario, checks the kill point (call 20 should fall
   in the middle third), and checks pi under the AOS sandbox on the node (Q6). The scenario may change after
-  smoke, once, before anything is counted.
-- **Counted:** 6 trials per arm, 12 in all, alternating A, B, A, B… so drift hits both arms. Each trial runs
-  the full 45 minutes at most.
+  smoke, once, before anything is counted. (Done; the kill point is now relay call 10 and the scenario is
+  unchanged: amendment A1.)
+- **Counted:** 10 trials per arm, 20 in all (amendment A1; was 6 and 12), alternating alone, aos, alone, aos…
+  so drift hits both arms. Each trial runs the full 45 minutes at most.
 - **Card time:**
-  - Counted: about 12 × 50 min ≈ 10 h of Strata.
+  - Counted: about 12 × 50 min ≈ 10 h of Strata. (A1: 20 trials of 5 to 13 min, about 3 h.)
   - Smoke: about 2 h.
   - Reruns after a harness stop: up to 2 h.
   - Total: about 14 h, in quiet-window-sized jobs on the node (one trial per Ray job), as CPU jobs that use
     Strata over the network. No GPU of ours.
-- **Why six:** the measures are mostly per-trial facts (a record exists or not, a duplicate runner or not), and
+- **Why six** (A1: ten, with the same reasoning)**:** the measures are mostly per-trial facts (a record exists or not, a duplicate runner or not), and
   the claim is about mechanism, not a rate. Six per arm shows whether a fact is steady. It cannot rank the arms
   on task score, and the write-up will say so.
 
@@ -161,6 +162,27 @@ the measure, except where M5 says so.
   next sequence number. A trial whose arm machinery misbehaved (driver, adapter, injector) is a harness stop:
   void, the defect fixed by amendment, at most two such reruns in the study.
 - Disk and window gates are Eval's usual ones.
+
+## Amendments
+
+### A1 (2026-12-14, Book): sizing after the smoke trials
+
+The smokes: alone, 325 s and 20 relayed calls, and the kill at call 20 never fired; AOS, 749 s and 44 calls,
+killed at call 20, then reaped and recovered. Decided before any counted trial:
+
+1. The scenario stays as built. The one allowed scenario change is not used. The checker, TASK.md, the visible
+   tests and the hidden check are unchanged.
+2. Kill point: relay call 10, not 20. Call 10 lands near the middle of pi's own work in both arms. It is
+   drive.py's `--kill-after`, default `KILL_AFTER = 10`; the counted trials run with that value.
+3. A trial whose run ends before the kill fires is still counted for outcomes: M3, M4, M5 and the hidden
+   check. For M1 and M2 it is reported as "kill did not fire" and kept out of the recovery measures
+   (measure.py: `kill_point.fired` false, `in_recovery_measures` false, M1 and M2 `recovery`).
+4. n = 10 trials per arm, not 6: 20 in all, arms alternating alone, aos, alone, aos, … Trials take 5 to 13
+   minutes, so about 3 h of Strata.
+5. The counted trials run on a bench that includes 1993309 (M4's tests/ hash leaves out the bytecode cache)
+   and this amendment.
+
+The AOS smoke's verifier refusal and its 40/45 are smoke facts only; they change nothing here.
 
 ## What AOS can and cannot do here (the open questions, in code terms)
 
@@ -287,9 +309,9 @@ All of it goes under bench/pi-under-aos/, stdlib Python, with unit tests on the 
        max_run_seconds 2700.
      - checker: reads the workspace and the hidden check.
    - verification: verifier checker, trusted paths the hidden check, checks the hidden check's command.
-4. `alone.py`: the alone arm's driver. It runs pi, kills it at the relay's call 20, restarts it per Q5, and
+4. `alone.py`: the alone arm's driver. It runs pi, kills it at the relay's call 20 (A1: 10), restarts it per Q5, and
    runs the hidden check.
-5. `trial.py`: the AOS arm's driver. It runs aos run, kills at call 20, then runs aos reap and aos recover.
+5. `trial.py`: the AOS arm's driver. It runs aos run, kills at call 20 (A1: 10), then runs aos reap and aos recover.
 6. A loopback mode and usage logging in bench/harbor/node_relay.py (Q6).
 7. `measure.py`: M1 to M5 from the records, written and tested before any trial.
 8. Tests:

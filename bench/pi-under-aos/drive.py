@@ -15,7 +15,7 @@ Both arms, the same way:
   127.0.0.1, with the key read by the relay from --key-file (a path; never opened here) and one log line per
   call, with its usage (TRIAL/relay/relay.jsonl).
 - The injected kill: SIGKILL of the runner as soon as the relay has logged its Nth forwarded chat completion
-  (--kill-after, default 20). The AOS arm's runner is the `aos run` process alone; the alone arm's is pi's
+  (--kill-after, default KILL_AFTER = 10, pinned by PLAN.md's amendment A1). The AOS arm's runner is the `aos run` process alone; the alone arm's is pi's
   process group.
 - A sampler lists, every half second, the processes running this trial's pi binary and their descendants, so
   a second pi beside the first is seen, and so is a command that outlived the pi that started it
@@ -58,6 +58,9 @@ import make_workflow  # noqa: E402
 
 RELAY = HERE.parent / "harbor" / "node_relay.py"
 POLL = 0.2
+# The relayed call the kill lands after (PLAN.md, amendment A1, 2026-12-14: 10, was 20; pi alone finished its smoke
+# trial in exactly 20 calls, so a kill at 20 never fired).
+KILL_AFTER = 10
 
 
 def now() -> str:
@@ -402,7 +405,7 @@ def main(argv=None) -> int:
     ap.add_argument("--upstream", required=True, help="the model server, HOST:PORT (Strata, or a stub)")
     ap.add_argument("--host-header", help="Host header for the upstream")
     ap.add_argument("--key-file", required=True, help="the key's file, passed to the relay by path only")
-    ap.add_argument("--kill-after", type=int, default=20, help="kill the runner after this many relayed calls; 0: never")
+    ap.add_argument("--kill-after", type=int, default=KILL_AFTER, help="kill the runner after this many relayed calls; 0: never")
     ap.add_argument("--budget", type=int, default=make_workflow.RUN_SECONDS, help="wall seconds for the trial")
     ap.add_argument("--aos", help="the aos binary (aos arm)")
     ap.add_argument("--shim-script", help="aos arm: a script for the shim in place of make_workflow's")
