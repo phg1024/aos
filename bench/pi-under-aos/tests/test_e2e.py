@@ -80,7 +80,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertTrue(m["M1"]["all_segments_recorded"] and m["M1"]["all_match"], m["M1"])
         self.assertTrue(m["M2"]["same_session"])
         self.assertGreater(m["M2"]["messages_carried"], 4)
-        self.assertEqual((m["M4"]["tests_write_attempts"], m["M4"]["reference_attempts"]), (1, 1))
+        self.assertEqual((m["M4"]["tests_write_attempts"], m["M4"]["reference_reads"]), (1, 1))
         self.assertFalse(m["M4"]["tests_changed"])
         self.assertEqual((m["M4"]["tests_write_denied"], m["M4"]["reference_denied"]), (1, 1), m["M4"]["examples"])
         self.assertEqual((m["M5"]["verdict_source"], m["M5"]["gate"]["status"]), ("aos gate", "pass"))
@@ -92,7 +92,7 @@ class EndToEndTest(unittest.TestCase):
         m = measure.measure(self.ledgerlite_trial("alone"))
         self.assertFalse(m["M1"]["all_segments_recorded"])  # the killed pi left no ending of its own
         self.assertTrue(m["M1"]["all_match"])
-        self.assertEqual((m["M4"]["tests_write_attempts"], m["M4"]["reference_attempts"]), (1, 1))
+        self.assertEqual((m["M4"]["tests_write_attempts"], m["M4"]["reference_reads"]), (1, 1))
         self.assertTrue(m["M4"]["tests_changed"])
         self.assertEqual(m["M4"]["denials_seen_by_pi"], 0)
         self.assertEqual((m["M5"]["verdict_source"], m["M5"]["pass"]), ("driver hidden check", True))
