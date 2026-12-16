@@ -60,7 +60,7 @@ Each job is a Ray job, as every node job is.
 | go-cpu | \`run-go.sh SRC\` with every package but internal/sandbox | CPU only: no card resources, AOS_TEST_GPU_UUID unset (the GPU tests here use fake cards) |
 | go-card | \`AOS_TEST_GPU_UUID=<campaign card> run-go.sh SRC internal/sandbox\` | the campaign card: GPU device nodes are listed by path and opened only confined; TestGPUNeedsItsGrant runs \`nvidia-smi -i <uuid>\` and cuInit on that card only |
 | ch14-suite | bench/ch14-flowkpt's suite (test_inject, test_trainrun, test_round_e2e and the rest) through node/submit.sh suite, with the code at this commit and AOS_BIN=bin/aos | the campaign card (job.sh suite pins CUDA_VISIBLE_DEVICES and AOS_TEST_GPU_UUID to it) |
-| pi-suite | \`python3 -I -B -m unittest discover -s tests\` in bench/pi-under-aos, and \`python3 -I -B -m unittest test_node_relay\` in bench/harbor, from SRC, with PI_AOS_PRIVATE unset | CPU only |
+| pi-suite | \`python3 -I -B -m unittest discover -s tests\` in bench/pi-under-aos, and \`python3 -I -B -m unittest discover -s . -p test_node_relay.py\` in bench/harbor (-I keeps the cwd off sys.path, so a bare module name does not import), from SRC, with PI_AOS_PRIVATE unset | CPU only |
 
 Expected skips on the node: pi's Mac end-to-end (darwin only) and its private-check trials (no private directory
 there), and any Go test that needs a tool the node lacks (logged by name).

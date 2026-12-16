@@ -19,6 +19,10 @@ import (
 // once less than a second is left it runs without the card, and an unconfined run
 // is refused. A run without the card charges nothing.
 func TestAGPUBudgetClampsTheRunAndWithholdsTheCardWhenSpent(t *testing.T) {
+	// The steps below read CUDA_VISIBLE_DEVICES as aos sets it; one from the caller (a scheduler may set it
+	// for the whole job) would show through where aos sets none, as in "no card asked for".
+	t.Setenv("CUDA_VISIBLE_DEVICES", "")
+	os.Unsetenv("CUDA_VISIBLE_DEVICES")
 	r := NewRuntime()
 	r.ScratchRoot = t.TempDir()
 	r.ResolveGPUs = func([]string) ([]string, error) { return []string{"/dev/nvidia0"}, nil }

@@ -308,8 +308,9 @@ class DriverTest(unittest.TestCase):
         self.assertEqual((fault["injected"], fault["mode"], fault["trigger"]), ("yes", "fraction", "round_spend"))
         with open(os.path.join(self.s, "campaigns", "f1", "rounds", "01-1", "watch.json")) as f:
             watch = json.load(f)
-        self.assertEqual((watch["mode"], watch["spend"], watch["trainrun"], watch["scope_unit"]),
-                         ("fraction", "aos", self.trainrun, ""))
+        self.assertEqual((watch["mode"], watch["spend"], watch["trainrun"]), ("fraction", "aos", self.trainrun))
+        # The round's systemd user scope where the host has one (the node), none where it has not (the Mac).
+        self.assertIn(watch["scope_unit"], ("", "ch14-round-f1-1-1"))
         for bad in ({"mode": "fraction", "min_age_s": 1, "max_age_s": 2}, {"mode": "supp", "min_age_s": 3, "max_age_s": 2},
                     {"mode": "supp"}):
             self.supp("f2", bad)

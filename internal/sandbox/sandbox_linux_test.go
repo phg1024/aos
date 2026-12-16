@@ -164,8 +164,8 @@ func commandExists(name string) bool {
 }
 
 // The measurement: through this helper, a card's UUID in AOS_TEST_GPU_UUID, and nothing that
-// allocates GPU memory. With its devices cuInit returns 0 and nvidia-smi lists the card; without
-// them it does not. It skips where no UUID is given. Only that card is queried (Book, Ch 16: on the
+// allocates GPU memory. With its devices cuInit returns 0 and nvidia-smi reports the card's UUID;
+// without them it does not. (Not "-i UUID -L": some drivers' nvidia-smi refuse -i with -L.) It skips where no UUID is given. Only that card is queried (Book, Ch 16: on the
 // node no other card is listed or named): nvidia-smi is given it with -i, and CUDA sees only it
 // (CUDA_VISIBLE_DEVICES). The output names no other card, and the test checks that it holds one
 // GPU line at most.
@@ -182,7 +182,7 @@ func TestGPUNeedsItsGrant(t *testing.T) {
 		t.Fatalf("AOS_TEST_GPU_UUID is not a single card's UUID")
 	}
 	check := `CUDA_VISIBLE_DEVICES='` + uuid + `' python3 -c "import ctypes; print('cuInit', ctypes.CDLL('libcuda.so.1').cuInit(0))"; ` +
-		`nvidia-smi -i '` + uuid + `' -L; echo "nvidia-smi exit $?"`
+		`nvidia-smi -i '` + uuid + `' --query-gpu=uuid --format=csv,noheader; echo "nvidia-smi exit $?"`
 	measure := func(devices []string) string {
 		policy := sandbox.Policy{Temp: t.TempDir(), Devices: devices}
 		cmd, err := sandbox.Command(context.Background(), policy, t.TempDir(), check)

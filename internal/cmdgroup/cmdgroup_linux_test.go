@@ -7,7 +7,8 @@ import "testing"
 // On Linux a group is also its leader's session's: a group of the same
 // number in another session is someone else's.
 func TestAGroupInAnotherSessionIsNotOurs(t *testing.T) {
-	_, rec := group(t, "sleep 30")
+	// exec: some /bin/sh (dash) fork a lone command instead of replacing themselves, which would make two members.
+	_, rec := group(t, "exec sleep 30")
 	if rec.Session == 0 || rec.Boot == "" {
 		t.Fatalf("record %+v has no session or boot", rec)
 	}
