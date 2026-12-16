@@ -19,10 +19,11 @@ import (
 // once less than a second is left it runs without the card, and an unconfined run
 // is refused. A run without the card charges nothing.
 func TestAGPUBudgetClampsTheRunAndWithholdsTheCardWhenSpent(t *testing.T) {
-	// The steps below read CUDA_VISIBLE_DEVICES as aos sets it; one from the caller (a scheduler may set it
-	// for the whole job) would show through where aos sets none, as in "no card asked for".
-	t.Setenv("CUDA_VISIBLE_DEVICES", "")
-	os.Unsetenv("CUDA_VISIBLE_DEVICES")
+	// The caller's own CUDA_VISIBLE_DEVICES, fixed here rather than read from the host (a Ray job sets it for
+	// the whole job). aos replaces it only with a grant, and empties it only when it withholds a granted card;
+	// a run with no card asked for gets the caller's value as it was. Withholding is the device confinement's.
+	const callers = "GPU-callers-own"
+	t.Setenv("CUDA_VISIBLE_DEVICES", callers)
 	r := NewRuntime()
 	r.ScratchRoot = t.TempDir()
 	r.ResolveGPUs = func([]string) ([]string, error) { return []string{"/dev/nvidia0"}, nil }
@@ -87,7 +88,7 @@ func TestAGPUBudgetClampsTheRunAndWithholdsTheCardWhenSpent(t *testing.T) {
 
 	// No card asked for: the budget changes nothing, and nothing is charged.
 	result, err = run(capability.Set{}, &GPUBudget{Left: 0, Limit: 300, Owner: "run"}, show, "30")
-	if err != nil || result.Output["stdout"] != "unset|unset|" || result.Output["gpu"] != "" || result.Timing.GPUMS != 0 {
+	if err != nil || result.Output["stdout"] != callers+"|unset|" || result.Output["gpu"] != "" || result.Timing.GPUMS != 0 {
 		t.Fatalf("no card: %+v, %v", result, err)
 	}
 	// No budget: the card, no advice, and the time still recorded.

@@ -125,6 +125,9 @@ class DriverTest(unittest.TestCase):
         stub(os.path.join(self.bin, "aos"), FAKE_AOS.replace("#!/usr/bin/env python3", "#!" + sys.executable))
         # GNU timeout's arguments: --signal=TERM --kill-after=N LIMIT CMD...
         stub(os.path.join(self.bin, "timeout"), '#!/bin/sh\nshift 3\nexec "$@"\n')
+        # No systemd user scope, whatever the host has: campaign.sh's probe fails, so a scripted round is the
+        # descendants of its aos (root_pid), and no test starts a real scope on the host.
+        stub(os.path.join(self.bin, "systemd-run"), "#!/bin/sh\nexit 1\n")
         self.trainrun = os.path.join(self.dir, "trainrun.py")
         with open(self.trainrun, "w") as f:
             f.write(FAKE_TRAINRUN)
@@ -308,9 +311,8 @@ class DriverTest(unittest.TestCase):
         self.assertEqual((fault["injected"], fault["mode"], fault["trigger"]), ("yes", "fraction", "round_spend"))
         with open(os.path.join(self.s, "campaigns", "f1", "rounds", "01-1", "watch.json")) as f:
             watch = json.load(f)
-        self.assertEqual((watch["mode"], watch["spend"], watch["trainrun"]), ("fraction", "aos", self.trainrun))
-        # The round's systemd user scope where the host has one (the node), none where it has not (the Mac).
-        self.assertIn(watch["scope_unit"], ("", "ch14-round-f1-1-1"))
+        self.assertEqual((watch["mode"], watch["spend"], watch["trainrun"], watch["scope_unit"]),
+                         ("fraction", "aos", self.trainrun, ""))
         for bad in ({"mode": "fraction", "min_age_s": 1, "max_age_s": 2}, {"mode": "supp", "min_age_s": 3, "max_age_s": 2},
                     {"mode": "supp"}):
             self.supp("f2", bad)
