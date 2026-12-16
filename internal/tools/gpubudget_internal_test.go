@@ -19,11 +19,13 @@ import (
 // once less than a second is left it runs without the card, and an unconfined run
 // is refused. A run without the card charges nothing.
 func TestAGPUBudgetClampsTheRunAndWithholdsTheCardWhenSpent(t *testing.T) {
-	// The caller's own CUDA_VISIBLE_DEVICES, fixed here rather than read from the host (a Ray job sets it for
-	// the whole job). aos replaces it only with a grant, and empties it only when it withholds a granted card;
-	// a run with no card asked for gets the caller's value as it was. Withholding is the device confinement's.
-	const callers = "GPU-callers-own"
-	t.Setenv("CUDA_VISIBLE_DEVICES", callers)
+	// The caller's CUDA_VISIBLE_DEVICES, as inherited (a Ray job sets it for the whole job); the test never
+	// sets it. aos replaces it only with a grant, and empties it only when it withholds a granted card; a run
+	// with no card asked for gets the caller's value as it was. Withholding is the device confinement's.
+	callers := "unset"
+	if v, ok := os.LookupEnv("CUDA_VISIBLE_DEVICES"); ok {
+		callers = v
+	}
 	r := NewRuntime()
 	r.ScratchRoot = t.TempDir()
 	r.ResolveGPUs = func([]string) ([]string, error) { return []string{"/dev/nvidia0"}, nil }
