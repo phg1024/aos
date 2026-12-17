@@ -140,8 +140,8 @@ type CallRecord struct {
 	Response          string  `json:"response,omitempty"`
 	// StopReason is why the reply ended, as the server said (stop_reason, or
 	// finish_reason: end_turn, max_tokens, stop, length, refusal, ...), or
-	// "repetition" where the driver stopped a stream that repeated one line
-	// (runtime.ReplyRepetition). A reply cut off at the output limit or
+	// "repetition" where the driver stopped a stream that repeated a line or
+	// a cycle of lines (runtime.ReplyRepetition). A reply cut off at the output limit or
 	// stopped so is an unusable reply: its outcome also has the error, and
 	// error_type "unusable_reply". Outcomes from before have none.
 	StopReason string `json:"stop_reason,omitempty"`
