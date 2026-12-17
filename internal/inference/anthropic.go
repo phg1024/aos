@@ -65,8 +65,9 @@ type ThinkingParam struct {
 	Display string `json:"display,omitempty"`
 }
 
-// CacheControlParam is the Anthropic request's top-level cache_control,
-// which places the cache breakpoint on the last cacheable block.
+// CacheControlParam is a cache_control: the request's top-level one, which
+// places the cache breakpoint on the last cacheable block, or a block's own
+// (explicit breakpoints).
 type CacheControlParam struct {
 	Type string `json:"type"`
 }
@@ -94,6 +95,12 @@ type AnthropicConfig struct {
 	// NativeTools offers an agent step's actions as native tools
 	// (native_tools; see anthropic_tools.go).
 	NativeTools bool
+	// ExplicitBreakpoints puts a cache breakpoint on the system prompt and
+	// on the first turn, the task header, besides the top-level one on the
+	// last block: a change later in the prompt, such as a resumed process's
+	// first call, still reads those from the cache. A replay sets it as the
+	// ledger's calls did.
+	ExplicitBreakpoints bool
 }
 
 // AnthropicBackend is the driver for the Anthropic Messages API
@@ -134,6 +141,7 @@ type AnthropicBackend struct {
 	prompts       promptEstimator
 	slots         *SlotLimiter
 	nativeTools   bool
+	breakpoints   bool
 
 	usageMu sync.Mutex
 	usage   TokenUsage
@@ -170,6 +178,7 @@ func NewAnthropicBackend(config AnthropicConfig) *AnthropicBackend {
 		replayer:      config.Replayer,
 		slots:         config.Slots,
 		nativeTools:   config.NativeTools,
+		breakpoints:   config.ExplicitBreakpoints,
 	}
 }
 
@@ -241,7 +250,9 @@ func (b *AnthropicBackend) CompleteMessages(ctx context.Context, messages []runt
 type anthropicRequest struct {
 	Model     string `json:"model"`
 	MaxTokens int    `json:"max_tokens"`
-	System    string `json:"system,omitempty"`
+	// System is the system prompt: a string, or a text block with a cache
+	// breakpoint (ExplicitBreakpoints). Nil when there is none.
+	System any `json:"system,omitempty"`
 	// Messages is the turns: []chatMessage, or []toolMessage for a
 	// native-tools call.
 	Messages     any                `json:"messages"`
@@ -264,16 +275,36 @@ func anthropicRequestOf(params RequestParams, messages []chatMessage) anthropicR
 		Fallbacks:    params.Fallbacks,
 		Stream:       params.Stream,
 	}
-	turns := messages
+	turns, system := messages, ""
 	if len(messages) > 0 && messages[0].Role == "system" {
-		request.System, turns = messages[0].Content, messages[1:]
+		system, turns = messages[0].Content, messages[1:]
 	}
 	if turns == nil {
 		turns = []chatMessage{}
 	}
+	breakpoint := &CacheControlParam{Type: "ephemeral"}
+	if system != "" {
+		request.System = system
+		if params.ExplicitBreakpoints {
+			request.System = []contentBlock{{Type: "text", Text: system, CacheControl: breakpoint}}
+		}
+	}
 	request.Messages = turns
-	if params.Tools != nil {
-		request.Tools, request.ToolChoice, request.Messages = params.Tools, params.ToolChoice, toolMessagesOf(turns)
+	switch {
+	case params.Tools != nil:
+		tooled := toolMessagesOf(turns)
+		if params.ExplicitBreakpoints && len(tooled) > 0 {
+			first := tooled[0].Content
+			first[len(first)-1].CacheControl = breakpoint
+		}
+		request.Tools, request.ToolChoice, request.Messages = params.Tools, params.ToolChoice, tooled
+	case params.ExplicitBreakpoints && len(turns) > 0:
+		marked := make([]any, len(turns))
+		for i, turn := range turns {
+			marked[i] = turn
+		}
+		marked[0] = toolMessage{Role: turns[0].Role, Content: []contentBlock{{Type: "text", Text: turns[0].Content, CacheControl: breakpoint}}}
+		request.Messages = marked
 	}
 	return request
 }
@@ -334,6 +365,8 @@ func (b *AnthropicBackend) params() RequestParams {
 		Stream:       b.stream,
 		Thinking:     &ThinkingParam{Type: "adaptive", Display: "summarized"},
 		CacheControl: &CacheControlParam{Type: "ephemeral"},
+
+		ExplicitBreakpoints: b.breakpoints,
 	}
 	if fallbackModels[b.model] {
 		params.Fallbacks = "default"

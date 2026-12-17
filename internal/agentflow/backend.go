@@ -86,6 +86,11 @@ type PromptBackend struct {
 	// message as prose, as before action_history, for replaying a record made
 	// before it. A frozen probe arm (Recall.NoPromptFraming) shows them so too.
 	NoActionHistory bool
+	// NoStableHeader shows the process's pid and its resumed_from in the
+	// task header, as before stable_header, for replaying a record made
+	// before it. With stable_header a resumed process's header is its
+	// predecessor's, so its prompt keeps the cached prefix.
+	NoStableHeader bool
 }
 
 var bareKeyPattern = regexp.MustCompile(`([,{]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:`)
@@ -234,7 +239,7 @@ func (b PromptBackend) taskHeader(request runtime.GenerateRequest) string {
 	type headerContext struct {
 		Workflow   string            `json:"workflow"`
 		AgentID    string            `json:"agent_id"`
-		ProcessID  string            `json:"process_id"`
+		ProcessID  *string           `json:"process_id,omitempty"`
 		Goal       string            `json:"goal"`
 		InputPaths []string          `json:"input_paths,omitempty"`
 		OutputPath string            `json:"output_path,omitempty"`
@@ -245,7 +250,6 @@ func (b PromptBackend) taskHeader(request runtime.GenerateRequest) string {
 	payload := headerContext{
 		Workflow:   b.Workflow.Name,
 		AgentID:    b.Agent.ID,
-		ProcessID:  request.Process.PID,
 		Goal:       request.Process.Metadata["goal"],
 		InputPaths: splitList(request.Process.Metadata["input_paths"]),
 		OutputPath: request.Process.Metadata["output_path"],
@@ -253,13 +257,34 @@ func (b PromptBackend) taskHeader(request runtime.GenerateRequest) string {
 		ReadPaths:  append([]string(nil), request.Process.CapabilitySet.ReadPaths...),
 		WritePaths: append([]string(nil), request.Process.CapabilitySet.WritePaths...),
 	}
+	if b.stableHeader() {
+		// What a resume changes, the pid and resumed_from, stays out: the
+		// runtime says so after the history (AgentRuntime.NoResumeNote).
+		delete(payload.Metadata, "resumed_from")
+		if len(payload.Metadata) == 0 {
+			payload.Metadata = nil
+		}
+	} else {
+		pid := request.Process.PID
+		payload.ProcessID = &pid
+	}
 	bytes, _ := json.MarshalIndent(payload, "", "  ")
+	reply := "Reply to the latest turn with the next action JSON only."
+	if b.native() {
+		reply = "Reply to the latest turn with your next tool call."
+	}
 	return fmt.Sprintf(
 		"Here is your task context.\n\n%s\n\n%s"+
 			"The messages that follow are your session history: assistant turns are your own earlier notes and actions, "+
-			"user turns are instructions, messages, and tool results. Reply to the latest turn with the next action JSON only.",
-		string(bytes), b.workingMemorySnapshot(request.WorkingMemory)+b.archiveIndex(request.MemoryRefs),
+			"user turns are instructions, messages, and tool results. %s",
+		string(bytes), b.workingMemorySnapshot(request.WorkingMemory)+b.archiveIndex(request.MemoryRefs), reply,
 	)
+}
+
+// stableHeader is whether the task header stays the same across a resume
+// (stable_header). A frozen probe arm's stays as it was.
+func (b PromptBackend) stableHeader() bool {
+	return !b.NoStableHeader && !b.Recall.NoPromptFraming
 }
 
 // HeaderSizes reports how large the parts of the task header that change at

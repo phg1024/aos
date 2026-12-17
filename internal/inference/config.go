@@ -128,6 +128,8 @@ func NewBackendFromConfig(config BackendConfig, options BackendOptions) Backend 
 			MaxTokens:     config.Sampling.MaxTokens,
 			Slots:         NewSlotLimiter(config.Slots),
 			NativeTools:   config.NativeTools,
+			// A new run always marks them; a replay follows its ledger.
+			ExplicitBreakpoints: true,
 		})
 	}
 	return NewVLLMBackend(VLLMConfig{

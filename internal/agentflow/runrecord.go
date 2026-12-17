@@ -142,6 +142,12 @@ const (
 	// text only and showed it as prose.
 	ActionHistoryField = "action_history"
 	ActionHistoryV1    = "v1"
+	// StableHeaderField is the run.started field that says the task header
+	// stayed the same across a resume, with no pid and no resumed_from, and a
+	// resumed process was told of its restart in a note after its history
+	// (StableHeaderV1). Records without it showed both in the header.
+	StableHeaderField = "stable_header"
+	StableHeaderV1    = "v1"
 	// ReplyCapField is the run.started field that says each call's reply was capped
 	// at the token budget left less the prompt, and a call with no room refused
 	// (ReplyCapV1). Records without it capped the reply at the budget left.
@@ -355,6 +361,9 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 	}
 	if !e.NoActionHistory {
 		data[ActionHistoryField] = ActionHistoryV1
+	}
+	if !e.NoStableHeader {
+		data[StableHeaderField] = StableHeaderV1
 	}
 	if !e.NoReplyCap {
 		data[ReplyCapField] = ReplyCapV1

@@ -44,6 +44,9 @@ type RequestParams struct {
 	// request turns its messages into tool calls and results from them.
 	Tools      []AnthropicTool  `json:"tools,omitempty"`
 	ToolChoice *ToolChoiceParam `json:"tool_choice,omitempty"`
+	// ExplicitBreakpoints is whether the call put cache breakpoints on its
+	// system prompt and its first turn (AnthropicConfig.ExplicitBreakpoints).
+	ExplicitBreakpoints bool `json:"explicit_breakpoints,omitempty"`
 }
 
 // The two lines of a call in the ledger.

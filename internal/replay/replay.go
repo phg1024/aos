@@ -366,7 +366,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		// The same driver, so the bodies it builds hash as recorded.
 		backend = inference.NewAnthropicBackend(inference.AnthropicConfig{BaseURL: first.Backend, Model: first.Params.Model,
 			Timeout: time.Hour, MaxTokens: configuredMaxTokens(started, settings, first), Stream: first.Params.Stream, Replayer: player,
-			NativeTools: nativeTools(rec.calls)})
+			NativeTools: nativeTools(rec.calls), ExplicitBreakpoints: explicitBreakpoints(rec.calls)})
 	} else {
 		config := inference.VLLMConfig{Model: settings.Record["model"], Timeout: time.Hour, Replayer: player}
 		if first != nil {
@@ -404,6 +404,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			NoReplyMarkup:     started.Data[agentflow.ReplyMarkupField] == "",
 			NoReplySalvage:    started.Data[agentflow.ReplySalvageField] == "",
 			NoActionHistory:   started.Data[agentflow.ActionHistoryField] == "",
+			NoStableHeader:    started.Data[agentflow.StableHeaderField] == "",
 		},
 		Compaction:   settings.Compaction,
 		BackendRetry: settings.BackendRetry,
@@ -472,6 +473,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	// Before action_history a message action was not recorded, and the prompt
 	// showed the agent's messages as prose.
 	engine.NoActionHistory = started.Data[agentflow.ActionHistoryField] == ""
+	engine.NoStableHeader = started.Data[agentflow.StableHeaderField] == ""
 	engine.NoReplyCap = started.Data[agentflow.ReplyCapField] == ""
 	report.LegacyReplyCap = engine.NoReplyCap
 	// A spec run before the spec contract is checked with the rules it ran
@@ -564,6 +566,17 @@ func configuredMaxTokens(started *kernel.Event, settings agentflow.RunSettings, 
 func nativeTools(calls []inference.CallRecord) bool {
 	for _, call := range calls {
 		if call.Phase == inference.PhaseStart && call.Params.Tools != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// explicitBreakpoints is whether a run's calls put cache breakpoints on
+// their system prompt and first turn.
+func explicitBreakpoints(calls []inference.CallRecord) bool {
+	for _, call := range calls {
+		if call.Phase == inference.PhaseStart && call.Params.ExplicitBreakpoints {
 			return true
 		}
 	}

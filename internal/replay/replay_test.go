@@ -270,7 +270,8 @@ func recordRunIn(t *testing.T, root string, ctx context.Context, script func(str
 	var backend inference.Backend = inference.NewVLLMBackend(inference.VLLMConfig{BaseURL: server.URL, Model: "scripted", Timeout: time.Minute,
 		Sampling: inference.Sampling{Temperature: 0.6, MaxTokens: 512}})
 	if opts.anthropic {
-		backend = inference.NewAnthropicBackend(inference.AnthropicConfig{BaseURL: server.URL, Model: "scripted", Timeout: time.Minute, MaxTokens: 512, NativeTools: opts.nativeTools})
+		backend = inference.NewAnthropicBackend(inference.AnthropicConfig{BaseURL: server.URL, Model: "scripted", Timeout: time.Minute, MaxTokens: 512, NativeTools: opts.nativeTools,
+			ExplicitBreakpoints: opts.nativeTools})
 	}
 	callLog, _ := runlog.Open(runlog.Path(stateDir, runlog.CallsFile))
 	backend.SetCallLog(callLog)
@@ -413,8 +414,9 @@ func TestReplayOfAnAnthropicRecord(t *testing.T) {
 	}
 }
 
-// A run with native tools replays byte for byte too: the ledger holds the
-// tools each call sent and the action record each tool call stood for, and
+// A run with native tools and explicit cache breakpoints replays byte for
+// byte too: the ledger holds the tools each call sent, whether it marked
+// breakpoints, and the action record each tool call stood for, and
 // the replay offers the same tools, so its bodies hash as recorded.
 func TestReplayOfANativeToolsRecord(t *testing.T) {
 	root, _ := filepath.EvalSymlinks(t.TempDir())
@@ -434,7 +436,7 @@ func TestReplayOfANativeToolsRecord(t *testing.T) {
 			}
 		}
 	}
-	if starts < 7 || tooled != starts {
+	if starts < 7 || tooled != starts || !calls(t, stateDir)[0].Params.ExplicitBreakpoints {
 		t.Fatalf("%d starts, %d with tools", starts, tooled)
 	}
 	report := replayed(t, stateDir, false)

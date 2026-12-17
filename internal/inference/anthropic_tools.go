@@ -96,6 +96,8 @@ type contentBlock struct {
 	Input     json.RawMessage `json:"input,omitempty"`
 	ToolUseID string          `json:"tool_use_id,omitempty"`
 	Content   string          `json:"content,omitempty"`
+	// CacheControl is a breakpoint on the block (ExplicitBreakpoints).
+	CacheControl *CacheControlParam `json:"cache_control,omitempty"`
 }
 
 // toolMessage is a turn of a native-tools request.

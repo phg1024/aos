@@ -55,6 +55,8 @@ type StaticBackendFactory struct {
 	NoReplySalvage bool
 	// NoActionHistory is PromptBackend.NoActionHistory for every backend.
 	NoActionHistory bool
+	// NoStableHeader is PromptBackend.NoStableHeader for every backend.
+	NoStableHeader bool
 	// NoDelegateHandles is PromptBackend.NoDelegateHandles for every backend.
 	NoDelegateHandles bool
 	// NoDelegateAttach is PromptBackend.NoDelegateAttach for every backend.
@@ -83,6 +85,7 @@ func (f StaticBackendFactory) BackendFor(agent AgentSpec, workflow WorkflowSpec)
 		NoReplyMarkup:     f.NoReplyMarkup,
 		NoReplySalvage:    f.NoReplySalvage,
 		NoActionHistory:   f.NoActionHistory,
+		NoStableHeader:    f.NoStableHeader,
 	}, nil
 }
 
@@ -258,6 +261,12 @@ type Engine struct {
 	// NoActionHistory) with it. When it is off, run.started says so
 	// (action_history).
 	NoActionHistory bool
+	// NoStableHeader runs agents as before stable_header: a resumed process
+	// is told of its restart by nothing but its header's pid and resumed_from
+	// (AgentRuntime.NoResumeNote), for replaying a record made before it; the
+	// caller sets the factory's switch (PromptBackend.NoStableHeader) with it.
+	// When it is off, run.started says so (stable_header).
+	NoStableHeader bool
 	// NoSpecContract checks a spec with the rules from before the spec contract
 	// (WorkflowSpec.ValidateWithoutContract), and skips the cycle's budget
 	// check, for replaying a record made before it. When it is off, run.started
@@ -865,6 +874,7 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 
 		NoCompactionOutcomes: e.NoCompactionOutcomes,
 		NoMessageRecords:     e.NoActionHistory,
+		NoResumeNote:         e.NoStableHeader,
 
 		NoPublishProvenance: e.NoPublishProvenance,
 		PublishProvenanceV1: e.PublishProvenanceV1,

@@ -224,3 +224,67 @@ func TestNativeToolsReply(t *testing.T) {
 		}
 	}
 }
+
+// With explicit breakpoints, the system prompt and the first turn, the task
+// header, carry a cache breakpoint of their own beside the top-level one: three
+// in all, in the same places at every step, so the bytes before the newest
+// turns stay the same and the ledger rebuilds each body. Text and native turns
+// alike; without them the system prompt is the plain string it was.
+func TestExplicitBreakpoints(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		s := newMessagesServer(t, messageReply([]map[string]any{textBlock("ok")}, nil))
+		backend := newAnthropic(t, s, testKey(t), func(c *inference.AnthropicConfig) { c.ExplicitBreakpoints, c.NativeTools = true, native })
+		path, attach := withLedger(t)
+		attach(backend)
+		ctx := runtime.WithCallInfo(toolCtx(), runtime.CallInfo{PID: "pid-1"})
+		later := append(toolTranscript(), runtime.Message{Role: "assistant", Content: readRecord}, runtime.Message{Role: "tool", Content: "[#7] read_file:again"})
+		for _, transcript := range [][]runtime.Message{toolTranscript(), later} {
+			if _, err := backend.CompleteMessages(ctx, transcript); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i, raw := range s.raw {
+			var body struct {
+				System       []map[string]any  `json:"system"`
+				CacheControl map[string]any    `json:"cache_control"`
+				Messages     []json.RawMessage `json:"messages"`
+			}
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Fatalf("native=%v call %d: %v", native, i, err)
+			}
+			var first struct {
+				Role    string           `json:"role"`
+				Content []map[string]any `json:"content"`
+			}
+			json.Unmarshal(body.Messages[0], &first)
+			if n := strings.Count(string(raw), `"cache_control"`); n != 3 || body.CacheControl["type"] != "ephemeral" ||
+				len(body.System) != 1 || body.System[0]["text"] != "You are AOS." || body.System[0]["cache_control"] == nil ||
+				first.Role != "user" || first.Content[len(first.Content)-1]["text"] != "task header" || first.Content[len(first.Content)-1]["cache_control"] == nil {
+				t.Fatalf("native=%v call %d: %d breakpoints in %s", native, i, n, raw)
+			}
+		}
+		head := string(s.raw[0])[:strings.Index(string(s.raw[0]), `"messages"`)]
+		if !strings.HasPrefix(string(s.raw[1]), head) {
+			t.Fatalf("native=%v: the body before the turns changed", native)
+		}
+		records, _ := runlog.Read[inference.CallRecord](path)
+		n := 0
+		for i, record := range records {
+			if record.Phase != inference.PhaseStart {
+				continue
+			}
+			body, err := inference.RebuildRequestBody(record.Params, inference.RequestMessages(records, i))
+			if err != nil || !record.Params.ExplicitBreakpoints || string(body) != string(s.raw[n]) {
+				t.Fatalf("native=%v call %d: rebuilt %s, err %v", native, n, body, err)
+			}
+			n++
+		}
+	}
+	s := newMessagesServer(t, messageReply([]map[string]any{textBlock("ok")}, nil))
+	if _, err := newAnthropic(t, s, testKey(t), nil).CompleteMessages(context.Background(), toolTranscript()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(s.raw[0]), `"system":"You are AOS."`) || strings.Count(string(s.raw[0]), `"cache_control"`) != 1 {
+		t.Fatalf("without explicit breakpoints: %s", s.raw[0])
+	}
+}

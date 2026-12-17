@@ -391,6 +391,11 @@ type AgentRuntime struct {
 	// record made before it. A frozen probe arm (Recall.NoPromptFraming)
 	// records none either.
 	NoMessageRecords bool
+	// NoResumeNote recovers a process without a runtime note saying so, as
+	// before stable_header, for replaying a record made before it; its header
+	// showed the new pid and resumed_from instead. A frozen probe arm
+	// (Recall.NoPromptFraming) writes none either.
+	NoResumeNote bool
 	// NoPublishProvenance publishes a file without recording what produced it
 	// (ProducedByMetadata), for replaying a record made before provenance
 	// (run.started publish_provenance).
@@ -800,6 +805,14 @@ func (r *AgentRuntime) Recover(ctx context.Context, pid, checkpointID string, ap
 		status := kernel.ExitStatus{Code: 1, Reason: "mail re-delivery: " + err.Error(), Retryable: true, Checkpoint: checkpointID}
 		_, _ = r.exitProcess(recovered.PID, &status)
 		return RunResult{PID: recovered.PID, ExitStatus: status, CheckpointID: checkpointID}, err
+	}
+	// The prompt's header is the predecessor's (stable_header), so the new
+	// process learns of its restart here, after its history, which keeps
+	// the cached prefix. A history that already ends with one, from a
+	// restart that failed again before anything happened, gets no second:
+	// recovering the same failure over and over does not grow the prompt.
+	if !r.NoResumeNote && !r.Recall.NoPromptFraming && !endsWithResumeNote(session.Messages) {
+		session.Messages = append(session.Messages, runtimeNote("notice", framing.RuntimeNotice, ResumeNotice(checkpointID, process.ExitStatus.Reason)))
 	}
 	// Calls the old processes started and never finished are their last
 	// acts; the new one hears of them before anything else.
@@ -3520,6 +3533,28 @@ func nonEmpty(id string) []string {
 		return nil
 	}
 	return []string{id}
+}
+
+// ResumeNotice is the note a recovered process starts with: why its
+// predecessor ended, where it resumes from, and what that means.
+func ResumeNotice(checkpointID, reason string) string {
+	if runes := []rune(reason); len(runes) > 200 {
+		reason = string(runes[:200]) + "…"
+	}
+	return fmt.Sprintf(resumeNoticeOpening+"%s) and was restarted from its checkpoint %s, as a new process: "+
+		"anything you did after that checkpoint is not in your history, though files you changed stay changed.", reason, checkpointID)
+}
+
+// resumeNoticeOpening is how every ResumeNotice begins.
+const resumeNoticeOpening = "your process ended ("
+
+// endsWithResumeNote is whether a history's last entry is a ResumeNotice.
+func endsWithResumeNote(messages []Message) bool {
+	if len(messages) == 0 {
+		return false
+	}
+	last := messages[len(messages)-1]
+	return last.Role == "notice" && strings.HasPrefix(last.Content, framing.RuntimeNotice.String()+resumeNoticeOpening)
 }
 
 func recoveredMetadata(in map[string]string, previousPID string) map[string]string {

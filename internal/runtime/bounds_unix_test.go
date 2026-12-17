@@ -1540,8 +1540,13 @@ func TestACallFailingBelowTheTriggerStays(t *testing.T) {
 	agent.Compaction = policy
 	agent.BackendRetry = runtime.BackendRetryPolicy{Attempts: 1}
 	result, _ := agent.Run(context.Background(), receiver.PID, []runtime.Message{{Role: "user", Content: "go"}})
-	first := largest
+	first, once := largest, 0
 	for i := 0; i < 3; i++ {
+		if i == 1 {
+			// The first restart adds its note (stable_header); the next
+			// ones add nothing.
+			once = largest
+		}
 		// What an operator sees each time: a retryable exit naming the endpoint's
 		// error, with a checkpoint, which can be Recovered and fails again.
 		if !result.ExitStatus.Retryable || result.ExitStatus.Checkpoint == "" || !strings.Contains(result.ExitStatus.Reason, "model endpoint failed 1 times in a row") || !strings.Contains(result.ExitStatus.Reason, "exceeds the context window") {
@@ -1552,8 +1557,8 @@ func TestACallFailingBelowTheTriggerStays(t *testing.T) {
 			t.Fatalf("attempt %d: Recover = %v", i, err)
 		}
 	}
-	if largest != first {
-		t.Fatalf("the request grew from %d to %d", first, largest)
+	if note := len(runtime.ResumeNotice(result.CheckpointID, result.ExitStatus.Reason)); once-first > note+200 || largest != once {
+		t.Fatalf("the request grew from %d to %d after one restart, %d after three", first, once, largest)
 	}
 	if left := len(s.pendingFor(t, result.PID)); left != 8 {
 		t.Fatalf("%d of 8 kept", left)
