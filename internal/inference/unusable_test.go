@@ -89,7 +89,7 @@ func TestAnthropicStopsAReplyRepeatingOneLine(t *testing.T) {
 		t.Fatalf("read %d repeats, want the stream stopped at %d", n, runtime.ReplyRepeatLimit)
 	}
 	got := outcomes(t, path)
-	if len(got) != 1 || got[0].StopReason != runtime.ReplyRepetition || got[0].ErrorType != "unusable_reply" || got[0].Response != reply || !strings.Contains(got[0].Error, "repeated one line") {
+	if len(got) != 1 || got[0].StopReason != runtime.ReplyRepetition || got[0].ErrorType != "unusable_reply" || got[0].Response != reply || !strings.Contains(got[0].Error, "times in a row") {
 		t.Fatalf("outcome %+v", got)
 	}
 }
@@ -132,6 +132,65 @@ func TestARepeatBelowTheLimitPasses(t *testing.T) {
 	backend := newAnthropic(t, s, testKey(t), nil)
 	if reply, err := backend.CompleteMessages(context.Background(), transcript); err != nil || reply != text {
 		t.Fatalf("reply %q, err %v", reply, err)
+	}
+}
+
+// The loop of session 20261216-180228-claude (seq 12): a few lines of prose,
+// then a cycle of three lines, blank lines between them, 299 times over. No
+// line repeats on the next, so only the cycle trips the guard, after 20 cycles
+// on the stream and for a reply read whole.
+func TestAReplyRepeatingACycleOfLinesIsStopped(t *testing.T) {
+	const cycle = "<invoke name=\"run\">\n\n</invoke>\n\n```\n\n"
+	lead := "Wait, I must return JSON only.\nI need to stick to the required format.\n\n"
+	for _, stream := range []bool{true, false} {
+		s := newMessagesServer(t, func(_ int, w http.ResponseWriter) {
+			if !stream {
+				messageReply([]map[string]any{textBlock(lead + strings.Repeat(cycle, 299))}, nil)(0, w)
+				return
+			}
+			events := []map[string]any{
+				{"type": "message_start", "message": map[string]any{"model": "claude-sonnet-5-5", "usage": map[string]any{"input_tokens": 5}}},
+				{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}},
+				delta(0, "text_delta", "text", lead),
+			}
+			for range 299 {
+				events = append(events, delta(0, "text_delta", "text", cycle))
+			}
+			events = append(events, map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"}, "usage": map[string]any{"output_tokens": 10227}},
+				map[string]any{"type": "message_stop"})
+			sse(w, events...)
+		})
+		backend := newAnthropic(t, s, testKey(t), func(c *inference.AnthropicConfig) { c.Stream = stream })
+		reply, err := backend.CompleteMessages(context.Background(), transcript)
+		var unusable *runtime.UnusableReply
+		if !errors.As(err, &unusable) || unusable.Reason != runtime.ReplyRepetition || unusable.Line != "<invoke name=\"run\"> / </invoke> / ```" {
+			t.Fatalf("stream=%v: err %v", stream, err)
+		}
+		if n := strings.Count(reply, "<invoke name="); stream && n != runtime.ReplyRepeatLimit {
+			t.Fatalf("read %d cycles, want the stream stopped at %d", n, runtime.ReplyRepeatLimit)
+		}
+	}
+}
+
+// Text with many identical lines that is not a loop passes: a cycle repeated
+// once less than the limit, and code whose closing braces and returns recur
+// between lines that differ.
+func TestRecurringLinesThatAreNotALoopPass(t *testing.T) {
+	var code strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&code, "func f%d() int {\n\tif x {\n\t\treturn 0\n\t}\n\treturn %d\n}\n\n", i, i)
+	}
+	nested := strings.Repeat("{\n", 19) + strings.Repeat("}\n", 19)
+	for _, text := range []string{
+		strings.Repeat("a\nb\nc\n", runtime.ReplyRepeatLimit-1) + "d\n" + strings.Repeat("a\nb\nc\n", runtime.ReplyRepeatLimit-1),
+		code.String(),
+		nested,
+	} {
+		s := newMessagesServer(t, messageReply([]map[string]any{textBlock(text)}, nil))
+		backend := newAnthropic(t, s, testKey(t), nil)
+		if _, err := backend.CompleteMessages(context.Background(), transcript); err != nil {
+			t.Fatalf("%.60q: %v", text, err)
+		}
 	}
 }
 

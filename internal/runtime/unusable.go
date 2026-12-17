@@ -27,7 +27,8 @@ const ReplyRepeatLimit = 20
 // row ends the run, retryable.
 type UnusableReply struct {
 	Reason string
-	// Line is the repeated line, for ReplyRepetition.
+	// Line is the repeated line, or the cycle of lines joined with " / ", for
+	// ReplyRepetition.
 	Line string
 }
 
@@ -36,7 +37,7 @@ func (e *UnusableReply) Error() string {
 	case ReplyMaxTokens:
 		return "model reply cut off at the output limit (max_tokens) before it held a complete action"
 	case ReplyRepetition:
-		return fmt.Sprintf("model reply stopped: it repeated one line %d times in a row: %.80q", ReplyRepeatLimit, e.Line)
+		return fmt.Sprintf("model reply stopped: it repeated a line or a short cycle of lines %d times in a row: %.80q", ReplyRepeatLimit, e.Line)
 	}
 	return "model reply unusable: " + e.Reason
 }
