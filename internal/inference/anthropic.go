@@ -28,11 +28,15 @@ const (
 	defaultAnthropicBaseURL = "https://api.anthropic.com"
 	defaultAnthropicModel   = "claude-sonnet-5-5"
 	// DefaultAnthropicMaxTokens is max_tokens where the profile sets none.
-	// The API requires the field, and thinking counts toward it. 16,000
-	// leaves room for adaptive thinking and an AOS action while keeping a
-	// non-streamed reply well inside the HTTP timeout; a token budget
-	// lowers it to what is left.
-	DefaultAnthropicMaxTokens = 16000
+	// The API requires the field, and adaptive thinking counts toward it, so
+	// it must hold the thinking and the action together: a write_file of a
+	// 20 KB page after thinking ran past 16,000. The 5.x models take up to
+	// 128K; 64,000 holds a large action with room to think, at half the cost
+	// of a runaway reply at 128K (a looping one the repeat guard stops). The
+	// call's HTTP timeout still bounds it, and a token budget lowers it to
+	// what is left. A profile's max_tokens overrides it; a run records the
+	// value it sent, so a replay uses that, not this.
+	DefaultAnthropicMaxTokens = 64000
 	// fallbackBeta enables fallbacks: "default", which re-serves a declined
 	// request on another model inside the same call.
 	fallbackBeta = "server-side-fallback-2026-07-01"

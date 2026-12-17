@@ -359,6 +359,11 @@ func TestAnthropicBackendRefusal(t *testing.T) {
 // max_tokens is the configured value, lowered to what is left of the
 // token budget.
 func TestAnthropicBackendMaxTokens(t *testing.T) {
+	// Adaptive thinking shares max_tokens with the reply, so the default has
+	// room for both; the models allow up to 128K.
+	if inference.DefaultAnthropicMaxTokens != 64000 {
+		t.Fatalf("default max_tokens %d", inference.DefaultAnthropicMaxTokens)
+	}
 	s := newMessagesServer(t, messageReply([]map[string]any{textBlock("ok")}, nil))
 	cases := []struct{ configured, left, want int }{
 		{0, 0, inference.DefaultAnthropicMaxTokens},
