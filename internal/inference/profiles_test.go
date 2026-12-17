@@ -96,3 +96,37 @@ func TestCheckedInProfiles(t *testing.T) {
 		t.Fatalf("claude = %+v", claude)
 	}
 }
+
+// native_tools is off unless a profile sets it, or AOS_LLM_NATIVE_TOOLS=1 for
+// the environment's Anthropic backend; only the Anthropic driver offers them.
+func TestNativeToolsSwitch(t *testing.T) {
+	profiles, err := LoadProfiles(writeProfiles(t, `{"profiles": [
+		{"name": "claude", "backend": "anthropic", "base_url": "https://api.anthropic.com", "model": "claude-sonnet-5-5", "native_tools": true},
+		{"name": "plain", "backend": "anthropic", "base_url": "https://api.anthropic.com", "model": "claude-sonnet-5-5"}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	on, off := profiles[0].Config("", time.Minute), profiles[1].Config("", time.Minute)
+	if !on.NativeTools || off.NativeTools || !EnvProfile("env", on).NativeTools {
+		t.Fatalf("native_tools: %v %v", on.NativeTools, off.NativeTools)
+	}
+	if backend, ok := NewBackendFromConfig(on, BackendOptions{}).(*AnthropicBackend); !ok || !backend.NativeTools() {
+		t.Fatal("the Anthropic driver should get the switch")
+	}
+	if backend, ok := NewBackendFromConfig(off, BackendOptions{}).(*AnthropicBackend); !ok || backend.NativeTools() {
+		t.Fatal("off by default")
+	}
+	t.Setenv("AOS_LLM_BACKEND", "anthropic")
+	if LoadBackendConfig(time.Minute).NativeTools {
+		t.Fatal("the environment's backend is off by default")
+	}
+	t.Setenv(NativeToolsEnv, "1")
+	if !LoadBackendConfig(time.Minute).NativeTools {
+		t.Fatal("AOS_LLM_NATIVE_TOOLS=1 turns it on")
+	}
+	t.Setenv("AOS_LLM_BACKEND", "vllm")
+	if LoadBackendConfig(time.Minute).NativeTools {
+		t.Fatal("only the Anthropic backend offers native tools")
+	}
+}

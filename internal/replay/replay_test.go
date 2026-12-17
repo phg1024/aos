@@ -53,13 +53,13 @@ func exit(reason string) step {
 
 func scriptServer(t *testing.T, script []step) *httptest.Server {
 	t.Helper()
-	return scriptServerIn(t, script, false)
+	return scriptServerIn(t, script, false, false)
 }
 
 // scriptServerIn answers in the Anthropic Messages format when anthropic is
 // set, with a thinking block before each reply, and in chat completions
-// otherwise.
-func scriptServerIn(t *testing.T, script []step, anthropic bool) *httptest.Server {
+// otherwise. With native, an Anthropic reply's action is a tool call.
+func scriptServerIn(t *testing.T, script []step, anthropic, native bool) *httptest.Server {
 	t.Helper()
 	var mu sync.Mutex
 	n := 0
@@ -93,9 +93,14 @@ func scriptServerIn(t *testing.T, script []step, anthropic bool) *httptest.Serve
 			tokens = 100
 		}
 		if anthropic {
+			reply := map[string]any{"type": "text", "text": text}
+			stop := "end_turn"
+			if native && current.raw == "" {
+				reply, stop = toolUseOf(current.action), "tool_use"
+			}
 			json.NewEncoder(w).Encode(map[string]any{
-				"type": "message", "model": "scripted", "stop_reason": "end_turn",
-				"content": []map[string]any{{"type": "thinking", "thinking": "planning the step"}, {"type": "text", "text": text}},
+				"type": "message", "model": "scripted", "stop_reason": stop,
+				"content": []map[string]any{{"type": "thinking", "thinking": "planning the step"}, reply},
 				"usage":   map[string]any{"input_tokens": tokens - 60, "cache_read_input_tokens": 60, "output_tokens": 7},
 			})
 			return
@@ -111,6 +116,25 @@ func scriptServerIn(t *testing.T, script []step, anthropic bool) *httptest.Serve
 	}))
 	t.Cleanup(server.Close)
 	return server
+}
+
+// toolUseOf is a scripted action as a native tool call.
+func toolUseOf(action map[string]any) map[string]any {
+	name, input := action["type"].(string), map[string]any{}
+	switch name {
+	case "tool":
+		call := action["tool_call"].(map[string]any)
+		name, input = call["name"].(string), call["args"].(map[string]any)
+	case "exit":
+		input = action["exit_status"].(map[string]any)
+	default:
+		for key, value := range action {
+			if key != "type" {
+				input[key] = value
+			}
+		}
+	}
+	return map[string]any{"type": "tool_use", "id": "toolu_scripted", "name": name, "input": input}
 }
 
 type options struct {
@@ -168,8 +192,9 @@ type options struct {
 	noDelegateAttach bool
 	// delegator gives the agent an agent it may delegate to, and never does.
 	delegator bool
-	// anthropic records through the Anthropic Messages driver.
-	anthropic bool
+	// anthropic records through the Anthropic Messages driver, with native
+	// tools when nativeTools is set.
+	anthropic, nativeTools bool
 	// reasoning is the solver's reasoning setting, as JSON, if any.
 	reasoning string
 }
@@ -241,11 +266,11 @@ func recordRunIn(t *testing.T, root string, ctx context.Context, script func(str
 	toolRuntime := tools.NewRuntime()
 	toolRuntime.Protected = []string{stateDir}
 	toolRuntime.ScratchRoot = filepath.Join(root, "scratch")
-	server := scriptServerIn(t, script(workspace), opts.anthropic)
+	server := scriptServerIn(t, script(workspace), opts.anthropic, opts.nativeTools)
 	var backend inference.Backend = inference.NewVLLMBackend(inference.VLLMConfig{BaseURL: server.URL, Model: "scripted", Timeout: time.Minute,
 		Sampling: inference.Sampling{Temperature: 0.6, MaxTokens: 512}})
 	if opts.anthropic {
-		backend = inference.NewAnthropicBackend(inference.AnthropicConfig{BaseURL: server.URL, Model: "scripted", Timeout: time.Minute, MaxTokens: 512})
+		backend = inference.NewAnthropicBackend(inference.AnthropicConfig{BaseURL: server.URL, Model: "scripted", Timeout: time.Minute, MaxTokens: 512, NativeTools: opts.nativeTools})
 	}
 	callLog, _ := runlog.Open(runlog.Path(stateDir, runlog.CallsFile))
 	backend.SetCallLog(callLog)
@@ -385,6 +410,36 @@ func TestReplayOfAnAnthropicRecord(t *testing.T) {
 	report = replayed(t, prompt, false)
 	if d := report.Divergence; d == nil || d.Call != 1 || !strings.Contains(d.Detail, "message 1 (system)") {
 		t.Fatalf("a changed prompt should diverge at the first call's system message: %+v", d)
+	}
+}
+
+// A run with native tools replays byte for byte too: the ledger holds the
+// tools each call sent and the action record each tool call stood for, and
+// the replay offers the same tools, so its bodies hash as recorded.
+func TestReplayOfANativeToolsRecord(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	stateDir := recordAt(t, root, context.Background(), func(ws string) []step { return roundTripScript(ws) },
+		options{budget: capability.Budget{Seconds: 600}, anthropic: true, nativeTools: true})
+	starts, tooled := 0, 0
+	for _, record := range calls(t, stateDir) {
+		switch {
+		case record.Phase == inference.PhaseStart:
+			starts++
+			if len(record.Params.Tools) > 0 {
+				tooled++
+			}
+		case strings.HasPrefix(record.Response, `{"action":{"type":"tool"`):
+			if !strings.Contains(record.Response, `"tool_call":{"name":`) {
+				t.Fatalf("a tool call should be recorded as its action: %s", record.Response)
+			}
+		}
+	}
+	if starts < 7 || tooled != starts {
+		t.Fatalf("%d starts, %d with tools", starts, tooled)
+	}
+	report := replayed(t, stateDir, false)
+	if !report.Identical() || report.Matched != starts || report.Tools != 6 {
+		t.Fatalf("report %+v, divergence %+v", report, report.Divergence)
 	}
 }
 

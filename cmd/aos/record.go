@@ -98,6 +98,7 @@ func backendSettings(config inference.BackendConfig) map[string]string {
 			"max_tokens":      strconv.Itoa(maxTokens),
 			"thinking_budget": "not sent (adaptive thinking)",
 			"context_window":  window,
+			"native_tools":    nativeToolsSetting(config.NativeTools),
 			"timeout":         config.Timeout.String(),
 		}
 	}
@@ -146,4 +147,12 @@ func signalName(sig os.Signal) string {
 		return "SIGINT"
 	}
 	return sig.String()
+}
+
+// nativeToolsSetting is how a run's settings name native_tools.
+func nativeToolsSetting(on bool) string {
+	if on {
+		return "on"
+	}
+	return "off"
 }

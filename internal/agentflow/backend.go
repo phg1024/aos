@@ -611,6 +611,11 @@ func commonDir(paths []string) string {
 
 func (b PromptBackend) generateFromMessages(ctx context.Context, completer MessagesCompleter, request runtime.GenerateRequest) (runtime.GenerateResult, error) {
 	messages := b.PromptMessages(request)
+	instruction := repairInstruction
+	if b.native() {
+		ctx = runtime.WithActionTools(ctx, b.actionTools())
+		instruction = nativeRepairInstruction
+	}
 	raw, err := completer.CompleteMessages(ctx, messages)
 	if err != nil {
 		return b.salvage(raw, err)
@@ -620,7 +625,7 @@ func (b PromptBackend) generateFromMessages(ctx context.Context, completer Messa
 	result, _, err := resolveReply(raw, b.rules(), func() (string, error) {
 		return completer.CompleteMessages(runtime.AsRepair(ctx), append(append([]runtime.Message(nil), messages...),
 			runtime.Message{Role: "assistant", Content: raw},
-			runtime.Message{Role: "user", Content: repairInstruction},
+			runtime.Message{Role: "user", Content: instruction},
 		))
 	})
 	return result, err
@@ -721,6 +726,9 @@ func resolveReply(raw string, rules replyRules, repair func() (string, error)) (
 const repairInstruction = "Your previous reply was not a valid AOS action. Reply again with exactly one action JSON object " +
 	"matching the schema in the system prompt, such as {\"action\":{\"type\":\"tool\",\"notes\":\"...\",\"tool_call\":{...}}}, and nothing else."
 
+// nativeRepairInstruction is the repair call's request with native_tools.
+const nativeRepairInstruction = "Your previous reply was not a usable action. Call exactly one of your tools, with its required parameters, and write nothing else."
+
 func (b PromptBackend) generateFromRaw(ctx context.Context, completer RawCompleter, request runtime.GenerateRequest) (runtime.GenerateResult, error) {
 	systemPrompt := b.systemPrompt()
 	userPrompt := b.userPrompt(request)
@@ -737,27 +745,24 @@ func (b PromptBackend) generateFromRaw(ctx context.Context, completer RawComplet
 func (b PromptBackend) systemPrompt() string {
 	var builder strings.Builder
 	builder.WriteString("You are an AOS agent. ")
-	builder.WriteString("Return only JSON matching this schema, with no extra whitespace around the action envelope: ")
-	builder.WriteString("{\"action\":{\"type\":\"message|tool|delegate|send|publish|subscribe|wait|exit\",")
-	builder.WriteString("\"notes\":\"...\",")
-	builder.WriteString("\"message\":\"...\",")
-	builder.WriteString("\"tool_call\":{\"name\":\"...\",\"args\":{\"key\":\"value\"}},")
-	if b.delegatesWithHandles() {
-		builder.WriteString("\"delegate\":{\"agent_id\":\"...\",\"goal\":\"...\",\"artifacts\":\"...\"},")
+	native := b.native()
+	if native {
+		builder.WriteString("Act by calling exactly one of your tools per response: an allowed tool, or message, wait, exit, delegate, send, publish or subscribe. ")
+		builder.WriteString("Write no text outside the tool call: words for the user go in the message of a message or wait call. ")
 	} else {
-		builder.WriteString("\"delegate\":{\"agent_id\":\"...\",\"goal\":\"...\"},")
+		b.writeActionSchema(&builder)
 	}
-	builder.WriteString("\"send\":{\"to\":\"...\",\"body\":\"...\"},")
-	builder.WriteString("\"publish\":{\"topic\":\"...\",\"body\":\"...\"},")
-	builder.WriteString("\"subscribe\":{\"topic\":\"...\"},")
-	builder.WriteString("\"exit_status\":{\"code\":0,\"reason\":\"...\",\"retryable\":false}}}. ")
-	builder.WriteString("Choose exactly one action per response. ")
 	builder.WriteString("Your hidden reasoning is discarded after every response; only the action and its notes are kept. ")
 	builder.WriteString("Use notes as your working memory: a few short lines holding the plan, what is already done, and the next step, so you never have to re-derive them. ")
 	builder.WriteString("Write notes on every action of a multi-step task and update them as the plan changes. ")
 	builder.WriteString("History entries from the assistant role are your own earlier notes and actions; trust them and continue from them instead of re-reading or rewriting files you already handled. ")
-	builder.WriteString("Keeping the envelope compact never applies to string values: file content passed to write_file or edit_file must be formatted exactly as it should appear on disk, with normal line breaks and indentation encoded as \\n in the JSON string. Never squash source code onto fewer lines to shorten the response. ")
-	builder.WriteString("Use 'tool' only for allowed tools. ")
+	if native {
+		builder.WriteString("File content passed to write_file or edit_file must be exactly as it should appear on disk, with its line breaks and indentation. ")
+		builder.WriteString("Call only the tools you are given. ")
+	} else {
+		builder.WriteString("Keeping the envelope compact never applies to string values: file content passed to write_file or edit_file must be formatted exactly as it should appear on disk, with normal line breaks and indentation encoded as \\n in the JSON string. Never squash source code onto fewer lines to shorten the response. ")
+		builder.WriteString("Use 'tool' only for allowed tools. ")
+	}
 	builder.WriteString("Use 'delegate' only for allowed agents. ")
 	builder.WriteString("Use 'send', 'publish', or 'subscribe' only when mailbox collaboration is actually needed. ")
 	builder.WriteString("Use 'wait' when you need more user or mailbox input before acting further, and put what you need in its message: the user sees that message, not your notes. ")
@@ -795,15 +800,19 @@ func (b PromptBackend) systemPrompt() string {
 	if !b.NoCheckRule {
 		builder.WriteString("Before you propose, adopt or reject an approach, look up its entry in your working memory (search_memory if it is not there); if an entry exists and your action contradicts it, say why in your notes, citing the entry's evidence. ")
 	}
-	builder.WriteString("Do not wrap JSON in markdown.\n\n")
-	builder.WriteString("Valid examples:\n")
-	builder.WriteString("{\"action\":{\"type\":\"delegate\",\"delegate\":{\"agent_id\":\"writer\",\"goal\":\"Draft the final summary\"}}}\n")
-	if b.delegatesWithHandles() {
-		builder.WriteString("{\"action\":{\"type\":\"delegate\",\"delegate\":{\"agent_id\":\"writer\",\"goal\":\"Summarize the attached record\",\"artifacts\":\"art-000012\"}}}\n")
+	if native {
+		builder.WriteString("\n\n")
+	} else {
+		builder.WriteString("Do not wrap JSON in markdown.\n\n")
+		builder.WriteString("Valid examples:\n")
+		builder.WriteString("{\"action\":{\"type\":\"delegate\",\"delegate\":{\"agent_id\":\"writer\",\"goal\":\"Draft the final summary\"}}}\n")
+		if b.delegatesWithHandles() {
+			builder.WriteString("{\"action\":{\"type\":\"delegate\",\"delegate\":{\"agent_id\":\"writer\",\"goal\":\"Summarize the attached record\",\"artifacts\":\"art-000012\"}}}\n")
+		}
+		builder.WriteString("{\"action\":{\"type\":\"tool\",\"tool_call\":{\"name\":\"find_files\",\"args\":{\"root\":\"/workspace\",\"pattern\":\"vllm\"}}}}\n")
+		builder.WriteString("{\"action\":{\"type\":\"tool\",\"notes\":\"Plan: read note.txt, then summarize it into summary.txt. Done: nothing yet. Next: read note.txt.\",\"tool_call\":{\"name\":\"read_file\",\"args\":{\"path\":\"/workspace/note.txt\"}}}}\n")
+		builder.WriteString("{\"action\":{\"type\":\"exit\",\"exit_status\":{\"code\":0,\"reason\":\"task complete\",\"retryable\":false}}}\n\n")
 	}
-	builder.WriteString("{\"action\":{\"type\":\"tool\",\"tool_call\":{\"name\":\"find_files\",\"args\":{\"root\":\"/workspace\",\"pattern\":\"vllm\"}}}}\n")
-	builder.WriteString("{\"action\":{\"type\":\"tool\",\"notes\":\"Plan: read note.txt, then summarize it into summary.txt. Done: nothing yet. Next: read note.txt.\",\"tool_call\":{\"name\":\"read_file\",\"args\":{\"path\":\"/workspace/note.txt\"}}}}\n")
-	builder.WriteString("{\"action\":{\"type\":\"exit\",\"exit_status\":{\"code\":0,\"reason\":\"task complete\",\"retryable\":false}}}\n\n")
 	builder.WriteString("Agent instructions:\n")
 	builder.WriteString(b.Agent.SystemPrompt)
 	if len(b.Skills) > 0 {
@@ -820,9 +829,56 @@ func (b PromptBackend) systemPrompt() string {
 			builder.WriteString("\n")
 		}
 	}
-	builder.WriteString("\n\nAllowed tools (tool_call args; ? marks optional args):\n")
+	if native {
+		builder.WriteString("\n\nAllowed tools (their parameters; ? marks optional ones):\n")
+	} else {
+		builder.WriteString("\n\nAllowed tools (tool_call args; ? marks optional args):\n")
+	}
+	for _, line := range b.toolLines() {
+		builder.WriteString("- " + line + "\n")
+	}
+	builder.WriteString("\nAllowed agents:\n")
+	builder.WriteString(strings.Join(sortedStrings(b.Agent.AllowedAgents), ", "))
+	if len(b.Agent.AllowedAgents) > 0 && b.offersDelegateHandles() {
+		builder.WriteString("\n\nA delegate action may also carry \"artifacts\": comma-separated IDs of artifacts you may read, which that process may then read from its first step. An ID in the goal grants nothing. It goes to that process alone: a later delegation that starts a new process needs them attached again. If you attach one you may not read, the delegation does not start.")
+		if !b.NoDelegateAttach && native {
+			builder.WriteString(" Pass them in the delegate call's artifacts. The delegate_result says what was attached, attached=none when nothing was: check it before relying on an attachment.")
+		} else if !b.NoDelegateAttach {
+			builder.WriteString(" Put \"artifacts\" inside \"delegate\", beside agent_id and goal, as in the example above. The delegate_result says what was attached, attached=none when nothing was: check it before relying on an attachment.")
+		}
+	}
+	builder.WriteString(evidencePrompt(b.Workflow, b.Agent.ID))
+	return builder.String()
+}
+
+// writeActionSchema is the system prompt's action JSON schema, for a step
+// whose reply is the action JSON (not native_tools).
+func (b PromptBackend) writeActionSchema(builder *strings.Builder) {
+	builder.WriteString("Return only JSON matching this schema, with no extra whitespace around the action envelope: ")
+	builder.WriteString("{\"action\":{\"type\":\"message|tool|delegate|send|publish|subscribe|wait|exit\",")
+	builder.WriteString("\"notes\":\"...\",")
+	builder.WriteString("\"message\":\"...\",")
+	builder.WriteString("\"tool_call\":{\"name\":\"...\",\"args\":{\"key\":\"value\"}},")
+	if b.delegatesWithHandles() {
+		builder.WriteString("\"delegate\":{\"agent_id\":\"...\",\"goal\":\"...\",\"artifacts\":\"...\"},")
+	} else {
+		builder.WriteString("\"delegate\":{\"agent_id\":\"...\",\"goal\":\"...\"},")
+	}
+	builder.WriteString("\"send\":{\"to\":\"...\",\"body\":\"...\"},")
+	builder.WriteString("\"publish\":{\"topic\":\"...\",\"body\":\"...\"},")
+	builder.WriteString("\"subscribe\":{\"topic\":\"...\"},")
+	builder.WriteString("\"exit_status\":{\"code\":0,\"reason\":\"...\",\"retryable\":false}}}. ")
+	builder.WriteString("Choose exactly one action per response. ")
+}
+
+// toolLines are the system prompt's "Allowed tools" lines, without their
+// "- ": each tool's signature (its tool_call args, ? marking optional ones)
+// and what the agent needs to know to call it. Native tools take their
+// parameters and descriptions from them too (actionTools).
+func (b PromptBackend) toolLines() []string {
+	var lines []string
 	for _, tool := range sortedStrings(b.Agent.Capabilities.Tools) {
-		builder.WriteString("- ")
+		var builder strings.Builder
 		if tool == "message_agent" && b.handles() {
 			builder.WriteString("message_agent(to, body, artifacts?) (artifacts: comma-separated IDs of artifacts you may read, which the receiver may then read; an ID in the body grants nothing)")
 		} else if tool == "spawn_agent" && (b.Workflow.MaxParallel > 0 || b.Workflow.Workers != nil) {
@@ -845,35 +901,26 @@ func (b PromptBackend) systemPrompt() string {
 				builder.WriteString(b.durationNote(tool))
 			}
 		}
-		builder.WriteString("\n")
+		lines = append(lines, builder.String())
 	}
 	// The runtime lets every agent search and read its own compacted
 	// history, so both are listed for every agent, granted or not.
 	if !slices.Contains(b.Agent.Capabilities.Tools, "search_memory") {
-		builder.WriteString("- " + toolSignature("search_memory") + " (always available: finds text in your own compacted history)\n")
+		lines = append(lines, toolSignature("search_memory")+" (always available: finds text in your own compacted history)")
 	}
 	if !slices.Contains(b.Agent.Capabilities.Tools, "read_memory") {
-		builder.WriteString("- " + toolSignature("read_memory") + " (always available: reads your own compacted history by message number, or a segment by artifact_id)\n")
+		lines = append(lines, toolSignature("read_memory")+" (always available: reads your own compacted history by message number, or a segment by artifact_id)")
 	}
 	if !slices.Contains(b.Agent.Capabilities.Tools, "update_memory") {
-		builder.WriteString("- " + toolSignature("update_memory") + " (always available: sets or deletes one entry of your working memory)\n")
+		lines = append(lines, toolSignature("update_memory")+" (always available: sets or deletes one entry of your working memory)")
 	}
 	if b.handles() && !slices.Contains(b.Agent.Capabilities.Tools, "read_artifact") {
-		builder.WriteString("- read_artifact(id, offset?, limit?) (always available: reads a published artifact in pages of at most 64 KiB, if your process published it, it came attached to mail you received, or a process you delegated to published it)\n")
+		lines = append(lines, "read_artifact(id, offset?, limit?) (always available: reads a published artifact in pages of at most 64 KiB, if your process published it, it came attached to mail you received, or a process you delegated to published it)")
 	}
 	if !b.Recall.NoAgentIndex && !slices.Contains(b.Agent.Capabilities.Tools, "index_memory") {
-		builder.WriteString("- " + toolSignature("index_memory") + " (available after a handoff notice: indexes the messages it archives)\n")
+		lines = append(lines, toolSignature("index_memory")+" (available after a handoff notice: indexes the messages it archives)")
 	}
-	builder.WriteString("\nAllowed agents:\n")
-	builder.WriteString(strings.Join(sortedStrings(b.Agent.AllowedAgents), ", "))
-	if len(b.Agent.AllowedAgents) > 0 && b.offersDelegateHandles() {
-		builder.WriteString("\n\nA delegate action may also carry \"artifacts\": comma-separated IDs of artifacts you may read, which that process may then read from its first step. An ID in the goal grants nothing. It goes to that process alone: a later delegation that starts a new process needs them attached again. If you attach one you may not read, the delegation does not start.")
-		if !b.NoDelegateAttach {
-			builder.WriteString(" Put \"artifacts\" inside \"delegate\", beside agent_id and goal, as in the example above. The delegate_result says what was attached, attached=none when nothing was: check it before relying on an attachment.")
-		}
-	}
-	builder.WriteString(evidencePrompt(b.Workflow, b.Agent.ID))
-	return builder.String()
+	return lines
 }
 
 // toolArgs lists each tool's tool_call args, so agents do not guess names.
@@ -1295,26 +1342,8 @@ func fallbackMessage(raw string, markup bool) (runtime.GenerateResult, bool) {
 	}, true
 }
 
-// toolCallMarkupTags are the tags of a model's own tool-call syntax, which it
-// sometimes writes as text in place of an AOS action.
-var toolCallMarkupTags = []string{"<invoke", "</invoke>", "<parameter name=", "<function_calls", "</function_calls>", "<invoke_placeholder", "<tool_call>", "<tool_use"}
-
-// toolCallMarkup reports whether a reply is, or opens with, markup rather than
-// words for the user: it starts with a tag, or holds a model's tool-call tags.
-// fallbackMessage never shows such a reply to the user as a message, nor keeps
-// it as the agent's turn.
-func toolCallMarkup(text string) bool {
-	if len(text) > 1 && text[0] == '<' && (text[1] == '/' || text[1] == '!' || ('a' <= text[1] && text[1] <= 'z') || ('A' <= text[1] && text[1] <= 'Z')) {
-		return true
-	}
-	lower := strings.ToLower(text)
-	for _, tag := range toolCallMarkupTags {
-		if strings.Contains(lower, tag) {
-			return true
-		}
-	}
-	return false
-}
+// toolCallMarkup is runtime.ToolCallMarkup.
+func toolCallMarkup(text string) bool { return runtime.ToolCallMarkup(text) }
 
 func normalizeGenericAction(data map[string]any) (runtime.GenerateResult, bool) {
 	actionData := data

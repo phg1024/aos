@@ -91,6 +91,9 @@ type AnthropicConfig struct {
 	Replayer Replayer
 	// Slots, when set, limits the calls in flight (SlotLimiter).
 	Slots *SlotLimiter
+	// NativeTools offers an agent step's actions as native tools
+	// (native_tools; see anthropic_tools.go).
+	NativeTools bool
 }
 
 // AnthropicBackend is the driver for the Anthropic Messages API
@@ -130,6 +133,7 @@ type AnthropicBackend struct {
 	calls         *callRecorder
 	prompts       promptEstimator
 	slots         *SlotLimiter
+	nativeTools   bool
 
 	usageMu sync.Mutex
 	usage   TokenUsage
@@ -165,8 +169,13 @@ func NewAnthropicBackend(config AnthropicConfig) *AnthropicBackend {
 		stream:        config.Stream || config.OnStreamEvent != nil,
 		replayer:      config.Replayer,
 		slots:         config.Slots,
+		nativeTools:   config.NativeTools,
 	}
 }
+
+// NativeTools is whether the driver offers an agent step's actions as native
+// tools (agentflow.NativeToolsCompleter).
+func (b *AnthropicBackend) NativeTools() bool { return b.nativeTools }
 
 // SetCallLog makes the backend append a start and an outcome line to log
 // for every call.
@@ -230,10 +239,14 @@ func (b *AnthropicBackend) CompleteMessages(ctx context.Context, messages []runt
 
 // anthropicRequest is the Messages API request body.
 type anthropicRequest struct {
-	Model        string             `json:"model"`
-	MaxTokens    int                `json:"max_tokens"`
-	System       string             `json:"system,omitempty"`
-	Messages     []chatMessage      `json:"messages"`
+	Model     string `json:"model"`
+	MaxTokens int    `json:"max_tokens"`
+	System    string `json:"system,omitempty"`
+	// Messages is the turns: []chatMessage, or []toolMessage for a
+	// native-tools call.
+	Messages     any                `json:"messages"`
+	Tools        []AnthropicTool    `json:"tools,omitempty"`
+	ToolChoice   *ToolChoiceParam   `json:"tool_choice,omitempty"`
 	Thinking     *ThinkingParam     `json:"thinking,omitempty"`
 	CacheControl *CacheControlParam `json:"cache_control,omitempty"`
 	Fallbacks    string             `json:"fallbacks,omitempty"`
@@ -250,13 +263,17 @@ func anthropicRequestOf(params RequestParams, messages []chatMessage) anthropicR
 		CacheControl: params.CacheControl,
 		Fallbacks:    params.Fallbacks,
 		Stream:       params.Stream,
-		Messages:     messages,
 	}
+	turns := messages
 	if len(messages) > 0 && messages[0].Role == "system" {
-		request.System, request.Messages = messages[0].Content, messages[1:]
+		request.System, turns = messages[0].Content, messages[1:]
 	}
-	if request.Messages == nil {
-		request.Messages = []chatMessage{}
+	if turns == nil {
+		turns = []chatMessage{}
+	}
+	request.Messages = turns
+	if params.Tools != nil {
+		request.Tools, request.ToolChoice, request.Messages = params.Tools, params.ToolChoice, toolMessagesOf(turns)
 	}
 	return request
 }
@@ -336,6 +353,10 @@ func (b *AnthropicBackend) complete(ctx context.Context, messages []chatMessage)
 		// than run the agent with its thinking on.
 		return "", fmt.Errorf("%w: reasoning %q is a chat-completions setting; the Anthropic Messages driver cannot send it", ErrUnsupportedReasoning, info.Reasoning)
 	}
+	if tools := runtime.ActionToolsFrom(ctx); b.nativeTools && len(tools) > 0 {
+		choice := nativeToolChoice
+		params.Tools, params.ToolChoice = anthropicToolsOf(tools), &choice
+	}
 	// What is left of the caller's token budget, less the prompt.
 	if params.MaxTokens, err = b.prompts.replyCap(info, wire, params.MaxTokens); err != nil {
 		return "", err
@@ -377,6 +398,8 @@ type anthropicReply struct {
 	// stop is the stop_reason, or runtime.ReplyRepetition where the driver
 	// stopped the stream itself.
 	stop string
+	// calls are the reply's tool_use blocks, for a native-tools call.
+	calls []contentBlock
 }
 
 type anthropicUsage struct {
@@ -398,9 +421,12 @@ func (u anthropicUsage) counts() callUsage {
 }
 
 type anthropicBlock struct {
-	Type     string `json:"type"`
-	Text     string `json:"text"`
-	Thinking string `json:"thinking"`
+	Type     string          `json:"type"`
+	Text     string          `json:"text"`
+	Thinking string          `json:"thinking"`
+	ID       string          `json:"id"`
+	Name     string          `json:"name"`
+	Input    json.RawMessage `json:"input"`
 }
 
 type stopDetails struct {
@@ -527,6 +553,8 @@ func (b *AnthropicBackend) send(ctx context.Context, payload anthropicRequest) (
 				if block.Thinking != "" {
 					reasoning = append(reasoning, block.Thinking)
 				}
+			case "tool_use":
+				reply.calls = append(reply.calls, contentBlock{Type: "tool_use", ID: block.ID, Name: block.Name, Input: block.Input})
 			}
 		}
 		reply.reasoning = strings.Join(reasoning, "\n")
@@ -548,6 +576,11 @@ func (b *AnthropicBackend) send(ctx context.Context, payload anthropicRequest) (
 	}
 	if stop == "refusal" {
 		return reply, refusal(details)
+	}
+	if payload.Tools != nil {
+		if err := nativeReplyText(&reply, reply.calls, stop); err != nil {
+			return reply, err
+		}
 	}
 	// A reply cut off at max_tokens is not repaired (runtime.UnusableReply).
 	return reply, unusableStop(stop)
@@ -585,6 +618,7 @@ func readAnthropicError(response *http.Response) error {
 // far as this driver reads them.
 type streamEvent struct {
 	Type    string `json:"type"`
+	Index   int    `json:"index"`
 	Message *struct {
 		Model string         `json:"model"`
 		Usage anthropicUsage `json:"usage"`
@@ -594,6 +628,7 @@ type streamEvent struct {
 		Type        string       `json:"type"`
 		Text        string       `json:"text"`
 		Thinking    string       `json:"thinking"`
+		PartialJSON string       `json:"partial_json"`
 		StopReason  string       `json:"stop_reason"`
 		StopDetails *stopDetails `json:"stop_details"`
 	} `json:"delta"`
@@ -613,8 +648,16 @@ func (b *AnthropicBackend) readStream(body io.Reader) (anthropicReply, string, *
 	var stop string
 	var details *stopDetails
 	var guard runtime.RepeatGuard
+	// inputs are the tool_use blocks' input JSON as it streams, by block index.
+	inputs := map[int]*strings.Builder{}
+	var callIndex []int
 	finish := func(err error) (anthropicReply, string, *stopDetails, error) {
 		reply.text, reply.reasoning, reply.usage = text.String(), reasoning.String(), usage.counts()
+		for n, index := range callIndex {
+			if input := strings.TrimSpace(inputs[index].String()); input != "" {
+				reply.calls[n].Input = json.RawMessage(input)
+			}
+		}
 		return reply, stop, details, err
 	}
 	scanner := bufio.NewScanner(body)
@@ -637,6 +680,11 @@ func (b *AnthropicBackend) readStream(body io.Reader) (anthropicReply, string, *
 			if event.ContentBlock != nil && event.ContentBlock.Type == "thinking" && reasoning.Len() > 0 {
 				reasoning.WriteString("\n")
 			}
+			if block := event.ContentBlock; block != nil && block.Type == "tool_use" {
+				reply.calls = append(reply.calls, contentBlock{Type: "tool_use", ID: block.ID, Name: block.Name, Input: json.RawMessage("{}")})
+				inputs[event.Index] = &strings.Builder{}
+				callIndex = append(callIndex, event.Index)
+			}
 		case "content_block_delta":
 			if event.Delta == nil {
 				continue
@@ -652,6 +700,11 @@ func (b *AnthropicBackend) readStream(body io.Reader) (anthropicReply, string, *
 					stop = runtime.ReplyRepetition
 					b.emit(StreamEvent{Kind: StreamDone})
 					return finish(&runtime.UnusableReply{Reason: runtime.ReplyRepetition, Line: line})
+				}
+			case "input_json_delta":
+				if input, ok := inputs[event.Index]; ok {
+					reply.timing.token()
+					input.WriteString(event.Delta.PartialJSON)
 				}
 			case "thinking_delta":
 				reply.timing.token()

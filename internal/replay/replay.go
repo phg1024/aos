@@ -365,7 +365,8 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	if first != nil && first.Params.API == inference.APIAnthropicMessages {
 		// The same driver, so the bodies it builds hash as recorded.
 		backend = inference.NewAnthropicBackend(inference.AnthropicConfig{BaseURL: first.Backend, Model: first.Params.Model,
-			Timeout: time.Hour, MaxTokens: configuredMaxTokens(started, settings, first), Stream: first.Params.Stream, Replayer: player})
+			Timeout: time.Hour, MaxTokens: configuredMaxTokens(started, settings, first), Stream: first.Params.Stream, Replayer: player,
+			NativeTools: nativeTools(rec.calls)})
 	} else {
 		config := inference.VLLMConfig{Model: settings.Record["model"], Timeout: time.Hour, Replayer: player}
 		if first != nil {
@@ -556,6 +557,17 @@ func configuredMaxTokens(started *kernel.Event, settings agentflow.RunSettings, 
 		}
 	}
 	return first.Params.MaxTokens
+}
+
+// nativeTools is whether a run's calls offered native tools: any call that
+// sent a tools list.
+func nativeTools(calls []inference.CallRecord) bool {
+	for _, call := range calls {
+		if call.Phase == inference.PhaseStart && call.Params.Tools != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // leaseGrant reports whether event grants a lease with an expiry, and

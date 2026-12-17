@@ -40,6 +40,10 @@ type RequestParams struct {
 	Thinking     *ThinkingParam     `json:"thinking,omitempty"`
 	CacheControl *CacheControlParam `json:"cache_control,omitempty"`
 	Fallbacks    string             `json:"fallbacks,omitempty"`
+	// Tools and ToolChoice are a native-tools call's (native_tools): the
+	// request turns its messages into tool calls and results from them.
+	Tools      []AnthropicTool  `json:"tools,omitempty"`
+	ToolChoice *ToolChoiceParam `json:"tool_choice,omitempty"`
 }
 
 // The two lines of a call in the ledger.

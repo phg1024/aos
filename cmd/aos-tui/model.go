@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"aos/internal/agentflow"
 	"aos/internal/inference"
 	"aos/internal/kernel"
 	"aos/internal/runtime"
@@ -52,6 +53,12 @@ func (s *swapCompleter) CompleteJSON(ctx context.Context, systemPrompt, userProm
 
 func (s *swapCompleter) CompleteText(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
 	return s.current().CompleteText(ctx, systemPrompt, userPrompt)
+}
+
+// NativeTools is the current backend's (agentflow.NativeToolsCompleter).
+func (s *swapCompleter) NativeTools() bool {
+	completer, ok := s.current().(agentflow.NativeToolsCompleter)
+	return ok && completer.NativeTools()
 }
 
 func (s *swapCompleter) CompleteMessages(ctx context.Context, messages []runtime.Message) (string, error) {

@@ -51,6 +51,9 @@ type BackendConfig struct {
 	// Slots is how many calls may be in flight at once (SlotsEnv); 0 means
 	// no limiter.
 	Slots int
+	// NativeTools offers an agent's actions as native tools (native_tools;
+	// AOS_LLM_NATIVE_TOOLS=1), for the Anthropic backend; off by default.
+	NativeTools bool
 	// KeySource is where APIKey was read from when it was a key file
 	// ("file <path>", ApplyKeyFile); empty for an environment value. It
 	// never holds the key.
@@ -100,6 +103,7 @@ func LoadBackendConfig(defaultTimeout time.Duration) BackendConfig {
 		ContextWindow: parseContextWindowEnv(),
 		CompactRatio:  parseCompactRatioEnv(),
 		Slots:         parsePositiveIntEnv(SlotsEnv),
+		NativeTools:   kind == BackendAnthropic && os.Getenv(NativeToolsEnv) == "1",
 		Sampling: Sampling{
 			Temperature:    parseFloatEnv("AOS_LLM_TEMPERATURE"),
 			TopP:           parseFloatEnv("AOS_LLM_TOP_P"),
@@ -123,6 +127,7 @@ func NewBackendFromConfig(config BackendConfig, options BackendOptions) Backend 
 			OnStreamEvent: options.OnStreamEvent,
 			MaxTokens:     config.Sampling.MaxTokens,
 			Slots:         NewSlotLimiter(config.Slots),
+			NativeTools:   config.NativeTools,
 		})
 	}
 	return NewVLLMBackend(VLLMConfig{

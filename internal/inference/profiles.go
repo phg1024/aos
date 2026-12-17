@@ -25,6 +25,9 @@ type Profile struct {
 	CompactRatio   float64         `json:"compact_ratio,omitempty"`
 	TimeoutSeconds int             `json:"timeout_seconds,omitempty"`
 	Sampling       ProfileSampling `json:"sampling,omitzero"`
+	// NativeTools offers an agent's actions as the provider's native tools
+	// (native_tools; the Anthropic backend only, off by default).
+	NativeTools bool `json:"native_tools,omitempty"`
 }
 
 // ProfileSampling is a profile's sampling and reasoning settings; zero
@@ -124,6 +127,7 @@ func EnvProfile(name string, config BackendConfig) Profile {
 			MaxTokens:      config.Sampling.MaxTokens,
 			ThinkingBudget: config.Sampling.ThinkingBudget,
 		},
+		NativeTools: config.NativeTools,
 	}
 }
 
@@ -153,6 +157,7 @@ func (p Profile) Config(apiKey string, defaultTimeout time.Duration) BackendConf
 			MaxTokens:      p.Sampling.MaxTokens,
 			ThinkingBudget: p.Sampling.ThinkingBudget,
 		},
+		NativeTools: p.NativeTools,
 	}
 }
 
