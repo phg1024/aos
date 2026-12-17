@@ -608,7 +608,7 @@ func (b *AnthropicBackend) readStream(body io.Reader) (anthropicReply, string, *
 	var usage anthropicUsage
 	var stop string
 	var details *stopDetails
-	var guard repeatGuard
+	var guard runtime.RepeatGuard
 	finish := func(err error) (anthropicReply, string, *stopDetails, error) {
 		reply.text, reply.reasoning, reply.usage = text.String(), reasoning.String(), usage.counts()
 		return reply, stop, details, err
@@ -642,7 +642,7 @@ func (b *AnthropicBackend) readStream(body io.Reader) (anthropicReply, string, *
 				reply.timing.token()
 				b.emit(StreamEvent{Kind: StreamContent, Text: event.Delta.Text})
 				text.WriteString(event.Delta.Text)
-				if line, repeated := guard.feed(event.Delta.Text); repeated {
+				if line, repeated := guard.Feed(event.Delta.Text); repeated {
 					// Stop reading: the caller closes the body, which ends
 					// the request, so the loop costs no more tokens.
 					stop = runtime.ReplyRepetition

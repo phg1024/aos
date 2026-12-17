@@ -131,6 +131,11 @@ const (
 	// without it could take one.
 	ReplyMarkupField = "reply_markup"
 	ReplyMarkupV1    = "v1"
+	// ReplySalvageField is the run.started field that says a reply stopped for
+	// repetition gave the one complete action written before its loop, if it
+	// held one (ReplySalvageV1). Records without it dropped every such reply.
+	ReplySalvageField = "reply_salvage"
+	ReplySalvageV1    = "v1"
 	// ActionHistoryField is the run.started field that says the history recorded
 	// message actions, and the prompt showed the agent's own turns in the action
 	// form it writes (ActionHistoryV1). Records without it recorded a message's
@@ -344,6 +349,9 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 	}
 	if !e.NoReplyMarkup {
 		data[ReplyMarkupField] = ReplyMarkupV1
+	}
+	if !e.NoReplySalvage {
+		data[ReplySalvageField] = ReplySalvageV1
 	}
 	if !e.NoActionHistory {
 		data[ActionHistoryField] = ActionHistoryV1

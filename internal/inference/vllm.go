@@ -417,7 +417,7 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 			var fullResponse, reasoningText strings.Builder
 			scanner := bufio.NewScanner(response.Body)
 			var streamUsage *responseUsage
-			var guard repeatGuard
+			var guard runtime.RepeatGuard
 			stop := ""
 			for scanner.Scan() {
 				line := scanner.Text()
@@ -452,7 +452,7 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 							timing.token()
 							b.emit(StreamEvent{Kind: StreamContent, Text: delta.Content})
 							fullResponse.WriteString(delta.Content)
-							if line, repeated := guard.feed(delta.Content); repeated {
+							if line, repeated := guard.Feed(delta.Content); repeated {
 								// Closing the body ends the request, so the
 								// loop costs no more tokens; its usage never
 								// came, so none is recorded.

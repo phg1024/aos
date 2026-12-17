@@ -161,6 +161,10 @@ type GenerateAction struct {
 
 type GenerateResult struct {
 	Action GenerateAction `json:"action"`
+	// Salvaged is set when the action came from before a loop in a reply the
+	// driver stopped (the UnusableReply reason, ReplyRepetition): the runtime
+	// records it (model.reply_salvaged). It is never part of the record.
+	Salvaged string `json:"-"`
 }
 
 type Backend interface {
@@ -1306,6 +1310,12 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			continue
 		}
 		unusableInARow = 0
+		if err == nil && result.Salvaged != "" {
+			if _, recordErr := r.Kernel.RecordEvent(pid, "model.reply_salvaged", map[string]string{"reason": result.Salvaged}); recordErr != nil {
+				return RunResult{}, recordErr
+			}
+			result.Salvaged = ""
+		}
 		if err == nil {
 			session.MailboxUnshown = markShown(session.MailboxUnshown)
 			if prompt := meter.Prompt(); prompt > 0 && r.compactionPolicy().MaxPromptTokens > 0 {

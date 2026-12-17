@@ -78,6 +78,10 @@ type PromptBackend struct {
 	// as a message, as before reply_markup, for replaying a record made before
 	// it.
 	NoReplyMarkup bool
+	// NoReplySalvage drops a reply stopped for repetition even when the text
+	// before its loop held a complete action, as before reply_salvage, for
+	// replaying a record made before it.
+	NoReplySalvage bool
 	// NoActionHistory shows the agent's turns as the history holds them, a
 	// message as prose, as before action_history, for replaying a record made
 	// before it. A frozen probe arm (Recall.NoPromptFraming) shows them so too.
@@ -609,7 +613,7 @@ func (b PromptBackend) generateFromMessages(ctx context.Context, completer Messa
 	messages := b.PromptMessages(request)
 	raw, err := completer.CompleteMessages(ctx, messages)
 	if err != nil {
-		return runtime.GenerateResult{}, err
+		return b.salvage(raw, err)
 	}
 	// Ask for a correction inside the same conversation, so the server can
 	// resume from the transcript it just read instead of starting over.
@@ -635,6 +639,38 @@ const (
 // errUnrepairable is a reply no rung of the ladder could read, even after
 // a repair.
 var errUnrepairable = errors.New("unable to repair malformed action JSON")
+
+// salvage is a failed call's result: the action a reply stopped for
+// repetition held before its loop, when it held exactly one that the ladder's
+// first rung takes as it is (reply_salvage), marked Salvaged; otherwise err.
+// A model that writes a valid action and then loops on a closing tag (a
+// Qwen reply, `</parameter>` 28 times) keeps its action; one that loops before
+// writing any (session 20261216-180228-claude, seq 12) is dropped as before.
+func (b PromptBackend) salvage(raw string, err error) (runtime.GenerateResult, error) {
+	var unusable *runtime.UnusableReply
+	if b.NoReplySalvage || !errors.As(err, &unusable) || unusable.Reason != runtime.ReplyRepetition {
+		return runtime.GenerateResult{}, err
+	}
+	start, ok := runtime.RepetitionStart(raw)
+	if !ok {
+		return runtime.GenerateResult{}, err
+	}
+	before := raw[:start]
+	checks := b.rules().checks
+	text := before
+	if checks {
+		text = stripThink(before)
+	}
+	if len(distinctActions(text)) != 1 {
+		return runtime.GenerateResult{}, err
+	}
+	result, parsed := parseGenerateResult(before, checks)
+	if !parsed {
+		return runtime.GenerateResult{}, err
+	}
+	result.Salvaged = unusable.Reason
+	return result, nil
+}
 
 // replyRules are the rules a step reads its reply with.
 type replyRules struct {
@@ -690,7 +726,7 @@ func (b PromptBackend) generateFromRaw(ctx context.Context, completer RawComplet
 	userPrompt := b.userPrompt(request)
 	raw, err := completer.CompleteText(ctx, systemPrompt, userPrompt)
 	if err != nil {
-		return runtime.GenerateResult{}, err
+		return b.salvage(raw, err)
 	}
 	result, _, err := resolveReply(raw, b.rules(), func() (string, error) {
 		return completer.CompleteText(runtime.AsRepair(ctx), repairSystemPrompt(), repairUserPrompt(systemPrompt, userPrompt, raw))

@@ -51,6 +51,8 @@ type StaticBackendFactory struct {
 	NoReplyChecks bool
 	// NoReplyMarkup is PromptBackend.NoReplyMarkup for every backend.
 	NoReplyMarkup bool
+	// NoReplySalvage is PromptBackend.NoReplySalvage for every backend.
+	NoReplySalvage bool
 	// NoActionHistory is PromptBackend.NoActionHistory for every backend.
 	NoActionHistory bool
 	// NoDelegateHandles is PromptBackend.NoDelegateHandles for every backend.
@@ -79,6 +81,7 @@ func (f StaticBackendFactory) BackendFor(agent AgentSpec, workflow WorkflowSpec)
 		NoDelegateAttach:  f.NoDelegateAttach,
 		NoReplyChecks:     f.NoReplyChecks,
 		NoReplyMarkup:     f.NoReplyMarkup,
+		NoReplySalvage:    f.NoReplySalvage,
 		NoActionHistory:   f.NoActionHistory,
 	}, nil
 }
@@ -244,6 +247,11 @@ type Engine struct {
 	// the factory's switch with it. When it is off, run.started says so
 	// (reply_markup).
 	NoReplyMarkup bool
+	// NoReplySalvage records a run that dropped every reply stopped for
+	// repetition (PromptBackend.NoReplySalvage), for replaying one; the caller
+	// sets the factory's switch with it. When it is off, run.started says so
+	// (reply_salvage).
+	NoReplySalvage bool
 	// NoActionHistory runs agents as before action_history: a message action is
 	// not recorded (AgentRuntime.NoMessageRecords), for replaying a record made
 	// before it; the caller sets the factory's switch (PromptBackend

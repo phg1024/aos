@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"aos/internal/kernel"
 	"aos/internal/runtime"
 	"aos/internal/tools"
 )
@@ -106,5 +107,38 @@ func TestAMessageActionIsRecorded(t *testing.T) {
 		if got := runtime.WaitText(result.Session.Messages); got != "Hello." {
 			t.Fatalf("%s: WaitText %q", c.name, got)
 		}
+	}
+}
+
+// An action salvaged from before a loop runs like any other, with an event
+// and no notice.
+func TestASalvagedActionIsRecordedWithoutANotice(t *testing.T) {
+	k, store, process := newCancelFixture(t)
+	exit := runtime.GenerateResult{Action: runtime.GenerateAction{Type: "exit", ExitStatus: &kernel.ExitStatus{Code: 0, Reason: "done"}}, Salvaged: runtime.ReplyRepetition}
+	backend := &scriptedBackend{steps: []backendStep{{result: exit}}}
+	r := &runtime.AgentRuntime{Kernel: k, Artifacts: store, Tools: tools.NewRuntime(), Backend: backend}
+	result, err := r.Run(context.Background(), process.PID, []runtime.Message{{Role: "user", Content: "go"}})
+	if err != nil || result.ExitStatus.Code != 0 || result.ExitStatus.Reason != "done" {
+		t.Fatalf("result %+v, err %v", result.ExitStatus, err)
+	}
+	for _, message := range result.Session.Messages {
+		if strings.Contains(message.Content, runtime.UnusableReplyNotice(runtime.ReplyRepetition)) {
+			t.Fatalf("a salvaged action got a notice: %+v", result.Session.Messages)
+		}
+	}
+	events, _ := k.Events()
+	salvaged, unusable := 0, 0
+	for _, event := range events {
+		switch event.Type {
+		case "model.reply_salvaged":
+			if event.Data["reason"] == runtime.ReplyRepetition {
+				salvaged++
+			}
+		case "model.reply_unusable":
+			unusable++
+		}
+	}
+	if salvaged != 1 || unusable != 0 {
+		t.Fatalf("events: %d salvaged, %d unusable", salvaged, unusable)
 	}
 }
