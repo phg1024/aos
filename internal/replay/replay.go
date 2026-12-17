@@ -401,6 +401,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			NoDelegateAttach:  started.Data[agentflow.DelegateAttachField] == "",
 			NoReplyChecks:     started.Data[agentflow.ReplyChecksField] == "",
 			NoReplyMarkup:     started.Data[agentflow.ReplyMarkupField] == "",
+			NoActionHistory:   started.Data[agentflow.ActionHistoryField] == "",
 		},
 		Compaction:   settings.Compaction,
 		BackendRetry: settings.BackendRetry,
@@ -465,6 +466,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	report.LegacyReplyChecks = engine.NoReplyChecks
 	// Before reply_markup the fallback could take tool-call markup as a message.
 	engine.NoReplyMarkup = started.Data[agentflow.ReplyMarkupField] == ""
+	// Before action_history a message action was not recorded, and the prompt
+	// showed the agent's messages as prose.
+	engine.NoActionHistory = started.Data[agentflow.ActionHistoryField] == ""
 	engine.NoReplyCap = started.Data[agentflow.ReplyCapField] == ""
 	report.LegacyReplyCap = engine.NoReplyCap
 	// A spec run before the spec contract is checked with the rules it ran

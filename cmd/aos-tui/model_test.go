@@ -203,7 +203,7 @@ func TestSwitchingModelsMidSession(t *testing.T) {
 	if first.auth[0] != "Bearer secret-first" || second.auth[0] != "Bearer secret-second" {
 		t.Fatalf("each model gets its own key: %q, %q", first.auth[0], second.auth[0])
 	}
-	if last := root.session.Messages[len(root.session.Messages)-1]; last.Content != "answer from the second" {
+	if last := root.session.Messages[len(root.session.Messages)-1]; reply(last) != "answer from the second" {
 		t.Fatalf("the reply = %+v", last)
 	}
 

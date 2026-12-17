@@ -163,8 +163,10 @@ func conversation(session runtime.Session) []turn {
 		case text == "":
 		case message.Role == "user":
 			turns = append(turns, turn{user: true, text: text})
-		case message.Role == "assistant" && !runtime.IsActionRecord(text):
-			turns = append(turns, turn{text: text})
+		case message.Role == "assistant":
+			if said, ok := runtime.MessageText(runtime.Message{Role: "assistant", Content: text}); ok {
+				turns = append(turns, turn{text: said})
+			}
 		}
 	}
 	return turns

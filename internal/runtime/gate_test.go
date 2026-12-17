@@ -175,7 +175,7 @@ func TestMessageRecordedNoteOnlyInAutonomousRuns(t *testing.T) {
 		messages := result.Session.Messages
 		index := -1
 		for i, message := range messages {
-			if message.Content == "<html>result</html>" {
+			if text, _ := runtime.MessageText(message); text == "<html>result</html>" {
 				index = i
 			}
 		}
@@ -210,11 +210,14 @@ func TestActionRecordsAreRecognisable(t *testing.T) {
 		}
 		if runtime.IsActionRecord(message.Content) {
 			records = append(records, message.Content)
-		} else {
-			said = append(said, message.Content)
+		}
+		if text, ok := runtime.MessageText(message); ok {
+			said = append(said, text)
 		}
 	}
-	if len(records) != 2 || len(said) != 1 || said[0] != "the result" {
+	// The message is recorded too (action_history), and its record is its
+	// one entry.
+	if len(records) != 3 || len(said) != 1 || said[0] != "the result" {
 		t.Fatalf("records %v, messages %v", records, said)
 	}
 }

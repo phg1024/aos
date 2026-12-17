@@ -351,7 +351,7 @@ func TestAgentRuntimeSupportsMailboxWaitAndResume(t *testing.T) {
 	if !resumed.Yielded {
 		t.Fatalf("expected yielded result %#v", resumed)
 	}
-	if got := resumed.Session.Messages[len(resumed.Session.Messages)-1].Content; got != "hello back" {
+	if got, _ := runtime.MessageText(resumed.Session.Messages[len(resumed.Session.Messages)-1]); got != "hello back" {
 		t.Fatalf("unexpected assistant message %q", got)
 	}
 
@@ -830,7 +830,7 @@ func TestAgentRuntimeCanContinueAfterToolError(t *testing.T) {
 	if !result.Yielded {
 		t.Fatalf("expected yielded result %#v", result)
 	}
-	if got := result.Session.Messages[len(result.Session.Messages)-1].Content; got != "I could not read that file, but I can keep helping." {
+	if got, _ := runtime.MessageText(result.Session.Messages[len(result.Session.Messages)-1]); got != "I could not read that file, but I can keep helping." {
 		t.Fatalf("unexpected assistant message %q", got)
 	}
 	if len(result.Session.ToolArtifactIDs) != 1 {

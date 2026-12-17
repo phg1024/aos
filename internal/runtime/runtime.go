@@ -382,6 +382,11 @@ type AgentRuntime struct {
 	// compaction_outcomes). A frozen probe arm (Recall.NoPromptFraming) tags
 	// none either.
 	NoCompactionOutcomes bool
+	// NoMessageRecords records no message action in the history, only its text,
+	// as before action_history (run.started action_history), for replaying a
+	// record made before it. A frozen probe arm (Recall.NoPromptFraming)
+	// records none either.
+	NoMessageRecords bool
 	// NoPublishProvenance publishes a file without recording what produced it
 	// (ProducedByMetadata), for replaying a record made before provenance
 	// (run.started publish_provenance).
@@ -1364,8 +1369,15 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			misplaced = placeArtifacts(&result.Action)
 		}
 		// Record what the agent decided before acting, so later steps see their
-		// own notes and actions, not only tool results.
-		if record := actionRecord(result.Action); record != "" {
+		// own notes and actions, not only tool results. A message action is
+		// recorded too (action_history), with its notes, and the record is
+		// then the message's one entry: MessageText reads its text back.
+		record := actionRecord(result.Action)
+		messageRecorded := false
+		if record == "" && r.recordsMessages() && result.Action.Type == "message" && result.Action.Message != "" {
+			record, messageRecorded = ActionRecord(result.Action), true
+		}
+		if record != "" {
 			session.Messages = append(session.Messages, Message{Role: "assistant", Content: record})
 		}
 
@@ -1379,10 +1391,12 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			if options.OnAssistantMessage != nil {
 				options.OnAssistantMessage(result.Action.Message)
 			}
-			session.Messages = append(session.Messages, Message{
-				Role:    "assistant",
-				Content: result.Action.Message,
-			})
+			if !messageRecorded {
+				session.Messages = append(session.Messages, Message{
+					Role:    "assistant",
+					Content: result.Action.Message,
+				})
+			}
 			artifactRecord, err := r.saveCheckpoint(pid, synced(), latest(), "yield", &unacked)
 			if err != nil {
 				return RunResult{}, err
@@ -1969,6 +1983,12 @@ func actionRecord(action GenerateAction) string {
 	if !recordableAction(action) {
 		return ""
 	}
+	return ActionRecord(action)
+}
+
+// ActionRecord is action in the action JSON the agent writes, as the history
+// records it: {"action":{...}}, HTML left unescaped.
+func ActionRecord(action GenerateAction) string {
 	var buffer bytes.Buffer
 	encoder := json.NewEncoder(&buffer)
 	encoder.SetEscapeHTML(false)
@@ -1976,6 +1996,12 @@ func actionRecord(action GenerateAction) string {
 		return ""
 	}
 	return strings.TrimSpace(buffer.String())
+}
+
+// recordsMessages is whether a message action is recorded in the history
+// (action_history).
+func (r *AgentRuntime) recordsMessages() bool {
+	return !r.NoMessageRecords && !r.Recall.NoPromptFraming
 }
 
 // unusableReply reports whether err is an UnusableReply.
@@ -1988,10 +2014,28 @@ func unusableReply(err error) bool {
 const actionRecordPrefix = `{"action":`
 
 // IsActionRecord reports whether an assistant history entry is the record
-// of a non-message action (tool, delegate, exit, ...) rather than something
-// the agent said. A child's result is its last real message.
+// of an action (tool, delegate, exit, and since action_history a message)
+// rather than something the agent said. A child's result is its last real
+// message.
 func IsActionRecord(content string) bool {
 	return strings.HasPrefix(content, actionRecordPrefix)
+}
+
+// MessageText is what an assistant entry said to the user: its text, or the
+// message of a message action's record (action_history). Records of other
+// actions say nothing; a wait's text has an entry of its own.
+func MessageText(message Message) (string, bool) {
+	if message.Role != "assistant" {
+		return "", false
+	}
+	if !IsActionRecord(message.Content) {
+		return message.Content, true
+	}
+	var record GenerateResult
+	if json.Unmarshal([]byte(message.Content), &record) == nil && record.Action.Type == "message" && record.Action.Message != "" {
+		return record.Action.Message, true
+	}
+	return "", false
 }
 
 // WaitText is what a run that ended in a wait has to say: the message the
@@ -2002,8 +2046,8 @@ func WaitText(messages []Message) string {
 		if message.Role != "assistant" {
 			continue
 		}
-		if !IsActionRecord(message.Content) {
-			return message.Content
+		if text, ok := MessageText(message); ok {
+			return text
 		}
 		var record GenerateResult
 		if json.Unmarshal([]byte(message.Content), &record) == nil && record.Action.Type == "wait" {

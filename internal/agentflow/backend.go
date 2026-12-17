@@ -78,6 +78,10 @@ type PromptBackend struct {
 	// as a message, as before reply_markup, for replaying a record made before
 	// it.
 	NoReplyMarkup bool
+	// NoActionHistory shows the agent's turns as the history holds them, a
+	// message as prose, as before action_history, for replaying a record made
+	// before it. A frozen probe arm (Recall.NoPromptFraming) shows them so too.
+	NoActionHistory bool
 }
 
 var bareKeyPattern = regexp.MustCompile(`([,{]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:`)
@@ -115,7 +119,7 @@ func (b PromptBackend) PromptMessages(request runtime.GenerateRequest) []runtime
 		{Role: "system", Content: b.systemPrompt()},
 		{Role: "user", Content: b.taskHeader(request)},
 	}
-	for _, message := range request.History {
+	for _, message := range b.shownHistory(request.History) {
 		// Tool results go out as user turns: the OpenAI "tool" role needs a
 		// tool_call_id that AOS JSON actions do not have.
 		role := "user"
@@ -125,6 +129,51 @@ func (b PromptBackend) PromptMessages(request runtime.GenerateRequest) []runtime
 		messages = append(messages, runtime.Message{Role: role, Content: b.promptContent(message)})
 	}
 	return messages
+}
+
+// shownHistory is the history as the prompt shows it (action_history): every
+// turn of the agent's own in the action form it is asked to write, so it never
+// sees a past reply of its own that was prose and copies that.
+//   - An action record is shown as it is.
+//   - A message's or a wait's text right after the record that carries it is
+//     left out: the record holds it already.
+//   - Other text of the agent's, from a session recorded before message
+//     records, is shown as the message action it came from.
+//   - A turn of tool-call markup that an earlier fallback took as a message is
+//     left out: shown in any form, it would be copied.
+//
+// Each turn's form depends only on it and the one before, so a step's prompt
+// still only appends to the last one's.
+func (b PromptBackend) shownHistory(history []runtime.Message) []runtime.Message {
+	if b.NoActionHistory || b.Recall.NoPromptFraming {
+		return history
+	}
+	out := make([]runtime.Message, 0, len(history))
+	for i, message := range history {
+		if message.Role != "assistant" || runtime.IsActionRecord(message.Content) {
+			out = append(out, message)
+			continue
+		}
+		if i > 0 && carriesText(history[i-1], message.Content) {
+			continue
+		}
+		if toolCallMarkup(strings.TrimSpace(message.Content)) {
+			continue
+		}
+		message.Content = runtime.ActionRecord(runtime.GenerateAction{Type: "message", Message: message.Content})
+		out = append(out, message)
+	}
+	return out
+}
+
+// carriesText reports whether previous is the agent's action record whose
+// message is text.
+func carriesText(previous runtime.Message, text string) bool {
+	if previous.Role != "assistant" || !runtime.IsActionRecord(previous.Content) {
+		return false
+	}
+	var record runtime.GenerateResult
+	return json.Unmarshal([]byte(previous.Content), &record) == nil && record.Action.Message == text
 }
 
 // framed reports whether the prompt escapes and explains the framing.
@@ -587,13 +636,6 @@ const (
 // a repair.
 var errUnrepairable = errors.New("unable to repair malformed action JSON")
 
-// resolveReply is the tolerance ladder over one step's reply: the reply
-// itself, then a repair the step asks for, then fallbackMessage on either,
-// then notesAsMessage. It names the rung that gave the action. With checks
-// (reply_checks), every rung reads a reply without its <think> blocks, and
-// the first two refuse a reply that holds two different actions and an
-// incomplete flat-shape action, so those go to the repair call; the repair
-// call itself is sent the reply as the model wrote it.
 // replyRules are the rules a step reads its reply with.
 type replyRules struct {
 	// checks are the reply checks (reply_checks); markup refuses tool-call
@@ -605,6 +647,13 @@ func (b PromptBackend) rules() replyRules {
 	return replyRules{checks: !b.NoReplyChecks, markup: !b.NoReplyMarkup}
 }
 
+// resolveReply is the tolerance ladder over one step's reply: the reply
+// itself, then a repair the step asks for, then fallbackMessage on either,
+// then notesAsMessage. It names the rung that gave the action. With checks
+// (reply_checks), every rung reads a reply without its <think> blocks, and
+// the first two refuse a reply that holds two different actions and an
+// incomplete flat-shape action, so those go to the repair call; the repair
+// call itself is sent the reply as the model wrote it.
 func resolveReply(raw string, rules replyRules, repair func() (string, error)) (runtime.GenerateResult, string, error) {
 	checks := rules.checks
 	if parsed, ok := parseGenerateResult(raw, checks); ok {
@@ -908,7 +957,7 @@ type historyMessage struct {
 
 func (b PromptBackend) historyMessages(history []runtime.Message) []historyMessage {
 	out := make([]historyMessage, 0, len(history))
-	for _, message := range history {
+	for _, message := range b.shownHistory(history) {
 		out = append(out, historyMessage{Role: message.Role, Content: b.promptContent(message)})
 	}
 	return out

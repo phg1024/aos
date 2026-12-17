@@ -297,6 +297,9 @@ func TestReadMemoryByRange(t *testing.T) {
 	shown = shown[:strings.Index(shown, "… (message")]
 	continued := reads[3][strings.Index(reads[3], "messages:")+len("messages:"):]
 	remainder := continued[:strings.IndexAny(continued, "\n ")]
+	// The message is its action's record (action_history): the record's end
+	// follows the text.
+	remainder = strings.TrimSuffix(remainder, `"}}`)
 	if strings.Trim(remainder, "m") != "" || len(shown)+len(remainder) != 40000 {
 		t.Fatalf("the offset should continue the cut message where the range read stopped: %d shown + %d read on\n%.120s", len(shown), len(remainder), continued)
 	}

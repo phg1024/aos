@@ -129,7 +129,7 @@ func TestExitedRootContinuesInANewAgent(t *testing.T) {
 			t.Fatalf("the new agent should see %q; it saw %s", want, got)
 		}
 	}
-	if result.Session.Messages[len(result.Session.Messages)-1].Content != "port 3001" {
+	if reply(result.Session.Messages[len(result.Session.Messages)-1]) != "port 3001" {
 		t.Fatalf("the new agent should answer: %+v", result.Session.Messages)
 	}
 
@@ -308,7 +308,7 @@ func TestExitEndsTheTurnInTheSameAgent(t *testing.T) {
 	if note != "" || root.process.PID != first.PID || result.PID != first.PID {
 		t.Fatalf("the same agent should continue: note %q, pid %s", note, root.process.PID)
 	}
-	if last := result.Session.Messages[len(result.Session.Messages)-1]; last.Content != "port 3001" {
+	if last := result.Session.Messages[len(result.Session.Messages)-1]; reply(last) != "port 3001" {
 		t.Fatalf("answer: %+v", last)
 	}
 	text := captureFooter(t, func(footer *render.FooterBar) {
@@ -777,4 +777,10 @@ func TestANewRootHoldsWhatTheOldOneHeld(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// reply is what an agent's history entry said to the user (runtime.MessageText).
+func reply(message runtime.Message) string {
+	text, _ := runtime.MessageText(message)
+	return text
 }

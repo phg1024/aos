@@ -51,6 +51,8 @@ type StaticBackendFactory struct {
 	NoReplyChecks bool
 	// NoReplyMarkup is PromptBackend.NoReplyMarkup for every backend.
 	NoReplyMarkup bool
+	// NoActionHistory is PromptBackend.NoActionHistory for every backend.
+	NoActionHistory bool
 	// NoDelegateHandles is PromptBackend.NoDelegateHandles for every backend.
 	NoDelegateHandles bool
 	// NoDelegateAttach is PromptBackend.NoDelegateAttach for every backend.
@@ -77,6 +79,7 @@ func (f StaticBackendFactory) BackendFor(agent AgentSpec, workflow WorkflowSpec)
 		NoDelegateAttach:  f.NoDelegateAttach,
 		NoReplyChecks:     f.NoReplyChecks,
 		NoReplyMarkup:     f.NoReplyMarkup,
+		NoActionHistory:   f.NoActionHistory,
 	}, nil
 }
 
@@ -241,6 +244,12 @@ type Engine struct {
 	// the factory's switch with it. When it is off, run.started says so
 	// (reply_markup).
 	NoReplyMarkup bool
+	// NoActionHistory runs agents as before action_history: a message action is
+	// not recorded (AgentRuntime.NoMessageRecords), for replaying a record made
+	// before it; the caller sets the factory's switch (PromptBackend
+	// NoActionHistory) with it. When it is off, run.started says so
+	// (action_history).
+	NoActionHistory bool
 	// NoSpecContract checks a spec with the rules from before the spec contract
 	// (WorkflowSpec.ValidateWithoutContract), and skips the cycle's budget
 	// check, for replaying a record made before it. When it is off, run.started
@@ -847,6 +856,7 @@ func (e *Engine) drive(spec WorkflowSpec, req RunRequest, agent AgentSpec, proce
 		NoDelegateRuns:   e.NoDelegateRuns,
 
 		NoCompactionOutcomes: e.NoCompactionOutcomes,
+		NoMessageRecords:     e.NoActionHistory,
 
 		NoPublishProvenance: e.NoPublishProvenance,
 		PublishProvenanceV1: e.PublishProvenanceV1,
@@ -1518,8 +1528,8 @@ func maxSteps(agent AgentSpec) int {
 // the records of its own tool, delegate and exit actions.
 func finalAssistantMessage(messages []runtime.Message) string {
 	for idx := len(messages) - 1; idx >= 0; idx-- {
-		if messages[idx].Role == "assistant" && !runtime.IsActionRecord(messages[idx].Content) {
-			return messages[idx].Content
+		if text, ok := runtime.MessageText(messages[idx]); ok {
+			return text
 		}
 	}
 	return ""

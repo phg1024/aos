@@ -131,6 +131,12 @@ const (
 	// without it could take one.
 	ReplyMarkupField = "reply_markup"
 	ReplyMarkupV1    = "v1"
+	// ActionHistoryField is the run.started field that says the history recorded
+	// message actions, and the prompt showed the agent's own turns in the action
+	// form it writes (ActionHistoryV1). Records without it recorded a message's
+	// text only and showed it as prose.
+	ActionHistoryField = "action_history"
+	ActionHistoryV1    = "v1"
 	// ReplyCapField is the run.started field that says each call's reply was capped
 	// at the token budget left less the prompt, and a call with no room refused
 	// (ReplyCapV1). Records without it capped the reply at the budget left.
@@ -338,6 +344,9 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 	}
 	if !e.NoReplyMarkup {
 		data[ReplyMarkupField] = ReplyMarkupV1
+	}
+	if !e.NoActionHistory {
+		data[ActionHistoryField] = ActionHistoryV1
 	}
 	if !e.NoReplyCap {
 		data[ReplyCapField] = ReplyCapV1

@@ -886,8 +886,8 @@ func printResult(ui render.Palette, footer *render.FooterBar, result runtime.Run
 	}
 	if result.Yielded && len(result.Session.Messages) > 0 {
 		last := result.Session.Messages[len(result.Session.Messages)-1]
-		if last.Role == "assistant" {
-			footer.Println(ui.AgentReply("agent> ", last.Content))
+		if text, ok := runtime.MessageText(last); ok {
+			footer.Println(ui.AgentReply("agent> ", text))
 			return
 		}
 	}

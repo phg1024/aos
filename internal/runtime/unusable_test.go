@@ -72,3 +72,39 @@ func TestAUsableReplyResetsTheCount(t *testing.T) {
 		t.Fatalf("calls %d, exit %+v, err %v", backend.index, result.ExitStatus, err)
 	}
 }
+
+// A message action is recorded with its notes (action_history), then its text
+// for the transcript; a replay of a record from before, or a frozen probe arm,
+// records the text only.
+func TestAMessageActionIsRecorded(t *testing.T) {
+	say := runtime.GenerateResult{Action: runtime.GenerateAction{Type: "message", Notes: "answered", Message: "Hello."}}
+	for _, c := range []struct {
+		name string
+		set  func(*runtime.AgentRuntime)
+		want []string
+	}{
+		{"now", func(*runtime.AgentRuntime) {}, []string{`{"action":{"type":"message","notes":"answered","message":"Hello."}}`}},
+		{"before action_history", func(r *runtime.AgentRuntime) { r.NoMessageRecords = true }, []string{"Hello."}},
+		{"frozen arm", func(r *runtime.AgentRuntime) { r.Recall = runtime.RecallOff() }, []string{"Hello."}},
+	} {
+		k, store, process := newCancelFixture(t)
+		r := &runtime.AgentRuntime{Kernel: k, Artifacts: store, Tools: tools.NewRuntime(), Backend: &scriptedBackend{steps: []backendStep{{result: say}}}}
+		c.set(r)
+		result, err := r.RunWithOptions(context.Background(), process.PID, []runtime.Message{{Role: "user", Content: "hi"}}, runtime.RunOptions{StopOnAssistantMessage: true})
+		if err != nil || !result.Yielded {
+			t.Fatalf("%s: %+v %v", c.name, result, err)
+		}
+		var assistant []string
+		for _, message := range result.Session.Messages {
+			if message.Role == "assistant" {
+				assistant = append(assistant, message.Content)
+			}
+		}
+		if strings.Join(assistant, "\n") != strings.Join(c.want, "\n") {
+			t.Fatalf("%s: assistant entries %q, want %q", c.name, assistant, c.want)
+		}
+		if got := runtime.WaitText(result.Session.Messages); got != "Hello." {
+			t.Fatalf("%s: WaitText %q", c.name, got)
+		}
+	}
+}
