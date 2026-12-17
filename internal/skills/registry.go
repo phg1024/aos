@@ -2,6 +2,7 @@ package skills
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -9,6 +10,22 @@ import (
 )
 
 var ErrSkillNotFound = errors.New("skill not found")
+
+// NotFoundError is the error for a skill no root has: it names the skill and every root searched, and
+// errors.Is(err, ErrSkillNotFound) holds for it.
+type NotFoundError struct {
+	Name  string
+	Roots []string
+}
+
+func (e *NotFoundError) Error() string {
+	if len(e.Roots) == 0 {
+		return fmt.Sprintf("skill %q not found: no skill roots to search", e.Name)
+	}
+	return fmt.Sprintf("skill %q not found in: %s", e.Name, strings.Join(e.Roots, ", "))
+}
+
+func (e *NotFoundError) Is(target error) bool { return target == ErrSkillNotFound }
 
 type Document struct {
 	Name    string `json:"name"`
@@ -51,7 +68,7 @@ func (r Registry) LoadMany(refs []string) ([]Document, error) {
 func (r Registry) Load(ref string) (Document, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
-		return Document{}, ErrSkillNotFound
+		return Document{}, &NotFoundError{Name: ref, Roots: append([]string(nil), r.Roots...)}
 	}
 	if path, ok := resolvePathRef(ref); ok {
 		return loadDocument(path)
@@ -62,7 +79,7 @@ func (r Registry) Load(ref string) (Document, error) {
 			return loadDocument(path)
 		}
 	}
-	return Document{}, ErrSkillNotFound
+	return Document{}, &NotFoundError{Name: ref, Roots: append([]string(nil), r.Roots...)}
 }
 
 func resolvePathRef(ref string) (string, bool) {

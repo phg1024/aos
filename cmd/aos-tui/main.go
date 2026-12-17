@@ -819,11 +819,14 @@ func normalizeSkillRoots(roots []string, baseDir string) []string {
 	return out
 }
 
+// defaultSkillRoots are the workdir's skills/, a sibling aos checkout's skills/, then the skills/ of the
+// aos checkout this binary comes from (checkoutSkillRoots), so a workdir outside any checkout still has
+// aos's own skills. Earlier roots win for a skill that more than one has.
 func defaultSkillRoots(workdir string) []string {
-	return dedupeStrings([]string{
+	return dedupeStrings(append([]string{
 		filepath.Join(workdir, "skills"),
 		filepath.Join(filepath.Dir(workdir), "aos", "skills"),
-	})
+	}, checkoutSkillRoots()...))
 }
 
 func dedupeStrings(values []string) []string {
