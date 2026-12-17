@@ -188,6 +188,7 @@ type chatCompletionResponse struct {
 			ReasoningContent string `json:"reasoning_content"`
 			Reasoning        string `json:"reasoning"`
 		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *responseUsage `json:"usage,omitempty"`
 	// Timings is a llama.cpp server's compute timing for the reply.
@@ -272,6 +273,7 @@ type chatCompletionChunk struct {
 			Reasoning        string `json:"reasoning"`
 			Thinking         string `json:"thinking"`
 		} `json:"delta"`
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *responseUsage `json:"usage,omitempty"`
 	// Timings is a llama.cpp server's compute timing, on the last chunk.
@@ -323,6 +325,9 @@ func (b *VLLMBackend) complete(ctx context.Context, messages []chatMessage) (str
 type chatReply struct {
 	text, reasoning string
 	timing          replyTiming
+	// stop is the finish_reason, or runtime.ReplyRepetition where the
+	// driver stopped the stream itself.
+	stop string
 }
 
 func (b *VLLMBackend) request(messages []chatMessage) chatCompletionRequest {
@@ -412,6 +417,8 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 			var fullResponse, reasoningText strings.Builder
 			scanner := bufio.NewScanner(response.Body)
 			var streamUsage *responseUsage
+			var guard repeatGuard
+			stop := ""
 			for scanner.Scan() {
 				line := scanner.Text()
 				if strings.HasPrefix(line, "data: ") {
@@ -430,6 +437,9 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 						timing.compute = chunk.Timings
 					}
 					if len(chunk.Choices) > 0 {
+						if reason := chunk.Choices[0].FinishReason; reason != "" {
+							stop = reason
+						}
 						delta := chunk.Choices[0].Delta
 						for _, reasoning := range []string{delta.ReasoningContent, delta.Reasoning, delta.Thinking} {
 							if reasoning != "" {
@@ -442,6 +452,15 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 							timing.token()
 							b.emit(StreamEvent{Kind: StreamContent, Text: delta.Content})
 							fullResponse.WriteString(delta.Content)
+							if line, repeated := guard.feed(delta.Content); repeated {
+								// Closing the body ends the request, so the
+								// loop costs no more tokens; its usage never
+								// came, so none is recorded.
+								response.Body.Close()
+								b.emit(StreamEvent{Kind: StreamDone})
+								return chatReply{text: fullResponse.String(), reasoning: reasoningText.String(), timing: timing, stop: runtime.ReplyRepetition},
+									&runtime.UnusableReply{Reason: runtime.ReplyRepetition, Line: line}
+							}
 						}
 					}
 				}
@@ -457,7 +476,8 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 			b.recordUsage(streamUsage)
 			*usage = streamUsage
 			b.emit(StreamEvent{Kind: StreamDone})
-			return chatReply{text: fullResponse.String(), reasoning: reasoningText.String(), timing: timing}, nil
+			// A reply cut off at max_tokens is not repaired (runtime.UnusableReply).
+			return chatReply{text: fullResponse.String(), reasoning: reasoningText.String(), timing: timing, stop: stop}, unusableStop(stop)
 		}
 
 		var parsed chatCompletionResponse
@@ -481,7 +501,12 @@ func (b *VLLMBackend) send(ctx context.Context, payload chatCompletionRequest, u
 		*usage = parsed.Usage
 		message := parsed.Choices[0].Message
 		timing.compute = parsed.Timings
-		return chatReply{text: message.Content, reasoning: firstNonEmpty(message.ReasoningContent, message.Reasoning), timing: timing}, nil
+		reply := chatReply{text: message.Content, reasoning: firstNonEmpty(message.ReasoningContent, message.Reasoning), timing: timing, stop: parsed.Choices[0].FinishReason}
+		if line, repeated := repeatedLine(reply.text); repeated {
+			reply.stop = runtime.ReplyRepetition
+			return reply, &runtime.UnusableReply{Reason: runtime.ReplyRepetition, Line: line}
+		}
+		return reply, unusableStop(reply.stop)
 	}
 	if lastErr != nil {
 		return chatReply{}, lastErr

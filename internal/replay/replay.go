@@ -400,6 +400,7 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 			NoDelegateHandles: started.Data[agentflow.DelegateHandlesField] == "",
 			NoDelegateAttach:  started.Data[agentflow.DelegateAttachField] == "",
 			NoReplyChecks:     started.Data[agentflow.ReplyChecksField] == "",
+			NoReplyMarkup:     started.Data[agentflow.ReplyMarkupField] == "",
 		},
 		Compaction:   settings.Compaction,
 		BackendRetry: settings.BackendRetry,
@@ -462,6 +463,8 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	// was capped at the budget left, prompt included.
 	engine.NoReplyChecks = started.Data[agentflow.ReplyChecksField] == ""
 	report.LegacyReplyChecks = engine.NoReplyChecks
+	// Before reply_markup the fallback could take tool-call markup as a message.
+	engine.NoReplyMarkup = started.Data[agentflow.ReplyMarkupField] == ""
 	engine.NoReplyCap = started.Data[agentflow.ReplyCapField] == ""
 	report.LegacyReplyCap = engine.NoReplyCap
 	// A spec run before the spec contract is checked with the rules it ran

@@ -49,6 +49,8 @@ type StaticBackendFactory struct {
 	NoReadPaging bool
 	// NoReplyChecks is PromptBackend.NoReplyChecks for every backend.
 	NoReplyChecks bool
+	// NoReplyMarkup is PromptBackend.NoReplyMarkup for every backend.
+	NoReplyMarkup bool
 	// NoDelegateHandles is PromptBackend.NoDelegateHandles for every backend.
 	NoDelegateHandles bool
 	// NoDelegateAttach is PromptBackend.NoDelegateAttach for every backend.
@@ -74,6 +76,7 @@ func (f StaticBackendFactory) BackendFor(agent AgentSpec, workflow WorkflowSpec)
 		NoDelegateHandles: f.NoDelegateHandles,
 		NoDelegateAttach:  f.NoDelegateAttach,
 		NoReplyChecks:     f.NoReplyChecks,
+		NoReplyMarkup:     f.NoReplyMarkup,
 	}, nil
 }
 
@@ -233,6 +236,11 @@ type Engine struct {
 	// factory's switch with it. When it is off, run.started says so
 	// (reply_checks).
 	NoReplyChecks bool
+	// NoReplyMarkup records a run whose fallback could take tool-call markup as a
+	// message (PromptBackend.NoReplyMarkup), for replaying one; the caller sets
+	// the factory's switch with it. When it is off, run.started says so
+	// (reply_markup).
+	NoReplyMarkup bool
 	// NoSpecContract checks a spec with the rules from before the spec contract
 	// (WorkflowSpec.ValidateWithoutContract), and skips the cycle's budget
 	// check, for replaying a record made before it. When it is off, run.started

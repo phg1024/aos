@@ -125,6 +125,12 @@ const (
 	// action refused (ReplyChecksV1). Records without it read replies as before.
 	ReplyChecksField = "reply_checks"
 	ReplyChecksV1    = "v1"
+	// ReplyMarkupField is the run.started field that says a reply of tool-call
+	// markup (a model's own <invoke> syntax, or text that opens with a tag) was
+	// never taken as a message by the ladder's fallback (ReplyMarkupV1). Records
+	// without it could take one.
+	ReplyMarkupField = "reply_markup"
+	ReplyMarkupV1    = "v1"
 	// ReplyCapField is the run.started field that says each call's reply was capped
 	// at the token budget left less the prompt, and a call with no room refused
 	// (ReplyCapV1). Records without it capped the reply at the budget left.
@@ -329,6 +335,9 @@ func (e *Engine) runStartedData(spec WorkflowSpec, specID, specSHA string) map[s
 	}
 	if !e.NoReplyChecks {
 		data[ReplyChecksField] = ReplyChecksV1
+	}
+	if !e.NoReplyMarkup {
+		data[ReplyMarkupField] = ReplyMarkupV1
 	}
 	if !e.NoReplyCap {
 		data[ReplyCapField] = ReplyCapV1

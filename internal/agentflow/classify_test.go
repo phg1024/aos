@@ -57,6 +57,7 @@ func TestResolveRecordedReplyMatchesAStep(t *testing.T) {
 		{"fallbackMessage", "All done.", "Done.", reading{agentflow.ExtractedAsSent, "", agentflow.SourceFallbackMessage}, reading{}},
 		{"notesAsMessage", `{"action":{"type":"message","notes":"n","message":""}}`, `{"action":{"type":"message","notes":"n","message":""}}`, reading{agentflow.ExtractedAsSent, agentflow.ShapeGeneric, agentflow.SourceNotesAsMessage}, reading{}},
 		{"unrepairable", `{"action": {"type": "tool"`, `{"action": {"type": "tool"`, reading{agentflow.ExtractedAsSent, "", agentflow.SourceUnrepairable}, reading{}},
+		{"tool-call markup is no message", "\n<invoke_placeholder/>\n\n\n<invoke_placeholder/>", "<invoke name=\"list_dir\"></invoke>", reading{agentflow.ExtractedAsSent, "", agentflow.SourceUnrepairable}, reading{}},
 	}
 	for _, noChecks := range []bool{true, false} {
 		reader := agentflow.ReplyReader{NoReplyChecks: noChecks}
@@ -83,5 +84,37 @@ func TestResolveRecordedReplyMatchesAStep(t *testing.T) {
 	}
 	if agentflow.ReaderFor(map[string]string{}).NoReplyChecks != true || agentflow.ReaderFor(map[string]string{agentflow.ReplyChecksField: agentflow.ReplyChecksV1}).NoReplyChecks {
 		t.Fatal("ReaderFor should follow reply_checks")
+	}
+}
+
+// A reply of tool-call markup, or one that opens with a tag, is never shown to
+// the user as a message, with or without the reply checks; a record from before
+// reply_markup is read as it ran, the markup taken as a message.
+func TestToolCallMarkupIsNeverAFallbackMessage(t *testing.T) {
+	for _, raw := range []string{
+		"\n<invoke_placeholder/>\n\n\n<invoke_placeholder/>",
+		"<invoke name=\"tool\">\n<parameter name=\"command\">ls</parameter>",
+		"I will now call it: <invoke name=\"run\"></invoke>",
+		"<html><body>hi</body></html>",
+		"</invoke>",
+	} {
+		for _, noChecks := range []bool{false, true} {
+			if _, source, err := (agentflow.ReplyReader{NoReplyChecks: noChecks}).Resolve(raw, raw, true); err == nil || source != agentflow.SourceUnrepairable {
+				t.Fatalf("noChecks %t: %q resolved by %q", noChecks, raw, source)
+			}
+		}
+		legacy := agentflow.ReaderFor(map[string]string{agentflow.ReplyChecksField: agentflow.ReplyChecksV1})
+		if result, source, err := legacy.Resolve(raw, raw, true); err != nil || source != agentflow.SourceFallbackMessage || result.Action.Message == "" {
+			t.Fatalf("a record from before reply_markup: %q resolved by %q (%v)", raw, source, err)
+		}
+	}
+	for _, raw := range []string{"Use x < y here.", "a <b> tag in prose", "3 < 4"} {
+		if _, source, err := (agentflow.ReplyReader{}).Resolve(raw, raw, true); err != nil || source != agentflow.SourceFallbackMessage {
+			t.Fatalf("%q resolved by %q (%v)", raw, source, err)
+		}
+	}
+	current := agentflow.ReaderFor(map[string]string{agentflow.ReplyChecksField: agentflow.ReplyChecksV1, agentflow.ReplyMarkupField: agentflow.ReplyMarkupV1})
+	if current.NoReplyMarkup || current.NoReplyChecks {
+		t.Fatalf("ReaderFor should follow reply_markup: %+v", current)
 	}
 }

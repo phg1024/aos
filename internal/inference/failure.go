@@ -176,7 +176,10 @@ func failureOf(err error) callFailure {
 	var chat *ChatError
 	var anthropic *AnthropicError
 	var recorded *RecordedError
+	var unusable *runtime.UnusableReply
 	switch {
+	case errors.As(err, &unusable):
+		return callFailure{kind: unusableReplyType}
 	case errors.As(err, &recorded):
 		return callFailure{status: recorded.StatusCode, kind: recorded.Type, final: recorded.Final, retryAfter: recorded.Wait}
 	case errors.As(err, &chat):
@@ -191,6 +194,15 @@ func failureOf(err error) callFailure {
 		failure.final = !classified.Temporary()
 	}
 	return failure
+}
+
+// unusableReplyType is the ledger's error_type for a runtime.UnusableReply.
+const unusableReplyType = "unusable_reply"
+
+// repeatedLineOf is the line a recorded reply repeated, if it did.
+func repeatedLineOf(text string) string {
+	line, _ := repeatedLine(text)
+	return line
 }
 
 // RecordedError is a ledger outcome's error as a replay returns it: the
@@ -223,6 +235,14 @@ func (e *RecordedError) HTTPStatus() int { return e.StatusCode }
 // before drivers classified errors carries no status, type or decision:
 // its error is plain, and the step retries it, as it did.
 func RecordedCallError(outcome CallRecord) error {
+	if outcome.ErrorType == unusableReplyType {
+		// The run dropped the reply with a notice; the replay does the same.
+		reason := outcome.StopReason
+		if reason != runtime.ReplyRepetition {
+			reason = runtime.ReplyMaxTokens
+		}
+		return &runtime.UnusableReply{Reason: reason, Line: repeatedLineOf(outcome.Response)}
+	}
 	if outcome.ErrorStatus == 0 && outcome.ErrorType == "" && !outcome.ErrorFinal && outcome.RetryAfterSeconds == 0 {
 		return errors.New(outcome.Error)
 	}

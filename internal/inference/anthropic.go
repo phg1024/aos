@@ -348,7 +348,7 @@ func (b *AnthropicBackend) complete(ctx context.Context, messages []chatMessage)
 	// Released after the outcome line, and even if writing it panics.
 	func() {
 		defer b.slots.Release(pending.seq)
-		b.calls.outcome(pending, b.baseURL, model, reply.usage, time.Since(started), reply.timing.since(started), reply.text, reply.reasoning, err)
+		b.calls.outcome(pending, b.baseURL, model, reply.usage, time.Since(started), reply.timing.since(started), reply.text, reply.reasoning, reply.stop, err)
 	}()
 	if info.Meter != nil && reply.counted {
 		info.Meter.Add(reply.usage.prompt + reply.usage.completion)
@@ -370,6 +370,9 @@ type anthropicReply struct {
 	// counted is whether the server reported usage.
 	counted bool
 	timing  replyTiming
+	// stop is the stop_reason, or runtime.ReplyRepetition where the driver
+	// stopped the stream itself.
+	stop string
 }
 
 type anthropicUsage struct {
@@ -524,7 +527,11 @@ func (b *AnthropicBackend) send(ctx context.Context, payload anthropicRequest) (
 		}
 		reply.reasoning = strings.Join(reasoning, "\n")
 		stop, details = parsed.StopReason, parsed.StopDetails
+		if line, repeated := repeatedLine(reply.text); repeated {
+			stop, err = runtime.ReplyRepetition, &runtime.UnusableReply{Reason: runtime.ReplyRepetition, Line: line}
+		}
 	}
+	reply.stop = stop
 	reply.timing.headers(response.Header)
 	if err != nil {
 		// A stream cut short is not a completed request: as with the
@@ -538,7 +545,8 @@ func (b *AnthropicBackend) send(ctx context.Context, payload anthropicRequest) (
 	if stop == "refusal" {
 		return reply, refusal(details)
 	}
-	return reply, nil
+	// A reply cut off at max_tokens is not repaired (runtime.UnusableReply).
+	return reply, unusableStop(stop)
 }
 
 func refusal(details *stopDetails) error {
@@ -600,6 +608,7 @@ func (b *AnthropicBackend) readStream(body io.Reader) (anthropicReply, string, *
 	var usage anthropicUsage
 	var stop string
 	var details *stopDetails
+	var guard repeatGuard
 	finish := func(err error) (anthropicReply, string, *stopDetails, error) {
 		reply.text, reply.reasoning, reply.usage = text.String(), reasoning.String(), usage.counts()
 		return reply, stop, details, err
@@ -633,6 +642,13 @@ func (b *AnthropicBackend) readStream(body io.Reader) (anthropicReply, string, *
 				reply.timing.token()
 				b.emit(StreamEvent{Kind: StreamContent, Text: event.Delta.Text})
 				text.WriteString(event.Delta.Text)
+				if line, repeated := guard.feed(event.Delta.Text); repeated {
+					// Stop reading: the caller closes the body, which ends
+					// the request, so the loop costs no more tokens.
+					stop = runtime.ReplyRepetition
+					b.emit(StreamEvent{Kind: StreamDone})
+					return finish(&runtime.UnusableReply{Reason: runtime.ReplyRepetition, Line: line})
+				}
 			case "thinking_delta":
 				reply.timing.token()
 				b.emit(StreamEvent{Kind: StreamThinking, Text: event.Delta.Thinking})

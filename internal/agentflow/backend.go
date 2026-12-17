@@ -74,6 +74,10 @@ type PromptBackend struct {
 	// and a flat-shape action is taken even when incomplete. It is for
 	// replaying a record made before them.
 	NoReplyChecks bool
+	// NoReplyMarkup lets the ladder's fallback take a reply of tool-call markup
+	// as a message, as before reply_markup, for replaying a record made before
+	// it.
+	NoReplyMarkup bool
 }
 
 var bareKeyPattern = regexp.MustCompile(`([,{]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:`)
@@ -560,7 +564,7 @@ func (b PromptBackend) generateFromMessages(ctx context.Context, completer Messa
 	}
 	// Ask for a correction inside the same conversation, so the server can
 	// resume from the transcript it just read instead of starting over.
-	result, _, err := resolveReply(raw, !b.NoReplyChecks, func() (string, error) {
+	result, _, err := resolveReply(raw, b.rules(), func() (string, error) {
 		return completer.CompleteMessages(runtime.AsRepair(ctx), append(append([]runtime.Message(nil), messages...),
 			runtime.Message{Role: "assistant", Content: raw},
 			runtime.Message{Role: "user", Content: repairInstruction},
@@ -590,7 +594,19 @@ var errUnrepairable = errors.New("unable to repair malformed action JSON")
 // the first two refuse a reply that holds two different actions and an
 // incomplete flat-shape action, so those go to the repair call; the repair
 // call itself is sent the reply as the model wrote it.
-func resolveReply(raw string, checks bool, repair func() (string, error)) (runtime.GenerateResult, string, error) {
+// replyRules are the rules a step reads its reply with.
+type replyRules struct {
+	// checks are the reply checks (reply_checks); markup refuses tool-call
+	// markup as a fallback message (reply_markup).
+	checks, markup bool
+}
+
+func (b PromptBackend) rules() replyRules {
+	return replyRules{checks: !b.NoReplyChecks, markup: !b.NoReplyMarkup}
+}
+
+func resolveReply(raw string, rules replyRules, repair func() (string, error)) (runtime.GenerateResult, string, error) {
+	checks := rules.checks
 	if parsed, ok := parseGenerateResult(raw, checks); ok {
 		return parsed, SourceReply, nil
 	}
@@ -605,10 +621,10 @@ func resolveReply(raw string, checks bool, repair func() (string, error)) (runti
 	if checks {
 		shown, shownRepair = stripThink(raw), stripThink(repaired)
 	}
-	if message, ok := fallbackMessage(shown); ok {
+	if message, ok := fallbackMessage(shown, rules.markup); ok {
 		return message, SourceFallbackMessage, nil
 	}
-	if message, ok := fallbackMessage(shownRepair); ok {
+	if message, ok := fallbackMessage(shownRepair, rules.markup); ok {
 		return message, SourceFallbackRepair, nil
 	}
 	if message, ok := notesAsMessage(checks, repaired, raw); ok {
@@ -627,7 +643,7 @@ func (b PromptBackend) generateFromRaw(ctx context.Context, completer RawComplet
 	if err != nil {
 		return runtime.GenerateResult{}, err
 	}
-	result, _, err := resolveReply(raw, !b.NoReplyChecks, func() (string, error) {
+	result, _, err := resolveReply(raw, b.rules(), func() (string, error) {
 		return completer.CompleteText(runtime.AsRepair(ctx), repairSystemPrompt(), repairUserPrompt(systemPrompt, userPrompt, raw))
 	})
 	return result, err
@@ -1167,7 +1183,9 @@ func repairLooseJSONObject(input string) string {
 	return trimmed
 }
 
-func fallbackMessage(raw string) (runtime.GenerateResult, bool) {
+// fallbackMessage takes a reply that is words, not an action, as a message;
+// with markup, never one of tool-call markup (toolCallMarkup).
+func fallbackMessage(raw string, markup bool) (runtime.GenerateResult, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return runtime.GenerateResult{}, false
@@ -1181,12 +1199,36 @@ func fallbackMessage(raw string) (runtime.GenerateResult, bool) {
 	if strings.Contains(trimmed, `{"action"`) || strings.Contains(trimmed, `"tool_call"`) {
 		return runtime.GenerateResult{}, false
 	}
+	if markup && toolCallMarkup(trimmed) {
+		return runtime.GenerateResult{}, false
+	}
 	return runtime.GenerateResult{
 		Action: runtime.GenerateAction{
 			Type:    "message",
 			Message: trimmed,
 		},
 	}, true
+}
+
+// toolCallMarkupTags are the tags of a model's own tool-call syntax, which it
+// sometimes writes as text in place of an AOS action.
+var toolCallMarkupTags = []string{"<invoke", "</invoke>", "<parameter name=", "<function_calls", "</function_calls>", "<invoke_placeholder", "<tool_call>", "<tool_use"}
+
+// toolCallMarkup reports whether a reply is, or opens with, markup rather than
+// words for the user: it starts with a tag, or holds a model's tool-call tags.
+// fallbackMessage never shows such a reply to the user as a message, nor keeps
+// it as the agent's turn.
+func toolCallMarkup(text string) bool {
+	if len(text) > 1 && text[0] == '<' && (text[1] == '/' || text[1] == '!' || ('a' <= text[1] && text[1] <= 'z') || ('A' <= text[1] && text[1] <= 'Z')) {
+		return true
+	}
+	lower := strings.ToLower(text)
+	for _, tag := range toolCallMarkupTags {
+		if strings.Contains(lower, tag) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeGenericAction(data map[string]any) (runtime.GenerateResult, bool) {

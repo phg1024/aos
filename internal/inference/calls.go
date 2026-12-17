@@ -138,6 +138,13 @@ type CallRecord struct {
 	ErrorFinal        bool    `json:"error_final,omitempty"`
 	RetryAfterSeconds float64 `json:"retry_after_s,omitempty"`
 	Response          string  `json:"response,omitempty"`
+	// StopReason is why the reply ended, as the server said (stop_reason, or
+	// finish_reason: end_turn, max_tokens, stop, length, refusal, ...), or
+	// "repetition" where the driver stopped a stream that repeated one line
+	// (runtime.ReplyRepetition). A reply cut off at the output limit or
+	// stopped so is an unusable reply: its outcome also has the error, and
+	// error_type "unusable_reply". Outcomes from before have none.
+	StopReason string `json:"stop_reason,omitempty"`
 	// Reasoning is the model's thinking where the server returns it apart
 	// from the reply (Anthropic thinking blocks). It is never parsed.
 	Reasoning string `json:"reasoning,omitempty"`
@@ -286,7 +293,7 @@ func (b *VLLMBackend) recordOutcome(pending pendingCall, model string, usage *re
 			counts.reasoning = &reasoning
 		}
 	}
-	b.calls.outcome(pending, b.baseURL, model, counts, time.Since(started), reply.timing.since(started), reply.text, reply.reasoning, callErr)
+	b.calls.outcome(pending, b.baseURL, model, counts, time.Since(started), reply.timing.since(started), reply.text, reply.reasoning, reply.stop, callErr)
 }
 
 // serverTimingHeaders are the response headers that carry a server's own
@@ -405,7 +412,7 @@ func (recorder *callRecorder) start(ctx context.Context, backend string, payload
 }
 
 // outcome writes the outcome line of the call pending started.
-func (recorder *callRecorder) outcome(pending pendingCall, backend, model string, usage callUsage, latency time.Duration, timing callTiming, content, reasoning string, callErr error) {
+func (recorder *callRecorder) outcome(pending pendingCall, backend, model string, usage callUsage, latency time.Duration, timing callTiming, content, reasoning, stop string, callErr error) {
 	if recorder == nil || pending.seq == 0 {
 		return
 	}
@@ -431,6 +438,7 @@ func (recorder *callRecorder) outcome(pending pendingCall, backend, model string
 		FirstTokenMS:        timing.firstToken,
 		ServerTiming:        timing.server,
 		Response:            content,
+		StopReason:          stop,
 		Reasoning:           reasoning,
 		RequestSHA256:       pending.sha,
 	}

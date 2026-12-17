@@ -1052,6 +1052,9 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 	// Steps count across resumes and recoveries (Usage.Steps is saved), from
 	// the start of the current turn.
 	pool, poolEmpty := StepPoolFrom(ctx), false
+	// unusableInARow counts the steps in a row whose reply was unusable
+	// (UnusableReply).
+	unusableInARow := 0
 	for step := 0; session.Usage.Steps-session.StepBase < maxSteps; step++ {
 		if ctx.Err() != nil {
 			return stop()
@@ -1203,6 +1206,11 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			if errors.Is(err, ErrNoReplyTokens) {
 				return budgetExit(err.Error())
 			}
+			if unusableReply(err) {
+				// Not retried: the same prompt would loop or run out the
+				// same way. Handled after the call loop.
+				break
+			}
 			var retryAfter time.Duration
 			var failure ModelCallFailure
 			if err != nil {
@@ -1271,6 +1279,28 @@ func (r *AgentRuntime) runSteps(ctx context.Context, process kernel.Process, ses
 			}
 			reason = CallRetry
 		}
+		if unusableReply(err) {
+			// The reply ended before it held an action: cut off at the
+			// output limit, or stopped repeating one line. It is dropped,
+			// not repaired, and the agent is told why; the step is spent.
+			// A second in a row ends the run, retryable, so a model that
+			// keeps doing it does not spend the turn's steps at max_tokens
+			// each.
+			var unusable *UnusableReply
+			errors.As(err, &unusable)
+			unusableInARow++
+			if _, recordErr := r.Kernel.RecordEvent(pid, "model.reply_unusable", map[string]string{
+				"reason": unusable.Reason, "in_a_row": strconv.Itoa(unusableInARow),
+			}); recordErr != nil {
+				return RunResult{}, recordErr
+			}
+			if unusableInARow >= 2 {
+				return budgetExit(fmt.Sprintf("%v, twice in a row", err))
+			}
+			session.Messages = append(session.Messages, runtimeNote("notice", framing.RuntimeNotice, UnusableReplyNotice(unusable.Reason)))
+			continue
+		}
+		unusableInARow = 0
 		if err == nil {
 			session.MailboxUnshown = markShown(session.MailboxUnshown)
 			if prompt := meter.Prompt(); prompt > 0 && r.compactionPolicy().MaxPromptTokens > 0 {
@@ -1946,6 +1976,12 @@ func actionRecord(action GenerateAction) string {
 		return ""
 	}
 	return strings.TrimSpace(buffer.String())
+}
+
+// unusableReply reports whether err is an UnusableReply.
+func unusableReply(err error) bool {
+	var unusable *UnusableReply
+	return errors.As(err, &unusable)
 }
 
 // actionRecordPrefix starts every action record actionRecord writes.

@@ -40,11 +40,13 @@ type ReplyReading struct {
 // them: NoReplyChecks for a record without reply_checks (ReplyChecksField).
 type ReplyReader struct {
 	NoReplyChecks bool
+	// NoReplyMarkup is for a record without reply_markup (ReplyMarkupField).
+	NoReplyMarkup bool
 }
 
 // ReaderFor is the reader for a run whose run.started data is started.
 func ReaderFor(started map[string]string) ReplyReader {
-	return ReplyReader{NoReplyChecks: started[ReplyChecksField] == ""}
+	return ReplyReader{NoReplyChecks: started[ReplyChecksField] == "", NoReplyMarkup: started[ReplyMarkupField] == ""}
 }
 
 // ReadReply reads raw as one step's first parse does now.
@@ -86,7 +88,7 @@ func (r ReplyReader) Read(raw string) ReplyReading {
 // action (SourceReply ... SourceUnrepairable). hadRepair false means no
 // repair call was made or recorded.
 func (r ReplyReader) Resolve(raw, repaired string, hadRepair bool) (runtime.GenerateResult, string, error) {
-	return resolveReply(raw, !r.NoReplyChecks, func() (string, error) {
+	return resolveReply(raw, replyRules{checks: !r.NoReplyChecks, markup: !r.NoReplyMarkup}, func() (string, error) {
 		if !hadRepair {
 			return "", errNoRepairRecorded
 		}
