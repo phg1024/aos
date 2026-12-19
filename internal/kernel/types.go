@@ -71,6 +71,10 @@ type ExitStatus struct {
 	// Stopped, on an exit aos reap recorded, says which of the process's
 	// run commands its dead runner had left running and reap killed.
 	Stopped string `json:"stopped,omitempty"`
+	// DiedBy, on an exit aos reap recorded, is when, at the latest, the
+	// process's dead runner was still alive (RFC 3339), from the runner's
+	// last heartbeat: the time it ran after its last record ends there.
+	DiedBy string `json:"died_by,omitempty"`
 }
 
 // Exit origins.

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"aos/internal/artifact"
@@ -33,9 +34,27 @@ const OrphanReason = "orphaned: owning run is gone"
 // LockPath is the lock file of dir, beside it.
 func LockPath(dir string) string { return filepath.Clean(dir) + ".lock" }
 
+// HeartbeatInterval is how often a run's lock note records that the run
+// is alive (alive_at). A run killed outright records nothing of its end,
+// so its last heartbeat is the latest anchored time it was alive, and it
+// died within one interval after: aos reap records that bound on the
+// exits it closes (kernel.ExitStatus.DiedBy), and the run's time account
+// counts up to it, a call in flight at the kill included.
+var HeartbeatInterval = 5 * time.Second
+
+// aliveLayout is alive_at's format: fixed width, so each heartbeat
+// rewrites the note in place at the same length.
+const aliveLayout = "2006-01-02T15:04:05.000000000Z"
+
 // Lock takes dir's lock for a run, or fails with ErrInUse, and notes who
-// holds it in the lock file.
+// holds it in the lock file: its pid, when it started, and, every
+// HeartbeatInterval until the release, that it is still alive.
 func Lock(dir string) (func(), error) {
+	return lock(dir, true)
+}
+
+// lock takes dir's lock; heartbeat keeps alive_at current while it is held.
+func lock(dir string, heartbeat bool) (func(), error) {
 	held, err := filelock.TryAcquire(LockPath(dir))
 	if errors.Is(err, filelock.ErrLocked) {
 		return nil, fmt.Errorf("%w: %s", ErrInUse, dir)
@@ -43,11 +62,62 @@ func Lock(dir string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if file := held.File(); file.Truncate(0) == nil {
-		_, _ = file.WriteString(fmt.Sprintf("pid=%d\nstarted_at=%s\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339)))
-		_, _ = file.Seek(0, 0)
+	file := held.File()
+	started := time.Now().UTC()
+	note := func(now time.Time) string {
+		return fmt.Sprintf("pid=%d\nstarted_at=%s\nheartbeat=%s\nalive_at=%s\n", os.Getpid(), started.Format(time.RFC3339),
+			HeartbeatInterval, now.UTC().Format(aliveLayout))
 	}
-	return held.Release, nil
+	if file.Truncate(0) != nil {
+		return held.Release, nil
+	}
+	_, _ = file.WriteAt([]byte(note(started)), 0)
+	if !heartbeat || HeartbeatInterval <= 0 {
+		return held.Release, nil
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(HeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case now := <-ticker.C:
+				_, _ = file.WriteAt([]byte(note(now)), 0)
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(stop)
+			<-done
+			held.Release()
+		})
+	}, nil
+}
+
+// DiedBy is, from a dead run's lock note, the latest it can have been
+// alive: its last heartbeat plus its interval. False for a note with no
+// heartbeat (a run from before heartbeats, or a note cut short).
+func DiedBy(note []byte) (time.Time, bool) {
+	var alive time.Time
+	var interval time.Duration
+	for _, line := range strings.Split(string(note), "\n") {
+		name, value, _ := strings.Cut(strings.TrimSpace(line), "=")
+		switch name {
+		case "alive_at":
+			alive, _ = time.Parse(aliveLayout, value)
+		case "heartbeat":
+			interval, _ = time.ParseDuration(value)
+		}
+	}
+	if alive.IsZero() || interval <= 0 {
+		return time.Time{}, false
+	}
+	return alive.Add(interval), true
 }
 
 // InUse reports whether a run holds dir's lock now. It is false where locks
@@ -135,16 +205,18 @@ const StopWait = 10 * time.Second
 //
 // Then the processes: every one with no exit record gets a retryable
 // runtime-origin exit naming its latest checkpoint, so Recover can pick it
-// up; its exit's Stopped says which of its command groups were killed. Reap
-// is no runner: the lock file goes on naming the run that held dir last,
-// which aos recover records.
+// up; its exit's Stopped says which of its command groups were killed, and
+// its DiedBy when, at the latest, the dead run was still alive (DiedBy of
+// the lock note), so the time it ran after its last record still counts.
+// Reap is no runner: it keeps no heartbeat, and the lock file goes on
+// naming the run that held dir last, which aos recover records.
 func ReapAll(dir string) (Reaped, error) {
 	var out Reaped
 	if !filelock.Supported {
 		return out, ErrLockUnsupported
 	}
 	note, noteErr := os.ReadFile(LockPath(dir))
-	release, err := Lock(dir)
+	release, err := lock(dir, false)
 	if err != nil {
 		return out, err
 	}
@@ -186,13 +258,17 @@ func ReapAll(dir string) (Reaped, error) {
 			stoppedBy[rec.Owner] = append(stoppedBy[rec.Owner], DescribeStopped(stopped))
 		}
 	}
+	diedBy := ""
+	if at, ok := DiedBy(note); ok && noteErr == nil {
+		diedBy = at.Format(time.RFC3339Nano)
+	}
 	sort.Slice(processes, func(i, j int) bool { return processes[i].PID > processes[j].PID })
 	for _, process := range processes {
 		if process.State == kernel.StateExited {
 			continue
 		}
 		status := kernel.ExitStatus{Code: 1, Reason: OrphanReason, Retryable: true, Checkpoint: checkpoints[process.PID],
-			Stopped: strings.Join(stoppedBy[process.PID], "; ")}
+			Stopped: strings.Join(stoppedBy[process.PID], "; "), DiedBy: diedBy}
 		if _, err := k.Exit(process.PID, status); err != nil {
 			return out, fmt.Errorf("reap %s: %w", process.PID, err)
 		}

@@ -438,9 +438,13 @@ func runProcesses(processes []kernel.Process, roots []string) map[string]bool {
 // carry its predecessor's), as the run's step pool counts them. Tokens:
 // the entry agent's latest checkpoint, which counts its delegates' (the
 // model-call ledger may raise it: RaiseTokens). Seconds: the run's
-// account runs from run.started, and from each run.recovered, to the last
-// record before the reap that closed it; whatever ran after its last
-// record is not counted.
+// account runs from run.started, and from each run.recovered, to when its
+// runner died: the reap's died_by, the dead runner's last heartbeat plus
+// one interval (statedir.HeartbeatInterval), so a run command or a model
+// call in flight at the kill counts up to it, though neither writes a
+// record while it runs. It is never past the reap itself, nor before the
+// last record; a reap without died_by (a runner from before heartbeats)
+// counts to the last record, and what ran after it is lost.
 func runUsage(store *artifact.Store, events []kernel.Event, processes []kernel.Process, inRun map[string]bool, plan RecoveryPlan) (runtime.Usage, error) {
 	var used runtime.Usage
 	usage, err := ProcessUsage(store)
@@ -470,7 +474,14 @@ func runUsage(store *artifact.Store, events []kernel.Event, processes []kernel.P
 		case roots[event.ProcessID] && (event.Type == RunStartedEvent || event.Type == RunRecoveredEvent):
 			start, last, open = event.Timestamp, event.Timestamp, true
 		case open && reaped && roots[event.ProcessID]:
-			used.Seconds += last.Sub(start).Seconds()
+			end := last
+			if diedBy, err := time.Parse(time.RFC3339Nano, event.Data["died_by"]); err == nil && diedBy.After(end) {
+				end = diedBy
+				if end.After(event.Timestamp) {
+					end = event.Timestamp
+				}
+			}
+			used.Seconds += end.Sub(start).Seconds()
 			open = false
 		case open && !reaped:
 			last = event.Timestamp
