@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GPT-6 Luna Compared</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 40px auto; max-width: 1180px; padding: 0 16px; line-height: 1.5; color: #1f2937; }
+    code { background: #f3f4f6; padding: 2px 5px; border-radius: 4px; }
+    .hero { background: linear-gradient(135deg, #fff7ed, #eff6ff); padding: 24px; border-radius: 16px; }
+    .scroll { overflow-x: auto; }
+    table { border-collapse: collapse; width: 100%; margin: 8px 0 16px; font-size: 14px; }
+    th, td { border: 1px solid #e5e7eb; padding: 6px 10px; text-align: left; vertical-align: top; }
+    th { background: #f9fafb; }
+    .warn { color: #b45309; }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <h1>GPT-6 Luna on One Workflow</h1>
+    <p>The same workflow (<code>live-reviewed-merge</code>), the same inputs and the same flags, through one model profiles. Each trial ran once on a fresh state directory with a 250,000-token budget and a strict 15-minute time budget, and passed only on review_partner's verdict. Every figure here is read from the trials' call ledgers and results; cached and cache-write tokens are what the servers reported. Dollars are the Anthropic calls' cost at $2 input, $10 output, $0.20 cache reads and $2.50 cache writes per million tokens. The Luna arm's calls went to OpenAI's model through OpenRouter's Responses endpoint, not to OpenAI directly; its dollars are what OpenRouter charged, as each response's usage.cost reported it.</p>
+  </div>
+
+  <h2>Outcomes</h2>
+  <div class="scroll"><table>
+    <tr><th>Arm</th><th>Inputs</th><th>Trials</th><th>Verdicts</th><th>Pass rate</th><th>All trials passed (pass^k)</th><th>HTML intact</th><th>Dollars</th></tr>
+    <tr><td>luna</td><td>contradictory</td><td>3</td><td>pass 3</td><td>100%</td><td>yes</td><td>3 of 3</td><td>$0.0119</td></tr>
+    <tr><td>luna</td><td>good</td><td>3</td><td>fail 1, missing 1, pass 1</td><td>33%</td><td>no</td><td>2 of 3</td><td>$0.0115</td></tr>
+  </table></div>
+
+  <h2>Calls and tokens</h2>
+  <div class="scroll"><table>
+    <tr><th>Arm</th><th>Inputs</th><th>Calls (repairs)</th><th>Steps per agent</th><th>Prompt tokens</th><th>Completion</th><th>Cache read</th><th>Cache write</th><th>Latency p50 / p90</th><th>Errors, retries</th><th>Fallbacks</th></tr>
+    <tr><td>luna</td><td>contradictory</td><td>59 (2)</td><td>delivery_lead 15, file_writer 9, merger 15, review_partner 18</td><td>202324</td><td>12981</td><td>172720 (85.4%)</td><td>29427 (14.5%)</td><td>1.9 s / 3.4 s</td><td>0, 0</td><td>0</td></tr>
+    <tr><td>luna</td><td>good</td><td>45 (6)</td><td>delivery_lead 11, file_writer 6, merger 10, review_partner 12</td><td>151366</td><td>13408</td><td>122640 (81.0%)</td><td>28591 (18.9%)</td><td>18.9 s / 18.9 s</td><td>0, 0</td><td>0</td></tr>
+  </table></div>
+
+  <h2>How the replies were read</h2>
+  <p>Each step's reply read the way the step read it (<code>agentflow.ReadReply</code> and <code>ResolveRecordedReply</code>), so the rungs are the D3 probe's: how the object was found (as sent, the trailing object after prose, or the loose repair), the shape that read it (nested, generic, flat, legacy), or a later rung (a repair, fallbackMessage, notesAsMessage, unrepairable). A misread is an action a person reading the reply would not have taken from it: a later object taken over the first, an action from inside a <code>&lt;think&gt;</code> block, or an incomplete action from the flat stage.</p>
+  <div class="scroll"><table>
+    <tr><th>Arm</th><th>Inputs</th><th>Rungs</th><th>Misreads</th><th>Delegate artifacts</th><th>Reasoning recorded (chars)</th><th>Completion tokens not in the reply (est.)</th></tr>
+    <tr><td>luna</td><td>contradictory</td><td>as sent / nested 49, loose repair / nested 1, repair 2, trailing object / generic 5</td><td>1</td><td>none 9</td><td>12754</td><td>3751</td></tr>
+    <tr><td>luna</td><td>good</td><td>as sent / nested 32, repair 6, trailing object / generic 1</td><td>4</td><td>none 6</td><td>14942</td><td>5095</td></tr>
+  </table></div>
+  <p>Reasoning recorded is the thinking a server returned apart from the reply and the ledger kept: the Anthropic driver records it, and so does the chat-completions driver since the D1 fix (its <code>reasoning_content</code>). In runs from before that fix the chat-completions driver, not streaming, read only the reply, so a reasoning model's thinking there was dropped; the last column estimates the completion tokens not in the reply, at four characters a token.</p>
+
+  <h2>The HTML's way to the file</h2>
+  <p>merger returns the HTML in a message action, delivery_lead hands it to file_writer in a goal, and file_writer writes it. Intact means file_writer wrote exactly the bytes merger sent and the file holds exactly what was written.</p>
+  <div class="scroll"><table>
+    <tr><th>Trial</th><th>Verdict</th><th>merger sent HTML</th><th>In file_writer's goal</th><th>Written = sent</th><th>File = written</th><th>Difference</th></tr>
+    <tr><td>luna/contradictory/trial-1</td><td>pass</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td></td></tr>
+    <tr><td>luna/contradictory/trial-2</td><td>pass</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td></td></tr>
+    <tr><td>luna/contradictory/trial-3</td><td>pass</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td></td></tr>
+    <tr><td>luna/good/trial-1</td><td>pass</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td></td></tr>
+    <tr><td>luna/good/trial-2</td><td>fail</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td></td></tr>
+    <tr><td>luna/good/trial-3</td><td>missing</td><td>no</td><td>no</td><td>no</td><td>no</td><td></td></tr>
+  </table></div>
+
+  <h2>Trials</h2>
+  <div class="scroll"><table>
+    <tr><th>Trial</th><th>Profile</th><th>Model</th><th>Started (UTC)</th><th>Exit</th><th>Verdict</th><th>Calls</th><th>Dollars</th><th>Misread calls</th></tr>
+    <tr><td>luna/contradictory/trial-1</td><td>luna-openrouter</td><td>openai/gpt-6-luna</td><td>2026-12-20T18:40:03Z</td><td>0</td><td>pass</td><td>19</td><td>$0.0034</td><td></td></tr>
+    <tr><td>luna/contradictory/trial-2</td><td>luna-openrouter</td><td>openai/gpt-6-luna</td><td>2026-12-20T18:40:40Z</td><td>0</td><td>pass</td><td>19</td><td>$0.0033</td><td></td></tr>
+    <tr><td>luna/contradictory/trial-3</td><td>luna-openrouter</td><td>openai/gpt-6-luna</td><td>2026-12-20T18:41:18Z</td><td>0</td><td>pass</td><td>21</td><td>$0.0052</td><td>merger: a later action object was taken over the first one in the reply</td></tr>
+    <tr><td>luna/good/trial-1</td><td>luna-openrouter</td><td>openai/gpt-6-luna</td><td>2026-12-20T18:37:59Z</td><td>0</td><td>pass</td><td>22</td><td>$0.0055</td><td>merger: a later action object was taken over the first one in the reply</td></tr>
+    <tr><td>luna/good/trial-2</td><td>luna-openrouter</td><td>openai/gpt-6-luna</td><td>2026-12-20T18:38:54Z</td><td>1</td><td>fail</td><td>21</td><td>$0.0044</td><td>merger: a later action object was taken over the first one in the reply; review_partner: a later action object was taken over the first one in the reply</td></tr>
+    <tr><td>luna/good/trial-3</td><td>luna-openrouter</td><td>openai/gpt-6-luna</td><td>2026-12-20T18:39:43Z</td><td>1</td><td>missing</td><td>2</td><td>$0.0016</td><td>delivery_lead: a later action object was taken over the first one in the reply</td></tr>
+  </table></div>
+</body>
+</html>
