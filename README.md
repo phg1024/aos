@@ -2,7 +2,7 @@
 
 **Website:** [phg1024.github.io/book/aos](https://phg1024.github.io/book/aos/), shared with the book *The Agent Runtime*, which builds and studies AOS chapter by chapter.
 
-AOS is an open-source research runtime for AI agents, written in Go. It keeps what an agent cannot afford to lose outside the model, in records the runtime owns: where its state lives, what it may touch, what it may spend, what survives a crash, and who decides whether its result counts. Models plug in below the kernel as replaceable drivers, local or hosted. The design borrows from operating systems: processes, least-privilege grants, budgets, supervision, message passing, and verification outside the worker.
+AOS is a source-available research runtime for AI agents, written in Go. It keeps what an agent cannot afford to lose outside the model, in records the runtime owns: where its state lives, what it may touch, what it may spend, what survives a crash, and who decides whether its result counts. Models plug in below the kernel as replaceable drivers, local or hosted. The design borrows from operating systems: processes, least-privilege grants, budgets, supervision, message passing, and verification outside the worker.
 
 The codebase is intentionally exploratory, but the core runtime is implemented and covered by Go tests. The current repo includes a file-backed kernel, IPC bus, artifact store, lease manager, capability model, tool runtime, workflow engine, configurable local LLM integration, and an interactive terminal UI.
 
@@ -319,3 +319,7 @@ These calls cost money; run them only on purpose.
 - [Phase 7 Report](./reports/phase-7.html)
 - [Phase 8 Report](./reports/phase-8.html)
 - [Final Completion Report](./reports/final-completion.html)
+
+## License
+
+MIT + NO CLAUDE (MITNC-1.0, SPDX `LicenseRef-MITNC-1.0`): MIT terms for everyone except Anthropic, PBC and its systems. It is source-available, not OSI open source. See [LICENSE](./LICENSE). AOS was meant to be MIT licensed; MITNC-1.0 was chosen instead after Anthropic announced, on 18 December 2026, that its next Opus model would block work on LLM pretraining.
