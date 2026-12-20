@@ -2,7 +2,6 @@ package kernel
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -252,27 +251,7 @@ func (k *Kernel) Exit(pid string, status ExitStatus) (Process, error) {
 			return err
 		}
 		now := k.now().UTC()
-		data := map[string]string{
-			"code":      strconv.Itoa(status.Code),
-			"reason":    status.Reason,
-			"retryable": strconv.FormatBool(status.Retryable),
-		}
-		if status.Origin != "" {
-			data["origin"] = status.Origin
-		}
-		if status.Checkpoint != "" {
-			data["checkpoint"] = status.Checkpoint
-		}
-		if status.Class != "" {
-			data["class"] = status.Class
-		}
-		if status.Stopped != "" {
-			data["stopped"] = status.Stopped
-		}
-		if status.DiedBy != "" {
-			data["died_by"] = status.DiedBy
-		}
-		event := t.appendEvent(pid, "process.exited", data, now)
+		event := t.appendEvent(pid, "process.exited", exitEventData(status), now)
 		process.State = StateExited
 		process.ExitStatus = &status
 		process.UpdatedAt = now

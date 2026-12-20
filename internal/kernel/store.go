@@ -232,12 +232,12 @@ func applyEvent(record Process, known bool, event Event) (Process, bool, error) 
 		if !known {
 			return record, false, nil
 		}
-		code, err := strconv.Atoi(event.Data["code"])
+		status, err := exitStatusOf(event.Data)
 		if err != nil {
 			return record, false, err
 		}
 		record.State = StateExited
-		record.ExitStatus = &ExitStatus{Code: code, Reason: event.Data["reason"], Retryable: event.Data["retryable"] == "true", Origin: event.Data["origin"], Checkpoint: event.Data["checkpoint"], Stopped: event.Data["stopped"]}
+		record.ExitStatus = &status
 	case "process.superseded":
 		if !known {
 			return record, false, nil
@@ -254,6 +254,34 @@ func applyEvent(record Process, known bool, event Event) (Process, bool, error) 
 	record.LastEventID = event.ID
 	record.UpdatedAt = event.Timestamp
 	return record, true, nil
+}
+
+// exitEventData is a process.exited event's data: every field of status,
+// the empty ones left out. exitStatusOf reads it back; the two are kept
+// together so that a replayed exit is the exit that was written.
+func exitEventData(status ExitStatus) map[string]string {
+	data := map[string]string{
+		"code":      strconv.Itoa(status.Code),
+		"reason":    status.Reason,
+		"retryable": strconv.FormatBool(status.Retryable),
+	}
+	for key, value := range map[string]string{"origin": status.Origin, "class": status.Class, "checkpoint": status.Checkpoint,
+		"stopped": status.Stopped, "died_by": status.DiedBy} {
+		if value != "" {
+			data[key] = value
+		}
+	}
+	return data
+}
+
+// exitStatusOf is the exit a process.exited event's data records.
+func exitStatusOf(data map[string]string) (ExitStatus, error) {
+	code, err := strconv.Atoi(data["code"])
+	if err != nil {
+		return ExitStatus{}, err
+	}
+	return ExitStatus{Code: code, Reason: data["reason"], Retryable: data["retryable"] == "true", Origin: data["origin"],
+		Class: data["class"], Checkpoint: data["checkpoint"], Stopped: data["stopped"], DiedBy: data["died_by"]}, nil
 }
 
 // spawn adds a new process from spec; its event carries the whole record

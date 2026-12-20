@@ -233,3 +233,43 @@ func TestSupersededIsReplayed(t *testing.T) {
 		t.Fatalf("a replayed supersession must refuse another: %v", err)
 	}
 }
+
+// Every field of an exit survives a crash between the log and table
+// writes: the healed record is the one Exit wrote. A refused exit keeps its
+// class, so a restart policy still leaves it alone, and a reaped one keeps
+// died_by, which aos recover counts the killed call's time to.
+func TestAHealedExitKeepsEveryField(t *testing.T) {
+	root := t.TempDir()
+	k, err := New(root)
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	status := ExitStatus{Code: 1, Reason: "model call refused: 400 invalid model", Retryable: true, Origin: ExitOriginRuntime,
+		Class: ExitClassRefused, Checkpoint: "art-000007", Stopped: "cmd-1", DiedBy: "2026-12-20T18:40:03Z"}
+	written, err := k.Spawn(ProcessSpec{Role: "worker"})
+	if err != nil {
+		t.Fatalf("spawn: %v", err)
+	}
+	if _, err := k.Exit(written.PID, status); err != nil {
+		t.Fatalf("exit: %v", err)
+	}
+	events, _ := k.Events()
+	data := events[len(events)-1].Data
+
+	healed, err := k.Spawn(ProcessSpec{Role: "worker"})
+	if err != nil {
+		t.Fatalf("spawn: %v", err)
+	}
+	crashAfterEvent(t, root, healed.PID, "process.exited", data)
+	reopened, err := New(root)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	got, err := reopened.Await(healed.PID)
+	if err != nil || got != status {
+		t.Fatalf("healed exit %+v, want %+v (%v)", got, status, err)
+	}
+	if table := tableOnDisk(t, root)[healed.PID]; table.ExitStatus == nil || *table.ExitStatus != status {
+		t.Fatalf("healed table record %+v", table.ExitStatus)
+	}
+}
