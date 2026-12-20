@@ -29,7 +29,7 @@ func keyFile(t *testing.T, contents string, mode os.FileMode) string {
 // clearKeys empties every variable a key or key file is read from.
 func clearKeys(t *testing.T) {
 	for _, name := range []string{"AOS_LLM_BACKEND", "AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", inference.AnthropicKeyEnv,
-		inference.LLMKeyFileEnv, inference.AnthropicKeyFileEnv} {
+		inference.LLMKeyFileEnv, inference.AnthropicKeyFileEnv, inference.OpenAIKeyEnv, inference.OpenAIKeyFileEnv} {
 		t.Setenv(name, "")
 	}
 }
@@ -97,6 +97,20 @@ func TestApplyKeyFile(t *testing.T) {
 			t.Fatalf("%v %v", config.Kind, err)
 		}
 	})
+	t.Run("openai", func(t *testing.T) {
+		clearKeys(t)
+		t.Setenv("AOS_LLM_BACKEND", "openai")
+		t.Setenv(inference.OpenAIKeyFileEnv, path)
+		// Neither a local server's key nor Anthropic's is the OpenAI key's
+		// other source.
+		t.Setenv("AOS_LLM_API_KEY", "local")
+		t.Setenv(inference.AnthropicKeyEnv, "anthropic")
+		t.Setenv(inference.LLMKeyFileEnv, filepath.Join(t.TempDir(), "unused.key"))
+		config, err := inference.LoadBackendConfigWithKeyFile(time.Minute, "")
+		if err != nil || config.APIKey != dummyKey || config.Kind != inference.BackendOpenAI || config.KeySource != "file "+path {
+			t.Fatalf("%v %v", config.Kind, err)
+		}
+	})
 	t.Run("none", func(t *testing.T) {
 		clearKeys(t)
 		t.Setenv("AOS_LLM_API_KEY", "from-env")
@@ -115,6 +129,8 @@ func TestApplyKeyFile(t *testing.T) {
 		"variable and value": {map[string]string{inference.LLMKeyFileEnv: path, "AOS_VLLM_API_KEY": "v"}, "", inference.LLMKeyFileEnv + " names a key file and AOS_VLLM_API_KEY holds a key"},
 		"anthropic file and value": {map[string]string{"AOS_LLM_BACKEND": "anthropic", inference.AnthropicKeyFileEnv: path, inference.AnthropicKeyEnv: "v"}, "",
 			inference.AnthropicKeyFileEnv + " names a key file and " + inference.AnthropicKeyEnv + " holds a key"},
+		"openai file and value": {map[string]string{"AOS_LLM_BACKEND": "openai", inference.OpenAIKeyFileEnv: path, inference.OpenAIKeyEnv: "v"}, "",
+			inference.OpenAIKeyFileEnv + " names a key file and " + inference.OpenAIKeyEnv + " holds a key"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			clearKeys(t)

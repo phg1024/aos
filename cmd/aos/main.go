@@ -175,7 +175,7 @@ func run(args []string) {
 	fs.IntVar(&tokenBudget, "token-budget", 0, "model tokens (prompt+completion, cached included) the whole --workflow run may use; enforced")
 	fs.DurationVar(&gpuBudget, "gpu-budget", 0, "seconds on the cards the whole --workflow run's run commands may hold (e.g. 1h), charged at each command's exec time; a run is cut to what is left, and runs without the card once none is")
 	fs.BoolVar(&requireWindow, "require-context-window", getenvBool(inference.RequireContextWindowEnv, false), "refuse to start a --workflow run when no context window is known (AOS_LLM_CONTEXT_WINDOW unset and the server reports none)")
-	fs.StringVar(&apiKeyFile, "api-key-file", "", "read the model API key from this file (mode 600 or stricter; one line, whitespace trimmed) instead of "+inference.LLMKeyFileEnv+" or, for the anthropic backend, "+inference.AnthropicKeyFileEnv)
+	fs.StringVar(&apiKeyFile, "api-key-file", "", "read the model API key from this file (mode 600 or stricter; one line, whitespace trimmed) instead of "+inference.LLMKeyFileEnv+" or, for the anthropic and openai backends, "+inference.AnthropicKeyFileEnv+" and "+inference.OpenAIKeyFileEnv)
 	_ = fs.Parse(args)
 
 	goal := ""

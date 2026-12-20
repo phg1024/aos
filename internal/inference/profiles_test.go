@@ -19,7 +19,7 @@ func writeProfiles(t *testing.T, body string) string {
 
 func TestLoadProfilesNormalizesAndChecks(t *testing.T) {
 	path := writeProfiles(t, `{"profiles": [
-		{"name": "remote", "backend": "openai", "base_url": "http://gpu.example:8080/v1/", "model": "m1", "api_key_env": "REMOTE_KEY",
+		{"name": "remote", "backend": "compatible", "base_url": "http://gpu.example:8080/v1/", "model": "m1", "api_key_env": "REMOTE_KEY",
 		 "context_window": 131072, "compact_ratio": 0.7, "timeout_seconds": 90, "sampling": {"temperature": 0.6, "thinking_budget": 2048}},
 		{"name": "local", "base_url": "http://127.0.0.1:8080", "model": "m2"}
 	]}`)
@@ -45,12 +45,15 @@ func TestLoadProfilesNormalizesAndChecks(t *testing.T) {
 		t.Fatalf("a missing file has no profiles: %v %v", profiles, err)
 	}
 	for name, body := range map[string]string{
-		"a literal key":    `{"profiles": [{"name": "x", "base_url": "http://h", "model": "m", "api_key": "sk-secret"}]}`,
-		"a repeated name":  `{"profiles": [{"name": "x", "base_url": "http://h", "model": "m"}, {"name": "x", "base_url": "http://h", "model": "m"}]}`,
-		"no model":         `{"profiles": [{"name": "x", "base_url": "http://h"}]}`,
-		"no name":          `{"profiles": [{"base_url": "http://h", "model": "m"}]}`,
-		"an unknown field": `{"profiles": [{"name": "x", "base_url": "http://h", "model": "m", "thinking": 1}]}`,
-		"a bad ratio":      `{"profiles": [{"name": "x", "base_url": "http://h", "model": "m", "compact_ratio": 2}]}`,
+		"a literal key":              `{"profiles": [{"name": "x", "base_url": "http://h", "model": "m", "api_key": "sk-secret"}]}`,
+		"a repeated name":            `{"profiles": [{"name": "x", "base_url": "http://h", "model": "m"}, {"name": "x", "base_url": "http://h", "model": "m"}]}`,
+		"no model":                   `{"profiles": [{"name": "x", "base_url": "http://h"}]}`,
+		"no name":                    `{"profiles": [{"base_url": "http://h", "model": "m"}]}`,
+		"an unknown field":           `{"profiles": [{"name": "x", "base_url": "http://h", "model": "m", "thinking": 1}]}`,
+		"a bad ratio":                `{"profiles": [{"name": "x", "base_url": "http://h", "model": "m", "compact_ratio": 2}]}`,
+		"native tools off anthropic": `{"profiles": [{"name": "x", "backend": "openai", "model": "m", "native_tools": true}]}`,
+		"effort off openai":          `{"profiles": [{"name": "x", "base_url": "http://h", "model": "m", "sampling": {"reasoning_effort": "low"}}]}`,
+		"an unknown effort":          `{"profiles": [{"name": "x", "backend": "openai", "model": "m", "sampling": {"reasoning_effort": "huge"}}]}`,
 	} {
 		_, err := LoadProfiles(writeProfiles(t, body))
 		if err == nil {

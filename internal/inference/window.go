@@ -56,7 +56,7 @@ func ResolveContextWindow(ctx context.Context, config BackendConfig, client *htt
 	if config.ContextWindow > 0 {
 		return config, WindowConfigured
 	}
-	if config.Kind == BackendAnthropic || config.BaseURL == "" {
+	if config.Kind == BackendAnthropic || config.Kind == BackendOpenAI || config.BaseURL == "" {
 		return config, WindowUnknown
 	}
 	if client == nil {

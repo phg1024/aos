@@ -170,8 +170,8 @@ func resolveGPUs(root string, uuids []string) ([]string, error) {
 // environment once it has read them.
 func isModelKey(name string) bool {
 	switch name {
-	case "AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", "ANTHROPIC_API_KEY",
-		"AOS_LLM_API_KEY_FILE", "ANTHROPIC_API_KEY_FILE":
+	case "AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+		"AOS_LLM_API_KEY_FILE", "ANTHROPIC_API_KEY_FILE", "OPENAI_API_KEY_FILE":
 		return true
 	}
 	return strings.HasPrefix(name, "AOS_KEY_")

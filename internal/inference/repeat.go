@@ -9,7 +9,7 @@ func repeatedLine(text string) (string, bool) { return runtime.RepeatedLine(text
 // the output limit is unusable (runtime.UnusableReply); nil otherwise.
 func unusableStop(stop string) error {
 	switch stop {
-	case "max_tokens", "length":
+	case "max_tokens", "length", "max_output_tokens":
 		return &runtime.UnusableReply{Reason: runtime.ReplyMaxTokens}
 	}
 	return nil

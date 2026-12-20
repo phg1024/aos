@@ -66,7 +66,7 @@ func runTUI() []string {
 	flag.Var(&skillDirs, "skill-dir", "directory containing Claude-Code-style skills (repeatable)")
 	flag.Var(&skillRefs, "skill", "skill name or skill path to load (repeatable)")
 	flag.StringVar(&modelsPath, "models", getenv(inference.ProfilesFileEnv, inference.DefaultProfilesFile()), "model profiles file for /model")
-	flag.StringVar(&apiKeyFile, "api-key-file", "", "read the environment profile's model API key from this file (mode 600 or stricter; one line, whitespace trimmed) instead of "+inference.LLMKeyFileEnv+" or, for the anthropic backend, "+inference.AnthropicKeyFileEnv)
+	flag.StringVar(&apiKeyFile, "api-key-file", "", "read the environment profile's model API key from this file (mode 600 or stricter; one line, whitespace trimmed) instead of "+inference.LLMKeyFileEnv+" or, for the anthropic and openai backends, "+inference.AnthropicKeyFileEnv+" and "+inference.OpenAIKeyFileEnv)
 	flag.Parse()
 
 	// The environment's backend, read before anything is started so a

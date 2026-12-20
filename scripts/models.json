@@ -50,6 +50,15 @@
       "timeout_seconds": 600
     },
     {
+      "name": "gpt",
+      "description": "GPT-6.1 Terra on the OpenAI API (paid; the key comes from OPENAI_API_KEY); the window is set to 272K, where long-context pricing starts",
+      "backend": "openai",
+      "model": "gpt-6.1-terra",
+      "api_key_env": "OPENAI_API_KEY",
+      "context_window": 272000,
+      "timeout_seconds": 600
+    },
+    {
       "name": "vllm",
       "description": "vLLM on vllm-host",
       "backend": "vllm",

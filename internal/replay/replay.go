@@ -367,6 +367,10 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		backend = inference.NewAnthropicBackend(inference.AnthropicConfig{BaseURL: first.Backend, Model: first.Params.Model,
 			Timeout: time.Hour, MaxTokens: configuredMaxTokens(started, settings, first), Stream: first.Params.Stream, Replayer: player,
 			NativeTools: nativeTools(rec.calls), ExplicitBreakpoints: explicitBreakpoints(rec.calls)})
+	} else if first != nil && first.Params.API == inference.APIOpenAIResponses {
+		backend = inference.NewOpenAIBackend(inference.OpenAIConfig{BaseURL: first.Backend, Model: first.Params.Model,
+			Timeout: time.Hour, MaxTokens: configuredMaxTokens(started, settings, first), Stream: first.Params.Stream, Replayer: player,
+			ReasoningEffort: runEffort(rec.calls)})
 	} else {
 		config := inference.VLLMConfig{Model: settings.Record["model"], Timeout: time.Hour, Replayer: player}
 		if first != nil {
@@ -570,6 +574,18 @@ func nativeTools(calls []inference.CallRecord) bool {
 		}
 	}
 	return false
+}
+
+// runEffort is an OpenAI run's run-wide reasoning effort: what a call of an
+// agent with no reasoning setting of its own sent ("" for none). Each
+// agent's own setting is mapped again from its call info.
+func runEffort(calls []inference.CallRecord) string {
+	for _, call := range calls {
+		if call.Phase == inference.PhaseStart && call.ReasoningSetting == "" && call.Params.Reasoning != nil {
+			return call.Params.Reasoning.Effort
+		}
+	}
+	return ""
 }
 
 // explicitBreakpoints is whether a run's calls put cache breakpoints on

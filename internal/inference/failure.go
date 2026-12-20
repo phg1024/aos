@@ -175,6 +175,7 @@ func failureOf(err error) callFailure {
 	var failure callFailure
 	var chat *ChatError
 	var anthropic *AnthropicError
+	var openai *OpenAIError
 	var recorded *RecordedError
 	var unusable *runtime.UnusableReply
 	switch {
@@ -186,6 +187,10 @@ func failureOf(err error) callFailure {
 		failure = callFailure{status: chat.StatusCode, kind: chat.Type, retryAfter: chat.RetryAfter}
 	case errors.As(err, &anthropic):
 		failure = callFailure{status: anthropic.StatusCode, kind: anthropic.Type, retryAfter: anthropic.Wait}
+	case errors.As(err, &openai):
+		// The code is the more specific (rate_limit_exceeded against
+		// insufficient_quota, both 429s).
+		failure = callFailure{status: openai.StatusCode, kind: firstNonEmpty(openai.Code, openai.Type), retryAfter: openai.Wait}
 	case errors.Is(err, ErrModelRefused):
 		failure.kind = "refusal"
 	}

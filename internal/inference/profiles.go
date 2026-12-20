@@ -37,6 +37,9 @@ type ProfileSampling struct {
 	TopP           float64 `json:"top_p,omitempty"`
 	MaxTokens      int     `json:"max_tokens,omitempty"`
 	ThinkingBudget int     `json:"thinking_budget,omitempty"`
+	// ReasoningEffort is the openai backend's reasoning.effort (none,
+	// minimal, low, medium, high, xhigh, max); other backends refuse it.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 // ProfilesFileEnv names the profiles file when no flag does.
@@ -58,8 +61,8 @@ func DefaultProfilesFile() string {
 
 // LoadProfiles reads a profiles file: {"profiles": [...]}. A missing file
 // has no profiles. A profile must have a unique name, a base URL and a
-// model, and may not carry a key; an anthropic profile without a base URL
-// gets the Anthropic API's.
+// model, and may not carry a key; an anthropic or openai profile without a
+// base URL gets its API's.
 func LoadProfiles(path string) ([]Profile, error) {
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -96,8 +99,14 @@ func LoadProfiles(path string) ([]Profile, error) {
 			return nil, fmt.Errorf("%s: profile %q is defined twice", path, profile.Name)
 		case profile.Model == "":
 			return nil, fmt.Errorf("%s: profile %q needs a model", path, profile.Name)
-		case profile.BaseURL == "" && normalizeBackendKind(string(profile.Backend)) != BackendAnthropic:
+		case profile.BaseURL == "" && !hostedKind(normalizeBackendKind(string(profile.Backend))):
 			return nil, fmt.Errorf("%s: profile %q needs base_url and model", path, profile.Name)
+		case profile.NativeTools && normalizeBackendKind(string(profile.Backend)) != BackendAnthropic:
+			return nil, fmt.Errorf("%s: profile %q: native_tools is for the anthropic backend only", path, profile.Name)
+		case profile.Sampling.ReasoningEffort != "" && normalizeBackendKind(string(profile.Backend)) != BackendOpenAI:
+			return nil, fmt.Errorf("%s: profile %q: reasoning_effort is for the openai backend only", path, profile.Name)
+		case profile.Sampling.ReasoningEffort != "" && !ValidOpenAIEffort(profile.Sampling.ReasoningEffort):
+			return nil, fmt.Errorf("%s: profile %q: reasoning_effort %q is none of %s", path, profile.Name, profile.Sampling.ReasoningEffort, strings.Join(openAIEfforts, ", "))
 		case profile.CompactRatio < 0 || profile.CompactRatio > 1:
 			return nil, fmt.Errorf("%s: profile %q: compact_ratio must be within 0 and 1", path, profile.Name)
 		}
@@ -122,10 +131,11 @@ func EnvProfile(name string, config BackendConfig) Profile {
 		CompactRatio:   config.CompactRatio,
 		TimeoutSeconds: int(config.Timeout / time.Second),
 		Sampling: ProfileSampling{
-			Temperature:    config.Sampling.Temperature,
-			TopP:           config.Sampling.TopP,
-			MaxTokens:      config.Sampling.MaxTokens,
-			ThinkingBudget: config.Sampling.ThinkingBudget,
+			Temperature:     config.Sampling.Temperature,
+			TopP:            config.Sampling.TopP,
+			MaxTokens:       config.Sampling.MaxTokens,
+			ThinkingBudget:  config.Sampling.ThinkingBudget,
+			ReasoningEffort: config.ReasoningEffort,
 		},
 		NativeTools: config.NativeTools,
 	}
@@ -157,14 +167,23 @@ func (p Profile) Config(apiKey string, defaultTimeout time.Duration) BackendConf
 			MaxTokens:      p.Sampling.MaxTokens,
 			ThinkingBudget: p.Sampling.ThinkingBudget,
 		},
-		NativeTools: p.NativeTools,
+		NativeTools:     p.NativeTools,
+		ReasoningEffort: p.Sampling.ReasoningEffort,
 	}
+}
+
+// hostedKind is a backend with a default base URL: a provider's API.
+func hostedKind(kind BackendKind) bool {
+	return kind == BackendAnthropic || kind == BackendOpenAI
 }
 
 // envKeyName is the variable LoadBackendConfig reads kind's key from.
 func envKeyName(kind BackendKind) string {
-	if kind == BackendAnthropic {
+	switch kind {
+	case BackendAnthropic:
 		return AnthropicKeyEnv
+	case BackendOpenAI:
+		return OpenAIKeyEnv
 	}
 	return "AOS_LLM_API_KEY"
 }

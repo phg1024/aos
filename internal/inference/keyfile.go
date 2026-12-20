@@ -18,6 +18,9 @@ const (
 	// AnthropicKeyFileEnv names the anthropic kind's key file, in place of
 	// ANTHROPIC_API_KEY's value.
 	AnthropicKeyFileEnv = "ANTHROPIC_API_KEY_FILE"
+	// OpenAIKeyFileEnv names the openai kind's key file, in place of
+	// OPENAI_API_KEY's value.
+	OpenAIKeyFileEnv = "OPENAI_API_KEY_FILE"
 )
 
 // ErrKeyFile is a key file that cannot be used, or key sources that
@@ -62,8 +65,11 @@ func cause(err error) error {
 
 // keyFileEnv is the key-file variable for kind.
 func keyFileEnv(kind BackendKind) string {
-	if kind == BackendAnthropic {
+	switch kind {
+	case BackendAnthropic:
 		return AnthropicKeyFileEnv
+	case BackendOpenAI:
+		return OpenAIKeyFileEnv
 	}
 	return LLMKeyFileEnv
 }
@@ -71,8 +77,11 @@ func keyFileEnv(kind BackendKind) string {
 // keyValueEnvs are the variables kind reads a key value from
 // (LoadBackendConfig).
 func keyValueEnvs(kind BackendKind) []string {
-	if kind == BackendAnthropic {
+	switch kind {
+	case BackendAnthropic:
 		return []string{AnthropicKeyEnv}
+	case BackendOpenAI:
+		return []string{OpenAIKeyEnv}
 	}
 	return []string{"AOS_LLM_API_KEY", "AOS_VLLM_API_KEY"}
 }
@@ -86,7 +95,7 @@ func LoadBackendConfigWithKeyFile(defaultTimeout time.Duration, keyFile string) 
 
 // ApplyKeyFile sets config's key from a key file: flagPath (a command's
 // --api-key-file, "" when not given), else the kind's key-file variable
-// (LLMKeyFileEnv or AnthropicKeyFileEnv). With neither, config is returned
+// (LLMKeyFileEnv, AnthropicKeyFileEnv or OpenAIKeyFileEnv). With neither, config is returned
 // as it is. It refuses, rather than pick one, when both the flag and the
 // variable name a file, or when a file is named and a key value is set too.
 // KeySource on the result says where the key came from, by path only.

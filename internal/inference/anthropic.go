@@ -317,6 +317,11 @@ func anthropicRequestOf(params RequestParams, messages []chatMessage) anthropicR
 // with a user turn or that ends with an assistant one, which the API would
 // reject.
 func wireMessages(messages []chatMessage) ([]chatMessage, error) {
+	return wireTurns("anthropic", messages)
+}
+
+// wireTurns is wireMessages for the API name names in its errors.
+func wireTurns(name string, messages []chatMessage) ([]chatMessage, error) {
 	var system []string
 	i := 0
 	for ; i < len(messages) && messages[i].Role == "system"; i++ {
@@ -343,16 +348,16 @@ func wireMessages(messages []chatMessage) ([]chatMessage, error) {
 			continue
 		}
 		if turns == 0 && role != "user" {
-			return nil, errors.New("anthropic: a transcript must start with a user turn")
+			return nil, errors.New(name + ": a transcript must start with a user turn")
 		}
 		wire = append(wire, chatMessage{Role: role, Content: message.Content})
 		turns++
 	}
 	switch {
 	case turns == 0:
-		return nil, errors.New("anthropic: a transcript needs a user turn")
+		return nil, errors.New(name + ": a transcript needs a user turn")
 	case wire[len(wire)-1].Role == "assistant":
-		return nil, errors.New("anthropic: a transcript may not end with an assistant turn (a prefill, which the API refuses)")
+		return nil, errors.New(name + ": a transcript may not end with an assistant turn (a prefill, which the API refuses)")
 	}
 	return wire, nil
 }

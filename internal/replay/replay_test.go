@@ -53,13 +53,13 @@ func exit(reason string) step {
 
 func scriptServer(t *testing.T, script []step) *httptest.Server {
 	t.Helper()
-	return scriptServerIn(t, script, false, false)
+	return scriptServerIn(t, script, "", false)
 }
 
 // scriptServerIn answers in the Anthropic Messages format when anthropic is
 // set, with a thinking block before each reply, and in chat completions
 // otherwise. With native, an Anthropic reply's action is a tool call.
-func scriptServerIn(t *testing.T, script []step, anthropic, native bool) *httptest.Server {
+func scriptServerIn(t *testing.T, script []step, api string, native bool) *httptest.Server {
 	t.Helper()
 	var mu sync.Mutex
 	n := 0
@@ -92,7 +92,19 @@ func scriptServerIn(t *testing.T, script []step, anthropic, native bool) *httpte
 		if tokens == 0 {
 			tokens = 100
 		}
-		if anthropic {
+		if api == "openai" {
+			json.NewEncoder(w).Encode(map[string]any{
+				"object": "response", "model": "scripted", "status": "completed",
+				"output": []map[string]any{
+					{"type": "reasoning", "summary": []map[string]any{{"type": "summary_text", "text": "planning the step"}}, "encrypted_content": "opaque"},
+					{"type": "message", "role": "assistant", "content": []map[string]any{{"type": "output_text", "text": text}}},
+				},
+				"usage": map[string]any{"input_tokens": tokens, "input_tokens_details": map[string]any{"cached_tokens": 60},
+					"output_tokens": 7, "output_tokens_details": map[string]any{"reasoning_tokens": 3}},
+			})
+			return
+		}
+		if api == "anthropic" {
 			reply := map[string]any{"type": "text", "text": text}
 			stop := "end_turn"
 			if native && current.raw == "" {
@@ -193,8 +205,9 @@ type options struct {
 	// delegator gives the agent an agent it may delegate to, and never does.
 	delegator bool
 	// anthropic records through the Anthropic Messages driver, with native
-	// tools when nativeTools is set.
-	anthropic, nativeTools bool
+	// tools when nativeTools is set; openai through the OpenAI Responses
+	// driver.
+	anthropic, nativeTools, openai bool
 	// reasoning is the solver's reasoning setting, as JSON, if any.
 	reasoning string
 }
@@ -266,12 +279,22 @@ func recordRunIn(t *testing.T, root string, ctx context.Context, script func(str
 	toolRuntime := tools.NewRuntime()
 	toolRuntime.Protected = []string{stateDir}
 	toolRuntime.ScratchRoot = filepath.Join(root, "scratch")
-	server := scriptServerIn(t, script(workspace), opts.anthropic, opts.nativeTools)
+	api := ""
+	switch {
+	case opts.anthropic:
+		api = "anthropic"
+	case opts.openai:
+		api = "openai"
+	}
+	server := scriptServerIn(t, script(workspace), api, opts.nativeTools)
 	var backend inference.Backend = inference.NewVLLMBackend(inference.VLLMConfig{BaseURL: server.URL, Model: "scripted", Timeout: time.Minute,
 		Sampling: inference.Sampling{Temperature: 0.6, MaxTokens: 512}})
 	if opts.anthropic {
 		backend = inference.NewAnthropicBackend(inference.AnthropicConfig{BaseURL: server.URL, Model: "scripted", Timeout: time.Minute, MaxTokens: 512, NativeTools: opts.nativeTools,
 			ExplicitBreakpoints: opts.nativeTools})
+	}
+	if opts.openai {
+		backend = inference.NewOpenAIBackend(inference.OpenAIConfig{BaseURL: server.URL, Model: "scripted", Timeout: time.Minute, MaxTokens: 512, ReasoningEffort: "medium"})
 	}
 	callLog, _ := runlog.Open(runlog.Path(stateDir, runlog.CallsFile))
 	backend.SetCallLog(callLog)
@@ -442,6 +465,43 @@ func TestReplayOfANativeToolsRecord(t *testing.T) {
 	report := replayed(t, stateDir, false)
 	if !report.Identical() || report.Matched != starts || report.Tools != 6 {
 		t.Fatalf("report %+v, divergence %+v", report, report.Divergence)
+	}
+}
+
+// A run through the OpenAI Responses driver replays byte for byte: its
+// calls are recorded in that format with their reasoning effort, summaries
+// and reasoning tokens, and the replay rebuilds each body. The solver's
+// reasoning off is sent as effort none; the run-wide effort comes back from
+// the ledger.
+func TestReplayOfAnOpenAIRecord(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	for _, reasoning := range []string{"", `{"mode":"off"}`} {
+		stateDir := recordAt(t, filepath.Join(root, strconv.Itoa(len(reasoning))), context.Background(), func(ws string) []step { return roundTripScript(ws) },
+			options{budget: capability.Budget{Seconds: 600}, compaction: runtime.CompactionPolicy{MaxMessages: 12, KeepMessages: 4, Handoff: true},
+				openai: true, reasoning: reasoning})
+		want := "medium"
+		if reasoning != "" {
+			want = "none"
+		}
+		starts, reasoned := 0, 0
+		for _, record := range calls(t, stateDir) {
+			switch {
+			case record.Phase == inference.PhaseStart:
+				starts++
+				if record.Params.API != inference.APIOpenAIResponses || record.Params.Reasoning == nil || record.Params.Reasoning.Effort != want {
+					t.Fatalf("%s: call %d recorded as %+v", reasoning, record.Seq, record.Params)
+				}
+			case record.Reasoning == "planning the step" && record.ReasoningTokens != nil && *record.ReasoningTokens == 3 && record.CachedTokens == 60:
+				reasoned++
+			}
+		}
+		if starts < 8 || reasoned == 0 {
+			t.Fatalf("%s: %d starts, %d with reasoning", reasoning, starts, reasoned)
+		}
+		report := replayed(t, stateDir, false)
+		if !report.Identical() || report.Matched != starts {
+			t.Fatalf("%s: report %+v, divergence %+v", reasoning, report, report.Divergence)
+		}
 	}
 }
 

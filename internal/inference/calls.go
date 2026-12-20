@@ -21,7 +21,8 @@ type ChatMessage = chatMessage
 // a field the request did not carry is not recorded.
 type RequestParams struct {
 	// API is the wire format: empty for chat completions, APIAnthropicMessages
-	// for the Anthropic Messages API. A record's body is rebuilt in it.
+	// for the Anthropic Messages API, APIOpenAIResponses for the OpenAI
+	// Responses API. A record's body is rebuilt in it.
 	API   string `json:"api,omitempty"`
 	Model string `json:"model"`
 	// Temperature is set on every chat-completions call, which always
@@ -47,6 +48,12 @@ type RequestParams struct {
 	// ExplicitBreakpoints is whether the call put cache breakpoints on its
 	// system prompt and its first turn (AnthropicConfig.ExplicitBreakpoints).
 	ExplicitBreakpoints bool `json:"explicit_breakpoints,omitempty"`
+	// Reasoning, Store and PromptCacheKey are the OpenAI Responses
+	// request's own fields, recorded as sent (MaxTokens is its
+	// max_output_tokens).
+	Reasoning      *OpenAIReasoningParam `json:"reasoning,omitempty"`
+	Store          *bool                 `json:"store,omitempty"`
+	PromptCacheKey string                `json:"prompt_cache_key,omitempty"`
 }
 
 // The two lines of a call in the ledger.
@@ -224,8 +231,11 @@ func (p RequestParams) TemperatureSent() float64 {
 // its full message list (its base chain's messages plus its own), in the
 // wire format params.API names.
 func RebuildRequestBody(params RequestParams, messages []ChatMessage) ([]byte, error) {
-	if params.API == APIAnthropicMessages {
+	switch params.API {
+	case APIAnthropicMessages:
 		return json.Marshal(anthropicRequestOf(params, messages))
+	case APIOpenAIResponses:
+		return json.Marshal(openAIRequestOf(params, messages))
 	}
 	return json.Marshal(chatCompletionRequest{
 		Model:                 params.Model,

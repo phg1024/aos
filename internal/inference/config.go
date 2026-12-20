@@ -19,6 +19,9 @@ const (
 	BackendOpenAICompatible BackendKind = "openai-compatible"
 	// BackendAnthropic speaks the Anthropic Messages API (AnthropicBackend).
 	BackendAnthropic BackendKind = "anthropic"
+	// BackendOpenAI speaks the OpenAI Responses API (OpenAIBackend). A
+	// chat-completions server is BackendOpenAICompatible.
+	BackendOpenAI BackendKind = "openai"
 )
 
 // AnthropicKeyEnv is where the anthropic kind reads its key when the
@@ -54,6 +57,10 @@ type BackendConfig struct {
 	// NativeTools offers an agent's actions as native tools (native_tools;
 	// AOS_LLM_NATIVE_TOOLS=1), for the Anthropic backend; off by default.
 	NativeTools bool
+	// ReasoningEffort is the openai backend's run-wide reasoning.effort
+	// (AOS_LLM_REASONING_EFFORT, a profile's reasoning_effort); "" sends
+	// none. Other kinds ignore it.
+	ReasoningEffort string
 	// KeySource is where APIKey was read from when it was a key file
 	// ("file <path>", ApplyKeyFile); empty for an environment value. It
 	// never holds the key.
@@ -88,22 +95,27 @@ func LoadBackendConfig(defaultTimeout time.Duration) BackendConfig {
 		os.Getenv("AOS_VLLM_API_KEY"),
 		defaultAPIKey(kind),
 	)
-	if kind == BackendAnthropic {
+	switch kind {
+	case BackendAnthropic:
 		// Only its own variable: an AOS_LLM_API_KEY meant for a local
 		// server never goes to the Anthropic API.
 		apiKey = strings.TrimSpace(os.Getenv(AnthropicKeyEnv))
+	case BackendOpenAI:
+		// Likewise for the OpenAI API.
+		apiKey = strings.TrimSpace(os.Getenv(OpenAIKeyEnv))
 	}
 
 	return BackendConfig{
-		Kind:          kind,
-		BaseURL:       baseURL,
-		Model:         model,
-		APIKey:        apiKey,
-		Timeout:       parseTimeoutEnv(defaultTimeout),
-		ContextWindow: parseContextWindowEnv(),
-		CompactRatio:  parseCompactRatioEnv(),
-		Slots:         parsePositiveIntEnv(SlotsEnv),
-		NativeTools:   kind == BackendAnthropic && os.Getenv(NativeToolsEnv) == "1",
+		Kind:            kind,
+		BaseURL:         baseURL,
+		Model:           model,
+		APIKey:          apiKey,
+		Timeout:         parseTimeoutEnv(defaultTimeout),
+		ContextWindow:   parseContextWindowEnv(),
+		CompactRatio:    parseCompactRatioEnv(),
+		Slots:           parsePositiveIntEnv(SlotsEnv),
+		NativeTools:     kind == BackendAnthropic && os.Getenv(NativeToolsEnv) == "1",
+		ReasoningEffort: strings.ToLower(strings.TrimSpace(os.Getenv(ReasoningEffortEnv))),
 		Sampling: Sampling{
 			Temperature:    parseFloatEnv("AOS_LLM_TEMPERATURE"),
 			TopP:           parseFloatEnv("AOS_LLM_TOP_P"),
@@ -113,10 +125,26 @@ func LoadBackendConfig(defaultTimeout time.Duration) BackendConfig {
 	}
 }
 
+// ReasoningEffortEnv sets the openai backend's run-wide reasoning.effort.
+const ReasoningEffortEnv = "AOS_LLM_REASONING_EFFORT"
+
 // NewBackendFromConfig builds the client config.Kind names: the Anthropic
-// Messages driver for BackendAnthropic, the chat-completions driver for
-// every other kind.
+// Messages driver for BackendAnthropic, the OpenAI Responses driver for
+// BackendOpenAI, the chat-completions driver for every other kind.
 func NewBackendFromConfig(config BackendConfig, options BackendOptions) Backend {
+	if config.Kind == BackendOpenAI {
+		return NewOpenAIBackend(OpenAIConfig{
+			BaseURL:         config.BaseURL,
+			Model:           config.Model,
+			APIKey:          config.APIKey,
+			SystemPrompt:    options.SystemPrompt,
+			Timeout:         config.Timeout,
+			OnStreamEvent:   options.OnStreamEvent,
+			MaxTokens:       config.Sampling.MaxTokens,
+			ReasoningEffort: config.ReasoningEffort,
+			Slots:           NewSlotLimiter(config.Slots),
+		})
+	}
 	if config.Kind == BackendAnthropic {
 		return NewAnthropicBackend(AnthropicConfig{
 			BaseURL:       config.BaseURL,
@@ -157,8 +185,10 @@ func normalizeBackendKind(value string) BackendKind {
 		return BackendVLLM
 	case "ollama":
 		return BackendOllama
-	case "openai", "openai-compatible", "openai_compatible", "compatible":
+	case "openai-compatible", "openai_compatible", "compatible":
 		return BackendOpenAICompatible
+	case "openai":
+		return BackendOpenAI
 	case "anthropic", "claude":
 		return BackendAnthropic
 	default:
@@ -172,6 +202,8 @@ func defaultBaseURL(kind BackendKind) string {
 		return "http://localhost:11434"
 	case BackendAnthropic:
 		return defaultAnthropicBaseURL
+	case BackendOpenAI:
+		return defaultOpenAIBaseURL
 	default:
 		return "http://localhost:8001"
 	}
@@ -183,6 +215,10 @@ func defaultModel(kind BackendKind) string {
 		return "qwen3.6:35b-a3b-mtp-q4_K_M"
 	case BackendAnthropic:
 		return defaultAnthropicModel
+	case BackendOpenAI:
+		// None: the OpenAI models differ in price by 80 times, so the
+		// model is always named.
+		return ""
 	default:
 		return "Qwen/Qwen3.5-27B"
 	}
@@ -190,7 +226,7 @@ func defaultModel(kind BackendKind) string {
 
 func defaultAPIKey(kind BackendKind) string {
 	switch kind {
-	case BackendOllama, BackendAnthropic:
+	case BackendOllama, BackendAnthropic, BackendOpenAI:
 		return ""
 	default:
 		return "dummy"

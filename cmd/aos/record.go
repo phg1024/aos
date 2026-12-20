@@ -102,6 +102,26 @@ func backendSettings(config inference.BackendConfig) map[string]string {
 			"timeout":         config.Timeout.String(),
 		}
 	}
+	if config.Kind == inference.BackendOpenAI {
+		// The OpenAI driver sends no sampling field, max_output_tokens
+		// always, and reasoning.effort where one is set.
+		maxTokens := config.Sampling.MaxTokens
+		if maxTokens <= 0 {
+			maxTokens = inference.DefaultOpenAIMaxTokens
+		}
+		return map[string]string{
+			"backend":          string(config.Kind),
+			"base_url":         config.BaseURL,
+			"model":            config.Model,
+			"temperature":      "not sent",
+			"top_p":            "not sent",
+			"max_tokens":       strconv.Itoa(maxTokens),
+			"thinking_budget":  "not sent (reasoning effort)",
+			"reasoning_effort": orServer(config.ReasoningEffort, config.ReasoningEffort != ""),
+			"context_window":   window,
+			"timeout":          config.Timeout.String(),
+		}
+	}
 	return map[string]string{
 		"backend":         string(config.Kind),
 		"base_url":        config.BaseURL,

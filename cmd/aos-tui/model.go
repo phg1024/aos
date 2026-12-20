@@ -110,7 +110,7 @@ func loadModels(envName string, env inference.BackendConfig, path string) (model
 // keyVariables are the environment variables keys, or key files' paths,
 // were read from.
 func (m modelSet) keyVariables() []string {
-	names := []string{"AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", inference.LLMKeyFileEnv, inference.AnthropicKeyFileEnv}
+	names := []string{"AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", inference.LLMKeyFileEnv, inference.AnthropicKeyFileEnv, inference.OpenAIKeyFileEnv}
 	for _, profile := range m.profiles {
 		if profile.APIKeyEnv != "" {
 			names = append(names, profile.APIKeyEnv)

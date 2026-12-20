@@ -229,3 +229,34 @@ func TestSwitchingModelsMidSession(t *testing.T) {
 		}
 	}
 }
+
+// /model can switch to the checked-in gpt profile: an openai profile on the
+// OpenAI API whose key comes from OPENAI_API_KEY, dropped from the
+// environment once read, and whose config builds the Responses driver.
+func TestTheGPTProfileSwitchesToTheOpenAIDriver(t *testing.T) {
+	t.Setenv(inference.OpenAIKeyEnv, "secret-openai")
+	models, err := loadModels("env", inference.BackendConfig{BaseURL: "http://local:1", Model: "m"}, filepath.Join("..", "..", "scripts", "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scrubKeys(models.keyVariables())
+	if os.Getenv(inference.OpenAIKeyEnv) != "" {
+		t.Fatal("OPENAI_API_KEY should be dropped once read")
+	}
+	gpt, ok := models.find("gpt")
+	if !ok || gpt.Backend != inference.BackendOpenAI || gpt.BaseURL != "https://api.openai.com" || gpt.APIKeyEnv != inference.OpenAIKeyEnv {
+		t.Fatalf("gpt profile %+v", gpt)
+	}
+	planned, err := models.planSwitch(gpt, runtime.Session{})
+	if err != nil || planned.config.APIKey != "secret-openai" || planned.config.Kind != inference.BackendOpenAI {
+		t.Fatalf("switch to gpt: %+v, %v", planned.config.Kind, err)
+	}
+	if _, ok := inference.NewBackendFromConfig(planned.config, inference.BackendOptions{}).(*inference.OpenAIBackend); !ok {
+		t.Fatal("the gpt profile should build the OpenAI driver")
+	}
+	for _, value := range switchedData("env", planned) {
+		if strings.Contains(value, "secret") {
+			t.Fatal("the switch event holds the key")
+		}
+	}
+}
