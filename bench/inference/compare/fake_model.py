@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """A scripted model for dry runs of the comparison (run.sh --dry-run).
 
-It answers both wire formats AOS speaks: chat completions
-(POST /v1/chat/completions, the Strata arm) and the Anthropic Messages API
-(POST /v1/messages, the Sonnet arm). It plays the four agents of
+It answers the three wire formats AOS speaks: chat completions
+(POST /v1/chat/completions, the Strata arm), the Anthropic Messages API
+(POST /v1/messages, the Sonnet arm) and the Responses API
+(POST /v1/responses, the Luna arm, as OpenRouter serves it). It plays the four agents of
 workflows/live-reviewed-merge.json from their system prompts, deciding each
 step from how many assistant turns the transcript already holds:
 
@@ -15,8 +16,9 @@ step from how many assistant turns the transcript already holds:
 Two replies are wrapped in prose so the analyzer sees a ladder stage other
 than a clean reply, and the merger's HTML holds characters that need
 escaping in JSON. Usage is estimated at four characters a token; the
-Anthropic replies carry a thinking block and report cache reads, so the
-cost and reasoning columns have something to count. Nothing here reads a
+Anthropic replies carry a thinking block and report cache reads, and the
+Responses replies a reasoning summary and a usage.cost, so the cost and
+reasoning columns have something to count. Nothing here reads a
 key.
 
     fake_model.py PORT_FILE    (listens on a free port, writes it to PORT_FILE)
@@ -108,9 +110,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        messages = body.get("messages", [])
+        messages = body.get("messages", body.get("input", []))
         if self.path == "/v1/messages":
             system = body.get("system", "")
+        elif self.path == "/v1/responses":
+            system = next((m["content"] for m in messages if m.get("role") == "developer"), "")
         else:
             system = next((m["content"] for m in messages if m.get("role") == "system"), "")
         text = "\n".join(m.get("content", "") for m in messages if isinstance(m.get("content"), str))
@@ -124,6 +128,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                        "content": [{"type": "thinking", "thinking": "Following the script.", "signature": "s"}, {"type": "text", "text": reply}],
                        "usage": {"input_tokens": prompt - cached, "cache_read_input_tokens": cached,
                                  "cache_creation_input_tokens": 0 if turns else prompt // 2, "output_tokens": completion}}
+        elif self.path == "/v1/responses":
+            payload = {"object": "response", "status": "completed", "model": body.get("model", "scripted"),
+                       "output": [{"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Following the script."}]},
+                                  {"type": "message", "role": "assistant", "status": "completed",
+                                   "content": [{"type": "output_text", "text": reply, "annotations": []}]}],
+                       "usage": {"input_tokens": prompt, "input_tokens_details": {"cached_tokens": cached}, "output_tokens": completion,
+                                 "output_tokens_details": {"reasoning_tokens": 4}, "total_tokens": prompt + completion,
+                                 "cost": (prompt - cached) * 0.1e-6 + cached * 0.01e-6 + completion * 0.5e-6}}
         elif self.path == "/v1/chat/completions":
             payload = {"choices": [{"message": {"role": "assistant", "content": reply, "reasoning_content": "Following the script."}}],
                        "usage": {"prompt_tokens": prompt, "completion_tokens": completion, "prompt_tokens_details": {"cached_tokens": cached}}}

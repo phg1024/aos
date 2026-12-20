@@ -27,6 +27,26 @@ func TestCostAndWorstCase(t *testing.T) {
 	}
 }
 
+// A Responses call costs what OpenRouter charged when the ledger has it,
+// and its tokens at Luna's prices when not; a local call costs nothing.
+func TestTheLunaArmCostsWhatOpenRouterCharged(t *testing.T) {
+	charged := 0.0123
+	call := inference.CallRecord{PromptTokens: 1_000_000, CachedTokens: 500_000, CompletionTokens: 100_000}
+	if got := callCost(inference.APIOpenAIResponses, call); !near(got, 0.05+0.005+0.05) {
+		t.Fatalf("priced %v", got)
+	}
+	call.CostUSD = &charged
+	if got := callCost(inference.APIOpenAIResponses, call); !near(got, charged) {
+		t.Fatalf("charged %v", got)
+	}
+	if got := callCost("", call); got != 0 {
+		t.Fatalf("local %v", got)
+	}
+	if got := callCost(inference.APIAnthropicMessages, call); !near(got, cost(call)) {
+		t.Fatalf("anthropic %v", got)
+	}
+}
+
 // step is one scripted call of a test ledger.
 type step struct {
 	agent, pid string

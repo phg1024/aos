@@ -119,8 +119,12 @@ type CallRecord struct {
 	ReasoningTokens *int `json:"reasoning_tokens,omitempty"`
 	// CacheCreationTokens are prompt tokens written to the cache, where the
 	// server reports them (Anthropic); they are part of PromptTokens.
-	CacheCreationTokens int   `json:"cache_creation_tokens,omitempty"`
-	LatencyMS           int64 `json:"latency_ms"`
+	CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+	// CostUSD is what the server said the call was charged, in dollars,
+	// where it says (OpenRouter's usage.cost); absent, the cost is the
+	// tokens at the provider's prices.
+	CostUSD   *float64 `json:"cost_usd,omitempty"`
+	LatencyMS int64    `json:"latency_ms"`
 	// FirstTokenMS is the time from sending to the first content or
 	// thinking delta of a streamed reply, on the same clock as LatencyMS
 	// (retried attempts included): queue and prefill before it, decode
@@ -370,6 +374,8 @@ type callUsage struct {
 	prompt, completion, cached, cacheWrite int
 	// reasoning is the server's reasoning count, nil where it sent none.
 	reasoning *int
+	// cost is the server's charge in dollars, nil where it sent none.
+	cost *float64
 }
 
 // start writes a call's start line: payload is the exact body, messages
@@ -451,6 +457,7 @@ func (recorder *callRecorder) outcome(pending pendingCall, backend, model string
 		ReasoningTokens:     usage.reasoning,
 		CachedTokens:        usage.cached,
 		CacheCreationTokens: usage.cacheWrite,
+		CostUSD:             usage.cost,
 		LatencyMS:           latency.Milliseconds(),
 		FirstTokenMS:        timing.firstToken,
 		ServerTiming:        timing.server,

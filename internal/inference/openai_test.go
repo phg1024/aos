@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -524,5 +525,96 @@ func TestLoadProfilesGivesAnOpenAIProfileItsBaseURL(t *testing.T) {
 	config := profiles[0].Config("k", time.Minute)
 	if config.ReasoningEffort != "low" || config.Sampling.MaxTokens != 32000 {
 		t.Fatalf("config %+v", config)
+	}
+}
+
+// Through OpenRouter's Responses endpoint, as its documentation shows it:
+// summaries as plain strings, the charge in usage.cost (recorded as
+// cost_usd), the HTTP status as a numeric error code beside error_type, a
+// failed response classed by a top-level error_type, and a stream ended by
+// data: [DONE]. The key comes from the variable AOS_LLM_API_KEY_ENV names.
+func TestOpenAIBackendThroughOpenRouter(t *testing.T) {
+	key := testKey(t)
+	plain := response("completed", []map[string]any{
+		{"type": "reasoning", "id": "rs_1", "summary": []any{"first thought", "second"}, "encrypted_content": "gAAAA"},
+		outputMessage("ok"),
+	}, openAIUsage(2048, 1024, 0, 20, 8))
+	plain["model"] = "openai/gpt-6-luna"
+	plain["usage"].(map[string]any)["cost"] = 0.000123
+	s := newResponsesServer(t, responseReply(plain))
+	backend := newOpenAI(t, s, key, func(c *inference.OpenAIConfig) { c.Model = "openai/gpt-6-luna" })
+	path := withCallLog(t, backend)
+	if reply, err := backend.CompleteText(context.Background(), "s", "u"); err != nil || reply != "ok" {
+		t.Fatalf("%q %v", reply, err)
+	}
+	records, _ := runlog.Read[inference.CallRecord](path)
+	if outcome := records[1]; outcome.Reasoning != "first thought\nsecond" || outcome.CostUSD == nil || *outcome.CostUSD != 0.000123 ||
+		outcome.Model != "openai/gpt-6-luna" || outcome.CachedTokens != 1024 {
+		t.Fatalf("outcome %+v", outcome)
+	}
+
+	for _, c := range []struct {
+		status            int
+		body              map[string]any
+		temporary, window bool
+	}{
+		{http.StatusTooManyRequests, map[string]any{"error": map[string]any{"code": 429, "message": "Rate limit exceeded"}, "error_type": "rate_limit_exceeded"}, true, false},
+		{http.StatusPaymentRequired, map[string]any{"error": map[string]any{"code": 402, "message": "Insufficient credits"}, "error_type": "payment_required"}, false, false},
+		{529, map[string]any{"error": map[string]any{"code": 529, "message": "Provider overloaded"}}, true, false},
+		{http.StatusBadRequest, map[string]any{"error": map[string]any{"code": 400, "message": "too long"}, "error_type": "context_length_exceeded"}, false, true},
+	} {
+		s := newResponsesServer(t, func(_ int, w http.ResponseWriter) {
+			w.Header().Set("Retry-After", "3")
+			w.WriteHeader(c.status)
+			json.NewEncoder(w).Encode(c.body)
+		})
+		_, err := newOpenAI(t, s, key, nil).CompleteText(context.Background(), "s", "u")
+		var failure *inference.OpenAIError
+		if !errors.As(err, &failure) || failure.Temporary() != c.temporary || failure.OverContextWindow() != c.window ||
+			failure.Code != strconv.Itoa(c.status) || strings.Contains(err.Error(), key) {
+			t.Fatalf("%d: %v", c.status, err)
+		}
+	}
+
+	failed := response("failed", nil, nil)
+	failed["error"], failed["error_type"] = map[string]any{"code": "invalid_prompt", "message": "Input exceeds the context length"}, "context_length_exceeded"
+	stream := newResponsesServer(t, func(_ int, w http.ResponseWriter) {
+		sseData(w, map[string]any{"type": "response.failed", "response": failed})
+		w.Write([]byte("data: [DONE]\n\n"))
+	})
+	_, err := newOpenAI(t, stream, key, func(c *inference.OpenAIConfig) { c.Stream = true }).CompleteText(context.Background(), "s", "u")
+	var failure *inference.OpenAIError
+	if !errors.As(err, &failure) || failure.Temporary() || !failure.OverContextWindow() || failure.Type != "context_length_exceeded" {
+		t.Fatalf("failed response: %v", err)
+	}
+}
+
+// AOS_LLM_API_KEY_ENV names the variable the key is read from, here
+// OPENROUTER_API_KEY for the openai backend pointed at OpenRouter: the
+// env profile names it, a key file beside it is refused, and once the
+// command has read it, it is gone from the process environment.
+func TestTheKeyVariableIsConfigurable(t *testing.T) {
+	key := testKey(t)
+	for _, name := range []string{"AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", inference.OpenAIKeyEnv, inference.OpenAIKeyFileEnv, inference.LLMKeyFileEnv} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("AOS_LLM_BACKEND", "openai")
+	t.Setenv("AOS_LLM_BASE_URL", "https://openrouter.ai/api/v1")
+	t.Setenv(inference.KeyEnvEnv, "OPENROUTER_API_KEY")
+	t.Setenv("OPENROUTER_API_KEY", key)
+	config, err := inference.LoadBackendConfigWithKeyFile(time.Minute, "")
+	if err != nil || config.APIKey != key || config.KeyEnv != "OPENROUTER_API_KEY" || config.BaseURL != "https://openrouter.ai/api" {
+		t.Fatalf("config base %q key env %q, key read %t, %v", config.BaseURL, config.KeyEnv, config.APIKey == key, err)
+	}
+	if _, set := os.LookupEnv("OPENROUTER_API_KEY"); set {
+		t.Fatal("the key's variable should be gone once read")
+	}
+	if profile := inference.EnvProfile("env", config); profile.APIKeyEnv != "OPENROUTER_API_KEY" {
+		t.Fatalf("env profile reads %s", profile.APIKeyEnv)
+	}
+	t.Setenv("OPENROUTER_API_KEY", key)
+	t.Setenv(inference.OpenAIKeyFileEnv, filepath.Join(t.TempDir(), "k"))
+	if _, err := inference.LoadBackendConfigWithKeyFile(time.Minute, ""); !errors.Is(err, inference.ErrKeyFile) || !strings.Contains(err.Error(), "OPENROUTER_API_KEY holds a key") || strings.Contains(err.Error(), key) {
+		t.Fatalf("a key file beside the named variable: %v", err)
 	}
 }

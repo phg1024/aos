@@ -4,7 +4,7 @@
 #
 #   run.sh ARM SET TRIAL [--dry-run]
 #
-#   ARM    strata | sonnet
+#   ARM    strata | sonnet | luna
 #   SET    good | contradictory   (bench/inference/compare/fixtures/SET)
 #   TRIAL  1, 2 or 3
 #
@@ -15,29 +15,34 @@
 # ~/aos-compare-runs, outside the repository; analyze reads it.
 #
 # The arms differ only in their profile, from $AOS_MODELS_FILE (default
-# scripts/models.json): $AOS_COMPARE_STRATA_PROFILE (default strata-gpu) and
-# $AOS_COMPARE_SONNET_PROFILE (default claude). The profile names its base
-# URL, model, sampling and the variable its key is in; this script copies the
-# key from that variable into the one aos reads and never prints it. Every
+# scripts/models.json): $AOS_COMPARE_STRATA_PROFILE (default strata-gpu),
+# $AOS_COMPARE_SONNET_PROFILE (default claude) and $AOS_COMPARE_LUNA_PROFILE
+# (default luna-openrouter: GPT-6 Luna through OpenRouter's Responses
+# endpoint). The profile names its base URL, model, sampling and the
+# variable its key is in; this script copies the key from that variable into
+# the one aos reads, or for the openai backend names the variable to aos
+# (AOS_LLM_API_KEY_ENV), and never prints it. Every
 # trial runs with --token-budget 250000 --time-budget 15m --strict-time-budget,
 # and the workflow requires review_partner's verdict.
 #
-# The Sonnet arm has a hard cap: before a trial the script sums what the
+# The paid arms have a hard cap: before a trial the script sums what the
 # arm's earlier trials cost, from their call ledgers, and refuses to start
-# when that plus one trial's worst case would pass $5 (AOS_COMPARE_CAP_USD).
-# It prints the arm's spend after every trial.
+# when that plus one trial's worst case would pass the cap
+# (AOS_COMPARE_CAP_USD; default $5 for sonnet, $1 for luna). The luna arm's
+# spend is what OpenRouter charged, each response's usage.cost. It prints
+# the arm's spend after every trial.
 #
 # --dry-run answers every call from fake_model.py on a local port, in the
 # arm's own wire format, with no key: it spends nothing and checks the whole
 # path, workflow included.
 set -euo pipefail
 
-usage() { echo "usage: run.sh strata|sonnet good|contradictory 1|2|3 [--dry-run]" >&2; exit 2; }
+usage() { echo "usage: run.sh strata|sonnet|luna good|contradictory 1|2|3 [--dry-run]" >&2; exit 2; }
 [[ $# -ge 3 ]] || usage
 arm=$1 set=$2 trial=$3 dry=0
 [[ ${4:-} == --dry-run ]] && dry=1
 [[ $# -le 4 && ( -z ${4:-} || $dry == 1 ) ]] || usage
-case $arm in strata | sonnet) ;; *) usage ;; esac
+case $arm in strata | sonnet | luna) ;; *) usage ;; esac
 case $set in good | contradictory) ;; *) usage ;; esac
 case $trial in 1 | 2 | 3) ;; *) usage ;; esac
 
@@ -48,10 +53,10 @@ root=${AOS_COMPARE_ROOT:-$HOME/aos-compare-runs}
 models=${AOS_MODELS_FILE:-$repo/scripts/models.json}
 token_budget=250000
 time_budget=15m
-cap=${AOS_COMPARE_CAP_USD:-5}
 case $arm in
-  strata) profile=${AOS_COMPARE_STRATA_PROFILE:-strata-gpu} ;;
-  sonnet) profile=${AOS_COMPARE_SONNET_PROFILE:-claude} ;;
+  strata) profile=${AOS_COMPARE_STRATA_PROFILE:-strata-gpu} cap=0 ;;
+  sonnet) profile=${AOS_COMPARE_SONNET_PROFILE:-claude} cap=${AOS_COMPARE_CAP_USD:-5} ;;
+  luna) profile=${AOS_COMPARE_LUNA_PROFILE:-luna-openrouter} cap=${AOS_COMPARE_CAP_USD:-1} ;;
 esac
 
 dir=$root/$arm/$set/trial-$trial
@@ -79,6 +84,8 @@ backend = p.get("backend", "vllm")
 base = p.get("base_url", "")
 if backend == "anthropic" and not base:
     base = "https://api.anthropic.com"
+if backend == "openai" and not base:
+    base = "https://api.openai.com"
 s = p.get("sampling", {})
 print("backend=" + backend)
 print("base_url=" + base)
@@ -90,20 +97,21 @@ print("temperature=" + str(s.get("temperature", "")))
 print("top_p=" + str(s.get("top_p", "")))
 print("max_tokens=" + str(s.get("max_tokens", "")))
 print("thinking_budget=" + str(s.get("thinking_budget", "")))
+print("reasoning_effort=" + str(s.get("reasoning_effort", "")))
 PY
 )
 # cfg_NAME variables: macOS ships bash 3.2, which has no associative arrays.
 while IFS='=' read -r key value; do printf -v "cfg_$key" '%s' "$value"; done <<<"$settings"
 
-if [[ $arm == sonnet && $dry == 0 ]]; then
-  max_tokens=${cfg_max_tokens:-16000}
+if [[ $arm != strata && $dry == 0 ]]; then
+  max_tokens=${cfg_max_tokens:-64000}
   spent=$("$bin/compare" -spend "$root/$arm")
-  worst=$("$bin/compare" -worst-case "$token_budget" -max-tokens "$max_tokens")
+  worst=$("$bin/compare" -worst-case "$token_budget" -max-tokens "$max_tokens" -arm "$arm")
   if ! python3 -I -c "import sys; sys.exit(0 if float(sys.argv[1]) + float(sys.argv[2]) <= float(sys.argv[3]) else 1)" "$spent" "$worst" "$cap"; then
-    echo "run.sh: refused: the sonnet arm has spent \$$spent, and one more trial could cost up to \$$worst, past the \$$cap cap" >&2
+    echo "run.sh: refused: the $arm arm has spent \$$spent, and one more trial could cost up to \$$worst, past the \$$cap cap" >&2
     exit 4
   fi
-  echo "run.sh: sonnet arm spent so far \$$spent; this trial at most \$$worst; cap \$$cap" >&2
+  echo "run.sh: $arm arm spent so far \$$spent; this trial at most \$$worst; cap \$$cap" >&2
 fi
 
 mkdir -p "$dir"
@@ -119,6 +127,7 @@ export AOS_LLM_BACKEND=${cfg_backend} AOS_LLM_MODEL=${cfg_model}
 [[ -n ${cfg_top_p} ]] && export AOS_LLM_TOP_P=${cfg_top_p}
 [[ -n ${cfg_max_tokens} ]] && export AOS_LLM_MAX_TOKENS=${cfg_max_tokens}
 [[ -n ${cfg_thinking_budget} ]] && export AOS_LLM_THINKING_BUDGET=${cfg_thinking_budget}
+[[ -n ${cfg_reasoning_effort} ]] && export AOS_LLM_REASONING_EFFORT=${cfg_reasoning_effort}
 
 fake=
 cleanup() { [[ -n $fake ]] && kill "$fake" 2>/dev/null || true; }
@@ -130,7 +139,7 @@ if [[ $dry == 1 ]]; then
   for _ in $(seq 50); do [[ -s $port_file ]] && break; sleep 0.1; done
   export AOS_LLM_BASE_URL=http://127.0.0.1:$(cat "$port_file")
   rm -f "$port_file"
-  unset ANTHROPIC_API_KEY
+  unset ANTHROPIC_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY
 else
   export AOS_LLM_BASE_URL=${cfg_base_url}
   key_env=${cfg_key_env}
@@ -142,6 +151,10 @@ else
     fi
     if [[ ${cfg_backend} == anthropic ]]; then
       export ANTHROPIC_API_KEY=${!key_env}
+    elif [[ ${cfg_backend} == openai ]]; then
+      # aos reads the key from the variable it is named, then drops it from
+      # its own environment, so no command it runs inherits it.
+      export AOS_LLM_API_KEY_ENV=$key_env
     else
       export AOS_LLM_API_KEY=${!key_env}
     fi
@@ -169,7 +182,7 @@ json.dump({"arm": arm, "set": set_, "trial": int(trial), "dry_run": dry == "1", 
 PY
 
 echo "run.sh: $arm/$set/trial-$trial exited $code ($started to $ended)" >&2
-if [[ $arm == sonnet ]]; then
-  echo "run.sh: sonnet arm spend now \$$("$bin/compare" -spend "$root/$arm")" >&2
+if [[ $arm != strata ]]; then
+  echo "run.sh: $arm arm spend now \$$("$bin/compare" -spend "$root/$arm")" >&2
 fi
 exit 0

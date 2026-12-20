@@ -2,8 +2,9 @@
 // and writes reports/inference-driver/compare.html and a JSON summary.
 //
 //	compare -root DIR [-html FILE] [-json FILE]   the report, from every trial under DIR
-//	compare -spend DIR                            dollars the Anthropic calls under DIR cost
-//	compare -worst-case TOKENS -max-tokens N      one trial's worst-case dollars
+//	compare -spend DIR                            dollars the paid calls under DIR cost
+//	compare -worst-case TOKENS -max-tokens N [-arm sonnet|luna]
+//	                                              one trial's worst-case dollars
 //
 // A trial is a directory holding meta.json, run.log, output.html and
 // state/ (run.sh's layout). Per call it reads the reply the way a step
@@ -26,6 +27,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"aos/internal/agentflow"
@@ -43,6 +45,17 @@ const (
 	priceCacheWrite = 2.50
 )
 
+// The luna arm's prices, OpenRouter's for openai/gpt-6-luna, used only for
+// a call whose ledger has no cost_usd (OpenRouter's own charge, which is
+// what counts). The worst case is priced at $1 a million for every token,
+// the dearest output price OpenRouter lists for the model.
+const (
+	lunaInput     = 0.10
+	lunaOutput    = 0.50
+	lunaCacheRead = 0.01
+	lunaWorst     = 1.00
+)
+
 func main() {
 	root := flag.String("root", "", "directory holding the trials (run.sh's AOS_COMPARE_ROOT)")
 	htmlPath := flag.String("html", "reports/inference-driver/compare.html", "HTML report to write")
@@ -50,6 +63,7 @@ func main() {
 	spend := flag.String("spend", "", "print the dollars the Anthropic calls under this directory cost")
 	worst := flag.Int("worst-case", 0, "print one trial's worst-case dollars for this token budget")
 	maxTokens := flag.Int("max-tokens", 16000, "max_tokens per call, for -worst-case")
+	arm := flag.String("arm", "sonnet", "the arm -worst-case prices: sonnet or luna")
 	flag.Parse()
 	switch {
 	case *spend != "":
@@ -59,7 +73,11 @@ func main() {
 		}
 		fmt.Printf("%.4f\n", dollars)
 	case *worst > 0:
-		fmt.Printf("%.4f\n", worstCase(*worst, *maxTokens))
+		if *arm == "luna" {
+			fmt.Printf("%.4f\n", float64(*worst+*maxTokens)*lunaWorst/1e6)
+		} else {
+			fmt.Printf("%.4f\n", worstCase(*worst, *maxTokens))
+		}
 	case *root != "":
 		if err := report(*root, *htmlPath, *jsonPath); err != nil {
 			fail(err)
@@ -83,6 +101,23 @@ func cost(call inference.CallRecord) float64 {
 		float64(call.CachedTokens)*priceCacheRead + float64(call.CacheCreationTokens)*priceCacheWrite) / 1e6
 }
 
+// callCost is what one call cost: an Anthropic call at Sonnet's prices; a
+// Responses call what the server charged (cost_usd), or else its tokens at
+// Luna's prices; nothing for a local model.
+func callCost(api string, call inference.CallRecord) float64 {
+	switch api {
+	case inference.APIAnthropicMessages:
+		return cost(call)
+	case inference.APIOpenAIResponses:
+		if call.CostUSD != nil {
+			return *call.CostUSD
+		}
+		uncached := max(0, call.PromptTokens-call.CachedTokens)
+		return (float64(uncached)*lunaInput + float64(call.CachedTokens)*lunaCacheRead + float64(call.CompletionTokens)*lunaOutput) / 1e6
+	}
+	return 0
+}
+
 // worstCase bounds one trial's dollars under a token budget: every budget
 // token at the output price, the dearest, plus one call past the budget,
 // since the budget is checked before a call and a call's prompt is not
@@ -93,8 +128,8 @@ func worstCase(budget, maxTokens int) float64 {
 	return (float64(budget)*priceOutput + float64(budget)*priceCacheWrite + float64(maxTokens)*priceOutput) / 1e6
 }
 
-// spendUnder sums the cost of every Anthropic call in the ledgers under
-// dir.
+// spendUnder sums the cost of every paid call (callCost) in the ledgers
+// under dir.
 func spendUnder(dir string) (float64, error) {
 	total := 0.0
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
@@ -115,8 +150,8 @@ func spendUnder(dir string) (float64, error) {
 			}
 		}
 		for _, call := range calls {
-			if call.Phase == inference.PhaseOutcome && apis[call.Start] == inference.APIAnthropicMessages {
-				total += cost(call)
+			if call.Phase == inference.PhaseOutcome {
+				total += callCost(apis[call.Start], call)
 			}
 		}
 		return nil
@@ -286,9 +321,7 @@ func readCalls(records []inference.CallRecord, reader agentflow.ReplyReader) []C
 			CacheWrite: outcome.CacheCreationTokens, LatencyMS: outcome.LatencyMS, Reasoning: len(outcome.Reasoning),
 			Unseen:   max(0, outcome.CompletionTokens-len(outcome.Response)/4),
 			Fallback: start.Params.API == inference.APIAnthropicMessages && outcome.Model != "" && outcome.Model != start.Params.Model}
-		if start.Params.API == inference.APIAnthropicMessages {
-			call.USD = cost(outcome)
-		}
+		call.USD = callCost(start.Params.API, outcome)
 		if !start.Repair && outcome.Error == "" {
 			repaired, hadRepair := repairOf(records, outcomes, i)
 			readReply(&call, reader, outcome.Response, repaired, hadRepair)
@@ -681,7 +714,7 @@ var unsafePatterns = []struct {
 }
 
 // keyEnvs are the variables keys live in, whose values must never appear.
-var keyEnvs = []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", "AOS_KEY_STRATA_GPU", "AOS_KEY_STRATA_MODEL_NODE", "AOS_KEY_VLLM"}
+var keyEnvs = []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AOS_LLM_API_KEY", "AOS_VLLM_API_KEY", "AOS_KEY_STRATA_GPU", "AOS_KEY_STRATA_MODEL_NODE", "AOS_KEY_VLLM"}
 
 // checkSafe refuses output that holds a key, an address, a hostname, a
 // home path or a URL, naming only the kind.
@@ -699,15 +732,38 @@ func checkSafe(text string) error {
 	return nil
 }
 
+// armNames are the arms' names in headings.
+var armNames = map[string]string{"strata": "Strata", "sonnet": "Sonnet 5.5", "luna": "GPT-6 Luna"}
+
 func render(summary Summary) string {
 	var b strings.Builder
 	esc := html.EscapeString
+	var names []string
+	luna := false
+	for _, arm := range []string{"strata", "sonnet", "luna"} {
+		if slices.ContainsFunc(summary.Groups, func(g Group) bool { return g.Arm == arm }) {
+			names = append(names, armNames[arm])
+			luna = luna || arm == "luna"
+		}
+	}
+	arms := strings.Join(names, " and ")
+	if len(names) > 2 {
+		arms = strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+	}
+	profiles := map[int]string{1: "one", 2: "two", 3: "three"}[len(names)]
+	if profiles == "" {
+		profiles = strconv.Itoa(len(names))
+	}
+	lunaNote := ""
+	if luna {
+		lunaNote = " The Luna arm's calls went to OpenAI's model through OpenRouter's Responses endpoint, not to OpenAI directly; its dollars are what OpenRouter charged, as each response's usage.cost reported it."
+	}
 	b.WriteString(`<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Strata and Sonnet Compared</title>
+  <title>` + esc(arms) + ` Compared</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 40px auto; max-width: 1180px; padding: 0 16px; line-height: 1.5; color: #1f2937; }
     code { background: #f3f4f6; padding: 2px 5px; border-radius: 4px; }
@@ -721,8 +777,8 @@ func render(summary Summary) string {
 </head>
 <body>
   <div class="hero">
-    <h1>Strata and Sonnet 5.5 on One Workflow</h1>
-    <p>The same workflow (<code>live-reviewed-merge</code>), the same inputs and the same flags, through two model profiles. Each trial ran once on a fresh state directory with a 250,000-token budget and a strict 15-minute time budget, and passed only on review_partner's verdict. Every figure here is read from the trials' call ledgers and results; cached and cache-write tokens are what the servers reported. Dollars are the Anthropic calls' cost at $2 input, $10 output, $0.20 cache reads and $2.50 cache writes per million tokens.</p>
+    <h1>` + esc(arms) + ` on One Workflow</h1>
+    <p>The same workflow (<code>live-reviewed-merge</code>), the same inputs and the same flags, through ` + profiles + ` model profiles. Each trial ran once on a fresh state directory with a 250,000-token budget and a strict 15-minute time budget, and passed only on review_partner's verdict. Every figure here is read from the trials' call ledgers and results; cached and cache-write tokens are what the servers reported. Dollars are the Anthropic calls' cost at $2 input, $10 output, $0.20 cache reads and $2.50 cache writes per million tokens.` + lunaNote + `</p>
 `)
 	for _, g := range summary.Groups {
 		if g.DryRun {
@@ -811,7 +867,7 @@ func share(part, whole int) string {
 }
 
 func dollars(g Group) string {
-	if g.Arm != "sonnet" {
+	if g.Arm == "strata" {
 		return "n/a"
 	}
 	return fmt.Sprintf("$%.4f", g.USD)

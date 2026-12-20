@@ -293,7 +293,8 @@ func promptCacheKey(model string, wire []chatMessage) string {
 func (b *OpenAIBackend) effortFor(info runtime.CallInfo) string {
 	switch info.Reasoning {
 	case runtime.ReasoningOff:
-		if noEffortNone[b.model] {
+		// A router's id names the vendor first (openai/gpt-6.2-sol).
+		if noEffortNone[b.model[strings.LastIndex(b.model, "/")+1:]] {
 			return "low"
 		}
 		return "none"
@@ -382,6 +383,9 @@ type openAIUsage struct {
 	OutputTokensDetails struct {
 		ReasoningTokens *int `json:"reasoning_tokens"`
 	} `json:"output_tokens_details"`
+	// Cost is what the call was charged, in dollars, where the server says
+	// (OpenRouter's usage.cost); the OpenAI API sends none.
+	Cost *float64 `json:"cost"`
 }
 
 // counts is the usage in the ledger's terms: input_tokens already includes
@@ -393,6 +397,7 @@ func (u openAIUsage) counts() callUsage {
 		cached:     u.InputTokensDetails.CachedTokens,
 		cacheWrite: u.InputTokensDetails.CacheWriteTokens,
 		reasoning:  u.OutputTokensDetails.ReasoningTokens,
+		cost:       u.Cost,
 	}
 }
 
@@ -413,15 +418,18 @@ type openAIResponse struct {
 			Text    string `json:"text"`
 			Refusal string `json:"refusal"`
 		} `json:"content"`
-		Summary []struct {
-			Text string `json:"text"`
-		} `json:"summary"`
+		// Summary is summary_text parts ({"text": ...}) on the OpenAI API;
+		// OpenRouter has shown plain strings too, so each is read either way.
+		Summary []json.RawMessage `json:"summary"`
 	} `json:"output"`
 	IncompleteDetails *struct {
 		Reason string `json:"reason"`
 	} `json:"incomplete_details"`
 	Error *openAIErrorBody `json:"error"`
-	Usage *openAIUsage     `json:"usage"`
+	// ErrorType is OpenRouter's class of a failed response
+	// (context_length_exceeded, server, authentication, ...).
+	ErrorType string       `json:"error_type"`
+	Usage     *openAIUsage `json:"usage"`
 }
 
 // OpenAIError is an error reply from the Responses API, or a response that
@@ -585,9 +593,16 @@ func responseText(reply *openAIReply, parsed openAIResponse) string {
 				}
 			}
 		case "reasoning":
-			for _, summary := range item.Summary {
-				if summary.Text != "" {
-					reasoning = append(reasoning, summary.Text)
+			for _, raw := range item.Summary {
+				var part struct {
+					Text string `json:"text"`
+				}
+				var text string
+				if json.Unmarshal(raw, &text) != nil && json.Unmarshal(raw, &part) == nil {
+					text = part.Text
+				}
+				if text != "" {
+					reasoning = append(reasoning, text)
 				}
 			}
 		}
@@ -619,9 +634,10 @@ func responseError(parsed openAIResponse, stop, refused string) error {
 	case stop == "content_filter":
 		return &refusalError{text: ErrModelRefused.Error() + ": content_filter"}
 	case parsed.Status == "failed":
-		failure := &OpenAIError{Status: "response failed"}
+		failure := &OpenAIError{Status: "response failed", Type: parsed.ErrorType}
 		if parsed.Error != nil {
-			failure.Type, failure.Code, failure.Message = parsed.Error.Type, codeString(parsed.Error.Code), parsed.Error.Message
+			failure.Type = firstNonEmpty(parsed.Error.Type, parsed.ErrorType)
+			failure.Code, failure.Message = codeString(parsed.Error.Code), parsed.Error.Message
 		}
 		return failure
 	}
@@ -644,10 +660,17 @@ func readOpenAIError(response *http.Response) error {
 	}
 	raw, _ := io.ReadAll(io.LimitReader(response.Body, errorBodyLimit))
 	var parsed struct {
-		Error *openAIErrorBody `json:"error"`
+		Error     *openAIErrorBody `json:"error"`
+		ErrorType string           `json:"error_type"`
 	}
-	if json.Unmarshal(raw, &parsed) == nil && parsed.Error != nil {
-		failure.Type, failure.Code, failure.Message = parsed.Error.Type, codeString(parsed.Error.Code), parsed.Error.Message
+	if json.Unmarshal(raw, &parsed) == nil {
+		failure.Type = parsed.ErrorType
+		if parsed.Error != nil {
+			// OpenRouter's code is the HTTP status, a number; its class is
+			// error_type, beside the error.
+			failure.Type = firstNonEmpty(parsed.Error.Type, parsed.ErrorType)
+			failure.Code, failure.Message = codeString(parsed.Error.Code), parsed.Error.Message
+		}
 	}
 	return failure
 }

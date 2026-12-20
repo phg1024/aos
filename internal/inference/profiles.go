@@ -126,7 +126,7 @@ func EnvProfile(name string, config BackendConfig) Profile {
 		Backend:        config.Kind,
 		BaseURL:        config.BaseURL,
 		Model:          config.Model,
-		APIKeyEnv:      envKeyName(config.Kind),
+		APIKeyEnv:      firstNonEmpty(config.KeyEnv, envKeyName(config.Kind)),
 		ContextWindow:  config.ContextWindow,
 		CompactRatio:   config.CompactRatio,
 		TimeoutSeconds: int(config.Timeout / time.Second),

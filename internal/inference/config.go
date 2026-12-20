@@ -61,6 +61,9 @@ type BackendConfig struct {
 	// (AOS_LLM_REASONING_EFFORT, a profile's reasoning_effort); "" sends
 	// none. Other kinds ignore it.
 	ReasoningEffort string
+	// KeyEnv is the variable APIKey was read from when AOS_LLM_API_KEY_ENV
+	// named one (KeyEnvEnv); empty otherwise. It never holds the key.
+	KeyEnv string
 	// KeySource is where APIKey was read from when it was a key file
 	// ("file <path>", ApplyKeyFile); empty for an environment value. It
 	// never holds the key.
@@ -104,6 +107,10 @@ func LoadBackendConfig(defaultTimeout time.Duration) BackendConfig {
 		// Likewise for the OpenAI API.
 		apiKey = strings.TrimSpace(os.Getenv(OpenAIKeyEnv))
 	}
+	keyEnv := strings.TrimSpace(os.Getenv(KeyEnvEnv))
+	if keyEnv != "" {
+		apiKey = strings.TrimSpace(os.Getenv(keyEnv))
+	}
 
 	return BackendConfig{
 		Kind:            kind,
@@ -116,6 +123,7 @@ func LoadBackendConfig(defaultTimeout time.Duration) BackendConfig {
 		Slots:           parsePositiveIntEnv(SlotsEnv),
 		NativeTools:     kind == BackendAnthropic && os.Getenv(NativeToolsEnv) == "1",
 		ReasoningEffort: strings.ToLower(strings.TrimSpace(os.Getenv(ReasoningEffortEnv))),
+		KeyEnv:          keyEnv,
 		Sampling: Sampling{
 			Temperature:    parseFloatEnv("AOS_LLM_TEMPERATURE"),
 			TopP:           parseFloatEnv("AOS_LLM_TOP_P"),
@@ -124,6 +132,12 @@ func LoadBackendConfig(defaultTimeout time.Duration) BackendConfig {
 		},
 	}
 }
+
+// KeyEnvEnv names the variable the key is read from, in place of the
+// kind's own (AOS_LLM_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY): for
+// example OPENROUTER_API_KEY, for the openai backend pointed at OpenRouter.
+// Only the variable's name is ever shown or recorded.
+const KeyEnvEnv = "AOS_LLM_API_KEY_ENV"
 
 // ReasoningEffortEnv sets the openai backend's run-wide reasoning.effort.
 const ReasoningEffortEnv = "AOS_LLM_REASONING_EFFORT"

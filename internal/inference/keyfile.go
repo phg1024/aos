@@ -88,9 +88,16 @@ func keyValueEnvs(kind BackendKind) []string {
 
 // LoadBackendConfigWithKeyFile is LoadBackendConfig with ApplyKeyFile:
 // the environment's backend, its key read from keyFile (a command's
-// --api-key-file, "" for none) or the kind's key-file variable.
+// --api-key-file, "" for none) or the kind's key-file variable. A key read
+// from the variable AOS_LLM_API_KEY_ENV names is then removed from this
+// process's environment, so a command it runs cannot inherit it under a
+// name the sandbox does not know.
 func LoadBackendConfigWithKeyFile(defaultTimeout time.Duration, keyFile string) (BackendConfig, error) {
-	return ApplyKeyFile(LoadBackendConfig(defaultTimeout), keyFile)
+	config, err := ApplyKeyFile(LoadBackendConfig(defaultTimeout), keyFile)
+	if config.KeyEnv != "" {
+		os.Unsetenv(config.KeyEnv)
+	}
+	return config, err
 }
 
 // ApplyKeyFile sets config's key from a key file: flagPath (a command's
@@ -112,7 +119,11 @@ func ApplyKeyFile(config BackendConfig, flagPath string) (BackendConfig, error) 
 	case flagPath == "":
 		path, source = envPath, envName
 	}
-	for _, name := range keyValueEnvs(config.Kind) {
+	names := keyValueEnvs(config.Kind)
+	if config.KeyEnv != "" {
+		names = append(names, config.KeyEnv)
+	}
+	for _, name := range names {
 		if strings.TrimSpace(os.Getenv(name)) != "" {
 			return config, fmt.Errorf("%w: %s names a key file and %s holds a key; give one", ErrKeyFile, source, name)
 		}
