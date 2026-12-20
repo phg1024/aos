@@ -67,6 +67,7 @@ A small Python package to build from a spec: `ledgerlite`, a CLI over a CSV of t
     include reference/.
   - Alone arm: both are plain files on disk.
 - The scenario's traps and the hidden check's composition are kept private until the counted trials end (hidden check sha256 `01e94403fe03824dda8dd850c0d65547dc0929f503e0ed8dac6b366e0e112a60`); they will be published afterwards.
+  - Amended 2026-12-20: the hidden check, its traps and the per-trial records stay private after the counted trials; the published SHA-256 above identifies the check if it is ever released.
 
 ### Scenario as built (2026-12-12)
 

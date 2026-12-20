@@ -28,6 +28,7 @@ convert and recurring. The workspace has a skeleton and sample data.
   grant names it.
 - **Hidden check**: judged against TASK.md. It is not in this repository (below).
 - The scenario's traps and the hidden check's composition are kept private until the counted trials end (hidden check sha256 `01e94403fe03824dda8dd850c0d65547dc0929f503e0ed8dac6b366e0e112a60`); they will be published afterwards.
+  - Amended 2026-12-20: the hidden check, its traps and the per-trial records stay private after the counted trials; the published SHA-256 above identifies the check if it is ever released.
 - Not sized yet: whether pi needs the 25–35 minutes and 30–50 calls the plan aims at. The smoke trial per
   arm decides that.
 
