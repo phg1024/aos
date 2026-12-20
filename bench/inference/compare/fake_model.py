@@ -97,6 +97,16 @@ def step(agent, turns, text):
     return script[min(turns, len(script) - 1)]
 
 
+def text_of(content):
+    """A message's or system prompt's text: a string, or the text of its
+    blocks (the Anthropic driver sends blocks with cache breakpoints)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(text_of(block.get("text", block.get("content", ""))) for block in content if isinstance(block, dict))
+    return ""
+
+
 def agent_of(system):
     for name, phrase in AGENTS:
         if phrase in system:
@@ -112,12 +122,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         messages = body.get("messages", body.get("input", []))
         if self.path == "/v1/messages":
-            system = body.get("system", "")
+            system = text_of(body.get("system", ""))
         elif self.path == "/v1/responses":
-            system = next((m["content"] for m in messages if m.get("role") == "developer"), "")
+            system = next((text_of(m["content"]) for m in messages if m.get("role") == "developer"), "")
         else:
-            system = next((m["content"] for m in messages if m.get("role") == "system"), "")
-        text = "\n".join(m.get("content", "") for m in messages if isinstance(m.get("content"), str))
+            system = next((text_of(m["content"]) for m in messages if m.get("role") == "system"), "")
+        text = "\n".join(text_of(m.get("content", "")) for m in messages)
         turns = sum(1 for m in messages if m.get("role") == "assistant")
         reply = step(agent_of(system), turns, system + "\n" + text)
         prompt = (len(system) + len(text)) // 4
