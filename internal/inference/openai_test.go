@@ -354,7 +354,7 @@ func firstOf(values ...string) string {
 
 // A response that is not a usable reply: cut at max_output_tokens (an
 // unusable reply, not repaired), stopped by the content filter or refused
-// (final), failed with a server error (temporary).
+// (final), failed with a server error (temporary); streamed or not.
 func TestOpenAIBackendResponsesThatAreNoReply(t *testing.T) {
 	refusal := map[string]any{"type": "message", "role": "assistant", "content": []map[string]any{{"type": "refusal", "refusal": "I can't help with that."}}}
 	for _, c := range []struct {
@@ -389,13 +389,23 @@ func TestOpenAIBackendResponsesThatAreNoReply(t *testing.T) {
 			return errors.As(err, &failure) && failure.Temporary()
 		}, "failed"},
 	} {
-		s := newResponsesServer(t, responseReply(c.body))
-		backend := newOpenAI(t, s, "", nil)
-		path := withCallLog(t, backend)
-		_, err := backend.CompleteText(context.Background(), "s", "u")
-		records, _ := runlog.Read[inference.CallRecord](path)
-		if !c.check(err) || records[1].StopReason != c.stop {
-			t.Fatalf("%s: %v, stop %q", c.name, err, records[1].StopReason)
+		// Streamed, the same response ends the stream in its terminal
+		// event: response.incomplete, response.completed or response.failed.
+		for _, stream := range []bool{false, true} {
+			reply := responseReply(c.body)
+			if stream {
+				reply = func(_ int, w http.ResponseWriter) {
+					sseData(w, map[string]any{"type": "response." + c.body["status"].(string), "response": c.body})
+				}
+			}
+			s := newResponsesServer(t, reply)
+			backend := newOpenAI(t, s, "", func(config *inference.OpenAIConfig) { config.Stream = stream })
+			path := withCallLog(t, backend)
+			_, err := backend.CompleteText(context.Background(), "s", "u")
+			records, _ := runlog.Read[inference.CallRecord](path)
+			if !c.check(err) || records[1].StopReason != c.stop {
+				t.Fatalf("%s stream=%v: %v, stop %q", c.name, stream, err, records[1].StopReason)
+			}
 		}
 	}
 }
@@ -616,5 +626,70 @@ func TestTheKeyVariableIsConfigurable(t *testing.T) {
 	t.Setenv(inference.OpenAIKeyFileEnv, filepath.Join(t.TempDir(), "k"))
 	if _, err := inference.LoadBackendConfigWithKeyFile(time.Minute, ""); !errors.Is(err, inference.ErrKeyFile) || !strings.Contains(err.Error(), "OPENROUTER_API_KEY holds a key") || strings.Contains(err.Error(), key) {
 		t.Fatalf("a key file beside the named variable: %v", err)
+	}
+}
+
+// A reply that repeats a cycle of three lines 25 times is stopped as
+// unusable (runtime.ReplyRepetition), its ledger outcome saying
+// "repetition". Streamed, the guard stops reading at the 20th cycle: the
+// server here sends 25 and then holds the stream open, so a driver that
+// read on would wait out its timeout. Responses sends usage only in its
+// terminal event, so a stream stopped at a loop has none to count: the
+// outcome records no tokens, where the Messages driver has the input count
+// from message_start. Not streamed, the whole reply is checked and its
+// usage counted.
+func TestOpenAIStopsAReplyRepeatingACycleOfLines(t *testing.T) {
+	const cycle = "Checking the file again.\nThe file is unchanged.\nI will check it once more.\n"
+	const line = "Checking the file again. / The file is unchanged. / I will check it once more."
+	lead := "I need to confirm the output first.\n"
+	for _, stream := range []bool{true, false} {
+		release := make(chan struct{})
+		s := newResponsesServer(t, func(_ int, w http.ResponseWriter) {
+			if !stream {
+				responseReply(response("completed", []map[string]any{outputMessage(lead + strings.Repeat(cycle, 25))},
+					openAIUsage(300, 200, 0, 900, 50)))(0, w)
+				return
+			}
+			events := []map[string]any{
+				{"type": "response.created", "response": map[string]any{"model": "gpt-6.1-terra-2026-11-01", "status": "in_progress", "usage": nil}},
+				{"type": "response.output_text.delta", "delta": lead},
+			}
+			for range 25 {
+				events = append(events, map[string]any{"type": "response.output_text.delta", "delta": cycle})
+			}
+			sseData(w, events...)
+			w.(http.Flusher).Flush()
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+			}
+		})
+		backend := newOpenAI(t, s, "", func(c *inference.OpenAIConfig) { c.Stream = stream })
+		path := withCallLog(t, backend)
+		reply, err := backend.CompleteText(context.Background(), "s", "u")
+		close(release)
+		var unusable *runtime.UnusableReply
+		if !errors.As(err, &unusable) || unusable.Reason != runtime.ReplyRepetition || unusable.Line != line {
+			t.Fatalf("stream=%v: err %v", stream, err)
+		}
+		records, _ := runlog.Read[inference.CallRecord](path)
+		outcome := records[1]
+		if outcome.StopReason != runtime.ReplyRepetition {
+			t.Fatalf("stream=%v: stop %q", stream, outcome.StopReason)
+		}
+		usage := backend.Usage()
+		if stream {
+			if n := strings.Count(reply, "The file is unchanged."); n != runtime.ReplyRepeatLimit {
+				t.Fatalf("read %d cycles, want the stream stopped at %d", n, runtime.ReplyRepeatLimit)
+			}
+			if outcome.PromptTokens != 0 || outcome.CompletionTokens != 0 || usage.PromptTokens != 0 {
+				t.Fatalf("a stopped stream has no usage to count: outcome %+v, usage %+v", outcome, usage)
+			}
+			continue
+		}
+		if outcome.PromptTokens != 300 || outcome.CachedTokens != 200 || outcome.CompletionTokens != 900 ||
+			usage.PromptTokens != 300 || usage.CompletionTokens != 900 || usage.Requests != 1 {
+			t.Fatalf("whole reply: usage not counted: outcome %+v, usage %+v", outcome, usage)
+		}
 	}
 }
